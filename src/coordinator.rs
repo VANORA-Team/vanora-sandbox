@@ -1,0 +1,409 @@
+//! Fail-closed session provisioning transaction.
+//!
+//! The coordinator owns ordering and rollback. Platform backends only perform
+//! one privileged operation at a time; they cannot expose a session until the
+//! final runner handshake succeeds.
+
+use std::path::Path;
+
+use crate::api::{Backend, Enforcement, Session, SessionId};
+use crate::capability::CapabilitySet;
+#[cfg(test)]
+use crate::error::ErrorStage;
+use crate::error::SandboxError;
+use crate::firewall::FirewallPlan;
+use crate::policy::PolicySnapshot;
+use crate::provisioning::ProvisioningState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProvisionStage {
+    Setup = 0,
+    Temp = 1,
+    Acl = 2,
+    Firewall = 3,
+    Runtime = 4,
+    RunnerHandshake = 5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorConfig {
+    pub backend: Backend,
+    pub enforcement: Enforcement,
+    pub limitations: Vec<String>,
+    pub temp_root: Option<String>,
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            backend: Backend::WindowsElevated,
+            enforcement: Enforcement::Full,
+            limitations: vec![
+                "deny-glob-is-snapshot".into(),
+                "hard-link-is-path-based".into(),
+            ],
+            temp_root: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceLease {
+    pub temp_path: Option<String>,
+    pub acl_applied: bool,
+    pub firewall_applied: bool,
+    pub runtime_ready: bool,
+    pub runner_ready: bool,
+}
+
+pub trait CoordinatorBackend: Send + Sync {
+    fn verify_host(&self, setup: &ProvisioningState) -> Result<(), SandboxError>;
+    fn create_temp(
+        &self,
+        session_id: SessionId,
+        root: Option<&Path>,
+        capabilities: &CapabilitySet,
+    ) -> Result<Option<String>, SandboxError>;
+    fn apply_acl(
+        &self,
+        policy: &PolicySnapshot,
+        capabilities: &CapabilitySet,
+    ) -> Result<(), SandboxError>;
+    fn apply_firewall(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
+    fn create_runtime(
+        &self,
+        session_id: SessionId,
+        policy: &PolicySnapshot,
+        capabilities: &CapabilitySet,
+    ) -> Result<(), SandboxError>;
+    fn runner_handshake(
+        &self,
+        session_id: SessionId,
+        policy_hash: &str,
+        capabilities: &CapabilitySet,
+    ) -> Result<(), SandboxError>;
+    fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError>;
+}
+
+pub struct SessionProvisioner<B> {
+    setup: ProvisioningState,
+    config: CoordinatorConfig,
+    backend: B,
+}
+
+#[derive(Debug)]
+pub struct ProvisionedSession {
+    pub session: Session,
+    lease: ResourceLease,
+}
+
+impl<B: CoordinatorBackend> SessionProvisioner<B> {
+    pub fn new(setup: ProvisioningState, config: CoordinatorConfig, backend: B) -> Self {
+        Self {
+            setup,
+            config,
+            backend,
+        }
+    }
+
+    pub fn provision(
+        &self,
+        session_id: SessionId,
+        policy: PolicySnapshot,
+        capabilities: CapabilitySet,
+        account_sid: &str,
+    ) -> Result<ProvisionedSession, SandboxError> {
+        let mut lease = ResourceLease::default();
+        let result =
+            self.provision_inner(&mut lease, session_id, &policy, &capabilities, account_sid);
+        match result {
+            Ok(()) => Ok(ProvisionedSession {
+                session: Session {
+                    session_id,
+                    policy_hash: policy.policy_hash.clone(),
+                    backend: self.config.backend,
+                    enforcement: self.config.enforcement,
+                    limitations: self.config.limitations.clone(),
+                    capabilities,
+                    temp_path: lease.temp_path.clone(),
+                },
+                lease,
+            }),
+            Err(error) => {
+                let cleanup_result = self.backend.cleanup(&lease);
+                Err(merge_cleanup_error(
+                    error,
+                    cleanup_result,
+                    session_id,
+                    &policy.policy_hash,
+                ))
+            }
+        }
+    }
+
+    pub fn release(&self, session: ProvisionedSession) -> Result<(), SandboxError> {
+        self.backend.cleanup(&session.lease).map_err(|error| {
+            bind_error(
+                error,
+                session.session.session_id,
+                &session.session.policy_hash,
+            )
+        })
+    }
+
+    fn provision_inner(
+        &self,
+        lease: &mut ResourceLease,
+        session_id: SessionId,
+        policy: &PolicySnapshot,
+        capabilities: &CapabilitySet,
+        account_sid: &str,
+    ) -> Result<(), SandboxError> {
+        self.backend
+            .verify_host(&self.setup)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+
+        let root = self.config.temp_root.as_deref().map(Path::new);
+        lease.temp_path = self
+            .backend
+            .create_temp(session_id, root, capabilities)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+
+        self.backend
+            .apply_acl(policy, capabilities)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.acl_applied = true;
+
+        let firewall = FirewallPlan::from_policy(&policy.policy, account_sid)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        self.backend
+            .apply_firewall(&firewall)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.firewall_applied = true;
+
+        self.backend
+            .create_runtime(session_id, policy, capabilities)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.runtime_ready = true;
+
+        self.backend
+            .runner_handshake(session_id, &policy.policy_hash, capabilities)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.runner_ready = true;
+        Ok(())
+    }
+}
+
+fn bind_error(mut error: SandboxError, session_id: SessionId, policy_hash: &str) -> SandboxError {
+    if error.session_id.is_none() {
+        error.session_id = Some(session_id);
+    }
+    if error.policy_hash.is_none() {
+        error.policy_hash = Some(policy_hash.to_owned());
+    }
+    error
+}
+
+fn merge_cleanup_error(
+    primary: SandboxError,
+    cleanup: Result<(), SandboxError>,
+    session_id: SessionId,
+    policy_hash: &str,
+) -> SandboxError {
+    let mut primary = bind_error(primary, session_id, policy_hash);
+    if let Err(cleanup) = cleanup {
+        primary.message = format!(
+            "{}; cleanup failed at {}: {}",
+            primary.message, cleanup.stage, cleanup.message
+        );
+    }
+    primary
+}
+
+#[cfg(test)]
+fn coordinator_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
+    SandboxError::new(stage, "SessionProvisioner", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy};
+    use crate::runner::RunnerImage;
+    use crate::setup::{SETUP_SCHEMA_VERSION, SetupMarker};
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+
+    #[derive(Clone, Default)]
+    struct RecordingBackend {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        fail_at: Option<&'static str>,
+    }
+
+    impl RecordingBackend {
+        fn call(&self, name: &'static str) -> Result<(), SandboxError> {
+            self.calls.lock().expect("calls").push(name);
+            if self.fail_at == Some(name) {
+                return Err(coordinator_error(
+                    ErrorStage::Setup,
+                    format!("injected failure at {name}"),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl CoordinatorBackend for RecordingBackend {
+        fn verify_host(&self, _setup: &ProvisioningState) -> Result<(), SandboxError> {
+            self.call("verify_host")
+        }
+
+        fn create_temp(
+            &self,
+            _session_id: SessionId,
+            _root: Option<&Path>,
+            _capabilities: &CapabilitySet,
+        ) -> Result<Option<String>, SandboxError> {
+            self.call("create_temp")?;
+            Ok(Some(r"C:\SandboxTemp\session".into()))
+        }
+
+        fn apply_acl(
+            &self,
+            _policy: &PolicySnapshot,
+            _capabilities: &CapabilitySet,
+        ) -> Result<(), SandboxError> {
+            self.call("apply_acl")
+        }
+
+        fn apply_firewall(&self, _plan: &FirewallPlan) -> Result<(), SandboxError> {
+            self.call("apply_firewall")
+        }
+
+        fn create_runtime(
+            &self,
+            _session_id: SessionId,
+            _policy: &PolicySnapshot,
+            _capabilities: &CapabilitySet,
+        ) -> Result<(), SandboxError> {
+            self.call("create_runtime")
+        }
+
+        fn runner_handshake(
+            &self,
+            _session_id: SessionId,
+            _policy_hash: &str,
+            _capabilities: &CapabilitySet,
+        ) -> Result<(), SandboxError> {
+            self.call("runner_handshake")
+        }
+
+        fn cleanup(&self, _lease: &ResourceLease) -> Result<(), SandboxError> {
+            self.call("cleanup")
+        }
+    }
+
+    fn setup() -> ProvisioningState {
+        let image = b"runner";
+        let hash = Sha256::digest(image)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let marker = SetupMarker {
+            schema_version: SETUP_SCHEMA_VERSION,
+            runtime_version: "0.1.0".into(),
+            offline_account: "SandboxOffline".into(),
+            online_account: "SandboxOnline".into(),
+            firewall_rule_version: "fw-1".into(),
+            proxy_ports: vec![],
+            allow_local_binding: false,
+            installed_runner_hash: hash.clone(),
+        };
+        ProvisioningState {
+            setup: marker.resolve().expect("marker"),
+            runner: RunnerImage {
+                path: "C:\\runner.exe".into(),
+                sha256: hash,
+                byte_len: image.len() as u64,
+            },
+        }
+    }
+
+    fn policy() -> PolicySnapshot {
+        Policy {
+            workspace: r"C:\Repo".into(),
+            read_roots: vec![r"C:\Repo".into()],
+            write_roots: vec![r"C:\Repo".into()],
+            deny_read: vec![],
+            deny_write: vec![],
+            network: NetworkPolicy {
+                mode: NetworkMode::Offline,
+                proxy_ports: vec![],
+                allow_local_binding: false,
+            },
+            process: ProcessPolicy {
+                tty: false,
+                preserve_descendants: false,
+                max_processes: 4,
+            },
+            environment: EnvironmentPolicy { allow: vec![] },
+        }
+        .resolve()
+        .expect("policy")
+    }
+
+    #[test]
+    fn successful_provision_exposes_session_only_after_handshake() {
+        let backend = RecordingBackend::default();
+        let calls = backend.calls.clone();
+        let provisioner = SessionProvisioner::new(setup(), CoordinatorConfig::default(), backend);
+        let session_id = Uuid::new_v4();
+        let capabilities = CapabilitySet::for_workspace(r"C:\Repo").expect("caps");
+        let session = provisioner
+            .provision(session_id, policy(), capabilities, "S-1-5-21-1")
+            .expect("provision");
+        assert_eq!(session.session.session_id, session_id);
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "verify_host",
+                "create_temp",
+                "apply_acl",
+                "apply_firewall",
+                "create_runtime",
+                "runner_handshake"
+            ]
+        );
+    }
+
+    #[test]
+    fn failure_rolls_back_without_exposing_session() {
+        let backend = RecordingBackend {
+            fail_at: Some("create_runtime"),
+            ..RecordingBackend::default()
+        };
+        let calls = backend.calls.clone();
+        let provisioner = SessionProvisioner::new(setup(), CoordinatorConfig::default(), backend);
+        let capabilities = CapabilitySet::for_workspace(r"C:\Repo").expect("caps");
+        let error = provisioner
+            .provision(Uuid::new_v4(), policy(), capabilities, "S-1-5-21-1")
+            .expect_err("must fail closed");
+        assert_eq!(error.stage, ErrorStage::Setup);
+        assert_eq!(calls.lock().expect("calls").last(), Some(&"cleanup"));
+    }
+
+    #[test]
+    fn release_runs_cleanup_after_ready_session() {
+        let backend = RecordingBackend::default();
+        let calls = backend.calls.clone();
+        let provisioner = SessionProvisioner::new(setup(), CoordinatorConfig::default(), backend);
+        let capabilities = CapabilitySet::for_workspace(r"C:\Repo").expect("caps");
+        let session = provisioner
+            .provision(Uuid::new_v4(), policy(), capabilities, "S-1-5-21-1")
+            .expect("provision");
+        provisioner.release(session).expect("release");
+        assert_eq!(calls.lock().expect("calls").last(), Some(&"cleanup"));
+    }
+}

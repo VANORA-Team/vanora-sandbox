@@ -15,6 +15,7 @@
 | `cf25214` / `54fec17` | 3E | workspace/session/temp/network capability、session temp 生命周期 |
 | `9b834f7` / `1727a4c` / `96d1a70` | 3F | account-scoped FirewallPlan、规则形状验证、Windows `INetFwPolicy2` backend |
 | `313adb5` | 3G | Private Desktop wrapper、显式 `STARTUPINFOW.lpDesktop` 绑定 |
+| 当前阶段 | 4A | `SessionProvisioner` fail-closed transaction、阶段顺序、故障注入和 cleanup 回滚契约 |
 
 ## 下一阶段：Windows Service 集成
 
