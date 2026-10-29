@@ -16,6 +16,7 @@ pub mod firewall;
 pub mod ipc;
 pub mod policy;
 pub mod provisioning;
+pub mod read_isolation;
 pub mod runner;
 pub mod runner_runtime;
 pub mod setup;

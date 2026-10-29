@@ -35,6 +35,7 @@
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
 | 当前阶段 | 5K | timeoutMs policy、runner watchdog、超时 Error + workload kill + Exit |
 | 当前阶段 | 5L | coordinator 将 maxProcesses 落到 runner Job Object，保持 kill-on-close 默认 |
+| 当前阶段 | 6A | bounded deny-read materialization、glob 展开、symlink/reparse 拒绝和扫描 metadata |
 
 ## 下一阶段：Windows Service 集成
 
