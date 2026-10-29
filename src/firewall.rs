@@ -182,7 +182,9 @@ impl FirewallBackend for InMemoryFirewall {
         if plans.get(&plan.rule_prefix) == Some(plan) {
             Ok(())
         } else {
-            Err(firewall_error("firewall rules do not match the requested plan"))
+            Err(firewall_error(
+                "firewall rules do not match the requested plan",
+            ))
         }
     }
 
