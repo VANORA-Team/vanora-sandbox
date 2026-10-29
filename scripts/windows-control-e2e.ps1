@@ -110,6 +110,7 @@ try {
         })
         if ([string]$spawnReply.type -ne 'accepted') { throw "Spawn was not accepted for $text." }
 
+        $sawStart = $false
         $sawExit = $false
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         while (-not $sawExit -and [DateTime]::UtcNow -lt $deadline) {
@@ -119,7 +120,10 @@ try {
             })
             if ([string]$eventReply.type -ne 'event') { throw "Expected event for $text." }
             $event = $eventReply.payload
-            if ([string]$event.message.type -eq 'stdout') {
+            if ([string]$event.message.type -eq 'spawn_started') {
+                if ([uint32]$event.message.payload.process_id -eq 0) { throw "Invalid workload PID for ${text}." }
+                $sawStart = $true
+            } elseif ([string]$event.message.type -eq 'stdout') {
                 $output = [Text.Encoding]::UTF8.GetString([byte[]]$event.message.payload)
                 if ($output -notlike "*${text}*") { throw "Unexpected output for ${text}: $output" }
             } elseif ([string]$event.message.type -eq 'error') {
@@ -128,6 +132,7 @@ try {
                 $sawExit = $true
             }
         }
+        if (-not $sawStart) { throw "Did not observe SpawnStarted for $text." }
         if (-not $sawExit) { throw "Timed out waiting for Exit for $text." }
         Write-Host "completed: $text"
     }
