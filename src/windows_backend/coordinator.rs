@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -157,6 +158,7 @@ pub struct WindowsCoordinatorBackend {
     config: WindowsCoordinatorConfig,
     setup: Mutex<Option<ProvisioningState>>,
     leases: Mutex<BTreeMap<SessionId, WindowsLease>>,
+    startup_ready: AtomicBool,
 }
 
 impl WindowsCoordinatorBackend {
@@ -173,6 +175,7 @@ impl WindowsCoordinatorBackend {
             config,
             setup: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
+            startup_ready: AtomicBool::new(false),
         }
     }
 
@@ -187,6 +190,31 @@ impl WindowsCoordinatorBackend {
             .clone()
             .ok_or_else(|| backend_error(ErrorStage::Setup, "host setup was not verified"))
     }
+
+    pub fn startup(
+        &self,
+        setup: &ProvisioningState,
+        active_sessions: &BTreeSet<SessionId>,
+    ) -> Result<StartupReport, SandboxError> {
+        self.startup_ready.store(false, Ordering::Release);
+        self.verify_host(setup)?;
+        let recovered = self.reconcile_recovery(active_sessions)?;
+        self.startup_ready.store(true, Ordering::Release);
+        Ok(StartupReport {
+            recovered_sessions: recovered,
+            active_sessions: active_sessions.len(),
+        })
+    }
+
+    pub fn is_startup_ready(&self) -> bool {
+        self.startup_ready.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupReport {
+    pub recovered_sessions: Vec<SessionId>,
+    pub active_sessions: usize,
 }
 
 impl CoordinatorBackend for WindowsCoordinatorBackend {
@@ -215,6 +243,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         session_id: SessionId,
         capabilities: &CapabilitySet,
     ) -> Result<CapabilityBindings, SandboxError> {
+        if !self.startup_ready.load(Ordering::Acquire) {
+            return Err(backend_error(
+                ErrorStage::Setup,
+                "Windows coordinator startup reconciliation is not complete",
+            ));
+        }
         let bindings = self.capabilities.bind(session_id, capabilities)?;
         self.leases
             .lock()

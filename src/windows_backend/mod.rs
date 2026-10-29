@@ -25,7 +25,7 @@ pub use acl::{
     apply_writable_root, materialize_and_apply_deny_read, writable_root_acl_paths,
 };
 pub use coordinator::{
-    CapabilityProvisioner, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
+    CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
     WindowsCoordinatorConfig,
 };
 pub use desktop::PrivateDesktop;
