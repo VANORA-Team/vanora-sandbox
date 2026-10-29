@@ -306,6 +306,7 @@ mod tests {
                 tty: true,
                 preserve_descendants: false,
                 max_processes: 4,
+                max_output_bytes: 64 * 1024 * 1024,
             },
             environment: EnvironmentPolicy { allow: vec![] },
         }

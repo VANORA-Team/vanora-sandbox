@@ -32,6 +32,7 @@
 | 当前阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
 | 当前阶段 | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
+| 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
 
 ## 下一阶段：Windows Service 集成
 

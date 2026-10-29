@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex, mpsc};
 #[cfg(windows)]
@@ -24,7 +24,11 @@ use crate::ipc::{IpcFrame, IpcMessage};
 use crate::windows_backend::NamedPipeClient;
 
 #[cfg(windows)]
-pub fn run(client: NamedPipeClient, session_id: Uuid) -> Result<(), SandboxError> {
+pub fn run(
+    client: NamedPipeClient,
+    session_id: Uuid,
+    max_output_bytes: u64,
+) -> Result<(), SandboxError> {
     let client = Arc::new(client);
     let sequence = Arc::new(AtomicU64::new(1));
     let first = client.read_frame()?;
@@ -68,17 +72,27 @@ pub fn run(client: NamedPipeClient, session_id: Uuid) -> Result<(), SandboxError
         runtime_error(ErrorStage::StdioCreate, "workload stdin was not created")
     })?)));
     let child = Arc::new(Mutex::new(child));
+    let output_budget = Arc::new(AtomicU64::new(0));
+    let output_limit_triggered = Arc::new(AtomicBool::new(false));
     spawn_output_thread(
         child_stdout(&child)?,
+        Arc::clone(&child),
         Arc::clone(&client),
         Arc::clone(&sequence),
+        Arc::clone(&output_budget),
+        Arc::clone(&output_limit_triggered),
+        max_output_bytes,
         session_id,
         true,
     );
     spawn_output_thread(
         child_stderr(&child)?,
+        Arc::clone(&child),
         Arc::clone(&client),
         Arc::clone(&sequence),
+        Arc::clone(&output_budget),
+        Arc::clone(&output_limit_triggered),
+        max_output_bytes,
         session_id,
         false,
     );
@@ -229,10 +243,15 @@ fn child_stderr(child: &Arc<Mutex<Child>>) -> Result<std::process::ChildStderr, 
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_output_thread<R: Read + Send + 'static>(
     mut stream: R,
+    child: Arc<Mutex<Child>>,
     client: Arc<NamedPipeClient>,
     sequence: Arc<AtomicU64>,
+    output_budget: Arc<AtomicU64>,
+    output_limit_triggered: Arc<AtomicBool>,
+    max_output_bytes: u64,
     session_id: Uuid,
     stdout: bool,
 ) {
@@ -240,6 +259,21 @@ fn spawn_output_thread<R: Read + Send + 'static>(
         let mut buffer = [0u8; 16 * 1024];
         while let Ok(read) = stream.read(&mut buffer) {
             if read == 0 {
+                break;
+            }
+            let consumed = output_budget.fetch_add(read as u64, Ordering::Relaxed);
+            if consumed.saturating_add(read as u64) > max_output_bytes {
+                if !output_limit_triggered.swap(true, Ordering::AcqRel) {
+                    let _ = send_error(
+                        &client,
+                        &sequence,
+                        session_id,
+                        "workload output exceeded policy maxOutputBytes",
+                    );
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.kill();
+                    }
+                }
                 break;
             }
             let message = if stdout {

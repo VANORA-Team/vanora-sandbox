@@ -33,6 +33,10 @@ fn main() {
         eprintln!("sandbox-runner: missing image hash; refusing to launch workload");
         process::exit(78);
     };
+    let max_output_bytes = value("--max-output-bytes")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(64 * 1024 * 1024);
     let client = match NamedPipeClient::connect(&pipe) {
         Ok(client) => client,
         Err(error) => {
@@ -57,7 +61,7 @@ fn main() {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }
-    if let Err(error) = runner_runtime::run(client, session) {
+    if let Err(error) = runner_runtime::run(client, session, max_output_bytes) {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }

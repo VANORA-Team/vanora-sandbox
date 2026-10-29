@@ -31,6 +31,8 @@ pub struct ProcessPolicy {
     pub preserve_descendants: bool,
     #[serde(default = "default_max_processes")]
     pub max_processes: u32,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +165,10 @@ fn default_true() -> bool {
 
 fn default_max_processes() -> u32 {
     128
+}
+
+fn default_max_output_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 fn policy_error(message: impl Into<String>) -> SandboxError {
@@ -323,6 +329,7 @@ mod tests {
                 tty: true,
                 preserve_descendants: false,
                 max_processes: 128,
+                max_output_bytes: 64 * 1024 * 1024,
             },
             environment: EnvironmentPolicy {
                 allow: vec!["PATH".into(), "TEMP".into()],

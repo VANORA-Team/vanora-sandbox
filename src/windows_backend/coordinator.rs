@@ -371,6 +371,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 policy_hash.to_owned(),
                 "--image-hash".into(),
                 setup.runner.sha256.clone(),
+                "--max-output-bytes".into(),
+                policy.policy.process.max_output_bytes.to_string(),
             ],
             current_directory: policy.policy.workspace.clone(),
             environment: vec![],
