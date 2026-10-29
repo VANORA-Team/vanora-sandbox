@@ -54,6 +54,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner watchdog；超时发送 Error、kill workload，并由 wait path 发送 Exit，避免失控进程无限占用 Job/session。
 - coordinator 启动 runner 时把 `process.maxProcesses` 映射到 Job Object 的 active-process limit；Job 默认仍为 `KILL_ON_JOB_CLOSE`，不会因空 `JobLimits` 绕过策略。
 - `read_isolation.rs` 提供 bounded deny-read materialization：glob 展开受 maxDepth/maxEntries 限制，拒绝 symlink/reparse object，并记录 policy hash、scan roots、时间和 concrete deny paths；它明确保持 snapshot/hard-link 限制。
+- `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。
 - `NamedPipeClient` 和 `sandbox-runner` 入口完成真实 runner 侧 handshake：没有 pipe、session、policy hash 或 image hash 参数时退出码为 78；连接后首帧为 `SpawnReady`，随后等待 broker 关闭 pipe。
 

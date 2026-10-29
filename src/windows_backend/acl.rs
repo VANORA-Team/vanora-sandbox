@@ -17,7 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::error::{ErrorStage, SandboxError};
-use crate::policy::normalize_windows_path;
+use crate::policy::{PolicySnapshot, normalize_windows_path};
+use crate::read_isolation::{ReadMaterialization, ReadMaterializerConfig, materialize_deny_read};
 
 use super::handles::OwnedSid;
 use super::{wide, win32_error};
@@ -116,6 +117,111 @@ pub fn writable_root_acl_paths(root: &str) -> Result<Vec<String>, SandboxError> 
         ));
     }
     Ok(vec![root, parent])
+}
+
+pub fn apply_materialized_deny_read(
+    materialization: &ReadMaterialization,
+    account_sid: &str,
+) -> Result<Vec<AclSnapshot>, SandboxError> {
+    let mut snapshots: Vec<AclSnapshot> = Vec::new();
+    for path in &materialization.deny_paths {
+        let snapshot = AclSnapshot::capture(path)?;
+        if let Err(error) = apply_deny_read(path, account_sid) {
+            for previous in snapshots.iter().rev() {
+                let _ = previous.restore();
+            }
+            return Err(error);
+        }
+        snapshots.push(snapshot);
+    }
+    Ok(snapshots)
+}
+
+pub fn materialize_and_apply_deny_read(
+    policy: &PolicySnapshot,
+    config: &ReadMaterializerConfig,
+    account_sid: &str,
+) -> Result<(ReadMaterialization, Vec<AclSnapshot>), SandboxError> {
+    let materialization = materialize_deny_read(policy, config)?;
+    let snapshots = apply_materialized_deny_read(&materialization, account_sid)?;
+    Ok((materialization, snapshots))
+}
+
+fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
+    let path = normalize_windows_path(path)?;
+    validate_path_components(&path)?;
+    let attributes = unsafe { GetFileAttributesW(wide(&path).as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+    }
+    let sid = parse_sid(account_sid)?;
+    let wide_path = wide(&path);
+    let mut old_dacl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetNamedSecurityInfoW",
+            "failed to read deny-read DACL",
+        )
+        .with_win32_error(status));
+    }
+    let inheritance = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+    } else {
+        NO_INHERITANCE
+    };
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: inheritance,
+        Trustee: trustee(sid.as_ptr()),
+    };
+    let mut new_dacl: *mut ACL = null_mut();
+    let status = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+    if status != 0 {
+        free_local(descriptor);
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetEntriesInAclW",
+            "failed to compose deny-read DACL",
+        )
+        .with_win32_error(status));
+    }
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_dacl,
+            null_mut(),
+        )
+    };
+    free_local(new_dacl as _);
+    free_local(descriptor);
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetNamedSecurityInfoW",
+            "failed to apply deny-read DACL",
+        )
+        .with_win32_error(status));
+    }
+    Ok(())
 }
 
 impl AclTransaction {

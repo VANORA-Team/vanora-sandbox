@@ -21,8 +21,8 @@ mod token;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
-    AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_writable_root,
-    writable_root_acl_paths,
+    AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_materialized_deny_read,
+    apply_writable_root, materialize_and_apply_deny_read, writable_root_acl_paths,
 };
 pub use coordinator::{
     CapabilityProvisioner, StaticCapabilityProvisioner, WindowsCoordinatorBackend,

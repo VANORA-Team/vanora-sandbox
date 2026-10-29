@@ -12,6 +12,7 @@ use crate::firewall::{FirewallBackend, FirewallPlan};
 use crate::ipc::{IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
+use crate::read_isolation::ReadMaterializerConfig;
 
 use super::JobLimits;
 use super::account::AccountToken;
@@ -92,12 +93,14 @@ impl CapabilityProvisioner for StaticCapabilityProvisioner {
 #[derive(Debug, Clone)]
 pub struct WindowsCoordinatorConfig {
     pub desktop_prefix: String,
+    pub read_materializer: ReadMaterializerConfig,
 }
 
 impl Default for WindowsCoordinatorConfig {
     fn default() -> Self {
         Self {
             desktop_prefix: "AgentSandbox".into(),
+            read_materializer: ReadMaterializerConfig::default(),
         }
     }
 }
@@ -263,6 +266,15 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 Ok(())
             })?;
         }
+        let (_, read_snapshots) = super::acl::materialize_and_apply_deny_read(
+            policy,
+            &self.config.read_materializer,
+            self.account_token.sid(),
+        )?;
+        self.with_lease_mut(session_id, |lease| {
+            lease.acl_snapshots.extend(read_snapshots);
+            Ok(())
+        })?;
         Ok(())
     }
 
