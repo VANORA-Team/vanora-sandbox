@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod capability;
+pub mod capability_registry;
 pub mod coordinator;
 pub mod error;
 pub mod firewall;
