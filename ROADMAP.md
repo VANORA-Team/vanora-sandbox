@@ -60,8 +60,9 @@
 | 当前阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
 | 当前阶段 | 6L | recovery startup capability hook 与 resource journal 协同，避免重复 revoke |
 | `pending` | 7I | account-scoped Firewall 共享、按 broker rule group 枚举 stale 规则并在启动时回收；profile 查询失败继续 fail-closed |
-| `pending` | 7J | pipe EOF/broken-pipe/写失败统一 fail-closed，关闭失效句柄、终止 runner 并保留 PID journal 供重启回收 |
+| `2e57ade` | 7J | pipe EOF/broken-pipe/写失败统一 fail-closed，关闭失效句柄、终止 runner 并保留 PID journal 供重启回收 |
 | `pending` | 8A | 显式 read-isolation backend 选择；AppContainer profile、read-root inheritance、动态 deny-read ACL monitor 和 crash recovery journal；MXC 缺失时 fail-closed |
+| `pending` | 7K | SCM 正常停止后写入 `stopped` marker，失败保持 `degraded` 并保留安全错误摘要 |
 
 ## 下一阶段：Windows Service 验收与严格读取后端
 

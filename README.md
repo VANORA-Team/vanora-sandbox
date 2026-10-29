@@ -51,7 +51,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - 同一 runner session 现在可顺序处理多个 `SpawnRequest`：前一个 workload 必须先发送 Exit，随后才接受下一个；并发 Spawn 会返回 Error，避免 child/stdio 状态串线。
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `WindowsCoordinatorBackend::startup` 是 service readiness gate：先验证 host setup，再执行 capability/resource recovery；只有两步都成功才允许 `bind_capabilities`，失败期间 coordinator 保持 fail-closed。
-- startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready 状态而不泄露密码、环境或命令参数。
+- startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`、`stopped`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready/stop 状态而不泄露密码、环境或命令参数。
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。
 - `sandbox-broker --install-service --config <path>`/`--uninstall-service` 使用 SCM `CreateServiceW`/`DeleteService` 管理服务；service command line 固定为绝对 executable + 显式 provisioning config，安装不会绕过 startup readiness gate。
 - service application 现在从 `SANDBOX_PROVISIONING_CONFIG`（默认 ProgramData provisioning.json）加载无密码配置，读取 DPAPI machine credential blob，创建 `AccountToken`、local-group provider、Firewall backend 和 `WindowsCoordinatorBackend`，成功执行 `startup()` 后才进入 Ready。

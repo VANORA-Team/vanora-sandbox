@@ -455,7 +455,7 @@ sequenceDiagram
 以下状态文件都使用 schema version、`deny_unknown_fields` 或显式 validate、临时文件、flush/sync 和原子 replace：
 
 - `setup.json`：安装 marker；
-- `service-state.json`：`starting`、`ready`、`degraded`、`stopping`；
+- `service-state.json`：`starting`、`ready`、`degraded`、`stopping`、`stopped`；
 - `capabilities.json`：capability group lease；
 - `recovery.json`：完整资源 lease。
 

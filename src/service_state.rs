@@ -16,6 +16,7 @@ pub enum ServiceLifecycle {
     Ready,
     Degraded,
     Stopping,
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +182,23 @@ mod tests {
         let loaded = ServiceState::load(&path).expect("load");
         assert_eq!(loaded.lifecycle, ServiceLifecycle::Ready);
         assert!(loaded.error_message.is_none());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stopped_state_is_a_valid_terminal_marker() {
+        let directory =
+            std::env::temp_dir().join(format!("service-state-stopped-{}", Uuid::new_v4()));
+        let path = directory.join("state.json");
+        ServiceState::new("0.1.0", ServiceLifecycle::Stopped)
+            .write_atomic(&path)
+            .expect("write stopped state");
+        assert_eq!(
+            ServiceState::load(&path)
+                .expect("load stopped state")
+                .lifecycle,
+            ServiceLifecycle::Stopped
+        );
         let _ = fs::remove_dir_all(directory);
     }
 }

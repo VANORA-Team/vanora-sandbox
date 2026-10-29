@@ -39,6 +39,14 @@ pub fn install_service(
     binary_path: &std::path::Path,
     config_path: &std::path::Path,
 ) -> Result<(), SandboxError> {
+    if !binary_path.is_absolute() || !config_path.is_absolute() {
+        return Err(service_error(
+            "service binary and provisioning config paths must be absolute",
+        ));
+    }
+    if service_name.trim().is_empty() || display_name.trim().is_empty() {
+        return Err(service_error("service names must be non-empty"));
+    }
     let command_line = format!(
         "{} --service --config {}",
         quote_windows_argument(&binary_path.to_string_lossy()),
@@ -244,6 +252,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         .unwrap_or_else(|| Err(service_error("service application missing")));
     match stop_result {
         Ok(()) => {
+            let _ = write_state(config, ServiceLifecycle::Stopped, None);
             let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
         }
         Err(error) => {
@@ -331,4 +340,30 @@ fn quote_windows_argument(value: &str) -> String {
         return value.to_owned();
     }
     format!("\"{}\"", value.replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_install_requires_absolute_inputs() {
+        let error = install_service(
+            "SandboxTest",
+            "Sandbox Test",
+            std::path::Path::new("sandbox-broker.exe"),
+            std::path::Path::new(r"C:\ProgramData\Sandbox\provisioning.json"),
+        )
+        .expect_err("relative binary must be rejected before SCM");
+        assert!(error.message.contains("absolute"));
+    }
+
+    #[test]
+    fn service_command_arguments_quote_spaces() {
+        assert_eq!(
+            quote_windows_argument(r"C:\Program Files\Sandbox\broker.exe"),
+            r#""C:\Program Files\Sandbox\broker.exe""#
+        );
+        assert_eq!(quote_windows_argument("simple"), "simple");
+    }
 }
