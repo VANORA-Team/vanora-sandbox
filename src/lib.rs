@@ -22,6 +22,7 @@ pub mod read_isolation;
 pub mod recovery;
 pub mod runner;
 pub mod runner_runtime;
+pub mod service_state;
 pub mod setup;
 
 #[cfg(windows)]

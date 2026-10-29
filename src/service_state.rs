@@ -1,0 +1,186 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+use crate::error::{ErrorStage, SandboxError};
+
+pub const SERVICE_STATE_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceLifecycle {
+    Starting,
+    Ready,
+    Degraded,
+    Stopping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceState {
+    pub schema_version: u32,
+    pub runtime_version: String,
+    pub instance_id: Uuid,
+    pub lifecycle: ServiceLifecycle,
+    pub updated_unix_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_stage: Option<ErrorStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+impl ServiceState {
+    pub fn new(runtime_version: impl Into<String>, lifecycle: ServiceLifecycle) -> Self {
+        Self {
+            schema_version: SERVICE_STATE_SCHEMA,
+            runtime_version: runtime_version.into(),
+            instance_id: Uuid::new_v4(),
+            lifecycle,
+            updated_unix_ms: now_ms(),
+            error_stage: None,
+            error_api: None,
+            error_message: None,
+        }
+    }
+
+    pub fn with_error(mut self, error: &SandboxError) -> Self {
+        self.error_stage = Some(error.stage);
+        self.error_api = Some(error.api.clone());
+        self.error_message = Some(error.message.clone());
+        self.updated_unix_ms = now_ms();
+        self
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let bytes =
+            fs::read(path.as_ref()).map_err(|error| state_io("read service state", error))?;
+        let state: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| state_error(format!("invalid service state: {error}")))?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), SandboxError> {
+        self.validate()?;
+        let path = path.as_ref();
+        let parent = path
+            .parent()
+            .ok_or_else(|| state_error("service state has no parent directory"))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| state_io("create service state directory", error))?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| state_error("service state filename is invalid"))?;
+        let temp = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| state_error(format!("serialize service state: {error}")))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| state_io("create service state temp", error))?;
+        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            let _ = fs::remove_file(&temp);
+            return Err(state_io("flush service state temp", error));
+        }
+        let replace = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+                };
+                let source = temp
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>();
+                let destination = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>();
+                let ok = unsafe {
+                    MoveFileExW(
+                        source.as_ptr(),
+                        destination.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                };
+                if ok == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&temp, path)
+            }
+        };
+        if let Err(error) = replace {
+            let _ = fs::remove_file(&temp);
+            return Err(state_io("replace service state", error));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), SandboxError> {
+        if self.schema_version != SERVICE_STATE_SCHEMA || self.runtime_version.trim().is_empty() {
+            return Err(state_error(
+                "service state schema or runtime version is invalid",
+            ));
+        }
+        if self
+            .error_api
+            .as_deref()
+            .is_some_and(|value| value.contains('\0'))
+            || self
+                .error_message
+                .as_deref()
+                .is_some_and(|value| value.contains('\0'))
+        {
+            return Err(state_error("service state error contains NUL"));
+        }
+        Ok(())
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0)
+}
+
+fn state_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorStage::Setup, "ServiceState", message)
+}
+
+fn state_io(api: &'static str, error: io::Error) -> SandboxError {
+    state_error(format!("{api}: {error}"))
+        .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_round_trips_without_sensitive_fields() {
+        let directory = std::env::temp_dir().join(format!("service-state-{}", Uuid::new_v4()));
+        let path = directory.join("state.json");
+        let state = ServiceState::new("0.1.0", ServiceLifecycle::Ready);
+        state.write_atomic(&path).expect("write");
+        let loaded = ServiceState::load(&path).expect("load");
+        assert_eq!(loaded.lifecycle, ServiceLifecycle::Ready);
+        assert!(loaded.error_message.is_none());
+        let _ = fs::remove_dir_all(directory);
+    }
+}

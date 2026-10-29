@@ -19,6 +19,7 @@ use crate::read_isolation::{
     ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig, materialize_deny_read,
 };
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
+use crate::service_state::{ServiceLifecycle, ServiceState};
 
 use super::JobLimits;
 use super::account::AccountToken;
@@ -119,6 +120,8 @@ pub struct WindowsCoordinatorConfig {
     pub desktop_prefix: String,
     pub read_materializer: ReadMaterializerConfig,
     pub recovery_registry: Option<PathBuf>,
+    pub service_state: Option<PathBuf>,
+    pub runtime_version: String,
 }
 
 impl Default for WindowsCoordinatorConfig {
@@ -127,6 +130,8 @@ impl Default for WindowsCoordinatorConfig {
             desktop_prefix: "AgentSandbox".into(),
             read_materializer: ReadMaterializerConfig::default(),
             recovery_registry: None,
+            service_state: None,
+            runtime_version: "0.1.0".into(),
         }
     }
 }
@@ -197,9 +202,20 @@ impl WindowsCoordinatorBackend {
         active_sessions: &BTreeSet<SessionId>,
     ) -> Result<StartupReport, SandboxError> {
         self.startup_ready.store(false, Ordering::Release);
-        self.verify_host(setup)?;
-        let recovered = self.reconcile_recovery(active_sessions)?;
+        self.write_service_state(ServiceLifecycle::Starting, None)?;
+        let result = (|| {
+            self.verify_host(setup)?;
+            self.reconcile_recovery(active_sessions)
+        })();
+        let recovered = match result {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                let _ = self.write_service_state(ServiceLifecycle::Degraded, Some(&error));
+                return Err(error);
+            }
+        };
         self.startup_ready.store(true, Ordering::Release);
+        self.write_service_state(ServiceLifecycle::Ready, None)?;
         Ok(StartupReport {
             recovered_sessions: recovered,
             active_sessions: active_sessions.len(),
@@ -208,6 +224,26 @@ impl WindowsCoordinatorBackend {
 
     pub fn is_startup_ready(&self) -> bool {
         self.startup_ready.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) -> Result<(), SandboxError> {
+        self.startup_ready.store(false, Ordering::Release);
+        self.write_service_state(ServiceLifecycle::Stopping, None)
+    }
+
+    fn write_service_state(
+        &self,
+        lifecycle: ServiceLifecycle,
+        error: Option<&SandboxError>,
+    ) -> Result<(), SandboxError> {
+        let Some(path) = &self.config.service_state else {
+            return Ok(());
+        };
+        let mut state = ServiceState::new(&self.config.runtime_version, lifecycle);
+        if let Some(error) = error {
+            state = state.with_error(error);
+        }
+        state.write_atomic(path)
     }
 }
 
