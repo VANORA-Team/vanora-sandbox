@@ -64,6 +64,7 @@
 | `pending` | 8A | 显式 read-isolation backend 选择；AppContainer profile、read-root inheritance、动态 deny-read ACL monitor 和 crash recovery journal；MXC 缺失时 fail-closed |
 | `pending` | 7K | SCM 正常停止后写入 `stopped` marker，失败保持 `degraded` 并保留安全错误摘要 |
 | `pending` | 9A | Rust 兼容性 smoke matrix（PowerShell/cmd/Python/Node/CNG/DLL）与管理员 SCM install/start/stop/crash-restart 验收脚本 |
+| `pending` | 7I | Firewall COM 删除错误分类：规则不存在可幂等，权限/传输错误保留到 recovery |
 
 ## 下一阶段：Windows Service 验收与严格读取后端
 

@@ -32,7 +32,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 - `capability.rs` 为 workspace 生成 canonical path 稳定 key，为 session/temp/network 生成独立随机 key，并为每个 session 创建只属于该 session 的 `TEMP`/`TMP` 目录。
 - `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；同一账户的多个 session 可以共享规则前缀，启动时按 broker rule group 枚举并回收 stale 规则。
-- Windows backend 已提供 `NetFwBackend`，通过 `INetFwPolicy2`/`INetFwRule3` 创建、替换、回读和删除 account-SID 规则；COM 初始化、规则操作或 SID 回读失败都会返回 Firewall 错误。
+- Windows backend 已提供 `NetFwBackend`，通过 `INetFwPolicy2`/`INetFwRule3` 创建、替换、回读和删除 account-SID 规则；COM 初始化、规则操作或 SID 回读失败都会返回 Firewall 错误，规则不存在与真实删除失败分开处理。
 - `PrivateDesktop` 生成 broker 控制的 desktop handle，`ProcessSpec.desktop` 可把经过校验的 `winsta0\\desktop` 写入 `STARTUPINFOW.lpDesktop`；desktop DACL participant 配置仍必须由 provisioning 完成。
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
 - `coordinator.rs` 提供 `SessionProvisioner` 事务骨架，固定 `verify_host → temp → ACL → Firewall → runtime → runner handshake` 顺序；失败时调用 cleanup，只有 handshake 成功后才返回 `ProvisionedSession`。

@@ -66,7 +66,7 @@ impl FirewallBackend for NetFwBackend {
                 .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
             for spec in &plan.rules {
                 let name = BSTR::from(spec.name.as_str());
-                let _ = unsafe { rules.Remove(&name) };
+                remove_rule_if_present(&rules, &name)?;
                 let rule: INetFwRule =
                     unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
                         .map_err(|error| com_error("CoCreateInstance(NetFwRule)", error))?;
@@ -212,7 +212,7 @@ impl FirewallBackend for NetFwBackend {
                 .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
             for spec in &plan.rules {
                 let name = BSTR::from(spec.name.as_str());
-                let _ = unsafe { rules.Remove(&name) };
+                remove_rule_if_present(&rules, &name)?;
             }
             Ok(())
         })
@@ -277,8 +277,7 @@ impl FirewallBackend for NetFwBackend {
             stale_names.dedup();
             for name in &stale_names {
                 let name = BSTR::from(name.as_str());
-                unsafe { rules.Remove(&name) }
-                    .map_err(|error| com_error("INetFwRules::Remove(stale)", error))?;
+                remove_rule_if_present(&rules, &name)?;
             }
             Ok(FirewallReconcileReport {
                 removed_rule_names: stale_names,
@@ -286,6 +285,22 @@ impl FirewallBackend for NetFwBackend {
             })
         })
     }
+}
+
+fn remove_rule_if_present(
+    rules: &windows::Win32::NetworkManagement::WindowsFirewall::INetFwRules,
+    name: &BSTR,
+) -> Result<(), SandboxError> {
+    if let Err(error) = unsafe { rules.Remove(name) } {
+        let code = error.code().0 as u32;
+        // INetFwRules::Remove reports one of these HRESULT_FROM_WIN32 values
+        // when the named rule is already gone. All other failures, including
+        // access denied and COM transport errors, must abort cleanup.
+        if code != 0x8007_0002 && code != 0x8007_0490 {
+            return Err(com_error("INetFwRules::Remove", error));
+        }
+    }
+    Ok(())
 }
 
 fn configure_rule(
