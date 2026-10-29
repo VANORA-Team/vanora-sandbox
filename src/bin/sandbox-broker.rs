@@ -4,6 +4,16 @@
 
 #[cfg(windows)]
 fn main() {
+    if std::env::args().any(|argument| argument == "--print-compatibility-matrix") {
+        let matrix = agent_sandbox::compatibility::compatibility_matrix();
+        agent_sandbox::compatibility::validate_matrix(&matrix)
+            .expect("built-in compatibility matrix must be valid");
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&matrix).expect("serialize matrix")
+        );
+        return;
+    }
     use agent_sandbox::service_config::ProvisioningConfig;
     use agent_sandbox::service_host::{
         ServiceHostConfig, install_service, run_service, uninstall_service,
@@ -91,6 +101,16 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
+    if std::env::args().any(|argument| argument == "--print-compatibility-matrix") {
+        let matrix = agent_sandbox::compatibility::compatibility_matrix();
+        agent_sandbox::compatibility::validate_matrix(&matrix)
+            .expect("built-in compatibility matrix must be valid");
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&matrix).expect("serialize matrix")
+        );
+        return;
+    }
     eprintln!("sandbox-broker: Windows Service backend is required; refusing to run commands");
     std::process::exit(78);
 }

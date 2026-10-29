@@ -570,6 +570,7 @@ temp\\<session-id>\\
 - Windows token、Job、stdio、ACL snapshot、Firewall verify、Desktop DACL、named pipe handshake 均有明确的 fail-closed 检查；
 - runner image 有固定路径和 SHA-256 绑定，不依赖 `PATH`；
 - service startup gate、SCM stop drain、pipe disconnect kill 和 recovery registry 已形成闭环；
+- `compatibility::compatibility_matrix()` 固化 PowerShell/cmd/Python/Node/CNG/DLL smoke 描述；管理员脚本只验证真实 SCM 生命周期和宿主依赖，不把 ambient 执行当作沙箱结果；
 - registry 和 marker 采用原子写入，降低半写文件被误判为已完成状态的风险；
 - 代码默认不把 capability SID 直接暴露给 Agent，降低权限身份混用风险。
 
@@ -580,7 +581,7 @@ temp\\<session-id>\\
 3. **TTY 路径未贯通**：ConPTY 原语和 `ProcessSpec` 已有，但 runner workload loop 只支持 pipe mode；需要决定 ConPTY 在 coordinator 侧创建并传递，还是 runner 内部统一创建。
 4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。
 5. **安装/修复流程仍在 service 外部**：账户创建、密码轮换、local group standing grant、workspace 父目录 ACL 和 firewall drift 修复需要一个受保护 provisioning 工具或安装器。
-6. **端到端 Windows 验证不足**：现有测试主要是单元测试和协议级测试；还需要在真实 SCM、真实 Firewall profile、非英文用户名、Unicode argv、PowerShell/cmd/Python/Node、长路径、GUI 初始化和重启恢复场景中验证。
+6. **端到端 Windows 验证不足**：仓库现在提供管理员 SCM install/start/stop/crash-restart 脚本和兼容性矩阵预检；仍需要在真实 provisioned host 运行它，并记录真实 Firewall profile、非英文用户名、Unicode argv、PowerShell/cmd/Python/Node、长路径、GUI 初始化和多 workload 结果。
 7. **并发策略需要显式化**：当前 `WindowsLease` 以 mutex 保护，runner 同一 session 只允许一个 active child；未来 RPC 层必须定义 session 级操作串行化、event backpressure、客户端断开和取消幂等。
 
 ## 10. 推荐的后续演进顺序

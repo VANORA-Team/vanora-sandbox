@@ -54,6 +54,8 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`、`stopped`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready/stop 状态而不泄露密码、环境或命令参数。
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。
 - `sandbox-broker --install-service --config <path>`/`--uninstall-service` 使用 SCM `CreateServiceW`/`DeleteService` 管理服务；service command line 固定为绝对 executable + 显式 provisioning config，安装不会绕过 startup readiness gate。
+- `sandbox-broker --print-compatibility-matrix` 输出版本化的 PowerShell、cmd、Python、Node、CNG 和 DLL 初始化 smoke 描述；`scripts/windows-compatibility-preflight.ps1` 只解析宿主依赖，不绕过 broker 执行命令。
+- `scripts/windows-service-e2e.ps1` 是显式管理员验收入口：验证 SCM install/start/ready、clean stop/stopped、强制服务进程重启和 recovery 后重新 ready；它要求预先完成账户、DPAPI、marker、runner、组和 Firewall provisioning。
 - service application 现在从 `SANDBOX_PROVISIONING_CONFIG`（默认 ProgramData provisioning.json）加载无密码配置，读取 DPAPI machine credential blob，创建 `AccountToken`、local-group provider、Firewall backend 和 `WindowsCoordinatorBackend`，成功执行 `startup()` 后才进入 Ready。
 - coordinator startup 会验证 Windows Firewall Domain/Private/Public profiles 都已启用；profile disabled 或 COM 查询失败会写 degraded 并拒绝新 session。
 - service stop 会枚举 coordinator active sessions，先执行 grace terminate（超时 kill Job tree），再 shutdown coordinator；第一个终止/清理错误会返回并写入 degraded 状态。
