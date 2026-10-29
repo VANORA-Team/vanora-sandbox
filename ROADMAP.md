@@ -47,6 +47,7 @@
 | 当前阶段 | 6H | coordinator 与 capability registry reconcile 合并，避免 restart 后重复 revoke 误失败 |
 | 当前阶段 | 6I | Private Desktop descriptor recovery、stale desktop DACL restore 和 handle cleanup |
 | 当前阶段 | 6J | terminate grace period、runner running probe、超时 Job tree terminate |
+| 当前阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
 
 ## 下一阶段：Windows Service 集成
 

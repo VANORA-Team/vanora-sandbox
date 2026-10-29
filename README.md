@@ -65,6 +65,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - coordinator startup reconcile 先调用 `CapabilityProvisioner::reconcile_stale`；若 local-group provider 已删除 stale 临时组，resource journal 不会再次误调用内存 lease revoke，避免 restart recovery 因“lease 不存在”失败。
 - `WindowsCoordinatorBackend::terminate_with_grace` 先发 Terminate control frame，等待 runner 退出；grace 超时后调用 runner Job Object terminate，保证进程树最终收敛。
 - recovery lease 现在还保存原始 Private Desktop descriptor；startup 可打开残留 desktop、恢复 participant DACL 后关闭 handle，desktop 不存在时视为已清理，恢复失败则保留 journal 重试。
+- terminate-with-grace 会先把 recovery lifecycle 写成 `terminating`，优雅退出或 Job 强杀后写成 `exited`；service restart 可识别正在关闭的 session 并继续清理。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。
 - `NamedPipeClient` 和 `sandbox-runner` 入口完成真实 runner 侧 handshake：没有 pipe、session、policy hash 或 image hash 参数时退出码为 78；连接后首帧为 `SpawnReady`，随后等待 broker 关闭 pipe。
 

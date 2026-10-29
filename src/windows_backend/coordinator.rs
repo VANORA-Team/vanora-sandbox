@@ -15,7 +15,7 @@ use crate::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 use crate::read_isolation::ReadMaterializerConfig;
-use crate::recovery::{RecoveryLease, RecoveryRegistry};
+use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 
 use super::JobLimits;
 use super::account::AccountToken;
@@ -143,6 +143,7 @@ struct WindowsLease {
     policy_hash: Option<String>,
     next_sequence: AtomicU64,
     event_validator: Option<IpcEventValidator>,
+    lifecycle: LeaseLifecycle,
 }
 
 pub struct WindowsCoordinatorBackend {
@@ -231,6 +232,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     policy_hash: None,
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
+                    lifecycle: LeaseLifecycle::Provisioning,
                 },
             );
         Ok(bindings)
@@ -471,6 +473,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 session_id,
                 policy.policy.process.max_output_bytes,
             )?);
+            lease.lifecycle = LeaseLifecycle::Ready;
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
@@ -633,6 +636,7 @@ impl WindowsCoordinatorBackend {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| backend_error(ErrorStage::Setup, "system clock is before epoch"))?
                     .as_millis(),
+                lifecycle: lease.lifecycle,
             })
         })?;
         let mut registry = RecoveryRegistry::load(path)?;
@@ -721,6 +725,11 @@ impl WindowsCoordinatorBackend {
         reason: impl Into<String>,
         grace_ms: u64,
     ) -> Result<(), SandboxError> {
+        self.with_lease_mut(session_id, |lease| {
+            lease.lifecycle = LeaseLifecycle::Terminating;
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)?;
         self.terminate(session_id, reason)?;
         let deadline = std::time::Instant::now() + Duration::from_millis(grace_ms);
         loop {
@@ -734,10 +743,15 @@ impl WindowsCoordinatorBackend {
                     .is_running()
             })?;
             if !running {
+                self.with_lease_mut(session_id, |lease| {
+                    lease.lifecycle = LeaseLifecycle::Exited;
+                    Ok(())
+                })?;
+                self.persist_recovery(session_id)?;
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                return self.with_lease_mut(session_id, |lease| {
+                let result = self.with_lease_mut(session_id, |lease| {
                     lease
                         .runner
                         .as_ref()
@@ -746,6 +760,12 @@ impl WindowsCoordinatorBackend {
                         })?
                         .terminate(1)
                 });
+                self.with_lease_mut(session_id, |lease| {
+                    lease.lifecycle = LeaseLifecycle::Exited;
+                    Ok(())
+                })?;
+                self.persist_recovery(session_id)?;
+                return result;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

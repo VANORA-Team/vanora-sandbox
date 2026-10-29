@@ -12,6 +12,19 @@ use crate::windows_backend::AclSnapshot;
 
 pub const RECOVERY_REGISTRY_SCHEMA: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseLifecycle {
+    Provisioning,
+    Ready,
+    Terminating,
+    Exited,
+}
+
+fn default_lifecycle() -> LeaseLifecycle {
+    LeaseLifecycle::Ready
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryLease {
     pub session_id: Uuid,
@@ -28,6 +41,8 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub pipe_name: Option<String>,
     pub created_unix_ms: u128,
+    #[serde(default = "default_lifecycle")]
+    pub lifecycle: LeaseLifecycle,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +230,7 @@ mod tests {
             runner_pid: None,
             pipe_name: None,
             created_unix_ms: 0,
+            lifecycle: LeaseLifecycle::Ready,
         }
     }
 
