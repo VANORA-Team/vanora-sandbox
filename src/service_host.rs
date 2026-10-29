@@ -318,7 +318,10 @@ fn run_control_server(server: ControlPipeServer) {
     loop {
         let peer = match server.accept_peer() {
             Ok(Some(peer)) => peer,
-            Ok(None) => continue,
+            Ok(None) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
             Err(_) => break,
         };
         let mut last_sequence = 0u64;

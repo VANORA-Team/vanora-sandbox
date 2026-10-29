@@ -65,7 +65,15 @@ impl ControlPipeServer {
     }
 
     pub fn accept_peer(&self) -> Result<Option<ControlPeerIdentity>, SandboxError> {
-        let connection = self.pipe.accept(None)?;
+        let connection = match self.pipe.accept(None) {
+            Ok(connection) => connection,
+            Err(_error) => {
+                // Connect timeout or a malformed one-off client must not
+                // permanently terminate the service's control listener.
+                let _ = self.pipe.disconnect();
+                return Ok(None);
+            }
+        };
         match self.authenticator.authenticate_pid(connection.client_pid) {
             Ok(identity) => Ok(Some(identity)),
             Err(_error) => {
