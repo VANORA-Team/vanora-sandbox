@@ -25,6 +25,7 @@ pub mod recovery;
 pub mod runner;
 pub mod runner_runtime;
 pub mod service_config;
+pub mod service_diagnostics;
 #[cfg(windows)]
 pub mod service_host;
 pub mod service_state;

@@ -37,8 +37,10 @@ pub struct ProvisioningConfig {
 
 impl ProvisioningConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
-        let bytes = fs::read(path.as_ref())
-            .map_err(|error| config_error(format!("read provisioning config: {error}")))?;
+        let bytes = fs::read(path.as_ref()).map_err(|error| {
+            config_error("read provisioning config failed")
+                .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
+        })?;
         let config: Self = serde_json::from_slice(&bytes)
             .map_err(|error| config_error(format!("invalid provisioning config: {error}")))?;
         config.validate()?;

@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：64 个单元测试及 15 个真实 Windows 集成测试通过（2026-10-30）；
+- `cargo test --locked`：72 个单元测试及 18 个真实 Windows 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
@@ -654,3 +654,20 @@ service `ReadEvent` 调用 `poll_event`，使用 PeekNamedPipe 只读取已到�
 无事件返回 `no_event`，不触发 timeout，也不持锁等待下一条事件；客户端负责延迟重试。
 断连、runner 已退出或非法事件会终止 runtime 并持久化 recovery。
 库的阻塞 `read_event` 保留原来的超时语义，不用于 service 控制请求。
+
+### Service 持久诊断与单一状态发布
+
+`service_diagnostics.rs` 提供 JSONL 生命周期事件，写入后 fsync，4 MiB 轮转并保留一份
+备份。bootstrap 在加载配置前记录到 config 父目录，成功解析后由 configured service_state
+指定运行期位置。只保存结构化失败元数据，不保存完整错误消息和敏感输入。
+同一 broker 进程的 marker/log instance ID 保持一致。
+
+Service host 负责 Starting/Ready/Stopping/Stopped/Degraded marker；宿主内 coordinator
+关闭自己的 marker writer，避免提前覆盖 Ready 或创建不同 instance ID。启动事务在
+application.start、endpoint prepare、日志及 marker 持久化完成后才允许 SCM Running。
+任一步失败都会调用 stop 并记录失败，Ready 写入失败不再留下未清理 application。
+standalone coordinator 的 startup_ready 也移到 ready marker 成功之后。
+
+当前真实启动测试只覆盖配置读取失败与非 SCM 进程的 dispatcher 1063；完整 SCM 和
+服务 session 0 行为仍需管理员验收。listener shutdown/join、长 startup checkpoint 和
+Event Log 仍是待办。

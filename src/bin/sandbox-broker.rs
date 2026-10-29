@@ -67,18 +67,51 @@ fn main() {
     }
     if args.iter().any(|argument| argument == "--service") {
         let config_path = argument("--config").unwrap_or_else(default_config);
-        let config = match ProvisioningConfig::load(&config_path) {
-            Ok(config) => config,
+        use agent_sandbox::service_diagnostics::{
+            FailureSummary, ServiceDiagnostics, ServiceEvent,
+        };
+        use agent_sandbox::service_state::ServiceLifecycle;
+        let bootstrap = match ServiceDiagnostics::bootstrap(&config_path) {
+            Ok(diagnostics) => diagnostics,
             Err(error) => {
-                eprintln!("sandbox-broker config: {error}");
+                eprintln!(
+                    "sandbox-broker bootstrap: {:?}",
+                    FailureSummary::from(&error)
+                );
                 std::process::exit(78);
             }
         };
+        if let Err(error) =
+            bootstrap.transition(ServiceLifecycle::Starting, ServiceEvent::BootstrapStarting)
+        {
+            bootstrap.report_failure(ServiceEvent::BootstrapFailed, &error);
+            std::process::exit(78);
+        }
+        let config = match ProvisioningConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                bootstrap.report_failure(ServiceEvent::BootstrapFailed, &error);
+                std::process::exit(78);
+            }
+        };
+        if let Err(error) = bootstrap.event(
+            ServiceLifecycle::Starting,
+            ServiceEvent::BootstrapConfigLoaded,
+        ) {
+            bootstrap.report_failure(ServiceEvent::BootstrapFailed, &error);
+            std::process::exit(78);
+        }
+        if let Err(error) =
+            ServiceDiagnostics::new(config.service_state.clone(), &config.runtime_version)
+        {
+            bootstrap.report_failure(ServiceEvent::BootstrapFailed, &error);
+            std::process::exit(78);
+        }
         let state_path = config.service_state.clone();
         let application = match ProvisionedServiceApplication::from_config(config.clone()) {
             Ok(application) => application,
             Err(error) => {
-                eprintln!("sandbox-broker provisioning: {error}");
+                bootstrap.report_failure(ServiceEvent::BootstrapFailed, &error);
                 std::process::exit(78);
             }
         };
@@ -93,7 +126,7 @@ fn main() {
                 control_min_integrity_level: config.control_min_integrity_level,
             },
         ) {
-            eprintln!("sandbox-broker service: {error}");
+            eprintln!("sandbox-broker service: {:?}", FailureSummary::from(&error));
             std::process::exit(78);
         }
         return;

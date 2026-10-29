@@ -2,12 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::error::{ErrorStage, SandboxError};
 
 pub const SERVICE_STATE_SCHEMA: u32 = 1;
+
+pub(crate) fn service_instance_id() -> Uuid {
+    static INSTANCE: OnceLock<Uuid> = OnceLock::new();
+    *INSTANCE.get_or_init(Uuid::new_v4)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +39,14 @@ pub struct ServiceState {
     pub error_api: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_win32_error: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_session_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_policy_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_backend: Option<String>,
 }
 
 impl ServiceState {
@@ -40,19 +54,29 @@ impl ServiceState {
         Self {
             schema_version: SERVICE_STATE_SCHEMA,
             runtime_version: runtime_version.into(),
-            instance_id: Uuid::new_v4(),
+            instance_id: service_instance_id(),
             lifecycle,
             updated_unix_ms: now_ms(),
             error_stage: None,
             error_api: None,
             error_message: None,
+            error_win32_error: None,
+            error_session_id: None,
+            error_policy_hash: None,
+            error_backend: None,
         }
     }
 
     pub fn with_error(mut self, error: &SandboxError) -> Self {
-        self.error_stage = Some(error.stage);
-        self.error_api = Some(error.api.clone());
-        self.error_message = Some(error.message.clone());
+        let summary = crate::service_diagnostics::FailureSummary::from(error);
+        self.error_stage = Some(summary.stage);
+        self.error_api = Some(summary.api);
+        self.error_message =
+            Some("operation failed; inspect structured diagnostic metadata".into());
+        self.error_win32_error = summary.win32_error;
+        self.error_session_id = summary.session_id;
+        self.error_policy_hash = summary.policy_hash;
+        self.error_backend = Some(summary.backend);
         self.updated_unix_ms = now_ms();
         self
     }

@@ -64,7 +64,7 @@ function Wait-Marker([string]$Path, [string]$Desired) {
             $state = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
             if ($state.lifecycle -eq $Desired) { return $state }
             if ($state.lifecycle -eq 'degraded') {
-                throw "service marker is degraded at $($state.error_stage)/$($state.error_api): $($state.error_message)"
+                throw "service marker is degraded at $($state.error_stage)/$($state.error_api) win32=$($state.error_win32_error): $($state.error_message)"
             }
         }
         Start-Sleep -Milliseconds 500

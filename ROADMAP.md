@@ -159,3 +159,17 @@
 
 下一阶段仍要完成管理员 SCM/Firewall/recovery、journal intent/rollback、LPAC runner
 兼容性、低盒六类 workload 矩阵、动态 deny confinement 和 MXC provider。
+
+## Service 失败诊断阶段（2026-10-30）
+
+- 新增持久 JSONL startup/lifecycle 事件、4 MiB 单备份轮转、fsync、稳定 instance ID；
+  marker 补齐 Win32/session/policy/backend 信息，并去掉原始错误消息。
+- 配置加载前即可记录 bootstrap marker/log；坏 JSON 中的值不会出现在诊断或 stderr。
+- Host 成为 service marker 唯一发布者；application + endpoint 准备与 ready 持久化组成
+  一个事务，任何阶段失败都调用 stop，cleanup 失败与原始错误分别保留。
+- 不再静默忽略 SCM status/终态 marker 失败；日志/marker 一侧失败仍尝试另一侧。
+- Standalone coordinator 仅在 ready marker 成功后设置 startup_ready。
+- 新增 8 个故障注入/文件持久化测试与 3 个真实 broker 启动失败测试；全量 72 单元 +
+  18 Windows 集成测试及 clippy/fmt 通过。此证据不替代管理员 SCM 生命周期验收。
+- 尚待：长启动 SCM checkpoint、服务 stop 时 listener cancel/join、Windows Event Log、
+  管理员 provisioning/SCM/Firewall/recovery 全链路，以及其余读取隔离/兼容性缺口。

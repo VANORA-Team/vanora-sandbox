@@ -223,8 +223,8 @@ impl WindowsCoordinatorBackend {
                 return Err(error);
             }
         };
-        self.startup_ready.store(true, Ordering::Release);
         self.write_service_state(ServiceLifecycle::Ready, None)?;
+        self.startup_ready.store(true, Ordering::Release);
         Ok(StartupReport {
             recovered_sessions: recovered,
             active_sessions: active_sessions.len(),

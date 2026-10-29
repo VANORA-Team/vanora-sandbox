@@ -16,7 +16,8 @@ use windows_sys::Win32::System::Services::{
 
 use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
 use crate::error::{ErrorStage, SandboxError};
-use crate::service_state::{ServiceLifecycle, ServiceState};
+use crate::service_diagnostics::{ServiceDiagnostics, ServiceEvent};
+use crate::service_state::ServiceLifecycle;
 use crate::windows_backend::ControlPipeServer;
 
 static APPLICATION: OnceLock<Mutex<Option<Box<dyn ServiceApplication>>>> = OnceLock::new();
@@ -184,34 +185,93 @@ pub fn run_service(
         } else {
             "StartServiceCtrlDispatcherW failed"
         };
-        return Err(service_error(message).with_win32_error(code));
+        let error = SandboxError::new(ErrorStage::Setup, "StartServiceCtrlDispatcherW", message)
+            .with_win32_error(code);
+        ServiceDiagnostics::new(config.state_path.clone(), &config.runtime_version)?
+            .report_failure(ServiceEvent::DispatcherFailed, &error);
+        return Err(error);
     }
     Ok(())
 }
 
+/// Provisioning and endpoint preparation are one startup transaction. The
+/// service cannot publish ready if either persistence sink is unavailable.
+fn start_application_transaction<T>(
+    application: &mut dyn ServiceApplication,
+    diagnostics: &ServiceDiagnostics,
+    prepare_endpoint: impl FnOnce() -> Result<T, SandboxError>,
+) -> Result<T, SandboxError> {
+    let result = (|| {
+        diagnostics.transition(ServiceLifecycle::Starting, ServiceEvent::ServiceStarting)?;
+        application.start()?;
+        diagnostics.event(ServiceLifecycle::Starting, ServiceEvent::ApplicationStarted)?;
+        let endpoint = prepare_endpoint()?;
+        diagnostics.event(
+            ServiceLifecycle::Starting,
+            ServiceEvent::ControlEndpointPrepared,
+        )?;
+        diagnostics.transition(ServiceLifecycle::Ready, ServiceEvent::ServiceReady)?;
+        Ok(endpoint)
+    })();
+    if let Err(error) = &result {
+        if let Err(cleanup) = application.stop() {
+            diagnostics.report_failure(ServiceEvent::CleanupFailed, &cleanup);
+        }
+        diagnostics.report_failure(ServiceEvent::StartupFailed, error);
+    }
+    result
+}
+
+fn stop_application(diagnostics: &ServiceDiagnostics) -> Result<(), SandboxError> {
+    let result = APPLICATION
+        .get()
+        .and_then(|application| application.lock().ok())
+        .and_then(|mut application| application.as_mut().map(|application| application.stop()))
+        .unwrap_or_else(|| Err(service_error("service application missing during cleanup")));
+    if let Err(error) = &result {
+        diagnostics.report_failure(ServiceEvent::CleanupFailed, error);
+    }
+    result
+}
+
+fn report_stopped(handle: SERVICE_STATUS_HANDLE, diagnostics: &ServiceDiagnostics, exit_code: u32) {
+    if let Err(error) = set_status(handle, SERVICE_STOPPED, 0, 0, exit_code) {
+        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+    }
+}
+
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let Some(config) = CONFIG.get() else { return };
-    let name = config
-        .service_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
+    let diagnostics =
+        match ServiceDiagnostics::new(config.state_path.clone(), &config.runtime_version) {
+            Ok(diagnostics) => diagnostics,
+            Err(error) => {
+                eprintln!(
+                    "sandbox-broker diagnostics configuration: {:?}",
+                    crate::service_diagnostics::FailureSummary::from(&error)
+                );
+                return;
+            }
+        };
+    let name = wide(&config.service_name);
     let status_handle = unsafe {
         RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), std::ptr::null())
     };
     if status_handle.is_null() {
-        let _ = write_state(config, ServiceLifecycle::Degraded, None);
+        let error = SandboxError::new(
+            ErrorStage::Setup,
+            "RegisterServiceCtrlHandlerExW",
+            "cannot register service handler",
+        )
+        .with_win32_error(unsafe { GetLastError() });
+        diagnostics.report_failure(ServiceEvent::HandlerRegistrationFailed, &error);
         return;
     }
-    let _ = set_status(
-        status_handle,
-        SERVICE_START_PENDING,
-        SERVICE_ACCEPT_STOP,
-        30_000,
-        0,
-    );
-    let _ = write_state(config, ServiceLifecycle::Starting, None);
-
+    if let Err(error) = set_status(status_handle, SERVICE_START_PENDING, 0, 30_000, 0) {
+        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+        report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
+        return;
+    }
     let (sender, receiver) = mpsc::channel();
     if let Some(control) = CONTROL.get() {
         if let Ok(mut slot) = control.lock() {
@@ -221,103 +281,90 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let start_result = APPLICATION
         .get()
         .and_then(|application| application.lock().ok())
-        .and_then(|mut application| application.as_mut().map(|application| application.start()))
-        .unwrap_or_else(|| Err(service_error("service application missing")));
-    if let Err(error) = start_result {
-        let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
-        let _ = set_status(
-            status_handle,
-            SERVICE_STOPPED,
-            0,
-            0,
-            error.win32_error.unwrap_or(1),
-        );
-        return;
-    }
-    if write_state(config, ServiceLifecycle::Ready, None).is_err() {
-        let error = service_error("failed to persist ready service state");
-        let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
-        let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
-        return;
-    }
-    let control_server = match (
-        config.control_pipe_name.as_deref(),
-        config.control_user_sid.as_deref(),
-    ) {
-        (Some(pipe_name), Some(user_sid)) => {
-            match ControlPipeServer::create(pipe_name, user_sid, config.control_min_integrity_level)
-            {
-                Ok(server) => Some(server),
-                Err(error) => {
-                    if let Some(application) = APPLICATION.get() {
-                        if let Ok(mut application) = application.lock() {
-                            if let Some(application) = application.as_mut() {
-                                let _ = application.stop();
-                            }
+        .and_then(|mut application| {
+            application.as_mut().map(|application| {
+                start_application_transaction(application.as_mut(), &diagnostics, || {
+                    match (
+                        config.control_pipe_name.as_deref(),
+                        config.control_user_sid.as_deref(),
+                    ) {
+                        (Some(name), Some(sid)) => {
+                            ControlPipeServer::create(name, sid, config.control_min_integrity_level)
+                                .map(Some)
                         }
+                        (None, None) => Ok(None),
+                        _ => Err(service_error(
+                            "control pipe name and SID must both be configured",
+                        )),
                     }
-                    let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
-                    let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
-                    return;
-                }
-            }
-        }
-        (None, None) => None,
-        _ => {
-            let error =
-                service_error("control pipe name and control user SID must be configured together");
-            if let Some(application) = APPLICATION.get() {
-                if let Ok(mut application) = application.lock() {
-                    if let Some(application) = application.as_mut() {
-                        let _ = application.stop();
-                    }
-                }
-            }
-            let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
-            let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            let error = service_error("service application missing");
+            diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
+            Err(error)
+        });
+    let control_server = match start_result {
+        Ok(server) => server,
+        Err(error) => {
+            report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
             return;
         }
     };
-    if let Some(server) = control_server {
-        std::thread::spawn(move || run_control_server(server));
-    }
-    let _ = set_status(
+    if let Err(error) = set_status(
         status_handle,
         SERVICE_RUNNING,
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
         0,
         0,
-    );
-
-    let _ = receiver.recv();
-    let _ = set_status(
-        status_handle,
-        SERVICE_STOP_PENDING,
-        SERVICE_ACCEPT_STOP,
-        30_000,
-        0,
-    );
-    let _ = write_state(config, ServiceLifecycle::Stopping, None);
-    let stop_result = APPLICATION
-        .get()
-        .and_then(|application| application.lock().ok())
-        .and_then(|mut application| application.as_mut().map(|application| application.stop()))
-        .unwrap_or_else(|| Err(service_error("service application missing")));
-    match stop_result {
-        Ok(()) => {
-            let _ = write_state(config, ServiceLifecycle::Stopped, None);
-            let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
+    ) {
+        let _cleanup_result = stop_application(&diagnostics); // failure is reported by the helper
+        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+        report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
+        return;
+    }
+    if let Some(server) = control_server {
+        if let Err(io_error) = std::thread::Builder::new()
+            .name("sandbox-control".into())
+            .spawn(move || run_control_server(server))
+        {
+            let error = service_error("control listener thread creation failed")
+                .with_win32_error(io_error.raw_os_error().unwrap_or(0) as u32);
+            let _cleanup_result = stop_application(&diagnostics);
+            diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
+            report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
+            return;
         }
-        Err(error) => {
-            let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
-            let _ = set_status(
-                status_handle,
-                SERVICE_STOPPED,
-                0,
-                0,
-                error.win32_error.unwrap_or(1),
-            );
+    }
+    let stop_signal = receiver
+        .recv()
+        .map_err(|_| service_error("service stop channel disconnected"));
+    let mut failure = stop_signal.err();
+    if let Err(error) = set_status(status_handle, SERVICE_STOP_PENDING, 0, 30_000, 0) {
+        failure.get_or_insert(error);
+    }
+    if let Err(error) =
+        diagnostics.transition(ServiceLifecycle::Stopping, ServiceEvent::ServiceStopping)
+    {
+        failure.get_or_insert(error);
+    }
+    // Cleanup is mandatory even if the stopping marker or SCM update fails.
+    if let Err(error) = stop_application(&diagnostics) {
+        failure.get_or_insert(error);
+    }
+    if failure.is_none() {
+        if let Err(error) =
+            diagnostics.transition(ServiceLifecycle::Stopped, ServiceEvent::ServiceStopped)
+        {
+            failure = Some(error);
         }
+    }
+    if let Some(error) = failure {
+        diagnostics.report_failure(ServiceEvent::ShutdownFailed, &error);
+        report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
+    } else {
+        report_stopped(status_handle, &diagnostics, 0);
     }
 }
 
@@ -438,23 +485,14 @@ fn set_status(
     };
     let ok = unsafe { SetServiceStatus(handle, &status) };
     if ok == 0 {
-        return Err(
-            service_error("SetServiceStatus failed").with_win32_error(unsafe { GetLastError() })
-        );
+        return Err(SandboxError::new(
+            ErrorStage::Setup,
+            "SetServiceStatus",
+            "service status update failed",
+        )
+        .with_win32_error(unsafe { GetLastError() }));
     }
     Ok(())
-}
-
-fn write_state(
-    config: &ServiceHostConfig,
-    lifecycle: ServiceLifecycle,
-    error: Option<&SandboxError>,
-) -> Result<(), SandboxError> {
-    let mut state = ServiceState::new(&config.runtime_version, lifecycle);
-    if let Some(error) = error {
-        state = state.with_error(error);
-    }
-    state.write_atomic(&config.state_path)
 }
 
 fn service_error(message: impl Into<String>) -> SandboxError {
@@ -499,5 +537,132 @@ mod tests {
             r#""C:\Program Files\Sandbox\broker.exe""#
         );
         assert_eq!(quote_windows_argument("simple"), "simple");
+    }
+}
+
+#[cfg(test)]
+mod startup_transaction_tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+    struct TestApplication {
+        calls: Vec<&'static str>,
+        fail_start: bool,
+        fail_stop: bool,
+    }
+    impl ServiceApplication for TestApplication {
+        fn start(&mut self) -> Result<(), SandboxError> {
+            self.calls.push("start");
+            if self.fail_start {
+                Err(service_error("sensitive-startup-payload"))
+            } else {
+                Ok(())
+            }
+        }
+        fn stop(&mut self) -> Result<(), SandboxError> {
+            self.calls.push("stop");
+            if self.fail_stop {
+                Err(service_error("sensitive-cleanup-payload"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("service-startup-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn diagnostics(&self) -> ServiceDiagnostics {
+            ServiceDiagnostics::new(self.0.join("state.json"), "0.1.0").unwrap()
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn application_failure_always_cleans_up_and_retains_both_failure_records() {
+        let dir = Directory::new();
+        let diagnostics = dir.diagnostics();
+        let mut application = TestApplication {
+            calls: vec![],
+            fail_start: true,
+            fail_stop: true,
+        };
+        assert!(
+            start_application_transaction(
+                &mut application,
+                &diagnostics,
+                || -> Result<(), SandboxError> { panic!("endpoint must not be prepared") }
+            )
+            .is_err()
+        );
+        assert_eq!(application.calls, ["start", "stop"]);
+        let state = crate::service_state::ServiceState::load(dir.0.join("state.json")).unwrap();
+        assert_eq!(state.lifecycle, ServiceLifecycle::Degraded);
+        let log = fs::read_to_string(diagnostics.log_path()).unwrap();
+        assert!(log.contains("cleanup_failed"));
+        assert!(log.contains("startup_failed"));
+        assert!(!log.contains("sensitive-"));
+        assert!(!log.contains("service_ready"));
+    }
+    #[test]
+    fn endpoint_failure_rolls_back_before_ready() {
+        let dir = Directory::new();
+        let diagnostics = dir.diagnostics();
+        let mut application = TestApplication {
+            calls: vec![],
+            fail_start: false,
+            fail_stop: false,
+        };
+        assert!(
+            start_application_transaction(
+                &mut application,
+                &diagnostics,
+                || -> Result<(), SandboxError> {
+                    Err(
+                        SandboxError::new(ErrorStage::Ipc, "CreateNamedPipeW", "test failure")
+                            .with_win32_error(5),
+                    )
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(application.calls, ["start", "stop"]);
+        let state = crate::service_state::ServiceState::load(dir.0.join("state.json")).unwrap();
+        assert_eq!(state.error_win32_error, Some(5));
+        assert!(
+            !fs::read_to_string(diagnostics.log_path())
+                .unwrap()
+                .contains("service_ready")
+        );
+    }
+    #[test]
+    fn marker_failure_after_endpoint_preparation_cleans_up_application() {
+        let dir = Directory::new();
+        let diagnostics = dir.diagnostics();
+        let mut application = TestApplication {
+            calls: vec![],
+            fail_start: false,
+            fail_stop: false,
+        };
+        assert!(
+            start_application_transaction(&mut application, &diagnostics, || {
+                fs::remove_file(dir.0.join("state.json")).unwrap();
+                fs::create_dir(dir.0.join("state.json")).unwrap();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(application.calls, ["start", "stop"]);
+        assert!(
+            fs::read_to_string(diagnostics.log_path())
+                .unwrap()
+                .contains("startup_failed")
+        );
     }
 }

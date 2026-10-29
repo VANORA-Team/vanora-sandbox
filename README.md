@@ -138,3 +138,22 @@ AppContainer/LPAC 实测位于 `tests/windows_appcontainer.rs`：区分两种真
 Restricted Token → CreateProcessAsUserW → AppContainer、普通低盒 runner 与 child 身份、
 启动后新建文件的读/写访问，以及 profile 所有权冲突。service 在每次 Spawn 时强制注入
 broker-owned private `TEMP`/`TMP`。当前全部 64 个单元测试及 15 个 Windows 集成测试通过。
+
+### Service 启动诊断
+
+broker 在读取配置前向显式绝对 config 路径的父目录写入 `bootstrap-state.json` 和
+`bootstrap-state.events.jsonl`。配置缺失、JSON 无效或 application 构造失败会记录
+`bootstrap_failed`，然后拒绝启动。配置有效后，`service_state` 对应的 marker 和同目录
+`<stem>.events.jsonl` 是服务生命周期的记录。每个日志最多 4 MiB，保留一份轮转备份。日志中的状态转移事件先于 marker commit；readiness 以当前 marker 和 SCM status 为准，不能只凭一条 ready 事件判断。
+
+事件和 marker 共享每进程稳定的 instance ID，记录 PID、时间、阶段、API、Win32 code、
+session/policy/backend 元数据；不持久化原始 error message、命令参数、密码或环境块。
+Service host 统一发布 marker，coordinator 在这个宿主中不再覆盖同一文件。只有
+application 与 control endpoint 准备成功、日志与 ready marker 都持久化后才进入 Running。
+启动或 ready 持久化失败会先调用 application.stop；日志与 marker 的失败分别尝试另一
+sink，错误会显式报告。SCM status 更新错误也会记录。
+
+`tests/windows_service_bootstrap.rs` 运行真实 broker 进程，验证配置缺失、敏感 JSON
+解析值不落日志，以及未连接 SCM 时的 1063 诊断；不会安装服务或修改账户/Firewall。
+当前 72 个单元测试和 18 个 Windows 集成测试通过。管理员 install/start/stop/crash
+验收、Event Log 接入、长启动 checkpoint heartbeat 与 listener 取消/join 仍待完成。
