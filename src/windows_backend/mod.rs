@@ -7,6 +7,7 @@
 
 mod account;
 mod acl;
+mod desktop;
 mod firewall;
 mod handles;
 mod job;
@@ -17,6 +18,7 @@ mod token;
 
 pub use account::{AccountToken, SandboxAccount};
 pub use acl::{WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
+pub use desktop::PrivateDesktop;
 pub use firewall::NetFwBackend;
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};

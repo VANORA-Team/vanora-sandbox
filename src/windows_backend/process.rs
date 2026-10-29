@@ -28,6 +28,8 @@ pub struct ProcessSpec {
     pub current_directory: String,
     pub environment: Vec<(String, String)>,
     pub tty: bool,
+    /// Fully qualified `window-station\desktop` selected by broker.
+    pub desktop: Option<String>,
     pub job_limits: JobLimits,
 }
 
@@ -52,6 +54,7 @@ impl SpawnedProcess {
         let stdin_pipe = create_pipe(&mut pipe_attributes)?;
         let stdout_pipe = create_pipe(&mut pipe_attributes)?;
         let stderr_pipe = create_pipe(&mut pipe_attributes)?;
+        let mut desktop = spec.desktop.as_ref().map(|value| wide(value));
 
         // Only the child ends are inheritable. The parent ends must never leak
         // into the workload or the pipe will not observe EOF.
@@ -65,6 +68,9 @@ impl SpawnedProcess {
             hStdInput: stdin_pipe.child.raw(),
             hStdOutput: stdout_pipe.child.raw(),
             hStdError: stderr_pipe.child.raw(),
+            lpDesktop: desktop
+                .as_mut()
+                .map_or(null_mut(), |value| value.as_mut_ptr()),
             ..Default::default()
         };
         let mut attribute_storage = ProcThreadAttributeList::new()?;
@@ -211,6 +217,19 @@ fn validate_spec(spec: &ProcessSpec) -> Result<(), SandboxError> {
             "CreateProcessAsUserW",
             "current directory is empty or contains NUL",
         ));
+    }
+    if let Some(desktop) = &spec.desktop {
+        if desktop.is_empty()
+            || desktop.contains('\0')
+            || !desktop.contains('\\')
+            || desktop.contains('/')
+        {
+            return Err(SandboxError::new(
+                ErrorStage::Desktop,
+                "CreateProcessAsUserW",
+                "desktop must be a broker-selected window-station\\desktop name",
+            ));
+        }
     }
     Ok(())
 }
