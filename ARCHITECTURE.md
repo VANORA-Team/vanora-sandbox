@@ -618,7 +618,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test`：当前 52 个测试全部通过；
+- `cargo test`：当前 57 个测试全部通过；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 尚未由这两条命令证明真实 SCM、Firewall、账户、ACL、Desktop、ConPTY 和跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
