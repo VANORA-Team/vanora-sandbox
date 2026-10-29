@@ -29,6 +29,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `SpawnedProcess`，使用 `CreateProcessAsUserW`、受控的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`、三路显式 stdio 和挂接 Job 后再恢复主线程；
 - `apply_writable_root`，拒绝路径组件中的 reparse point，给 capability SID 授予有限写入权限，并在安全的父目录拒绝 Everyone 的 `FILE_DELETE_CHILD`。
 - `NamedPipeServer`，使用随机 pipe 名、首实例检查、仅允许 broker 指定 SID 的 SDDL、message mode、overlapped 连接超时和 runner client PID 校验。
+- `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 
 ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 应先创建并锁定专用的 sandbox 父目录，再给 workspace/temp 应用 ACL。
 

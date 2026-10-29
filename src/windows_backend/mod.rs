@@ -5,18 +5,22 @@
 //! ACL masks, or executable paths as authority. Every failure is returned as a
 //! structured error; callers must not retry with the ambient token.
 
+mod account;
 mod acl;
 mod handles;
 mod job;
 mod pipe;
 mod process;
+mod secret;
 mod token;
 
+pub use account::{AccountToken, SandboxAccount};
 pub use acl::{WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
 pub use pipe::{NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess};
+pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use token::{RestrictedToken, RestrictedTokenSpec};
 
 use crate::error::{ErrorStage, SandboxError};
