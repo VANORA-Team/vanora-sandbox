@@ -52,6 +52,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `WindowsCoordinatorBackend::startup` 是 service readiness gate：先验证 host setup，再执行 capability/resource recovery；只有两步都成功才允许 `bind_capabilities`，失败期间 coordinator 保持 fail-closed。
 - startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready 状态而不泄露密码、环境或命令参数。
+- `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。

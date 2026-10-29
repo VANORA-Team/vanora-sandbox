@@ -44,6 +44,7 @@
 | 当前阶段 | 6N | read isolation polling monitor：周期扫描、变化/错误 fail-closed、lease release 停止 worker |
 | 当前阶段 | 7A | Windows coordinator startup readiness gate：host verify + recovery reconcile 成功后开放 session |
 | 当前阶段 | 7B | service-state marker、startup/degraded/stopping 状态和安全错误摘要 |
+| 当前阶段 | 7C | SCM dispatcher、service status pending/running/stopping/stopped、STOP/SHUTDOWN 控制处理 |
 | 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
 | 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 | 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |

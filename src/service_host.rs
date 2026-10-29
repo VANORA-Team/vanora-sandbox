@@ -1,0 +1,225 @@
+//! Windows Service Control Manager lifecycle host.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError};
+use windows_sys::Win32::System::Services::{
+    RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+};
+
+use crate::error::{ErrorStage, SandboxError};
+use crate::service_state::{ServiceLifecycle, ServiceState};
+
+static APPLICATION: OnceLock<Mutex<Option<Box<dyn ServiceApplication>>>> = OnceLock::new();
+static CONTROL: OnceLock<Mutex<Option<Sender<ServiceControl>>>> = OnceLock::new();
+static CONFIG: OnceLock<ServiceHostConfig> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct ServiceHostConfig {
+    pub service_name: String,
+    pub runtime_version: String,
+    pub state_path: PathBuf,
+}
+
+pub trait ServiceApplication: Send {
+    fn start(&mut self) -> Result<(), SandboxError>;
+    fn stop(&mut self) -> Result<(), SandboxError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ServiceControl {
+    Stop,
+}
+
+pub fn run_service(
+    application: Box<dyn ServiceApplication>,
+    config: ServiceHostConfig,
+) -> Result<(), SandboxError> {
+    APPLICATION
+        .set(Mutex::new(Some(application)))
+        .map_err(|_| service_error("service application was already installed"))?;
+    CONFIG
+        .set(config.clone())
+        .map_err(|_| service_error("service host configuration was already installed"))?;
+    CONTROL
+        .set(Mutex::new(None))
+        .map_err(|_| service_error("service control channel was already installed"))?;
+
+    let service_name = config
+        .service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: service_name.as_ptr() as *mut u16,
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        let message = if code == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            "process is not connected to the Service Control Manager"
+        } else {
+            "StartServiceCtrlDispatcherW failed"
+        };
+        return Err(service_error(message).with_win32_error(code));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+    let Some(config) = CONFIG.get() else { return };
+    let name = config
+        .service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let status_handle = unsafe {
+        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), std::ptr::null())
+    };
+    if status_handle.is_null() {
+        let _ = write_state(config, ServiceLifecycle::Degraded, None);
+        return;
+    }
+    let _ = set_status(
+        status_handle,
+        SERVICE_START_PENDING,
+        SERVICE_ACCEPT_STOP,
+        30_000,
+        0,
+    );
+    let _ = write_state(config, ServiceLifecycle::Starting, None);
+
+    let (sender, receiver) = mpsc::channel();
+    if let Some(control) = CONTROL.get() {
+        if let Ok(mut slot) = control.lock() {
+            *slot = Some(sender);
+        }
+    }
+    let start_result = APPLICATION
+        .get()
+        .and_then(|application| application.lock().ok())
+        .and_then(|mut application| application.as_mut().map(|application| application.start()))
+        .unwrap_or_else(|| Err(service_error("service application missing")));
+    if let Err(error) = start_result {
+        let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
+        let _ = set_status(
+            status_handle,
+            SERVICE_STOPPED,
+            0,
+            0,
+            error.win32_error.unwrap_or(1),
+        );
+        return;
+    }
+    if write_state(config, ServiceLifecycle::Ready, None).is_err() {
+        let error = service_error("failed to persist ready service state");
+        let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
+        let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
+        return;
+    }
+    let _ = set_status(
+        status_handle,
+        SERVICE_RUNNING,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        0,
+        0,
+    );
+
+    let _ = receiver.recv();
+    let _ = set_status(
+        status_handle,
+        SERVICE_STOP_PENDING,
+        SERVICE_ACCEPT_STOP,
+        30_000,
+        0,
+    );
+    let _ = write_state(config, ServiceLifecycle::Stopping, None);
+    let stop_result = APPLICATION
+        .get()
+        .and_then(|application| application.lock().ok())
+        .and_then(|mut application| application.as_mut().map(|application| application.stop()))
+        .unwrap_or_else(|| Err(service_error("service application missing")));
+    match stop_result {
+        Ok(()) => {
+            let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
+        }
+        Err(error) => {
+            let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
+            let _ = set_status(
+                status_handle,
+                SERVICE_STOPPED,
+                0,
+                0,
+                error.win32_error.unwrap_or(1),
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn service_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut std::ffi::c_void,
+    _context: *mut std::ffi::c_void,
+) -> u32 {
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+        if let Some(control_sender) = CONTROL.get() {
+            if let Ok(sender) = control_sender.lock() {
+                if let Some(sender) = sender.as_ref() {
+                    let _ = sender.send(ServiceControl::Stop);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn set_status(
+    handle: SERVICE_STATUS_HANDLE,
+    state: u32,
+    accepted: u32,
+    wait_hint: u32,
+    exit_code: u32,
+) -> Result<(), SandboxError> {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: accepted,
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: if wait_hint == 0 { 0 } else { 1 },
+        dwWaitHint: wait_hint,
+    };
+    let ok = unsafe { SetServiceStatus(handle, &status) };
+    if ok == 0 {
+        return Err(
+            service_error("SetServiceStatus failed").with_win32_error(unsafe { GetLastError() })
+        );
+    }
+    Ok(())
+}
+
+fn write_state(
+    config: &ServiceHostConfig,
+    lifecycle: ServiceLifecycle,
+    error: Option<&SandboxError>,
+) -> Result<(), SandboxError> {
+    let mut state = ServiceState::new(&config.runtime_version, lifecycle);
+    if let Some(error) = error {
+        state = state.with_error(error);
+    }
+    state.write_atomic(&config.state_path)
+}
+
+fn service_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorStage::Setup, "WindowsServiceHost", message)
+}
