@@ -1,0 +1,46 @@
+# Windows Agent Sandbox 实施路线
+
+本文对应《通用 Windows Agent 沙箱设计指南》，记录当前代码已经达到的边界和下一阶段的验收条件。
+
+## 已提交阶段
+
+| Commit | 阶段 | 已落地能力 |
+| --- | --- | --- |
+| `4742410` | 1A | Policy schema、规范化、policy hash、session API、IPC frame、structured error、fail-closed in-memory broker |
+| `c8df160` | 2A | Restricted Token、token default DACL、Job Object、受控句柄继承、显式 stdio、ACL 原语 |
+| `7e90f46` | 3A | 版本化 setup marker、SHA-256、原子写入和加载 |
+| `c6b4b14` / `b9235c9` | 3B | 随机 named pipe、SID SDDL、首实例、overlapped timeout、runner PID 校验 |
+| `5ddcc43` | 3C | provisioning marker 与 runner 镜像实际 hash 绑定 |
+| `0750a03` | 3D | sandbox account batch logon、DPAPI machine scope、secret 清零 |
+| `cf25214` / `54fec17` | 3E | workspace/session/temp/network capability、session temp 生命周期 |
+| `9b834f7` / `1727a4c` / `96d1a70` | 3F | account-scoped FirewallPlan、规则形状验证、Windows `INetFwPolicy2` backend |
+| `313adb5` | 3G | Private Desktop wrapper、显式 `STARTUPINFOW.lpDesktop` 绑定 |
+
+## 下一阶段：Windows Service 集成
+
+需要新增一个受保护的 service coordinator，把下列步骤串成单个 fail-closed 事务：
+
+1. 读取并验证 setup marker 和 runner hash；
+2. 检查 offline/online 账户、SID、服务目录 DACL 和 Firewall profile；
+3. 为 session 分配 capability SID、private temp、desktop 和 named pipe；
+4. 对所有 writable roots 应用 ACL，并回读验证每个 ACE；
+5. 按 policy 创建并验证 account-scoped Firewall rules；
+6. 使用专用账户 primary token 派生 Restricted Token；
+7. 创建 Job Object、stdio/ConPTY、desktop 和 runner；
+8. runner 通过 named pipe 完成 PID、image hash、protocol version 和 session id 握手；
+9. 任一步失败时终止已启动进程、删除临时资源、回收 firewall/ACL 变更并拒绝 workload。
+
+## 必须补齐的安全 gate
+
+- **ACL reconcile**：记录原始 DACL，应用失败时可回滚；启动时能够修复残留 ACE；拒绝 volume root/share root 和 reparse chain；
+- **ConPTY**：`tty=true` 必须创建并验证 pseudoconsole，失败不能退回普通 stdio；`tty=false` 才使用三路 pipe；
+- **Firewall 实际验证**：检查 profile、生效状态、规则 owner/SID、方向、动作和 proxy loopback 端口；组策略覆盖或 API 失败时拒绝 session；
+- **Runner 防替换**：使用 canonical image path、文件身份/签名或 hash，不能从 `PATH` 查找替代 runner；
+- **Named pipe 完整协议**：限制 frame length、sequence、session id、取消幂等和启动失败/命令失败错误类型；
+- **生命周期**：Job 默认 kill-on-close、禁止 breakaway、超时/取消杀进程树，ReleaseSession 撤销 temp/desktop/firewall/ACL grant；
+- **兼容性验证**：PowerShell、cmd、Python、Node、CNG、DLL 初始化、Unicode argv、长路径、非英文用户名和普通 GUI 初始化；
+- **严格读取隔离**：read roots、deny-read materialization、hard link/junction/reparse object check、watcher 或 AppContainer/MXC backend。
+
+## 当前声明
+
+当前仓库已经有可编译、可测试的 Windows 原语，但尚未把它们组成可直接部署的 Windows Service。命令行 broker/runner 在 service backend 缺失时仍然明确拒绝执行。任何把当前工程用于实际 Agent workload 的集成，都必须先完成上面的 coordinator 和验收 gate。
