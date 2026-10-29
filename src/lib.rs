@@ -12,6 +12,8 @@ pub mod api;
 pub mod error;
 pub mod ipc;
 pub mod policy;
+pub mod provisioning;
+pub mod runner;
 pub mod setup;
 
 #[cfg(windows)]

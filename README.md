@@ -16,6 +16,10 @@ Windows API 无关的控制面协议：
 Firewall 规则版本、proxy 端口、local binding 选项和 runner SHA-256。marker 会在加载和
 原子写入前重新校验，防止半写文件、未知字段或 hash 与内容不一致的状态被当成已完成 setup。
 
+`provisioning.rs` 会在创建 session 前同时加载 marker 和 runner 镜像，拒绝相对路径、
+symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。marker 本身不能替代
+实际账户、ACL 和 Firewall 的状态验证。
+
 ## 第二阶段 Windows 原语
 
 在 `cfg(windows)` 下，[src/windows_backend](<C:/Data/codes/Sandbox/src/windows_backend>) 提供：
