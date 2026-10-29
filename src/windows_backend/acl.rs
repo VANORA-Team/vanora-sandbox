@@ -9,6 +9,7 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
 };
+use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DELETE_CHILD, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES,
@@ -28,6 +29,110 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
     | FILE_WRITE_ATTRIBUTES
     | FILE_DELETE_CHILD
     | DELETE;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclSnapshot {
+    pub path: String,
+    descriptor: Vec<u8>,
+}
+
+impl AclSnapshot {
+    pub fn capture(path: &str) -> Result<Self, SandboxError> {
+        let path = normalize_windows_path(path)?;
+        let wide_path = wide(&path);
+        let mut descriptor = null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "GetNamedSecurityInfoW",
+                "failed to capture the original security descriptor",
+            )
+            .with_win32_error(status));
+        }
+        if descriptor.is_null() {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "GetNamedSecurityInfoW",
+                "security descriptor is null",
+            ));
+        }
+        let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(descriptor as *const u8, length) }.to_vec();
+        free_local(descriptor);
+        Ok(Self {
+            path,
+            descriptor: bytes,
+        })
+    }
+
+    pub fn restore(&self) -> Result<(), SandboxError> {
+        let wide_path = wide(&self.path);
+        let ok = unsafe {
+            SetFileSecurityW(
+                wide_path.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                self.descriptor.as_ptr() as *mut _,
+            )
+        };
+        if ok == 0 {
+            return Err(win32_error(ErrorStage::Acl, "SetFileSecurityW"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct AclTransaction {
+    snapshots: Vec<AclSnapshot>,
+    committed: bool,
+}
+
+impl AclTransaction {
+    pub fn capture(paths: &[&str]) -> Result<Self, SandboxError> {
+        let snapshots = paths
+            .iter()
+            .map(|path| AclSnapshot::capture(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            snapshots,
+            committed: false,
+        })
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+
+    pub fn rollback(&self) -> Result<(), SandboxError> {
+        let mut first_error = None;
+        for snapshot in self.snapshots.iter().rev() {
+            if let Err(error) = snapshot.restore() {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for AclTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.rollback();
+        }
+    }
+}
 
 /// Apply a broker-owned capability SID to a writable directory and prevent
 /// deletion of that directory through its parent. This intentionally refuses
@@ -62,13 +167,6 @@ pub fn apply_writable_root(root: &str, capability_sid: &str) -> Result<(), Sandb
         ));
     }
     let capability = parse_sid(capability_sid)?;
-    update_dacl(
-        &root,
-        &[grant_entry(
-            capability.as_ptr(),
-            WORKSPACE_WRITE_PERMISSIONS,
-        )],
-    )?;
     let parent = parent_path(&root).ok_or_else(|| {
         SandboxError::new(
             ErrorStage::Acl,
@@ -84,11 +182,41 @@ pub fn apply_writable_root(root: &str, capability_sid: &str) -> Result<(), Sandb
         ));
     }
     validate_path_components(&parent)?;
+    let transaction = AclTransaction::capture(&[&root, &parent])?;
+    let result = update_dacl(
+        &root,
+        &[grant_entry(
+            capability.as_ptr(),
+            WORKSPACE_WRITE_PERMISSIONS,
+        )],
+    );
+    if let Err(error) = result {
+        let rollback = transaction.rollback();
+        return Err(merge_acl_error(error, rollback));
+    }
     let everyone = parse_sid("S-1-1-0")?;
-    update_dacl(&parent, &[deny_entry(everyone.as_ptr(), FILE_DELETE_CHILD)])?;
-    verify_dacl_present(&root)?;
-    verify_dacl_present(&parent)?;
+    let result = update_dacl(&parent, &[deny_entry(everyone.as_ptr(), FILE_DELETE_CHILD)])
+        .and_then(|_| verify_dacl_present(&root))
+        .and_then(|_| verify_dacl_present(&parent));
+    if let Err(error) = result {
+        let rollback = transaction.rollback();
+        return Err(merge_acl_error(error, rollback));
+    }
+    transaction.commit();
     Ok(())
+}
+
+fn merge_acl_error(primary: SandboxError, rollback: Result<(), SandboxError>) -> SandboxError {
+    if let Err(rollback) = rollback {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "AclTransaction",
+            format!("{}; rollback failed: {}", primary.message, rollback.message),
+        )
+        .with_win32_error(rollback.win32_error.unwrap_or(0))
+    } else {
+        primary
+    }
 }
 
 fn grant_entry(sid: PSID, permissions: u32) -> EXPLICIT_ACCESS_W {

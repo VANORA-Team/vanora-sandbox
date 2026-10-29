@@ -36,6 +36,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `PrivateDesktop` 生成 broker 控制的 desktop handle，`ProcessSpec.desktop` 可把经过校验的 `winsta0\\desktop` 写入 `STARTUPINFOW.lpDesktop`；desktop DACL participant 配置仍必须由 provisioning 完成。
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
 - `coordinator.rs` 提供 `SessionProvisioner` 事务骨架，固定 `verify_host → temp → ACL → Firewall → runtime → runner handshake` 顺序；失败时调用 cleanup，只有 handshake 成功后才返回 `ProvisionedSession`。
+- Windows ACL backend 提供 `AclSnapshot`/`AclTransaction`：修改 writable root 和父目录前捕获原始 security descriptor，应用或验证失败时按逆序恢复；事务未 commit 时 Drop 也会尝试回滚。
 
 ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 应先创建并锁定专用的 sandbox 父目录，再给 workspace/temp 应用 ACL。
 
