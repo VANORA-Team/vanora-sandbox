@@ -32,6 +32,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 - `capability.rs` 为 workspace 生成 canonical path 稳定 key，为 session/temp/network 生成独立随机 key，并为每个 session 创建只属于该 session 的 `TEMP`/`TMP` 目录。
 - `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；`FirewallBackend` 的 apply/verify/remove 是后续 Windows Firewall/WFP 实现的 fail-closed 接口，当前 `InMemoryFirewall` 只用于协议测试。
+- Windows backend 已提供 `NetFwBackend`，通过 `INetFwPolicy2`/`INetFwRule3` 创建、替换、回读和删除 account-SID 规则；COM 初始化、规则操作或 SID 回读失败都会返回 Firewall 错误。
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
 
 ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 应先创建并锁定专用的 sandbox 父目录，再给 workspace/temp 应用 ACL。

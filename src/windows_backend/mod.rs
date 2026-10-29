@@ -7,6 +7,7 @@
 
 mod account;
 mod acl;
+mod firewall;
 mod handles;
 mod job;
 mod pipe;
@@ -16,6 +17,7 @@ mod token;
 
 pub use account::{AccountToken, SandboxAccount};
 pub use acl::{WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
+pub use firewall::NetFwBackend;
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
 pub use pipe::{NamedPipeServer, NamedPipeSpec, PipeConnection};
