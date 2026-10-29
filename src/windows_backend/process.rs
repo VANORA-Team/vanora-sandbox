@@ -45,6 +45,9 @@ pub struct SpawnedProcess {
     pid: u32,
 }
 
+unsafe impl Send for SpawnedProcess {}
+unsafe impl Sync for SpawnedProcess {}
+
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
         validate_spec(spec)?;

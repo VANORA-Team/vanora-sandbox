@@ -23,6 +23,7 @@
 | 当前阶段 | 4F | coordinator capability binding：key 与 broker SID 分离，绑定先于 temp/ACL/runtime |
 | 当前阶段 | 4G | runner named-pipe client、参数 fail-closed、真实 `SpawnReady` 发送和 broker-close 等待 |
 | 当前阶段 | 4H | `LogonUserW` token user SID 提取、清零 UTF-16 密码对象、统一 broker account identity |
+| 当前阶段 | 5A | `WindowsCoordinatorBackend` 初版：account/token、temp、ACL、Firewall、desktop、runner/process、pipe lease 串联 |
 
 ## 下一阶段：Windows Service 集成
 

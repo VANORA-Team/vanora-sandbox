@@ -99,6 +99,25 @@ pub struct AclTransaction {
     committed: bool,
 }
 
+pub fn writable_root_acl_paths(root: &str) -> Result<Vec<String>, SandboxError> {
+    let root = normalize_windows_path(root)?;
+    let parent = parent_path(&root).ok_or_else(|| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "writable_root_acl_paths",
+            "writable root has no parent",
+        )
+    })?;
+    if is_volume_or_share_root(&root) || is_volume_or_share_root(&parent) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "writable_root_acl_paths",
+            "volume and UNC share roots are not eligible for ACL mutation",
+        ));
+    }
+    Ok(vec![root, parent])
+}
+
 impl AclTransaction {
     pub fn capture(paths: &[&str]) -> Result<Self, SandboxError> {
         let snapshots = paths

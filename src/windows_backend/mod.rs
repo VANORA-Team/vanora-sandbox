@@ -7,6 +7,7 @@
 
 mod account;
 mod acl;
+mod coordinator;
 mod desktop;
 mod firewall;
 mod handles;
@@ -18,7 +19,14 @@ mod secret;
 mod token;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
-pub use acl::{AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
+pub use acl::{
+    AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_writable_root,
+    writable_root_acl_paths,
+};
+pub use coordinator::{
+    CapabilityProvisioner, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
+    WindowsCoordinatorConfig,
+};
 pub use desktop::PrivateDesktop;
 pub use firewall::NetFwBackend;
 pub use handles::{OwnedHandle, OwnedSid};

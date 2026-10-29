@@ -13,6 +13,9 @@ pub struct PrivateDesktop {
     qualified_name: String,
 }
 
+unsafe impl Send for PrivateDesktop {}
+unsafe impl Sync for PrivateDesktop {}
+
 impl PrivateDesktop {
     /// Create a desktop in the caller's window station. Provisioning must set
     /// its DACL so the sandbox account is a participant before launching work.

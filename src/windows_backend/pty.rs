@@ -12,6 +12,9 @@ pub struct ConPty {
     handle: HPCON,
 }
 
+unsafe impl Send for ConPty {}
+unsafe impl Sync for ConPty {}
+
 #[derive(Debug)]
 pub struct ConPtyStreams {
     pub pty: ConPty,

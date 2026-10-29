@@ -14,6 +14,12 @@ use super::win32_error;
 #[derive(Debug)]
 pub struct OwnedHandle(HANDLE);
 
+// Windows kernel handles are process-global references. The wrapper owns one
+// close operation and does not expose interior mutation; sharing it across the
+// broker's synchronized backend is safe when the owner outlives all users.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
 impl OwnedHandle {
     /// Adopt a handle returned by a successful Win32 call.
     ///
