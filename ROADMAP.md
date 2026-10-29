@@ -21,6 +21,7 @@
 | 当前阶段 | 4D | runner 首帧 handshake、session/PID/policy/image hash 校验和有超时 overlapped pipe I/O |
 | 当前阶段 | 4E | broker-owned `AccountToken` 到 `RestrictedToken` 的安全派生边界 |
 | 当前阶段 | 4F | coordinator capability binding：key 与 broker SID 分离，绑定先于 temp/ACL/runtime |
+| 当前阶段 | 4G | runner named-pipe client、参数 fail-closed、真实 `SpawnReady` 发送和 broker-close 等待 |
 
 ## 下一阶段：Windows Service 集成
 

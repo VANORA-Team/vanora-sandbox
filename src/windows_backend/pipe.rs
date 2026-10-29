@@ -2,14 +2,16 @@ use std::ptr::null_mut;
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GetLastError, LocalFree, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -44,6 +46,11 @@ pub struct NamedPipeServer {
 #[derive(Debug, Clone, Copy)]
 pub struct PipeConnection {
     pub client_pid: u32,
+}
+
+#[derive(Debug)]
+pub struct NamedPipeClient {
+    handle: OwnedHandle,
 }
 
 impl NamedPipeServer {
@@ -314,6 +321,87 @@ impl NamedPipeServer {
 
     pub fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
         self.handle.raw()
+    }
+}
+
+impl NamedPipeClient {
+    pub fn connect(name: &str) -> Result<Self, SandboxError> {
+        let name_wide = wide(name);
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::WaitNamedPipeW(
+                name_wide.as_ptr(),
+                PIPE_CONNECT_TIMEOUT_MS,
+            )
+        };
+        if ok == 0 {
+            return Err(win32_error(ErrorStage::Ipc, "WaitNamedPipeW"));
+        }
+        let raw = unsafe {
+            CreateFileW(
+                name_wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let handle = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? };
+        Ok(Self { handle })
+    }
+
+    pub fn send_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
+        let bytes = frame.encode()?;
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                self.handle.raw(),
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(win32_error(ErrorStage::Ipc, "WriteFile(named pipe)"));
+        }
+        if written as usize != bytes.len() {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "WriteFile(named pipe)",
+                "runner handshake frame was only partially written",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn wait_for_close(&self) -> Result<(), SandboxError> {
+        let mut byte = [0u8; 1];
+        let mut read = 0u32;
+        loop {
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.raw(),
+                    byte.as_mut_ptr(),
+                    1,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = unsafe { GetLastError() };
+                if error == 109 || error == 232 {
+                    return Ok(());
+                }
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ReadFile(named pipe)",
+                    "runner pipe wait failed",
+                )
+                .with_win32_error(error));
+            }
+        }
     }
 }
 

@@ -23,7 +23,7 @@ pub use desktop::PrivateDesktop;
 pub use firewall::NetFwBackend;
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
-pub use pipe::{NamedPipeServer, NamedPipeSpec, PipeConnection};
+pub use pipe::{NamedPipeClient, NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess};
 pub use pty::{ConPty, ConPtyStreams};
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
