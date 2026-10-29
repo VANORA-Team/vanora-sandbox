@@ -6,8 +6,10 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError};
 use windows_sys::Win32::System::Services::{
-    RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+    CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
+    RegisterServiceCtrlHandlerExW, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
     SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
@@ -29,6 +31,98 @@ pub struct ServiceHostConfig {
 pub trait ServiceApplication: Send {
     fn start(&mut self) -> Result<(), SandboxError>;
     fn stop(&mut self) -> Result<(), SandboxError>;
+}
+
+pub fn install_service(
+    service_name: &str,
+    display_name: &str,
+    binary_path: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Result<(), SandboxError> {
+    let command_line = format!(
+        "{} --service --config {}",
+        quote_windows_argument(&binary_path.to_string_lossy()),
+        quote_windows_argument(&config_path.to_string_lossy())
+    );
+    let manager = unsafe {
+        OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CREATE_SERVICE,
+        )
+    };
+    if manager.is_null() {
+        return Err(
+            service_error("OpenSCManagerW failed").with_win32_error(unsafe { GetLastError() })
+        );
+    }
+    let service = unsafe {
+        CreateServiceW(
+            manager,
+            wide(service_name).as_ptr(),
+            wide(display_name).as_ptr(),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            wide(&command_line).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    let result = if service.is_null() {
+        Err(service_error("CreateServiceW failed").with_win32_error(unsafe { GetLastError() }))
+    } else {
+        Ok(())
+    };
+    if !service.is_null() {
+        unsafe {
+            let _ = CloseServiceHandle(service);
+        }
+    }
+    unsafe {
+        let _ = CloseServiceHandle(manager);
+    }
+    result
+}
+
+pub fn uninstall_service(service_name: &str) -> Result<(), SandboxError> {
+    let manager = unsafe {
+        OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CREATE_SERVICE,
+        )
+    };
+    if manager.is_null() {
+        return Err(
+            service_error("OpenSCManagerW failed").with_win32_error(unsafe { GetLastError() })
+        );
+    }
+    let service = unsafe { OpenServiceW(manager, wide(service_name).as_ptr(), SERVICE_ALL_ACCESS) };
+    if service.is_null() {
+        let code = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseServiceHandle(manager);
+        }
+        if code == 1060 {
+            return Ok(());
+        }
+        return Err(service_error("OpenServiceW failed").with_win32_error(code));
+    }
+    let result = if unsafe { DeleteService(service) } == 0 {
+        Err(service_error("DeleteService failed").with_win32_error(unsafe { GetLastError() }))
+    } else {
+        Ok(())
+    };
+    unsafe {
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(manager);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,4 +316,19 @@ fn write_state(
 
 fn service_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Setup, "WindowsServiceHost", message)
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn quote_windows_argument(value: &str) -> String {
+    if !value.is_empty()
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character == '"')
+    {
+        return value.to_owned();
+    }
+    format!("\"{}\"", value.replace('"', "\\\""))
 }

@@ -5,16 +5,58 @@
 #[cfg(windows)]
 fn main() {
     use agent_sandbox::service_config::ProvisioningConfig;
-    use agent_sandbox::service_host::{ServiceHostConfig, run_service};
+    use agent_sandbox::service_host::{
+        ServiceHostConfig, install_service, run_service, uninstall_service,
+    };
     use agent_sandbox::windows_backend::ProvisionedServiceApplication;
     use std::path::PathBuf;
 
-    if std::env::args().any(|argument| argument == "--service") {
-        let config_path = std::env::var_os("SANDBOX_PROVISIONING_CONFIG")
+    let args = std::env::args().collect::<Vec<_>>();
+    let argument = |name: &str| {
+        args.windows(2)
+            .find(|pair| pair[0] == name)
+            .map(|pair| PathBuf::from(&pair[1]))
+    };
+    let default_config = || {
+        std::env::var_os("SANDBOX_PROVISIONING_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(r"C:\ProgramData\WindowsAgentSandbox\provisioning.json")
-            });
+            })
+    };
+    if args.iter().any(|argument| argument == "--install-service") {
+        let config_path = argument("--config").unwrap_or_else(default_config);
+        let binary = std::env::current_exe().map_err(|error| error.to_string());
+        let binary = match binary {
+            Ok(binary) => binary,
+            Err(error) => {
+                eprintln!("sandbox-broker install: {error}");
+                std::process::exit(78);
+            }
+        };
+        if let Err(error) = install_service(
+            "WindowsAgentSandboxBroker",
+            "Windows Agent Sandbox Broker",
+            &binary,
+            &config_path,
+        ) {
+            eprintln!("sandbox-broker install: {error}");
+            std::process::exit(78);
+        }
+        return;
+    }
+    if args
+        .iter()
+        .any(|argument| argument == "--uninstall-service")
+    {
+        if let Err(error) = uninstall_service("WindowsAgentSandboxBroker") {
+            eprintln!("sandbox-broker uninstall: {error}");
+            std::process::exit(78);
+        }
+        return;
+    }
+    if args.iter().any(|argument| argument == "--service") {
+        let config_path = argument("--config").unwrap_or_else(default_config);
         let config = match ProvisioningConfig::load(&config_path) {
             Ok(config) => config,
             Err(error) => {

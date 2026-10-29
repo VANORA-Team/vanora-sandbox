@@ -49,6 +49,7 @@
 | 当前阶段 | 7E | SCM stop active-session enumeration、grace terminate、Job tree fallback 和错误汇总 |
 | 当前阶段 | 7F | pipe disconnect fail-closed：runner running probe、Job terminate、exited lifecycle 和 recovery persist |
 | 当前阶段 | 7G | Windows Firewall host profile readiness gate（Domain/Private/Public enabled） |
+| 当前阶段 | 7H | SCM install/uninstall CLI、绝对 binary/config command line 和服务部署入口 |
 | 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
 | 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 | 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |
