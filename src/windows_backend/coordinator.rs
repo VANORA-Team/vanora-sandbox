@@ -427,12 +427,20 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })?;
             }
             ReadIsolationBackendKind::AppContainer => {
-                let (isolation, read_materialization) = AppContainerReadIsolation::new(
+                let (mut isolation, read_materialization) = AppContainerReadIsolation::new(
                     session_id,
                     policy,
                     &self.config.read_materializer,
                     self.account_token.sid(),
                 )?;
+                let setup = self.setup_snapshot()?;
+                isolation.grant_runtime_path(&setup.runner.path.to_string_lossy(), false)?;
+                self.with_lease_mut(session_id, |lease| {
+                    if let Some(temp) = &lease.temp {
+                        isolation.grant_runtime_path(&temp.path().to_string_lossy(), true)?;
+                    }
+                    Ok(())
+                })?;
                 let isolation = Arc::new(Mutex::new(isolation));
                 let monitor = AppContainerReadMonitor::start(
                     policy.clone(),
@@ -519,21 +527,13 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })
                 .transpose()
         })?;
-        let mut restricting_sids = vec![
+        let restricting_sids = vec![
             self.account_token.sid().to_owned(),
             bindings.workspace_sid.clone(),
             bindings.session_sid.clone(),
             bindings.temp_sid.clone(),
             bindings.network_sid.clone(),
         ];
-        if let Some(sid) = app_container_sid {
-            // The profile SID is used as a restricting SID. This makes the
-            // read-root Allow ACE participate in the restricted-token second
-            // access check without depending on an undocumented low-box token
-            // constructor. It is still a regular restricted token, so GUI and
-            // command-line compatibility remains closer to the default path.
-            restricting_sids.push(sid);
-        }
         let spec = RestrictedTokenSpec { restricting_sids };
         let token = RestrictedToken::from_account_token(&self.account_token, &spec)?;
         let desktop_name = format!("{}-{}", self.config.desktop_prefix, session_id);
@@ -543,6 +543,9 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             self.account_token.sid(),
             &bindings.session_sid,
         )?;
+        if let Some(sid) = &app_container_sid {
+            desktop.grant_app_container(sid)?;
+        }
         self.with_lease_mut(session_id, |lease| {
             lease.token = Some(token);
             lease.desktop = Some(desktop);
@@ -574,12 +577,33 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     .ok_or_else(|| Self::lease_error("private desktop missing"))?,
             ))
         })?;
-        let pipe = match NamedPipeServer::create(&NamedPipeSpec {
-            allowed_sids: vec![
-                self.account_token.sid().to_owned(),
-                bindings.session_sid.clone(),
-            ],
-        }) {
+        let app_container = self.with_lease_mut(session_id, |lease| {
+            lease
+                .app_container
+                .as_ref()
+                .map(|isolation| {
+                    isolation
+                        .lock()
+                        .map(|isolation| isolation.process_spec())
+                        .map_err(|_| {
+                            backend_error(ErrorStage::TokenCreate, "AppContainer lease poisoned")
+                        })
+                })
+                .transpose()
+        })?;
+        let mut allowed_sids = vec![
+            self.account_token.sid().to_owned(),
+            bindings.session_sid.clone(),
+        ];
+        if let Some(ac) = &app_container {
+            allowed_sids.push(ac.sid.clone());
+        }
+        let pipe_spec = NamedPipeSpec { allowed_sids };
+        let pipe = match if app_container.is_some() {
+            NamedPipeServer::create_app_container(&pipe_spec)
+        } else {
+            NamedPipeServer::create(&pipe_spec)
+        } {
             Ok(pipe) => pipe,
             Err(error) => {
                 let _ = self.capabilities.revoke_desktop(
@@ -611,6 +635,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             environment: vec![],
             tty: false,
             desktop: Some(desktop.qualified_name().to_owned()),
+            app_container,
             job_limits: JobLimits {
                 max_processes: Some(policy.policy.process.max_processes),
                 ..JobLimits::default()
@@ -977,15 +1002,23 @@ impl WindowsCoordinatorBackend {
         registry.write_atomic(path)
     }
 
-    pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+    pub fn send_spawn(&self, mut request: SpawnRequest) -> Result<(), SandboxError> {
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
         let mut dynamic_state_changed = false;
-        let mut pipe_failed = false;
+        let mut refresh_attempted = false;
         let result = self.with_lease_mut(session_id, |lease| {
+            lease.event_validator.as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
+                .ensure_idle()?;
             let policy = lease.policy.as_ref().ok_or_else(|| {
                 backend_error(ErrorStage::ProcessCreate, "session policy is missing")
             })?;
+            validate_spawn_request(policy, &request)?;
+            let temp = lease.temp.as_ref().ok_or_else(|| backend_error(ErrorStage::ProcessCreate, "private session temp is missing"))?;
+            let temp_path = temp.path().to_string_lossy().into_owned();
+            request.env.values.insert("TEMP".into(), temp_path.clone());
+            request.env.values.insert("TMP".into(), temp_path);
             if let Some(app_container) = &lease.app_container {
                 if lease
                     .app_container_monitor
@@ -997,6 +1030,7 @@ impl WindowsCoordinatorBackend {
                         "dynamic AppContainer read-isolation monitor failed; recreate the session",
                     ));
                 }
+                refresh_attempted = true;
                 let current = app_container
                     .lock()
                     .map_err(|_| {
@@ -1032,36 +1066,41 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
             }
-            validate_spawn_request(policy, &request)?;
             lease
                 .event_validator
                 .as_mut()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .begin_workload()?;
-            let pipe = lease
-                .pipe
-                .as_ref()
-                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
-            let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
-            let write = pipe.write_frame(&IpcFrame::new(
-                sequence,
-                request.session_id,
-                IpcMessage::SpawnRequest(request),
-            ));
-            if write.is_err() {
-                pipe_failed = true;
-            }
-            write
+            Ok(())
         });
-        if pipe_failed {
-            self.fail_closed_after_pipe_error(session_id);
-            let _ = self.persist_recovery(session_id);
+        if let Err(error) = result {
+            if refresh_attempted {
+                self.fail_closed_after_pipe_error(session_id);
+                let _ = self.persist_recovery(session_id);
+            }
+            return Err(error);
         }
         if dynamic_state_changed {
             if let Err(error) = self.persist_recovery(session_id) {
                 self.fail_closed_after_pipe_error(session_id);
                 return Err(error);
             }
+        }
+        let result = self.with_lease_mut(session_id, |lease| {
+            let pipe = lease
+                .pipe
+                .as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
+            let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
+            pipe.write_frame(&IpcFrame::new(
+                sequence,
+                session_id,
+                IpcMessage::SpawnRequest(request),
+            ))
+        });
+        if result.is_err() {
+            self.fail_closed_after_pipe_error(session_id);
+            let _ = self.persist_recovery(session_id);
         }
         result
     }

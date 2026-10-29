@@ -70,14 +70,24 @@ impl PrivateDesktop {
         account_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError> {
-        let account = super::token::parse_broker_sid(account_sid)?;
-        let session = super::token::parse_broker_sid(session_sid)?;
+        self.grant_sids(&[account_sid, session_sid])
+    }
+
+    pub fn grant_app_container(&self, sid: &str) -> Result<(), SandboxError> {
+        self.grant_sids(&[sid])
+    }
+
+    fn grant_sids(&self, values: &[&str]) -> Result<(), SandboxError> {
+        let sids = values
+            .iter()
+            .map(|sid| super::token::parse_broker_sid(sid))
+            .collect::<Result<Vec<_>, _>>()?;
         let original = capture_descriptor(self.handle)?;
         let original_dacl = dacl_from_descriptor(&original)?;
-        let entries = [
-            desktop_entry(account.as_ptr()),
-            desktop_entry(session.as_ptr()),
-        ];
+        let entries = sids
+            .iter()
+            .map(|sid| desktop_entry(sid.as_ptr()))
+            .collect::<Vec<_>>();
         let mut new_dacl = std::ptr::null_mut();
         let status = unsafe {
             SetEntriesInAclW(
@@ -110,7 +120,7 @@ impl PrivateDesktop {
         self.original_descriptor
             .lock()
             .map_err(|_| desktop_error("PrivateDesktop", 0))?
-            .replace(original);
+            .get_or_insert(original);
         Ok(())
     }
 

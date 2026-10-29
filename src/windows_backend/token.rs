@@ -11,8 +11,9 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, NO_INHERITANCE,
-    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_QUERY, TokenDefaultDacl, WRITE_RESTRICTED,
+    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_QUERY, TokenDefaultDacl,
+    WRITE_RESTRICTED,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -38,7 +39,8 @@ pub struct RestrictedToken {
 impl RestrictedToken {
     pub fn from_current_process(spec: &RestrictedTokenSpec) -> Result<Self, SandboxError> {
         let mut raw = empty_handle();
-        let desired: TOKEN_ACCESS_MASK = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY;
+        let desired: TOKEN_ACCESS_MASK =
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), desired, &mut raw) };
         if ok == 0 {
             return Err(win32_error(ErrorStage::TokenCreate, "OpenProcessToken"));

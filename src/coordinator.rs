@@ -40,7 +40,7 @@ impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
             backend: Backend::WindowsElevated,
-            enforcement: Enforcement::Full,
+            enforcement: Enforcement::Partial,
             limitations: vec![
                 "deny-glob-is-snapshot".into(),
                 "hard-link-is-path-based".into(),

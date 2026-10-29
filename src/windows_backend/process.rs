@@ -15,7 +15,9 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use super::app_container::{AppContainerIdentity, AppContainerProcessSpec};
 use super::handles::{OwnedHandle, empty_handle};
+use super::token::parse_broker_sid;
 use super::{ConPty, ConPtyStreams, JobLimits, JobObject, RestrictedToken, wide, win32_error};
 use crate::error::{ErrorStage, SandboxError};
 
@@ -29,6 +31,7 @@ pub struct ProcessSpec {
     /// Broker-selected window-station\desktop. A runner child inherits its desktop.
     pub desktop: Option<String>,
     pub job_limits: JobLimits,
+    pub app_container: Option<AppContainerProcessSpec>,
 }
 
 #[derive(Debug)]
@@ -52,12 +55,72 @@ impl SpawnedProcess {
     /// the current primary token without requiring the runner to retain privileges.
     /// This is never a retry/fallback for the broker's explicit-token launch.
     pub fn spawn_current(spec: &ProcessSpec) -> Result<Self, SandboxError> {
-        Self::spawn_impl(None, spec)
+        let identity = unsafe {
+            AppContainerIdentity::for_process(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            )
+        }?;
+        let mut spec = spec.clone();
+        if let Some(sid) = identity.sid {
+            let inherited = AppContainerProcessSpec {
+                sid,
+                less_privileged: identity.less_privileged,
+            };
+            if spec
+                .app_container
+                .as_ref()
+                .is_some_and(|requested| requested != &inherited)
+            {
+                return Err(SandboxError::new(
+                    ErrorStage::TokenCreate,
+                    "CreateProcessW",
+                    "child cannot change AppContainer identity",
+                ));
+            }
+            spec.app_container = Some(inherited);
+        }
+        Self::spawn_impl(None, &spec)
     }
 
     fn spawn_impl(token: Option<HANDLE>, spec: &ProcessSpec) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
-        let mut attributes = ProcThreadAttributeList::new()?;
+        let mut attributes = ProcThreadAttributeList::new(if let Some(ac) = &spec.app_container {
+            2 + usize::from(ac.less_privileged)
+        } else {
+            1
+        })?;
+        let package_sid = spec
+            .app_container
+            .as_ref()
+            .map(|ac| {
+                if !ac.sid.starts_with("S-1-15-2-") {
+                    return Err(SandboxError::new(
+                        ErrorStage::TokenCreate,
+                        "AppContainer",
+                        "expected package SID",
+                    ));
+                }
+                parse_broker_sid(&ac.sid)
+            })
+            .transpose()?;
+        let security =
+            package_sid
+                .as_ref()
+                .map(|sid| windows_sys::Win32::Security::SECURITY_CAPABILITIES {
+                    AppContainerSid: sid.as_ptr(),
+                    ..Default::default()
+                });
+        let all_packages_policy = 1u32; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
+        if let Some(security) = &security {
+            attributes.set_security_capabilities(security)?;
+            if spec
+                .app_container
+                .as_ref()
+                .is_some_and(|ac| ac.less_privileged)
+            {
+                attributes.set_lpac_policy(&all_packages_policy)?;
+            }
+        }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         let mut desktop = spec.desktop.as_ref().map(|value| wide(value));
@@ -102,7 +165,11 @@ impl SpawnedProcess {
         let mut command = build_command_line(&spec.application_path, &spec.argv);
         let application = wide(&spec.application_path);
         let cwd = wide(&spec.current_directory);
-        let environment = build_environment(&spec.environment)?;
+        let environment = if spec.app_container.is_some() {
+            build_environment(&app_container_environment(token, &spec.environment)?)?
+        } else {
+            build_environment(&spec.environment)?
+        };
         let mut flags =
             CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
         if !spec.tty {
@@ -158,6 +225,14 @@ impl SpawnedProcess {
             }
             return Err(error);
         }
+        if let Some(expected) = &spec.app_container {
+            let verified = unsafe { AppContainerIdentity::for_process(process.raw()) }
+                .and_then(|identity| identity.verify(expected));
+            if let Err(error) = verified {
+                let _ = job.terminate(1);
+                return Err(error);
+            }
+        }
         if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
             let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread");
             let _ = job.terminate(1);
@@ -172,6 +247,10 @@ impl SpawnedProcess {
             pty,
             pid: info.dwProcessId,
         })
+    }
+
+    pub fn app_container_identity(&self) -> Result<AppContainerIdentity, SandboxError> {
+        unsafe { AppContainerIdentity::for_process(self.process.raw()) }
     }
 
     pub fn process_id(&self) -> u32 {
@@ -294,6 +373,88 @@ fn create_pipe(child_reads: bool) -> Result<PipeEnds, SandboxError> {
     Ok(PipeEnds { child, parent })
 }
 
+// Use the selected account's OS environment for the small platform subset
+// needed by low-box process creation. Never copy the service's ambient secrets.
+fn app_container_environment(
+    token: Option<HANDLE>,
+    requested: &[(String, String)],
+) -> Result<Vec<(String, String)>, SandboxError> {
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    let current;
+    let token = match token {
+        Some(token) => token,
+        None => {
+            let mut raw = null_mut();
+            if unsafe {
+                windows_sys::Win32::System::Threading::OpenProcessToken(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    windows_sys::Win32::Security::TOKEN_QUERY
+                        | windows_sys::Win32::Security::TOKEN_DUPLICATE,
+                    &mut raw,
+                )
+            } == 0
+            {
+                return Err(win32_error(
+                    ErrorStage::ProcessCreate,
+                    "OpenProcessToken(environment)",
+                ));
+            }
+            current = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(environment)")? };
+            current.raw()
+        }
+    };
+    struct Block(*mut c_void);
+    impl Drop for Block {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyEnvironmentBlock(self.0);
+            }
+        }
+    }
+    let mut raw = null_mut();
+    if unsafe { CreateEnvironmentBlock(&mut raw, token, 0) } == 0 {
+        return Err(win32_error(
+            ErrorStage::ProcessCreate,
+            "CreateEnvironmentBlock",
+        ));
+    }
+    let block = Block(raw);
+    let mut values = std::collections::BTreeMap::new();
+    let mut cursor = block.0.cast::<u16>();
+    unsafe {
+        while *cursor != 0 {
+            let mut length = 0;
+            while *cursor.add(length) != 0 {
+                length += 1;
+            }
+            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(cursor, length));
+            if let Some((name, value)) = entry.split_once('=') {
+                let name = name.to_ascii_uppercase();
+                if [
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "SYSTEMDRIVE",
+                    "USERPROFILE",
+                    "LOCALAPPDATA",
+                    "APPDATA",
+                    "PROGRAMDATA",
+                ]
+                .contains(&name.as_str())
+                {
+                    values.insert(name, value.to_owned());
+                }
+            }
+            cursor = cursor.add(length + 1);
+        }
+    }
+    for (name, value) in requested {
+        values.insert(name.to_ascii_uppercase(), value.clone());
+    }
+    Ok(values.into_iter().collect())
+}
+
 fn build_environment(values: &[(String, String)]) -> Result<Vec<u16>, SandboxError> {
     let mut values = values.to_vec();
     values.sort_by(|left, right| {
@@ -379,10 +540,10 @@ struct ProcThreadAttributeList {
 }
 
 impl ProcThreadAttributeList {
-    fn new() -> Result<Self, SandboxError> {
+    fn new(count: usize) -> Result<Self, SandboxError> {
         let mut size = 0usize;
         unsafe {
-            let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            let _ = InitializeProcThreadAttributeList(null_mut(), count as u32, 0, &mut size);
         }
         if size == 0 {
             return Err(win32_error(
@@ -393,7 +554,7 @@ impl ProcThreadAttributeList {
         let words = size.div_ceil(size_of::<usize>());
         let mut storage = vec![0usize; words];
         let list = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        let ok = unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) };
+        let ok = unsafe { InitializeProcThreadAttributeList(list, count as u32, 0, &mut size) };
         if ok == 0 {
             return Err(win32_error(
                 ErrorStage::ProcessCreate,
@@ -427,6 +588,40 @@ impl ProcThreadAttributeList {
         } else {
             Ok(())
         }
+    }
+
+    fn set_security_capabilities(
+        &mut self,
+        value: &windows_sys::Win32::Security::SECURITY_CAPABILITIES,
+    ) -> Result<(), SandboxError> {
+        self.set_value(
+            windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+                as usize,
+            value,
+        )
+    }
+    fn set_lpac_policy(&mut self, value: &u32) -> Result<(), SandboxError> {
+        self.set_value(windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY as usize, value)
+    }
+    fn set_value<T>(&mut self, attribute: usize, value: &T) -> Result<(), SandboxError> {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.list,
+                0,
+                attribute,
+                (value as *const T).cast(),
+                size_of::<T>(),
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(win32_error(
+                ErrorStage::ProcessCreate,
+                "UpdateProcThreadAttribute(AppContainer)",
+            ));
+        }
+        Ok(())
     }
 
     fn set_pseudoconsole(

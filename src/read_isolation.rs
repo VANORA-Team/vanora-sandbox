@@ -22,9 +22,10 @@ use crate::policy::{PolicySnapshot, normalize_windows_path};
 /// Selects the read-isolation implementation used by a Windows session.
 ///
 /// `SnapshotAcl` is the compatibility default. `AppContainer` adds a
-/// per-session AppContainer identity and dynamically updates deny-read ACLs;
-/// it is opt-in because the runner must eventually be launched with a
-/// matching AppContainer/low-box token on the target Windows build. `Mxc` is
+/// per-session identity, launches a verified ordinary low-box token and
+/// refreshes deny-read ACLs before Spawn. Platform read grants and deny-glob
+/// snapshots remain limitations. LPAC process primitives are separate; LPAC
+/// runner child creation is not yet supported. `Mxc` is
 /// reserved for a Microsoft isolated-container backend and fails closed until
 /// that backend is installed and verified.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

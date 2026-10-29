@@ -47,13 +47,19 @@ impl IpcEventValidator {
         })
     }
 
+    /// Reject concurrent Spawn before preparing any workload resources.
+    pub fn ensure_idle(&self) -> Result<(), SandboxError> {
+        if self.workload_active {
+            return Err(ipc_error("a workload is already active"));
+        }
+        Ok(())
+    }
+
     /// Start the next sequential workload on the same runner session. The
     /// event sequence remains monotonic across the session, while output
     /// accounting and terminal state are scoped to this workload.
     pub fn begin_workload(&mut self) -> Result<(), SandboxError> {
-        if self.workload_active {
-            return Err(ipc_error("a workload is already active"));
-        }
+        self.ensure_idle()?;
         self.workload_active = true;
         self.terminal = false;
         self.output_bytes = 0;

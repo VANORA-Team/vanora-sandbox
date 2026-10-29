@@ -42,7 +42,7 @@
 - 账户创建、密码轮换、目录预创建和生产环境 ACL provisioning 的安装器；
 - 将 `Broker` trait 的所有操作映射到 service endpoint 的统一实现；
 - 完整低盒对象级读取隔离。deny-read 仍然是有边界的路径快照加 ACL/轮询监控；
-- AppContainer-derived 模式把 profile SID 作为 Restricted Token 的 restricting SID，提供 read-root 约束但不伪装成完整 AppContainer token；MXC 仍需真实管理员主机验收；
+- AppContainer 模式已创建并回读真实低盒 token；普通 AppContainer 平台授权、deny glob 快照及 service 端到端验收仍是边界；MXC provider 尚未实现；
 - provisioned service 身份下的 TTY/ConPTY 兼容性验收。runner workload 已支持独立创建 ConPTY，当前用户 token 下的输入、resize、退出排空和复用测试已通过；
 - `preserve_descendants=true` 的真正 breakaway 语义。默认 Job Object 仍使用 `KILL_ON_JOB_CLOSE`，该请求会在策略中保留但不会绕过默认收敛行为。
 
@@ -255,7 +255,7 @@ DPAPI credential
   -> AccountToken + token user SID
   -> CreateRestrictedToken(
        DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
-       account/workspace/session/temp/network/AppContainer-derived restricting SIDs
+       account/workspace/session/temp/network restricting SIDs
      )
   -> CreateProcessAsUserW
 ```
@@ -287,7 +287,7 @@ deny-read 流程为：
 6. `ReadIsolationMonitor` 默认每秒扫描，发生对象变化或扫描错误时把 session 标记为 changed，后续 Spawn 拒绝；
 7. release 时逆序恢复 snapshots。
 
-这是一种 bounded snapshot 方案，不能保证对未来新建对象、复杂 hard link/junction 关系或所有对象级访问提供完整隔离。AppContainer-derived 模式的后台 monitor 只检测变化，下一次 Spawn 在 coordinator 线程中应用新 deny-read ACL 并先更新 recovery journal；它仍受 Windows ACL 继承和 Restricted Token 语义限制，文档中的 limitation 必须随 session 返回给上层。
+这是一种 bounded snapshot 方案，不能保证对未来新建对象、复杂 hard link/junction 关系或所有对象级访问提供完整隔离。AppContainer 模式的后台 monitor 只检测变化，下一次 Spawn 在 coordinator 线程中应用新 deny-read ACL 并先更新 recovery journal；journal-before-Spawn 已实现，ACL-before-journal 的 crash window 仍存在，且普通低盒仍保留平台授权，文档中的 limitation 必须随 session 返回给上层。
 
 ### 4.9 Firewall
 
@@ -580,7 +580,7 @@ temp\\<session-id>\\
 ### 9.2 当前最重要的缺口
 
 1. **外部控制面仍需真实验收**：authenticated named-pipe endpoint、OS token 鉴权、Hello/sequence/replay gating 和 service dispatch 已落地；仍需在真实 host 验证客户端并发、事件订阅、取消幂等和断开恢复。
-2. **严格读取 token 仍未实现**：当前 AppContainer-derived 分支只把 profile SID 加到 WRITE_RESTRICTED token，不能因此限制读取；必须实现真实低盒/AppContainer token 或 MXC provider，并验证动态 read confinement、工具兼容性和重启恢复。
+2. **读取隔离尚未完整验收**：AppContainer 分支已创建真实普通低盒并回读验证；LPAC 直接进程访问检查通过，LPAC runner child 创建仍报 Access Denied。仍需消除 deny glob 竞态和 ACL/journal crash window，并完成隔离身份兼容矩阵和重启恢复。
 3. **TTY 仍需隔离身份验收**：runner 内部已贯通 ConPTY，当前用户下通过真实输入、resize、关闭、超时及顺序复用测试；仍需验证专用账户、private desktop 和未来低盒 token 下的行为。
 4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。
 5. **安装/修复流程仍在 service 外部**：账户创建、密码轮换、local group standing grant、workspace 父目录 ACL 和 firewall drift 修复需要一个受保护 provisioning 工具或安装器。
@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：65 个单元测试及 10 个真实 Windows runner 集成测试通过（2026-10-30）；
+- `cargo test --locked`：64 个单元测试及 15 个真实 Windows 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。

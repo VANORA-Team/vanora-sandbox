@@ -62,7 +62,20 @@ impl NamedPipeServer {
         Self::create_named(&name, spec)
     }
 
+    pub fn create_app_container(spec: &NamedPipeSpec) -> Result<Self, SandboxError> {
+        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
+        Self::create_named_with_label(&name, spec, true)
+    }
+
     pub(crate) fn create_named(name: &str, spec: &NamedPipeSpec) -> Result<Self, SandboxError> {
+        Self::create_named_with_label(name, spec, false)
+    }
+
+    fn create_named_with_label(
+        name: &str,
+        spec: &NamedPipeSpec,
+        low: bool,
+    ) -> Result<Self, SandboxError> {
         if spec.allowed_sids.is_empty() {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -81,7 +94,10 @@ impl NamedPipeServer {
             ));
         }
         let name = name.to_owned();
-        let sddl = build_pipe_sddl(&spec.allowed_sids);
+        let mut sddl = build_pipe_sddl(&spec.allowed_sids);
+        if low {
+            sddl.push_str("S:(ML;;NW;;;LW)");
+        }
         let sddl_wide = wide(&sddl);
         let mut descriptor = null_mut();
         let mut descriptor_size = 0u32;
@@ -128,6 +144,14 @@ impl NamedPipeServer {
     }
 
     pub fn accept(&self, expected_pid: Option<u32>) -> Result<PipeConnection, SandboxError> {
+        self.accept_with_timeout(expected_pid, PIPE_CONNECT_TIMEOUT_MS)
+    }
+
+    pub fn accept_with_timeout(
+        &self,
+        expected_pid: Option<u32>,
+        timeout_ms: u32,
+    ) -> Result<PipeConnection, SandboxError> {
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
         let mut overlapped = OVERLAPPED {
@@ -140,7 +164,7 @@ impl NamedPipeServer {
             if error == ERROR_PIPE_CONNECTED {
                 // The client connected between CreateNamedPipeW and this call.
             } else if error == ERROR_IO_PENDING {
-                let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
+                let wait = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
                 if wait == WAIT_TIMEOUT {
                     unsafe {
                         cancel_and_drain(self.handle.raw(), &overlapped);

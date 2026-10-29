@@ -7,6 +7,7 @@
 
 mod account;
 mod acl;
+mod app_container;
 mod control;
 mod coordinator;
 mod desktop;
@@ -25,10 +26,11 @@ mod token;
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
     AclSnapshot, AclTransaction, DENY_WRITE_PERMISSIONS, READ_ROOT_PERMISSIONS,
-    WORKSPACE_WRITE_PERMISSIONS, apply_materialized_deny_read, apply_materialized_deny_write,
-    apply_read_root, apply_writable_root, materialize_and_apply_deny_read,
-    materialize_and_apply_deny_write, writable_root_acl_paths,
+    WORKSPACE_WRITE_PERMISSIONS, apply_app_container_write_root, apply_materialized_deny_read,
+    apply_materialized_deny_write, apply_read_root, apply_writable_root,
+    materialize_and_apply_deny_read, materialize_and_apply_deny_write, writable_root_acl_paths,
 };
+pub use app_container::{AppContainerIdentity, AppContainerProcessSpec, AppContainerProfile};
 pub use control::{ControlPeerAuthenticator, ControlPipeServer};
 pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,

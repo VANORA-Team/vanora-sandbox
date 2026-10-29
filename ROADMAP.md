@@ -137,3 +137,25 @@
   Exit、复用 session；runner crash 的 poll 返回断连错误。
 - 该阶段消除了空闲 ReadEvent 长时间持有 service/lease 锁的问题；其他阻塞操作、
   多客户端并发、连接归属/断连清理和 listener stop/join 仍待完善。
+
+## 真实 AppContainer token 阶段（2026-10-30）
+
+- 增加 AppContainerProfile RAII：实际 CreateAppContainerProfile、拒绝接管已有 profile、
+  使用 FreeSid 释放 userenv SID，正常 cleanup 可幂等删除。
+- ProcessSpec 增加 broker-owned AppContainerProcessSpec，创建 suspended 低盒进程，
+  回读 TokenIsAppContainer/package SID，并以实际 AccessCheck 区分 AC/LPAC 后才 Resume。
+- 普通 AppContainer 已接入 coordinator 的 runner、pipe、desktop、read/write roots、
+  image 和 session temp；低盒 child 保持同 package/访问属性。profile SID 不再被当成
+  WRITE_RESTRICTED 中能限制读取的替代方案。
+- 低完整性管道标签解决真实低盒 handshake；环境基础值来自选定 token 的 userenv，
+  不继承服务完整环境。broker 在 Spawn 前注入 private TEMP/TMP。
+- 动态 deny 更新先持久化再写 Spawn；并发 Spawn 在 ACL 更新前拒绝。仍缺少
+  ACL mutation 前的 journal intent，不能宣称 crash-atomic ACL transaction。
+- 默认 coordinator enforcement 调整为 partial，并返回 backend 读取限制。
+- 5 项真实新测试通过，合计 64 个单元测试 + 15 个 Windows 集成测试；包含动态新增
+  文件的原生访问拒绝、显式写授权、Restricted Token 的低盒启动和 child 身份保持。
+- LPAC direct process 已验证；LPAC runner child 创建报 Win32 5，原因仍待定位，未做
+  自动降级。服务 backend 明确选择普通 AppContainer，不能把它的结果归为 LPAC。
+
+下一阶段仍要完成管理员 SCM/Firewall/recovery、journal intent/rollback、LPAC runner
+兼容性、低盒六类 workload 矩阵、动态 deny confinement 和 MXC provider。

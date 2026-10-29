@@ -296,13 +296,18 @@ fn runner_crash_kills_job_owned_workload() {
 }
 
 #[test]
-fn conpty_input_close_hangs_up_and_timeout_releases_console() {
+fn conpty_input_close_and_timeout_release_console() {
     let mut runner = Runner::new(1024 * 1024, 800);
     sleeping(&mut runner, true);
     runner.control(IpcMessage::CloseStdin);
     // Closing the console input is a hangup, not a portable Unix EOF character.
     // Either a native exit or the policy timeout must completely release it.
-    assert!(matches!(runner.finish().2, IpcMessage::Exit { .. }));
+    let terminal = runner.finish().2;
+    assert!(
+        matches!(&terminal, IpcMessage::Exit { .. })
+            || matches!(&terminal, IpcMessage::Error(error) if error.message.contains("timeoutMs")),
+        "{terminal:?}"
+    );
     sleeping(&mut runner, true);
     assert!(
         matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("timeoutMs"))

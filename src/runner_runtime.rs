@@ -244,6 +244,7 @@ mod windows {
                 environment: request.env.values.into_iter().collect(),
                 tty: request.tty,
                 desktop: None,
+                app_container: None,
                 job_limits: JobLimits::default(),
             })?;
             let input = process

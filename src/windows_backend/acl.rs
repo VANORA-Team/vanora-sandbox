@@ -13,8 +13,8 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_WRITE_ATTRIBUTES, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 
 use crate::error::{ErrorStage, SandboxError};
@@ -33,7 +33,7 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
     | DELETE;
 
 /// Read-only access inherited by an AppContainer-compatible identity.
-pub const READ_ROOT_PERMISSIONS: u32 = FILE_GENERIC_READ;
+pub const READ_ROOT_PERMISSIONS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 /// Write/delete operations denied to the sandbox account for denyWrite paths.
 pub const DENY_WRITE_PERMISSIONS: u32 = FILE_GENERIC_WRITE | FILE_DELETE_CHILD | DELETE;
 
@@ -164,6 +164,18 @@ pub fn apply_materialized_deny_write(
 /// function itself performs a transactional DACL update and refuses roots
 /// whose ownership boundary cannot be safely restored.
 pub fn apply_read_root(root: &str, read_sid: &str) -> Result<(), SandboxError> {
+    apply_package_root(root, read_sid, READ_ROOT_PERMISSIONS)
+}
+
+pub fn apply_app_container_write_root(root: &str, package_sid: &str) -> Result<(), SandboxError> {
+    apply_package_root(
+        root,
+        package_sid,
+        READ_ROOT_PERMISSIONS | WORKSPACE_WRITE_PERMISSIONS,
+    )
+}
+
+fn apply_package_root(root: &str, read_sid: &str, permissions: u32) -> Result<(), SandboxError> {
     let root = normalize_windows_path(root)?;
     if is_volume_or_share_root(&root) {
         return Err(SandboxError::new(
@@ -192,7 +204,7 @@ pub fn apply_read_root(root: &str, read_sid: &str) -> Result<(), SandboxError> {
     };
     let transaction = AclTransaction::capture(&[&root])?;
     let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: READ_ROOT_PERMISSIONS,
+        grfAccessPermissions: permissions,
         grfAccessMode: SET_ACCESS,
         grfInheritance: inheritance,
         Trustee: trustee(sid.as_ptr()),

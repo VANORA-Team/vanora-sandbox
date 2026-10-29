@@ -1,41 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-
-use uuid::Uuid;
-use windows_sys::Win32::Foundation::{GetLastError, HLOCAL, LocalFree};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-};
-use windows_sys::Win32::Security::PSID;
 
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy::PolicySnapshot;
 use crate::read_isolation::{
     ReadIsolationBackendKind, ReadMaterialization, ReadMaterializerConfig, materialize_deny_read,
 };
+use uuid::Uuid;
 
-use super::acl::{AclSnapshot, apply_materialized_deny_read, apply_read_root};
+use super::AppContainerProfile;
+use super::acl::{
+    AclSnapshot, apply_app_container_write_root, apply_materialized_deny_read, apply_read_root,
+};
 use super::token::parse_broker_sid;
-use super::wide;
-
-const APP_CONTAINER_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 
 /// A per-session AppContainer identity whose ACL changes can be refreshed as
-/// deny-read objects appear or disappear. The runner must be launched with a
-/// matching low-box token before this backend can be advertised as complete
-/// read confinement; the current coordinator still keeps the normal account
-/// SID deny entries as a compatibility bridge.
+/// deny-read objects appear or disappear. The coordinator launches a matching
+/// ordinary low-box token. Platform AppContainer grants and deny-glob snapshots
+/// remain explicit limitations; this is not arbitrary path-complete confinement.
 #[derive(Debug)]
 pub struct AppContainerReadIsolation {
-    profile_name: String,
-    app_container_sid: String,
+    profile: AppContainerProfile,
     enforcement_sid: String,
-    created_profile: bool,
     root_snapshots: Vec<AclSnapshot>,
     deny_snapshots: BTreeMap<String, Vec<AclSnapshot>>,
     materialization: ReadMaterialization,
@@ -52,13 +41,10 @@ impl AppContainerReadIsolation {
         // Validate the broker-owned SID before making any persistent profile
         // or ACL changes.
         parse_broker_sid(enforcement_sid)?;
-        let profile_name = profile_name_for(session_id);
-        let (app_container_sid, created_profile) = create_profile(&profile_name)?;
+        let profile = AppContainerProfile::create(session_id)?;
         let mut isolation = Self {
-            profile_name,
-            app_container_sid,
+            profile,
             enforcement_sid: enforcement_sid.to_owned(),
-            created_profile,
             root_snapshots: Vec::new(),
             deny_snapshots: BTreeMap::new(),
             materialization: ReadMaterialization {
@@ -85,23 +71,35 @@ impl AppContainerReadIsolation {
     }
 
     pub fn profile_name(&self) -> &str {
-        &self.profile_name
+        self.profile.name()
     }
 
     pub fn app_container_sid(&self) -> &str {
-        &self.app_container_sid
+        self.profile.sid()
     }
 
     pub(crate) fn delete_profile(profile_name: &str) -> Result<(), SandboxError> {
-        let status = unsafe { DeleteAppContainerProfile(wide(profile_name).as_ptr()) };
-        if status < 0 {
-            // A profile may already have been removed by an administrator or
-            // a previous recovery attempt; treat that as an idempotent state.
-            if status as u32 == 0x8007_0002u32 {
-                return Ok(());
-            }
-            return Err(profile_error("DeleteAppContainerProfile", status));
+        AppContainerProfile::delete_named(profile_name)
+    }
+
+    pub fn process_spec(&self) -> super::AppContainerProcessSpec {
+        // This backend selects ordinary AC explicitly. LPAC process launch is
+        // available as a primitive; LPAC runner child creation is still failing
+        // with Access Denied on the current host. Never downgrade an LPAC request.
+        super::AppContainerProcessSpec {
+            sid: self.profile.sid().to_owned(),
+            less_privileged: false,
         }
+    }
+
+    pub fn grant_runtime_path(&mut self, path: &str, writable: bool) -> Result<(), SandboxError> {
+        let snapshot = AclSnapshot::capture(path)?;
+        if writable {
+            apply_app_container_write_root(path, self.profile.sid())?;
+        } else {
+            apply_read_root(path, self.profile.sid())?;
+        }
+        self.root_snapshots.push(snapshot);
         Ok(())
     }
 
@@ -146,7 +144,6 @@ impl AppContainerReadIsolation {
         if self.released {
             return Ok(());
         }
-        self.released = true;
         let mut first_error = None;
         let mut snapshots = self.snapshots();
         snapshots.reverse();
@@ -155,11 +152,12 @@ impl AppContainerReadIsolation {
                 first_error.get_or_insert(error);
             }
         }
-        if self.created_profile {
-            if let Err(error) = Self::delete_profile(&self.profile_name) {
+        if first_error.is_none() {
+            if let Err(error) = self.profile.delete() {
                 first_error.get_or_insert(error);
             }
         }
+        self.released = first_error.is_none();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -170,8 +168,11 @@ impl AppContainerReadIsolation {
     ) -> Result<(), SandboxError> {
         for root in &snapshot.policy.read_roots {
             let acl = AclSnapshot::capture(root)?;
-            apply_read_root(root, &self.app_container_sid)?;
+            apply_read_root(root, self.profile.sid())?;
             self.root_snapshots.push(acl);
+        }
+        for root in &snapshot.policy.write_roots {
+            self.grant_runtime_path(root, true)?;
         }
         let materialization = materialize_deny_read(snapshot, config)?;
         for path in &materialization.deny_paths {
@@ -196,8 +197,8 @@ impl AppContainerReadIsolation {
             deny_paths: vec![path.to_owned()],
         };
         let mut snapshots = apply_materialized_deny_read(&selected, &self.enforcement_sid)?;
-        if self.app_container_sid != self.enforcement_sid {
-            match apply_materialized_deny_read(&selected, &self.app_container_sid) {
+        if self.profile.sid() != self.enforcement_sid {
+            match apply_materialized_deny_read(&selected, self.profile.sid()) {
                 Ok(mut extra) => snapshots.append(&mut extra),
                 Err(error) => {
                     let _ = restore_snapshots(&snapshots);
@@ -309,77 +310,6 @@ impl MxcReadIsolation {
     }
 }
 
-fn create_profile(name: &str) -> Result<(String, bool), SandboxError> {
-    let name_wide = wide(name);
-    let mut sid: PSID = null_mut();
-    let derived =
-        unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid) };
-    let (sid, created) = if derived >= 0 {
-        (sid, false)
-    } else {
-        sid = null_mut();
-        let display = wide("Windows Agent Sandbox");
-        let description = wide("Per-session dynamic read isolation");
-        let status = unsafe {
-            CreateAppContainerProfile(
-                name_wide.as_ptr(),
-                display.as_ptr(),
-                description.as_ptr(),
-                null_mut(),
-                0,
-                &mut sid,
-            )
-        };
-        if status == APP_CONTAINER_ALREADY_EXISTS {
-            let retry =
-                unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid) };
-            if retry < 0 {
-                return Err(profile_error(
-                    "DeriveAppContainerSidFromAppContainerName",
-                    retry,
-                ));
-            }
-            (sid, false)
-        } else if status < 0 {
-            return Err(profile_error("CreateAppContainerProfile", status));
-        } else {
-            (sid, true)
-        }
-    };
-    let string_sid = sid_to_string(sid)?;
-    unsafe {
-        let _ = LocalFree(sid as HLOCAL);
-    }
-    Ok((string_sid, created))
-}
-
-fn profile_name_for(session_id: Uuid) -> String {
-    format!("AgentSandbox-AC-{}", session_id.simple())
-}
-
-fn sid_to_string(sid: PSID) -> Result<String, SandboxError> {
-    let mut value = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut value) } == 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "ConvertSidToStringSidW",
-            "failed to convert AppContainer SID",
-        )
-        .with_win32_error(unsafe { GetLastError() }));
-    }
-    let string = unsafe {
-        let mut length = 0usize;
-        while *value.add(length) != 0 {
-            length += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(value, length))
-    };
-    unsafe {
-        let _ = LocalFree(value as HLOCAL);
-    }
-    Ok(string)
-}
-
 fn restore_snapshots(snapshots: &[AclSnapshot]) -> Result<(), SandboxError> {
     let mut first_error = None;
     for snapshot in snapshots.iter().rev() {
@@ -390,15 +320,6 @@ fn restore_snapshots(snapshots: &[AclSnapshot]) -> Result<(), SandboxError> {
     first_error.map_or(Ok(()), Err)
 }
 
-fn profile_error(api: &'static str, status: i32) -> SandboxError {
-    SandboxError::new(
-        ErrorStage::Acl,
-        api,
-        "AppContainer profile operation failed",
-    )
-    .with_win32_error(status as u32)
-}
-
 fn read_backend_error(api: &'static str, message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::PolicyResolve, api, message)
 }
@@ -406,17 +327,6 @@ fn read_backend_error(api: &'static str, message: impl Into<String>) -> SandboxE
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn profile_name_is_broker_owned_and_bounded() {
-        let name = profile_name_for(Uuid::new_v4());
-        assert!(name.starts_with("AgentSandbox-AC-"));
-        assert!(name.len() <= 50);
-        assert!(
-            name.bytes()
-                .all(|byte| { byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' })
-        );
-    }
 
     #[test]
     fn mxc_backend_never_falls_back_when_provider_is_missing() {

@@ -46,7 +46,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `PrivateDesktop::grant_participants` 现在捕获原始 desktop security descriptor，给 account/session SID 加 Allow ACE，并在 revoke/drop 时恢复原 DACL；local-group provider 已使用此实现，不再把 desktop ACL 留作静默缺口。
 - local-group binding 采用创建事务：任一 group/SID/member 操作失败会删除本次新建的 group，避免留下半绑定 capability；workspace standing group 只有完整 binding 成功后才保留。
 - capability lease 记录各 session/temp/network group 是否由当前 binding 创建，revoke 只删除本次创建的临时组，避免恢复流程误删已存在的 group。
-- `runner_runtime.rs` 让受限 runner 接收首个 `SpawnRequest`，使用当前 restricted token 启动 workload，清理环境并固定 cwd，转发 stdout/stderr/Exit，支持 Stdin、CloseStdin 和 Terminate；没有合法首帧或 TTY 外层资源时返回 Error。
+- `runner_runtime.rs` 让受限 runner 接收首个 `SpawnRequest`，使用当前 restricted token 启动 workload，清理环境并固定 cwd，转发 stdout/stderr/Exit，支持 Stdin、CloseStdin 和 Terminate；没有合法控制帧或所需 TTY 资源创建失败时返回 Error。
 - runner runtime 在 spawn 失败前先通过 IPC 发送 `Error`，并二次拒绝相对 executable/cwd、非法环境变量、NUL/换行值，避免只关闭 pipe 造成 broker 无法诊断。
 - 同一 runner session 现在可顺序处理多个 `SpawnRequest`：前一个 workload 必须先发送 Exit，随后才接受下一个；并发 Spawn 会返回 Error，避免 child/stdio 状态串线。
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
@@ -75,7 +75,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `read_isolation.rs` 提供 bounded deny-read materialization：glob 展开受 maxDepth/maxEntries 限制，拒绝 symlink/reparse object，并记录 policy hash、scan roots、时间和 concrete deny paths；它明确保持 snapshot/hard-link 限制。
 - `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - `Policy.denyWrite` 现在也会 bounded materialize concrete paths，应用 account-SID Deny Write/Delete ACE、保存 DACL snapshot，并在每次 Spawn 前检测路径集合漂移；失败或 session release 会逆序恢复原始 DACL。
-- `read_isolation_backend` 支持 `snapshot-acl`、`app-container` 和 `mxc` 明确选择；AppContainer-derived 后端为每个 session 创建随机 profile，把 profile SID 加入 Restricted Token 的 restricting SID，并对 read roots 设置继承性读取 ACE，监控线程只检测变化，下一次 Spawn 在 coordinator 中增量应用/恢复 deny-read ACL ；动态 ACL 与 recovery journal 的写入顺序仍需修复验证，轮询或 ACL 错误会 fail-closed。它不宣称完整低盒 token，`mxc` 未安装时明确拒绝启动，不会回退到 ambient token。
+- `read_isolation_backend` 明确选择 `snapshot-acl`、`app-container` 或 `mxc`。AppContainer 分支现在创建真实 profile，通过 SECURITY_CAPABILITIES 创建低盒 runner，并在恢复线程前回读 TokenIsAppContainer、package SID 和有效访问属性；子进程保持相同身份。read roots、write roots、runner image、private temp、desktop 和 pipe 都绑定 package SID。动态 deny-read 在 Spawn 前刷新并保存 journal；ACL 修改与 journal 持久化之间的 crash window 仍待消除。普通 AppContainer 的平台读取授权与 deny glob 快照仍使 enforcement 保持 partial。MXC 未安装时明确拒绝启动。详见 [APP_CONTAINER.md](APP_CONTAINER.md)。
 - Windows materialization 还读取 `BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`，遇到 hard-linked object 直接拒绝进入 deny-read snapshot，避免把 path-based deny 误报成 object-level read confinement。
 - 每次 `send_spawn` 前会重新运行 bounded deny-read materialization，并和 session 初始 concrete path 集合比较；deny snapshot 变化时拒绝执行并要求重建 session，给动态目录变化提供启动 watcher 前的 fail-closed 检查。
 - Windows session ACL 阶段会启动 `ReadIsolationMonitor` 每秒重跑 bounded materialization；扫描异常或 concrete deny 集合变化会标记 session，后续 Spawn 立即拒绝，monitor 在 lease release 时停止。
@@ -133,3 +133,8 @@ TTY 的 stdout/stderr 合并为包含终端转义序列的 stdout；`CloseStdin`
 runner 或改变 workload 状态；传输错误、runner 意外退出和非法事件仍会 fail-closed。
 客户端收到 `no_event` 后应等待再请求，避免空转并消耗每连接 4096 个 request-id
 预算。底层库的 `read_event` 仍是有超时的阻塞接口，服务 RPC 使用非阻塞分支。
+
+AppContainer/LPAC 实测位于 `tests/windows_appcontainer.rs`：区分两种真实 token、
+Restricted Token → CreateProcessAsUserW → AppContainer、普通低盒 runner 与 child 身份、
+启动后新建文件的读/写访问，以及 profile 所有权冲突。service 在每次 Spawn 时强制注入
+broker-owned private `TEMP`/`TMP`。当前全部 64 个单元测试及 15 个 Windows 集成测试通过。

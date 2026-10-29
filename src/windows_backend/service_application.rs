@@ -233,9 +233,23 @@ impl ServiceApplication for ProvisionedServiceApplication {
             },
         );
         coordinator.startup(&setup, &BTreeSet::new())?;
+        let mut limitations = CoordinatorConfig::default().limitations;
+        limitations.push(
+            match self.config.read_isolation_backend {
+                crate::read_isolation::ReadIsolationBackendKind::SnapshotAcl => {
+                    "read-roots-not-confined"
+                }
+                crate::read_isolation::ReadIsolationBackendKind::AppContainer => {
+                    "app-container-platform-read-grants"
+                }
+                crate::read_isolation::ReadIsolationBackendKind::Mxc => "mxc-provider-required",
+            }
+            .into(),
+        );
         let provisioner = SessionProvisioner::new(
             setup,
             CoordinatorConfig {
+                limitations,
                 temp_root: Some(self.config.temp_root.to_string_lossy().into_owned()),
                 ..CoordinatorConfig::default()
             },
