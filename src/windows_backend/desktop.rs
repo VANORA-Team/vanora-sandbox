@@ -12,7 +12,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
-    DESKTOP_WRITEOBJECTS, HDESK,
+    DESKTOP_WRITE_DAC, DESKTOP_WRITEOBJECTS, HDESK, OpenDesktopW,
 };
 
 use crate::error::{ErrorStage, SandboxError};
@@ -139,6 +139,60 @@ impl PrivateDesktop {
             return Err(desktop_error("SetSecurityInfo(restore)", status));
         }
         Ok(())
+    }
+
+    pub fn participant_descriptor(&self) -> Result<Option<Vec<u8>>, SandboxError> {
+        Ok(self
+            .original_descriptor
+            .lock()
+            .map_err(|_| desktop_error("PrivateDesktop", 0))?
+            .clone())
+    }
+
+    /// # Safety
+    ///
+    /// `handle` must be a live desktop handle with write-DAC permission owned
+    /// by the broker, and `descriptor` must be a valid self-relative security
+    /// descriptor captured from that object.
+    pub(crate) unsafe fn restore_descriptor(
+        handle: HDESK,
+        descriptor: &[u8],
+    ) -> Result<(), SandboxError> {
+        let dacl = dacl_from_descriptor(descriptor)?;
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(desktop_error("SetSecurityInfo(recovery)", status));
+        }
+        Ok(())
+    }
+
+    pub fn open_for_recovery(name: &str) -> Result<Option<HDESK>, SandboxError> {
+        let handle = unsafe {
+            OpenDesktopW(
+                wide(name).as_ptr(),
+                0,
+                0,
+                DESKTOP_READOBJECTS | DESKTOP_WRITE_DAC,
+            )
+        };
+        if handle.is_null() {
+            let error = unsafe { GetLastError() };
+            if error == 2 || error == 6 {
+                return Ok(None);
+            }
+            return Err(desktop_error("OpenDesktopW(recovery)", error));
+        }
+        Ok(Some(handle))
     }
 }
 

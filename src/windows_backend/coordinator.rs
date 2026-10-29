@@ -567,6 +567,20 @@ impl WindowsCoordinatorBackend {
                     }
                 }
             }
+            if let (Some(desktop_name), Some(descriptor)) =
+                (&lease.desktop_name, &lease.desktop_descriptor)
+            {
+                if let Some(handle) = PrivateDesktop::open_for_recovery(desktop_name)? {
+                    let restore = unsafe { PrivateDesktop::restore_descriptor(handle, descriptor) };
+                    unsafe {
+                        let _ =
+                            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+                    }
+                    if let Err(error) = restore {
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
             if !capability_recovered.contains(&lease.session_id) {
                 if let Err(error) = self.capabilities.revoke(&lease.bindings) {
                     failed.get_or_insert(error);
@@ -602,6 +616,12 @@ impl WindowsCoordinatorBackend {
                     .desktop
                     .as_ref()
                     .map(|desktop| desktop.qualified_name().to_owned()),
+                desktop_descriptor: lease
+                    .desktop
+                    .as_ref()
+                    .map(|desktop| desktop.participant_descriptor())
+                    .transpose()?
+                    .flatten(),
                 runner_pid: lease.runner_pid,
                 pipe_name: lease
                     .pipe

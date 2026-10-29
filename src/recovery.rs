@@ -22,6 +22,8 @@ pub struct RecoveryLease {
     pub firewall_plan: Option<FirewallPlan>,
     pub desktop_name: Option<String>,
     #[serde(default)]
+    pub desktop_descriptor: Option<Vec<u8>>,
+    #[serde(default)]
     pub runner_pid: Option<u32>,
     #[serde(default)]
     pub pipe_name: Option<String>,
@@ -209,6 +211,7 @@ mod tests {
                 }],
             }),
             desktop_name: Some("winsta0\\AgentSandbox-test".into()),
+            desktop_descriptor: None,
             runner_pid: None,
             pipe_name: None,
             created_unix_ms: 0,
