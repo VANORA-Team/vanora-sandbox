@@ -435,7 +435,6 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 )?;
                 let isolation = Arc::new(Mutex::new(isolation));
                 let monitor = AppContainerReadMonitor::start(
-                    Arc::clone(&isolation),
                     policy.clone(),
                     self.config.read_materializer.clone(),
                     Duration::from_millis(self.config.read_isolation_interval_ms),

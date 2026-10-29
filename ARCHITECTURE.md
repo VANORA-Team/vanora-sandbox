@@ -284,7 +284,7 @@ deny-read 流程为：
 6. `ReadIsolationMonitor` 默认每秒扫描，发生对象变化或扫描错误时把 session 标记为 changed，后续 Spawn 拒绝；
 7. release 时逆序恢复 snapshots。
 
-这是一种 bounded snapshot 方案，不能保证对未来新建对象、复杂 hard link/junction 关系或所有对象级访问提供完整隔离。AppContainer-derived 模式会动态处理新出现的 deny-read 对象，但仍受 Windows ACL 继承和 Restricted Token 语义限制；文档中的 limitation 必须随 session 返回给上层。
+这是一种 bounded snapshot 方案，不能保证对未来新建对象、复杂 hard link/junction 关系或所有对象级访问提供完整隔离。AppContainer-derived 模式的后台 monitor 只检测变化，下一次 Spawn 在 coordinator 线程中应用新 deny-read ACL 并先更新 recovery journal；它仍受 Windows ACL 继承和 Restricted Token 语义限制，文档中的 limitation 必须随 session 返回给上层。
 
 ### 4.9 Firewall
 

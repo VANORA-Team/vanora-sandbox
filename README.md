@@ -70,7 +70,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `read_isolation.rs` 提供 bounded deny-read materialization：glob 展开受 maxDepth/maxEntries 限制，拒绝 symlink/reparse object，并记录 policy hash、scan roots、时间和 concrete deny paths；它明确保持 snapshot/hard-link 限制。
 - `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - `Policy.denyWrite` 现在也会 bounded materialize concrete paths，应用 account-SID Deny Write/Delete ACE、保存 DACL snapshot，并在每次 Spawn 前检测路径集合漂移；失败或 session release 会逆序恢复原始 DACL。
-- `read_isolation_backend` 支持 `snapshot-acl`、`app-container` 和 `mxc` 明确选择；AppContainer-derived 后端为每个 session 创建随机 profile，把 profile SID 加入 Restricted Token 的 restricting SID，并对 read roots 设置继承性读取 ACE，动态增量应用/恢复 deny-read ACL，轮询或 ACL 错误会 fail-closed；它不宣称完整低盒 token，`mxc` 未安装时明确拒绝启动，不会回退到 ambient token。
+- `read_isolation_backend` 支持 `snapshot-acl`、`app-container` 和 `mxc` 明确选择；AppContainer-derived 后端为每个 session 创建随机 profile，把 profile SID 加入 Restricted Token 的 restricting SID，并对 read roots 设置继承性读取 ACE，监控线程只检测变化，下一次 Spawn 在 coordinator 中增量应用/恢复 deny-read ACL 并先写 recovery journal；轮询或 ACL 错误会 fail-closed。它不宣称完整低盒 token，`mxc` 未安装时明确拒绝启动，不会回退到 ambient token。
 - Windows materialization 还读取 `BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`，遇到 hard-linked object 直接拒绝进入 deny-read snapshot，避免把 path-based deny 误报成 object-level read confinement。
 - 每次 `send_spawn` 前会重新运行 bounded deny-read materialization，并和 session 初始 concrete path 集合比较；deny snapshot 变化时拒绝执行并要求重建 session，给动态目录变化提供启动 watcher 前的 fail-closed 检查。
 - Windows session ACL 阶段会启动 `ReadIsolationMonitor` 每秒重跑 bounded materialization；扫描异常或 concrete deny 集合变化会标记 session，后续 Spawn 立即拒绝，monitor 在 lease release 时停止。

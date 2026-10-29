@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -223,12 +223,12 @@ impl Drop for AppContainerReadIsolation {
 pub struct AppContainerReadMonitor {
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl AppContainerReadMonitor {
     pub fn start(
-        isolation: Arc<Mutex<AppContainerReadIsolation>>,
         snapshot: PolicySnapshot,
         config: ReadMaterializerConfig,
         interval: Duration,
@@ -239,35 +239,49 @@ impl AppContainerReadMonitor {
                 "dynamic read isolation interval must be non-zero",
             ));
         }
+        let baseline = materialize_deny_read(&snapshot, &config)?;
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_failed = Arc::clone(&failed);
+        let worker_changed = Arc::clone(&changed);
         let worker = thread::spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
                 thread::sleep(interval);
                 if worker_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let result = isolation
-                    .lock()
-                    .map_err(|_| read_backend_error("AppContainerReadMonitor", "lease poisoned"))
-                    .and_then(|mut lease| lease.refresh(&snapshot, &config).map(|_| ()));
-                if result.is_err() {
-                    worker_failed.store(true, Ordering::Release);
-                    break;
+                match materialize_deny_read(&snapshot, &config) {
+                    Ok(current) if current.deny_paths == baseline.deny_paths => {}
+                    Ok(_) => {
+                        // Do not mutate ACLs from the worker. The coordinator
+                        // applies the foreground refresh and persists it in
+                        // recovery.json before allowing the Spawn.
+                        worker_changed.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        worker_failed.store(true, Ordering::Release);
+                        break;
+                    }
                 }
             }
         });
         Ok(Self {
             stop,
             failed,
+            changed,
             worker: Some(worker),
         })
     }
 
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    pub fn changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
     }
 }
 
