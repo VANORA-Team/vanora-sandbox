@@ -9,6 +9,7 @@
 //! fails.
 
 pub mod api;
+pub mod capability;
 pub mod error;
 pub mod ipc;
 pub mod policy;
