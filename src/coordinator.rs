@@ -77,11 +77,16 @@ pub trait CoordinatorBackend: Send + Sync {
     ) -> Result<Option<String>, SandboxError>;
     fn apply_acl(
         &self,
+        session_id: SessionId,
         policy: &PolicySnapshot,
         capabilities: &CapabilitySet,
         bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError>;
-    fn apply_firewall(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
+    fn apply_firewall(
+        &self,
+        session_id: SessionId,
+        plan: &FirewallPlan,
+    ) -> Result<(), SandboxError>;
     fn create_runtime(
         &self,
         session_id: SessionId,
@@ -92,6 +97,7 @@ pub trait CoordinatorBackend: Send + Sync {
     fn runner_handshake(
         &self,
         session_id: SessionId,
+        policy: &PolicySnapshot,
         policy_hash: &str,
         capabilities: &CapabilitySet,
         bindings: &CapabilityBindings,
@@ -192,14 +198,14 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
         self.backend
-            .apply_acl(policy, capabilities, &bindings)
+            .apply_acl(session_id, policy, capabilities, &bindings)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.acl_applied = true;
 
         let firewall = FirewallPlan::from_policy(&policy.policy, account_sid)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         self.backend
-            .apply_firewall(&firewall)
+            .apply_firewall(session_id, &firewall)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.firewall_applied = true;
 
@@ -209,7 +215,13 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
         lease.runtime_ready = true;
 
         self.backend
-            .runner_handshake(session_id, &policy.policy_hash, capabilities, &bindings)
+            .runner_handshake(
+                session_id,
+                policy,
+                &policy.policy_hash,
+                capabilities,
+                &bindings,
+            )
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.runner_ready = true;
         Ok(())
@@ -303,6 +315,7 @@ mod tests {
 
         fn apply_acl(
             &self,
+            _session_id: SessionId,
             _policy: &PolicySnapshot,
             _capabilities: &CapabilitySet,
             _bindings: &CapabilityBindings,
@@ -310,7 +323,11 @@ mod tests {
             self.call("apply_acl")
         }
 
-        fn apply_firewall(&self, _plan: &FirewallPlan) -> Result<(), SandboxError> {
+        fn apply_firewall(
+            &self,
+            _session_id: SessionId,
+            _plan: &FirewallPlan,
+        ) -> Result<(), SandboxError> {
             self.call("apply_firewall")
         }
 
@@ -327,6 +344,7 @@ mod tests {
         fn runner_handshake(
             &self,
             _session_id: SessionId,
+            _policy: &PolicySnapshot,
             _policy_hash: &str,
             _capabilities: &CapabilitySet,
             _bindings: &CapabilityBindings,
