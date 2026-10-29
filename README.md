@@ -12,6 +12,10 @@ Windows API 无关的控制面协议：
 - `SandboxError` 固定携带 stage、API、可选 Win32 错误、session、policy hash 和 backend；
 - `InMemoryBroker` 和两个命令行入口都 fail-closed，未安装 Windows 后端时不会用当前用户重试。
 
+`setup.rs` 定义了版本化 `SetupMarker`/`SetupSnapshot`，包含 offline/online 账户、
+Firewall 规则版本、proxy 端口、local binding 选项和 runner SHA-256。marker 会在加载和
+原子写入前重新校验，防止半写文件、未知字段或 hash 与内容不一致的状态被当成已完成 setup。
+
 ## 第二阶段 Windows 原语
 
 在 `cfg(windows)` 下，[src/windows_backend](<C:/Data/codes/Sandbox/src/windows_backend>) 提供：

@@ -12,6 +12,7 @@ pub mod api;
 pub mod error;
 pub mod ipc;
 pub mod policy;
+pub mod setup;
 
 #[cfg(windows)]
 pub mod windows_backend;
