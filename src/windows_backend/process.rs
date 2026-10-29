@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::error::{ErrorStage, SandboxError};
 
 use super::handles::{OwnedHandle, empty_handle};
+use super::{ConPty, ConPtyStreams};
 use super::{JobLimits, JobObject, RestrictedToken};
 use super::{wide, win32_error};
 
@@ -39,13 +40,17 @@ pub struct SpawnedProcess {
     process: OwnedHandle,
     stdin: OwnedHandle,
     stdout: OwnedHandle,
-    stderr: OwnedHandle,
+    stderr: Option<OwnedHandle>,
+    _pty: Option<ConPty>,
     pid: u32,
 }
 
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
+        if spec.tty {
+            return Self::spawn_with_conpty(token, spec);
+        }
         let mut pipe_attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             bInheritHandle: 1,
@@ -154,7 +159,98 @@ impl SpawnedProcess {
             process,
             stdin: stdin_pipe.parent,
             stdout: stdout_pipe.parent,
-            stderr: stderr_pipe.parent,
+            stderr: Some(stderr_pipe.parent),
+            _pty: None,
+            pid: process_info.dwProcessId,
+        })
+    }
+
+    fn spawn_with_conpty(
+        token: &RestrictedToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        let ConPtyStreams { pty, input, output } = ConPty::create(30, 120)?;
+        let desktop = spec.desktop.as_ref().map(|value| wide(value));
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop
+                .as_ref()
+                .map_or(null_mut(), |value| value.as_ptr() as *mut u16),
+            ..Default::default()
+        };
+        let mut attributes = ProcThreadAttributeList::new()?;
+        attributes.set_pseudoconsole(pty.raw())?;
+        let startup_ex = STARTUPINFOEXW {
+            StartupInfo: startup,
+            lpAttributeList: attributes.as_ptr(),
+        };
+        let mut process_info = PROCESS_INFORMATION::default();
+        let mut command_line = build_command_line(&spec.application_path, &spec.argv);
+        let application_path = wide(&spec.application_path);
+        let current_directory = wide(&spec.current_directory);
+        let environment = build_environment(&spec.environment)?;
+        let flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token.raw(),
+                application_path.as_ptr(),
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                flags,
+                environment.as_ptr() as *const c_void,
+                current_directory.as_ptr(),
+                &startup_ex.StartupInfo,
+                &mut process_info,
+            )
+        };
+        if ok == 0 {
+            return Err(win32_error(
+                ErrorStage::ProcessCreate,
+                "CreateProcessAsUserW(ConPTY)",
+            ));
+        }
+        drop(attributes);
+        let process = unsafe {
+            OwnedHandle::from_raw(process_info.hProcess, "CreateProcessAsUserW(ConPTY)")?
+        };
+        let thread =
+            unsafe { OwnedHandle::from_raw(process_info.hThread, "CreateProcessAsUserW(ConPTY)")? };
+        let job = match JobObject::create(spec.job_limits) {
+            Ok(job) => job,
+            Err(error) => {
+                unsafe {
+                    let _ = TerminateProcess(process.raw(), 1);
+                }
+                drop(thread);
+                drop(process);
+                return Err(error);
+            }
+        };
+        if let Err(error) = job.assign(&process) {
+            let _ = job.terminate(1);
+            drop(thread);
+            drop(process);
+            return Err(error);
+        }
+        if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+            let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread(ConPTY)");
+            let _ = job.terminate(1);
+            drop(thread);
+            drop(process);
+            return Err(error);
+        }
+        drop(thread);
+        // ConPTY combines stdout and stderr. The stderr accessor returns the
+        // same host output stream for compatibility with stream consumers.
+        Ok(Self {
+            job,
+            process,
+            stdin: input,
+            stdout: output,
+            stderr: None,
+            _pty: Some(pty),
             pid: process_info.dwProcessId,
         })
     }
@@ -172,7 +268,9 @@ impl SpawnedProcess {
     }
 
     pub fn stderr(&self) -> HANDLE {
-        self.stderr.raw()
+        self.stderr
+            .as_ref()
+            .map_or(std::ptr::null_mut(), OwnedHandle::raw)
     }
 
     pub fn wait(&self) -> Result<u32, SandboxError> {
@@ -386,6 +484,31 @@ impl ProcThreadAttributeList {
             Err(win32_error(
                 ErrorStage::ProcessCreate,
                 "UpdateProcThreadAttribute",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_pseudoconsole(
+        &mut self,
+        pty: windows_sys::Win32::System::Console::HPCON,
+    ) -> Result<(), SandboxError> {
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                self.list,
+                0,
+                windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                &pty as *const _ as *const c_void,
+                size_of::<windows_sys::Win32::System::Console::HPCON>(),
+                null_mut(),
+                null(),
+            )
+        };
+        if ok == 0 {
+            Err(win32_error(
+                ErrorStage::ProcessCreate,
+                "UpdateProcThreadAttribute(PSEUDOCONSOLE)",
             ))
         } else {
             Ok(())

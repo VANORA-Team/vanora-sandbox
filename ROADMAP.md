@@ -17,6 +17,7 @@
 | `313adb5` | 3G | Private Desktop wrapper、显式 `STARTUPINFOW.lpDesktop` 绑定 |
 | 当前阶段 | 4A | `SessionProvisioner` fail-closed transaction、阶段顺序、故障注入和 cleanup 回滚契约 |
 | 当前阶段 | 4B | `AclSnapshot`/`AclTransaction` 原始 security descriptor 捕获、回滚和未提交自动恢复 |
+| 当前阶段 | 4C | ConPTY RAII、resize、pseudoconsole process attribute，TTY 失败不降级 |
 
 ## 下一阶段：Windows Service 集成
 
