@@ -330,11 +330,18 @@ fn run_control_server(server: ControlPipeServer) {
         let mut request_ids = std::collections::BTreeSet::new();
         while let Ok(frame) = server.read_frame() {
             let request_id = frame.request_id;
+            let request_budget_exceeded = request_ids.len() >= 4_096;
             let result = if frame.sequence <= last_sequence {
                 Err(SandboxError::new(
                     ErrorStage::Ipc,
                     "ControlServer",
                     "control sequence is duplicated or out of order",
+                ))
+            } else if request_budget_exceeded {
+                Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlServer",
+                    "control connection exceeded the request-id budget",
                 ))
             } else if !request_ids.insert(request_id) {
                 Err(SandboxError::new(
@@ -377,6 +384,9 @@ fn run_control_server(server: ControlPipeServer) {
                 .write_reply(reply_sequence, request_id, reply)
                 .is_err()
             {
+                break;
+            }
+            if request_budget_exceeded {
                 break;
             }
             reply_sequence = reply_sequence.saturating_add(1);
