@@ -29,6 +29,7 @@ pub struct IpcEventValidator {
     output_bytes: u64,
     max_output_bytes: u64,
     terminal: bool,
+    workload_active: bool,
 }
 
 impl IpcEventValidator {
@@ -42,12 +43,31 @@ impl IpcEventValidator {
             output_bytes: 0,
             max_output_bytes,
             terminal: false,
+            workload_active: false,
         })
+    }
+
+    /// Start the next sequential workload on the same runner session. The
+    /// event sequence remains monotonic across the session, while output
+    /// accounting and terminal state are scoped to this workload.
+    pub fn begin_workload(&mut self) -> Result<(), SandboxError> {
+        if self.workload_active {
+            return Err(ipc_error("a workload is already active"));
+        }
+        self.workload_active = true;
+        self.terminal = false;
+        self.output_bytes = 0;
+        Ok(())
     }
 
     pub fn accept(&mut self, frame: &IpcFrame) -> Result<(), SandboxError> {
         if self.terminal {
             return Err(ipc_error("runner emitted an event after terminal state"));
+        }
+        if !self.workload_active {
+            return Err(ipc_error(
+                "runner emitted an event without an active workload",
+            ));
         }
         if frame.session_id != self.session_id {
             return Err(ipc_error("runner event session id mismatch"));
@@ -70,6 +90,7 @@ impl IpcEventValidator {
             }
             IpcMessage::Exit { .. } | IpcMessage::Error(_) => {
                 self.terminal = true;
+                self.workload_active = false;
             }
             _ => {}
         }
@@ -317,11 +338,41 @@ mod tests {
     fn event_validator_rejects_replay_and_output_overflow() {
         let session = SessionId::new_v4();
         let mut validator = IpcEventValidator::new(session, 3).expect("validator");
+        validator.begin_workload().expect("begin");
         let first = IpcFrame::new(1, session, IpcMessage::Stdout(vec![1, 2]));
         validator.accept(&first).expect("first");
         assert_eq!(validator.output_bytes(), 2);
         assert!(validator.accept(&first).is_err());
         let overflow = IpcFrame::new(2, session, IpcMessage::Stderr(vec![3, 4]));
         assert!(validator.accept(&overflow).is_err());
+    }
+
+    #[test]
+    fn validator_allows_sequential_workloads_but_not_concurrent_spawn() {
+        let session = SessionId::new_v4();
+        let mut validator = IpcEventValidator::new(session, 8).expect("validator");
+        validator.begin_workload().expect("first begin");
+        assert!(validator.begin_workload().is_err());
+        validator
+            .accept(&IpcFrame::new(1, session, IpcMessage::Stdout(vec![1])))
+            .expect("first output");
+        validator
+            .accept(&IpcFrame::new(
+                2,
+                session,
+                IpcMessage::Exit { code: Some(0) },
+            ))
+            .expect("first exit");
+        validator.begin_workload().expect("second begin");
+        validator
+            .accept(&IpcFrame::new(3, session, IpcMessage::Stdout(vec![2, 3])))
+            .expect("second output");
+        validator
+            .accept(&IpcFrame::new(
+                4,
+                session,
+                IpcMessage::Exit { code: Some(0) },
+            ))
+            .expect("second exit");
     }
 }

@@ -31,6 +31,7 @@
 | 当前阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
 | 当前阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
 | 当前阶段 | 5N | runner session 多次顺序 Spawn、单 active child、Exit 后复用 session |
+| `pending` | 5O | broker event validator 跨顺序 workload 状态机：每次 Spawn begin、全局 sequence 保留、单 workload 输出预算和并发 Spawn 拒绝 |
 | 当前阶段 | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |

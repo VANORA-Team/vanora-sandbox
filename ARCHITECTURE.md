@@ -332,7 +332,7 @@ JSON(IpcFrame)
 
 Windows named pipe 侧使用随机名、`FILE_FLAG_FIRST_PIPE_INSTANCE`、message mode、overlapped I/O、连接/读写超时和 SDDL allow-list。服务在 accept 后读取 client PID，必须与刚创建的 runner PID 匹配。
 
-握手不使用普通序列：首帧 `sequence=0`，要求 session id、PID、runner image hash 和 policy hash 全部一致。后续 runner event 必须严格递增；broker 端 `IpcEventValidator` 还会检查 session id、终态、stdout+stderr 累计输出预算和重复/重放。
+握手不使用普通序列：首帧 `sequence=0`，要求 session id、PID、runner image hash 和 policy hash 全部一致。后续 runner event 必须严格递增；broker 端 `IpcEventValidator` 还会检查 session id、每个 workload 的 active/终态、stdout+stderr 预算和重复/重放。跨顺序 workload 保留全局 sequence、重置单 workload 预算；前一个 workload 未发送 Exit/Error 时再次 Spawn 会被拒绝。
 
 ### 4.12 Runner runtime
 

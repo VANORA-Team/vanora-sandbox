@@ -62,7 +62,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - service stop 会枚举 coordinator active sessions，先执行 grace terminate（超时 kill Job tree），再 shutdown coordinator；第一个终止/清理错误会返回并写入 degraded 状态。
 - `read_event` 遇到 named-pipe disconnect/ReadFile 错误时，会立即终止仍存活的 runner、关闭失效的 pipe handle、标记 session exited 并持久化 recovery；写控制帧失败走同一 fail-closed 路径，避免 runner 脱离 broker 控制。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
-- `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。
+- `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence、每个 workload 的 active/terminal 状态和 stdout+stderr 预算校验 runner event；跨顺序 workload 保留全局 sequence、重置单 workload 预算，并拒绝前一 workload 未退出时的并发 Spawn。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。
 - `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner watchdog；超时发送 Error、kill workload，并由 wait path 发送 Exit，避免失控进程无限占用 Job/session。
 - coordinator 启动 runner 时把 `process.maxProcesses` 映射到 Job Object 的 active-process limit；Job 默认仍为 `KILL_ON_JOB_CLOSE`，不会因空 `JobLimits` 绕过策略。

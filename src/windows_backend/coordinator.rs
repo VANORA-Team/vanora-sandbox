@@ -974,6 +974,7 @@ impl WindowsCoordinatorBackend {
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
         let mut dynamic_state_changed = false;
+        let mut pipe_failed = false;
         let result = self.with_lease_mut(session_id, |lease| {
             let policy = lease.policy.as_ref().ok_or_else(|| {
                 backend_error(ErrorStage::ProcessCreate, "session policy is missing")
@@ -1025,17 +1026,30 @@ impl WindowsCoordinatorBackend {
                 }
             }
             validate_spawn_request(policy, &request)?;
+            lease
+                .event_validator
+                .as_mut()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
+                .begin_workload()?;
             let pipe = lease
                 .pipe
                 .as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
             let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
-            pipe.write_frame(&IpcFrame::new(
+            let write = pipe.write_frame(&IpcFrame::new(
                 sequence,
                 request.session_id,
                 IpcMessage::SpawnRequest(request),
-            ))
+            ));
+            if write.is_err() {
+                pipe_failed = true;
+            }
+            write
         });
+        if pipe_failed {
+            self.fail_closed_after_pipe_error(session_id);
+            let _ = self.persist_recovery(session_id);
+        }
         if dynamic_state_changed {
             if let Err(error) = self.persist_recovery(session_id) {
                 self.fail_closed_after_pipe_error(session_id);
