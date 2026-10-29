@@ -4,37 +4,37 @@
 
 #[cfg(windows)]
 fn main() {
-    use agent_sandbox::error::{ErrorStage, SandboxError};
-    use agent_sandbox::service_host::{ServiceApplication, ServiceHostConfig, run_service};
+    use agent_sandbox::service_config::ProvisioningConfig;
+    use agent_sandbox::service_host::{ServiceHostConfig, run_service};
+    use agent_sandbox::windows_backend::ProvisionedServiceApplication;
     use std::path::PathBuf;
 
-    struct ProvisioningRequired;
-
-    impl ServiceApplication for ProvisioningRequired {
-        fn start(&mut self) -> Result<(), SandboxError> {
-            Err(SandboxError::new(
-                ErrorStage::Setup,
-                "sandbox-broker",
-                "Windows coordinator provisioning is not installed; service remains degraded",
-            ))
-        }
-
-        fn stop(&mut self) -> Result<(), SandboxError> {
-            Ok(())
-        }
-    }
-
     if std::env::args().any(|argument| argument == "--service") {
-        let state_path = std::env::var_os("SANDBOX_SERVICE_STATE")
+        let config_path = std::env::var_os("SANDBOX_PROVISIONING_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(r"C:\ProgramData\WindowsAgentSandbox\service-state.json")
+                PathBuf::from(r"C:\ProgramData\WindowsAgentSandbox\provisioning.json")
             });
+        let config = match ProvisioningConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("sandbox-broker config: {error}");
+                std::process::exit(78);
+            }
+        };
+        let state_path = config.service_state.clone();
+        let application = match ProvisionedServiceApplication::from_config(config.clone()) {
+            Ok(application) => application,
+            Err(error) => {
+                eprintln!("sandbox-broker provisioning: {error}");
+                std::process::exit(78);
+            }
+        };
         if let Err(error) = run_service(
-            Box::new(ProvisioningRequired),
+            Box::new(application),
             ServiceHostConfig {
                 service_name: "WindowsAgentSandboxBroker".into(),
-                runtime_version: env!("CARGO_PKG_VERSION").into(),
+                runtime_version: config.runtime_version,
                 state_path,
             },
         ) {

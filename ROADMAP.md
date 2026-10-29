@@ -45,6 +45,7 @@
 | 当前阶段 | 7A | Windows coordinator startup readiness gate：host verify + recovery reconcile 成功后开放 session |
 | 当前阶段 | 7B | service-state marker、startup/degraded/stopping 状态和安全错误摘要 |
 | 当前阶段 | 7C | SCM dispatcher、service status pending/running/stopping/stopped、STOP/SHUTDOWN 控制处理 |
+| 当前阶段 | 7D | provisioning config、DPAPI credential blob、service application 构造真实 coordinator 并调用 startup gate |
 | 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
 | 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 | 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |

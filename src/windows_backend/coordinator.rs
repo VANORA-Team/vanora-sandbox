@@ -611,9 +611,35 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    fn shutdown(&self) -> Result<(), SandboxError> {
+        self.shutdown_all()
+    }
 }
 
 impl WindowsCoordinatorBackend {
+    pub fn shutdown_all(&self) -> Result<(), SandboxError> {
+        let ids = self
+            .leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for session_id in ids {
+            let lease = ResourceLease {
+                session_id: Some(session_id),
+                ..ResourceLease::default()
+            };
+            if let Err(error) = self.cleanup(&lease) {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.startup_ready.store(false, Ordering::Release);
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub fn reconcile_recovery(
         &self,
         active_sessions: &BTreeSet<SessionId>,

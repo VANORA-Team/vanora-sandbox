@@ -17,6 +17,7 @@ mod pipe;
 mod process;
 mod pty;
 mod secret;
+mod service_application;
 mod token;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
@@ -37,6 +38,7 @@ pub use pipe::{NamedPipeClient, NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess};
 pub use pty::{ConPty, ConPtyStreams};
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
+pub use service_application::ProvisionedServiceApplication;
 pub use token::{RestrictedToken, RestrictedTokenSpec};
 
 use crate::error::{ErrorStage, SandboxError};

@@ -1,0 +1,101 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{ErrorStage, SandboxError};
+
+pub const PROVISIONING_CONFIG_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvisioningConfig {
+    pub schema_version: u32,
+    pub runtime_version: String,
+    pub marker_path: PathBuf,
+    pub runner_path: PathBuf,
+    pub protected_password_path: PathBuf,
+    pub account_name: String,
+    #[serde(default)]
+    pub account_domain: Option<String>,
+    pub temp_root: PathBuf,
+    pub recovery_registry: PathBuf,
+    pub capability_registry: PathBuf,
+    pub service_state: PathBuf,
+    pub firewall_group: String,
+}
+
+impl ProvisioningConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let bytes = fs::read(path.as_ref())
+            .map_err(|error| config_error(format!("read provisioning config: {error}")))?;
+        let config: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| config_error(format!("invalid provisioning config: {error}")))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        if self.schema_version != PROVISIONING_CONFIG_SCHEMA {
+            return Err(config_error("unsupported provisioning config schema"));
+        }
+        if self.runtime_version.trim().is_empty()
+            || self.account_name.trim().is_empty()
+            || self.firewall_group.trim().is_empty()
+        {
+            return Err(config_error(
+                "runtime/account/firewall fields must be non-empty",
+            ));
+        }
+        if self.account_name.contains('\0') || self.firewall_group.contains('\0') {
+            return Err(config_error("provisioning config contains NUL"));
+        }
+        for (name, path) in [
+            ("markerPath", &self.marker_path),
+            ("runnerPath", &self.runner_path),
+            ("protectedPasswordPath", &self.protected_password_path),
+            ("tempRoot", &self.temp_root),
+            ("recoveryRegistry", &self.recovery_registry),
+            ("capabilityRegistry", &self.capability_registry),
+            ("serviceState", &self.service_state),
+        ] {
+            if !path.is_absolute() {
+                return Err(config_error(format!("{name} must be absolute")));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn config_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorStage::Setup, "ProvisioningConfig", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> ProvisioningConfig {
+        ProvisioningConfig {
+            schema_version: PROVISIONING_CONFIG_SCHEMA,
+            runtime_version: "0.1.0".into(),
+            marker_path: r"C:\ProgramData\Sandbox\setup.json".into(),
+            runner_path: r"C:\ProgramData\Sandbox\runner.exe".into(),
+            protected_password_path: r"C:\ProgramData\Sandbox\password.dpapi".into(),
+            account_name: "SandboxOffline".into(),
+            account_domain: None,
+            temp_root: r"C:\SandboxTemp".into(),
+            recovery_registry: r"C:\ProgramData\Sandbox\recovery.json".into(),
+            capability_registry: r"C:\ProgramData\Sandbox\capabilities.json".into(),
+            service_state: r"C:\ProgramData\Sandbox\service-state.json".into(),
+            firewall_group: "WindowsAgentSandbox".into(),
+        }
+    }
+
+    #[test]
+    fn validates_absolute_secret_free_config() {
+        config().validate().expect("valid config");
+        let mut invalid = config();
+        invalid.runner_path = "runner.exe".into();
+        assert!(invalid.validate().is_err());
+    }
+}
