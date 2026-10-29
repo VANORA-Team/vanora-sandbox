@@ -1,0 +1,30 @@
+//! Windows-only enforcement primitives for the second implementation phase.
+//!
+//! These wrappers are intentionally kept below the policy/broker layer. They
+//! accept broker-produced values and never parse agent-provided account names,
+//! ACL masks, or executable paths as authority. Every failure is returned as a
+//! structured error; callers must not retry with the ambient token.
+
+mod acl;
+mod handles;
+mod job;
+mod process;
+mod token;
+
+pub use acl::{WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
+pub use handles::{OwnedHandle, OwnedSid};
+pub use job::{JobLimits, JobObject};
+pub use process::{ProcessSpec, SpawnedProcess};
+pub use token::{RestrictedToken, RestrictedTokenSpec};
+
+use crate::error::{ErrorStage, SandboxError};
+use windows_sys::Win32::Foundation::GetLastError;
+
+pub(crate) fn win32_error(stage: ErrorStage, api: &'static str) -> SandboxError {
+    SandboxError::new(stage, api, "Windows API call failed")
+        .with_win32_error(unsafe { GetLastError() })
+}
+
+pub(crate) fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}

@@ -12,12 +12,24 @@ Windows API 无关的控制面协议：
 - `SandboxError` 固定携带 stage、API、可选 Win32 错误、session、policy hash 和 backend；
 - `InMemoryBroker` 和两个命令行入口都 fail-closed，未安装 Windows 后端时不会用当前用户重试。
 
+## 第二阶段 Windows 原语
+
+在 `cfg(windows)` 下，[src/windows_backend](<C:/Data/codes/Sandbox/src/windows_backend>) 提供：
+
+- `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)`，并把 broker 生成的 restricting SID 加入 token default DACL；
+- `JobObject`，默认 `KILL_ON_JOB_CLOSE`，可选最大进程数、进程内存、Job 内存和 CPU 时间限制；
+- `SpawnedProcess`，使用 `CreateProcessAsUserW`、受控的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`、三路显式 stdio 和挂接 Job 后再恢复主线程；
+- `apply_writable_root`，拒绝路径组件中的 reparse point，给 capability SID 授予有限写入权限，并在安全的父目录拒绝 Everyone 的 `FILE_DELETE_CHILD`。
+
+ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 应先创建并锁定专用的 sandbox 父目录，再给 workspace/temp 应用 ACL。
+
 ## 当前边界
 
-当前版本没有声称已经完成 ACL、Restricted Token、Firewall/WFP、Private Desktop、
-ConPTY 或 Job Object。`PolicySnapshot` 中显式记录了 deny glob 是启动快照、hard link
-是基于路径等限制。下一阶段应在 Windows service 中接入这些能力，并在每一步失败时拒绝
-启动 workload。
+当前版本还没有把 Windows 原语接入 Windows Service、账户 provisioning、named-pipe
+broker 或统一 `Broker` 实现，也没有完成 Firewall/WFP、Private Desktop、ConPTY 和
+严格读取隔离。`PolicySnapshot` 中显式记录了 deny glob 是启动快照、hard link 是基于
+路径等限制。接入 service 时必须保留每一步的 structured error，并在 setup、ACL、token、
+Job、stdio 或 runner 验证失败时拒绝启动 workload。
 
 ## 验证
 

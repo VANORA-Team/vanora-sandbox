@@ -1,0 +1,323 @@
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+    SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::{
+    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+};
+
+use crate::error::{ErrorStage, SandboxError};
+use crate::policy::normalize_windows_path;
+
+use super::handles::OwnedSid;
+use super::{wide, win32_error};
+
+/// The access granted to a workspace capability on a writable directory.
+pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
+    | FILE_GENERIC_WRITE
+    | FILE_APPEND_DATA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD
+    | DELETE;
+
+/// Apply a broker-owned capability SID to a writable directory and prevent
+/// deletion of that directory through its parent. This intentionally refuses
+/// to modify a drive root or UNC share root; provisioning must create and own a
+/// dedicated parent directory before this function is used.
+pub fn apply_writable_root(root: &str, capability_sid: &str) -> Result<(), SandboxError> {
+    let root = normalize_windows_path(root)?;
+    if is_volume_or_share_root(&root) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "apply_writable_root",
+            "refusing to modify a volume or UNC share root",
+        ));
+    }
+    validate_path_components(&root)?;
+    let attributes = unsafe { GetFileAttributesW(wide(&root).as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetFileAttributesW",
+            "writable root is not a directory",
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetFileAttributesW",
+            "refusing to apply ACL to a reparse-point directory",
+        ));
+    }
+    let capability = parse_sid(capability_sid)?;
+    update_dacl(
+        &root,
+        &[grant_entry(
+            capability.as_ptr(),
+            WORKSPACE_WRITE_PERMISSIONS,
+        )],
+    )?;
+    let parent = parent_path(&root).ok_or_else(|| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "apply_writable_root",
+            "writable root has no safe parent directory",
+        )
+    })?;
+    if is_volume_or_share_root(&parent) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "apply_writable_root",
+            "parent is a volume or UNC share root; provision a managed sandbox parent",
+        ));
+    }
+    validate_path_components(&parent)?;
+    let everyone = parse_sid("S-1-1-0")?;
+    update_dacl(&parent, &[deny_entry(everyone.as_ptr(), FILE_DELETE_CHILD)])?;
+    verify_dacl_present(&root)?;
+    verify_dacl_present(&parent)?;
+    Ok(())
+}
+
+fn grant_entry(sid: PSID, permissions: u32) -> EXPLICIT_ACCESS_W {
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: permissions,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+        Trustee: trustee(sid),
+    }
+}
+
+fn deny_entry(sid: PSID, permissions: u32) -> EXPLICIT_ACCESS_W {
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: permissions,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: trustee(sid),
+    }
+}
+
+fn trustee(sid: PSID) -> TRUSTEE_W {
+    TRUSTEE_W {
+        pMultipleTrustee: null_mut(),
+        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+        ptstrName: sid as *mut u16,
+    }
+}
+
+fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxError> {
+    let path = wide(path);
+    let mut old_dacl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetNamedSecurityInfoW",
+            "failed to read the existing DACL",
+        )
+        .with_win32_error(status));
+    }
+
+    let mut new_dacl: *mut ACL = null_mut();
+    let status = unsafe {
+        SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_ptr(),
+            old_dacl,
+            &mut new_dacl,
+        )
+    };
+    if status != 0 {
+        free_local(descriptor);
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetEntriesInAclW",
+            "failed to compose the new DACL",
+        )
+        .with_win32_error(status));
+    }
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_dacl,
+            null_mut(),
+        )
+    };
+    free_local(new_dacl as _);
+    free_local(descriptor);
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetNamedSecurityInfoW",
+            "failed to apply the composed DACL",
+        )
+        .with_win32_error(status));
+    }
+    Ok(())
+}
+
+fn verify_dacl_present(path: &str) -> Result<(), SandboxError> {
+    let path = wide(path);
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let present = status == 0 && !dacl.is_null();
+    free_local(descriptor);
+    if !present {
+        let code = if status == 0 {
+            unsafe { GetLastError() }
+        } else {
+            status
+        };
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetNamedSecurityInfoW",
+            "DACL verification failed",
+        )
+        .with_win32_error(code));
+    }
+    Ok(())
+}
+
+fn parse_sid(value: &str) -> Result<OwnedSid, SandboxError> {
+    // Reuse the token module's strict parser through the same Win32 conversion
+    // boundary without accepting arbitrary non-SID trustee names.
+    super::token::parse_broker_sid(value)
+}
+
+fn free_local(pointer: *mut std::ffi::c_void) {
+    if !pointer.is_null() {
+        unsafe {
+            let _ = LocalFree(pointer as _);
+        }
+    }
+}
+
+fn parent_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('\\');
+    let index = trimmed.rfind('\\')?;
+    if index == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return Some(trimmed[..3].to_owned());
+    }
+    Some(trimmed[..index].to_owned())
+}
+
+fn is_volume_or_share_root(path: &str) -> bool {
+    if path.len() == 3 && path.as_bytes()[1] == b':' && path.ends_with('\\') {
+        return true;
+    }
+    if !path.starts_with("\\\\") {
+        return false;
+    }
+    path.trim_start_matches('\\').split('\\').count() == 2
+}
+
+fn validate_path_components(path: &str) -> Result<(), SandboxError> {
+    let prefixes = if path.starts_with("\\\\") {
+        let mut parts = path.trim_start_matches('\\').split('\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        let mut current = format!("\\\\{server}\\{share}");
+        let mut values = vec![current.clone()];
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            current.push('\\');
+            current.push_str(part);
+            values.push(current.clone());
+        }
+        values
+    } else {
+        let mut components = path.split('\\');
+        let drive = components.next().unwrap_or_default();
+        let mut current = format!("{drive}\\");
+        let mut values = vec![current.clone()];
+        for part in components {
+            if part.is_empty() {
+                continue;
+            }
+            current.push_str(part);
+            values.push(current.clone());
+            current.push('\\');
+        }
+        values
+    };
+    for prefix in prefixes {
+        let attributes = unsafe { GetFileAttributesW(wide(&prefix).as_ptr()) };
+        if attributes == INVALID_FILE_ATTRIBUTES {
+            return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+        }
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "GetFileAttributesW",
+                "path component is a reparse point",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_host_roots() {
+        assert!(is_volume_or_share_root(r"C:\"));
+        assert!(is_volume_or_share_root(r"\\SERVER\SHARE"));
+        assert!(!is_volume_or_share_root(r"C:\SANDBOX"));
+    }
+
+    #[test]
+    fn computes_parent_without_crossing_drive_root() {
+        assert_eq!(
+            parent_path(r"C:\SANDBOX\WORK").as_deref(),
+            Some(r"C:\SANDBOX")
+        );
+        assert_eq!(parent_path(r"C:\WORK").as_deref(), Some(r"C:\"));
+        assert_eq!(parent_path(r"C:\").as_deref(), None);
+    }
+}

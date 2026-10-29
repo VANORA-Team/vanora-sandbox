@@ -13,6 +13,9 @@ pub mod error;
 pub mod ipc;
 pub mod policy;
 
+#[cfg(windows)]
+pub mod windows_backend;
+
 pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
 pub use error::{ErrorStage, SandboxError};
 pub use policy::{Policy, PolicySnapshot};
