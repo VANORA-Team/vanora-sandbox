@@ -54,6 +54,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `ProvisionedServiceApplication` 暴露 broker-owned 的 create/release/spawn/event/stdin/resize/terminate 包装方法；它们只能在 service readiness 成功后使用，SID、token、Firewall 和 capability binding 仍由 coordinator 生成。
 - `control.rs` 固化未来本机 RPC/named-pipe 控制面的 version/request-id/sequence/session 绑定、1 MiB frame 上限、分片解码和 peer PID/SID/integrity 基础校验；当前模块不自行打开 transport 或执行 workload，避免出现未鉴权端点。
 - Windows `ControlPeerAuthenticator` 会根据 named-pipe client PID 读取真实 process token 的 user SID 和 integrity RID，并与 broker allowlist 比较；它不信任请求体里的身份字段，认证失败直接返回 IPC 错误。
+- `ControlPipeServer` 复用同一套 named-pipe SDDL、overlapped message I/O、固定合法 namespace 和 bounded `ControlFrame`/`ControlReplyFrame`，但只负责 transport/peer auth，业务 dispatch 仍由 service adapter 控制。
 - `WindowsCoordinatorBackend::startup` 是 service readiness gate：先验证 host setup，再执行 capability/resource recovery；只有两步都成功才允许 `bind_capabilities`，失败期间 coordinator 保持 fail-closed。
 - startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`、`stopped`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready/stop 状态而不泄露密码、环境或命令参数。
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。

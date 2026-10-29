@@ -29,7 +29,7 @@ pub use acl::{
     apply_read_root, apply_writable_root, materialize_and_apply_deny_read,
     materialize_and_apply_deny_write, writable_root_acl_paths,
 };
-pub use control::ControlPeerAuthenticator;
+pub use control::{ControlPeerAuthenticator, ControlPipeServer};
 pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
     WindowsCoordinatorConfig,

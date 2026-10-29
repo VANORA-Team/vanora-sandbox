@@ -36,6 +36,7 @@ pub mod windows_backend;
 pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
 pub use control::{
     ControlFrame, ControlFrameDecoder, ControlMessage, ControlPeerIdentity, ControlReply,
+    ControlReplyFrame,
 };
 pub use error::{ErrorStage, SandboxError};
 pub use policy::{Policy, PolicySnapshot};

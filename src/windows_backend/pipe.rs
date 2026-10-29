@@ -56,6 +56,11 @@ pub struct NamedPipeClient {
 
 impl NamedPipeServer {
     pub fn create(spec: &NamedPipeSpec) -> Result<Self, SandboxError> {
+        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
+        Self::create_named(&name, spec)
+    }
+
+    pub(crate) fn create_named(name: &str, spec: &NamedPipeSpec) -> Result<Self, SandboxError> {
         if spec.allowed_sids.is_empty() {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -66,7 +71,14 @@ impl NamedPipeServer {
         for sid in &spec.allowed_sids {
             parse_broker_sid(sid)?;
         }
-        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
+        if !name.starts_with(r"\\.\pipe\") || name.contains('\0') {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "CreateNamedPipeW",
+                "named pipe path must use the Windows pipe namespace",
+            ));
+        }
+        let name = name.to_owned();
         let sddl = build_pipe_sddl(&spec.allowed_sids);
         let sddl_wide = wide(&sddl);
         let mut descriptor = null_mut();
@@ -218,7 +230,18 @@ impl NamedPipeServer {
 
     pub fn write_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
         let encoded = frame.encode()?;
-        let written = self.overlapped_write(&encoded)?;
+        self.write_message(&encoded)
+    }
+
+    pub(crate) fn write_message(&self, encoded: &[u8]) -> Result<(), SandboxError> {
+        if encoded.len() > MAX_FRAME_LEN + 4 {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "WriteFile",
+                "named pipe message exceeds maximum frame size",
+            ));
+        }
+        let written = self.overlapped_write(encoded)?;
         if written != encoded.len() as u32 {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -230,6 +253,11 @@ impl NamedPipeServer {
     }
 
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
+        let bytes = self.read_message()?;
+        IpcFrame::decode(&bytes)
+    }
+
+    pub(crate) fn read_message(&self) -> Result<Vec<u8>, SandboxError> {
         let mut bytes = vec![0u8; MAX_FRAME_LEN + 4];
         let read = self.overlapped_read(&mut bytes)? as usize;
         if read == 0 {
@@ -241,7 +269,7 @@ impl NamedPipeServer {
             .with_win32_error(ERROR_BROKEN_PIPE));
         }
         bytes.truncate(read);
-        IpcFrame::decode(&bytes)
+        Ok(bytes)
     }
 
     fn overlapped_read(&self, buffer: &mut [u8]) -> Result<u32, SandboxError> {

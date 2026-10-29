@@ -24,6 +24,14 @@ pub struct ControlFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReplyFrame {
+    pub version: u16,
+    pub sequence: u64,
+    pub request_id: Uuid,
+    pub reply: ControlReply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ControlMessage {
     Hello {
@@ -148,6 +156,56 @@ impl ControlFrame {
             return Err(control_error("control request id must be non-nil"));
         }
         validate_message(&self.message)
+    }
+}
+
+impl ControlReplyFrame {
+    pub fn new(sequence: u64, request_id: Uuid, reply: ControlReply) -> Self {
+        Self {
+            version: CONTROL_PROTOCOL_VERSION,
+            sequence,
+            request_id,
+            reply,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, SandboxError> {
+        if self.version != CONTROL_PROTOCOL_VERSION
+            || self.sequence == 0
+            || self.request_id.is_nil()
+        {
+            return Err(control_error("invalid control reply header"));
+        }
+        let payload = serde_json::to_vec(self)
+            .map_err(|error| control_error(format!("failed to encode control reply: {error}")))?;
+        if payload.len() > MAX_CONTROL_FRAME_LEN {
+            return Err(control_error("control reply exceeds maximum length"));
+        }
+        let length = u32::try_from(payload.len())
+            .map_err(|_| control_error("control reply length overflow"))?;
+        let mut encoded = Vec::with_capacity(4 + payload.len());
+        encoded.extend_from_slice(&length.to_le_bytes());
+        encoded.extend_from_slice(&payload);
+        Ok(encoded)
+    }
+
+    pub fn decode(encoded: &[u8]) -> Result<Self, SandboxError> {
+        if encoded.len() < 4 {
+            return Err(control_error("truncated control reply length"));
+        }
+        let length = u32::from_le_bytes(encoded[..4].try_into().expect("four bytes")) as usize;
+        if length > MAX_CONTROL_FRAME_LEN || encoded.len() != length + 4 {
+            return Err(control_error("control reply length is invalid"));
+        }
+        let frame: Self = serde_json::from_slice(&encoded[4..])
+            .map_err(|error| control_error(format!("invalid control reply payload: {error}")))?;
+        if frame.version != CONTROL_PROTOCOL_VERSION
+            || frame.sequence == 0
+            || frame.request_id.is_nil()
+        {
+            return Err(control_error("invalid control reply header"));
+        }
+        Ok(frame)
     }
 }
 
@@ -321,5 +379,16 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn control_reply_preserves_request_id() {
+        let request_id = Uuid::new_v4();
+        let encoded = ControlReplyFrame::new(1, request_id, ControlReply::Accepted)
+            .encode()
+            .expect("encode reply");
+        let decoded = ControlReplyFrame::decode(&encoded).expect("decode reply");
+        assert_eq!(decoded.request_id, request_id);
+        assert_eq!(decoded.reply, ControlReply::Accepted);
     }
 }

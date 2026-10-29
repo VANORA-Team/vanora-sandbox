@@ -37,6 +37,7 @@
 | `pending` | 5Q | Versioned control frame、peer PID/SID/integrity validation、bounded decoder；transport 仍需接入 OS token authenticated named pipe |
 | `pending` | 5R | Windows ControlPeerAuthenticator 从 named-pipe client PID 读取真实 user SID/integrity，并与 broker allowlist 比较 |
 | `pending` | 5S | 修正 runner named pipe 名称为 `\\.\pipe\agent-sandbox-*` Windows namespace，并加入格式测试 |
+| `pending` | 5T | ControlPipeServer 复用 SDDL/overlapped transport、ControlReplyFrame 和 OS peer authenticator；业务 dispatch 仍待 service host 接入 |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |

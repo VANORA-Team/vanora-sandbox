@@ -11,9 +11,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::control::ControlPeerIdentity;
+use crate::control::{ControlFrame, ControlReply, ControlReplyFrame};
 use crate::error::{ErrorStage, SandboxError};
 
 use super::handles::OwnedHandle;
+use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::win32_error;
 
 /// Authenticates the OS peer behind a broker control named pipe.
@@ -26,6 +28,71 @@ use super::win32_error;
 pub struct ControlPeerAuthenticator {
     allowed_user_sid: String,
     minimum_integrity_level: u32,
+}
+
+/// Fixed-name control transport wrapper. It only owns named-pipe creation,
+/// peer authentication and bounded frame I/O; dispatching messages remains in
+/// the service application layer.
+#[derive(Debug)]
+pub struct ControlPipeServer {
+    pipe: NamedPipeServer,
+    authenticator: ControlPeerAuthenticator,
+}
+
+impl ControlPipeServer {
+    pub fn create(
+        pipe_name: &str,
+        allowed_user_sid: impl Into<String>,
+        minimum_integrity_level: u32,
+    ) -> Result<Self, SandboxError> {
+        let allowed_user_sid = allowed_user_sid.into();
+        let authenticator =
+            ControlPeerAuthenticator::new(allowed_user_sid.clone(), minimum_integrity_level)?;
+        let pipe = NamedPipeServer::create_named(
+            pipe_name,
+            &NamedPipeSpec {
+                allowed_sids: vec![allowed_user_sid],
+            },
+        )?;
+        Ok(Self {
+            pipe,
+            authenticator,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        self.pipe.name()
+    }
+
+    pub fn accept_peer(&self) -> Result<ControlPeerIdentity, SandboxError> {
+        let connection = self.pipe.accept(None)?;
+        match self.authenticator.authenticate_pid(connection.client_pid) {
+            Ok(identity) => Ok(identity),
+            Err(error) => {
+                let _ = self.pipe.disconnect();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn read_frame(&self) -> Result<ControlFrame, SandboxError> {
+        let encoded = self.pipe.read_message()?;
+        ControlFrame::decode(&encoded)
+    }
+
+    pub fn write_reply(
+        &self,
+        sequence: u64,
+        request_id: uuid::Uuid,
+        reply: ControlReply,
+    ) -> Result<(), SandboxError> {
+        self.pipe
+            .write_message(&ControlReplyFrame::new(sequence, request_id, reply).encode()?)
+    }
+
+    pub fn disconnect(&self) -> Result<(), SandboxError> {
+        self.pipe.disconnect()
+    }
 }
 
 impl ControlPeerAuthenticator {
