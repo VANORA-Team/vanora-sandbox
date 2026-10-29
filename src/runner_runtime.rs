@@ -1,399 +1,432 @@
-//! Workload loop executed inside the already restricted runner process.
+//! Serialized runner control loop. Only this loop writes protocol events;
+//! readers use bounded queues and terminal events follow process/output cleanup.
 
 #[cfg(windows)]
-use std::io::{Read, Write};
-#[cfg(windows)]
-use std::process::{Child, ChildStdin, Command, Stdio};
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(windows)]
-use std::sync::{Arc, Mutex, mpsc};
-#[cfg(windows)]
-use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
+pub use windows::run;
 
 #[cfg(windows)]
-use uuid::Uuid;
+mod windows {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
-#[cfg(windows)]
-use crate::api::Environment;
-#[cfg(windows)]
-use crate::error::{ErrorStage, SandboxError};
-#[cfg(windows)]
-use crate::ipc::{IpcFrame, IpcMessage};
-#[cfg(windows)]
-use crate::windows_backend::NamedPipeClient;
+    use crate::api::SpawnRequest;
+    use crate::error::{ErrorStage, SandboxError};
+    use crate::ipc::{IpcFrame, IpcMessage};
+    use crate::windows_backend::{
+        JobLimits, NamedPipeClient, OwnedHandle, ProcessSpec, SpawnedProcess,
+    };
 
-#[cfg(windows)]
-pub fn run(
-    client: NamedPipeClient,
-    session_id: Uuid,
-    max_output_bytes: u64,
-    timeout_ms: u64,
-) -> Result<(), SandboxError> {
-    let client = Arc::new(client);
-    let sequence = Arc::new(AtomicU64::new(1));
-    let (events_tx, events_rx) = mpsc::channel();
-    let reader_client = Arc::clone(&client);
-    let reader_tx = events_tx.clone();
-    thread::spawn(move || {
-        while let Ok(frame) = reader_client.read_frame() {
-            if reader_tx.send(RuntimeEvent::Control(frame)).is_err() {
-                break;
+    pub fn run(
+        client: NamedPipeClient,
+        session_id: Uuid,
+        max_output_bytes: u64,
+        timeout_ms: u64,
+    ) -> Result<(), SandboxError> {
+        let client = Arc::new(client);
+        let (tx, rx) = mpsc::sync_channel(16);
+        let reader_client = Arc::clone(&client);
+        let reader_tx = tx.clone();
+        thread::spawn(move || {
+            loop {
+                match reader_client.read_frame() {
+                    Ok(frame) => {
+                        if reader_tx.send(Event::Control(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reader_tx.send(Event::Disconnected(error));
+                        break;
+                    }
+                }
             }
-        }
-    });
-    let mut active = None;
-    for event in events_rx {
-        match event {
-            RuntimeEvent::Control(frame) => match frame.message {
-                IpcMessage::SpawnRequest(request) => {
-                    if active.is_some() {
-                        send_error(
-                            &client,
-                            &sequence,
-                            session_id,
-                            "workload is already running",
-                        )?;
-                    } else if request.session_id != session_id {
-                        send_error(
-                            &client,
-                            &sequence,
-                            session_id,
-                            "workload session id mismatch",
-                        )?;
-                    } else if request.tty {
-                        send_error(
-                            &client,
-                            &sequence,
-                            session_id,
-                            "workload TTY requires outer ConPTY",
-                        )?;
-                    } else {
-                        match start_workload(
-                            request,
-                            Arc::clone(&client),
-                            Arc::clone(&sequence),
-                            events_tx.clone(),
-                            session_id,
-                            max_output_bytes,
-                            timeout_ms,
-                        ) {
-                            Ok(workload) => {
-                                send_frame(
-                                    &client,
-                                    &sequence,
-                                    session_id,
-                                    IpcMessage::SpawnStarted {
-                                        process_id: workload.process_id,
-                                    },
-                                )?;
-                                active = Some(workload);
+        });
+        let result = run_loop(&client, session_id, max_output_bytes, timeout_ms, &tx, &rx);
+        // Drain/cancel the outstanding OVERLAPPED before releasing its buffer.
+        client.cancel_io();
+        result
+    }
+
+    fn run_loop(
+        client: &NamedPipeClient,
+        session_id: Uuid,
+        max_output_bytes: u64,
+        timeout_ms: u64,
+        tx: &mpsc::SyncSender<Event>,
+        rx: &mpsc::Receiver<Event>,
+    ) -> Result<(), SandboxError> {
+        let mut sequence = 1u64;
+        let mut last_control = 0;
+        let mut active: Option<Workload> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Event::Disconnected(error)) => return Err(error),
+                Ok(Event::Control(frame)) => {
+                    if frame.session_id != session_id || frame.sequence <= last_control {
+                        return Err(runtime_error(
+                            ErrorStage::Ipc,
+                            "invalid control session or sequence",
+                        ));
+                    }
+                    last_control = frame.sequence;
+                    match frame.message {
+                        IpcMessage::SpawnRequest(request) => {
+                            if active.is_some() {
+                                return Err(runtime_error(
+                                    ErrorStage::Ipc,
+                                    "concurrent Spawn is forbidden",
+                                ));
                             }
-                            Err(error) => {
-                                let _ = send_frame(
-                                    &client,
-                                    &sequence,
+                            match Workload::start(request, session_id, tx.clone()) {
+                                Ok(workload) => {
+                                    // Readers may enqueue data immediately, but this is always the first event.
+                                    send(
+                                        client,
+                                        &mut sequence,
+                                        session_id,
+                                        IpcMessage::SpawnStarted {
+                                            process_id: workload.process.process_id(),
+                                        },
+                                    )?;
+                                    active = Some(workload);
+                                }
+                                Err(error) => send(
+                                    client,
+                                    &mut sequence,
                                     session_id,
                                     IpcMessage::Error(error),
-                                );
+                                )?,
+                            }
+                        }
+                        message => {
+                            let workload = active.as_mut().ok_or_else(|| {
+                                runtime_error(ErrorStage::Ipc, "control without active workload")
+                            })?;
+                            if let Err(error) = workload.control(message) {
+                                workload.fail(error)?;
                             }
                         }
                     }
                 }
-                IpcMessage::Stdin(bytes) => {
-                    if let Some(workload) = &active {
-                        if let Ok(mut stdin) = workload.stdin.lock() {
-                            if let Some(stdin) = stdin.as_mut() {
-                                let _ = stdin.write_all(&bytes);
-                                let _ = stdin.flush();
-                            }
+                Ok(Event::Output { stdout, bytes }) => {
+                    let workload = active
+                        .as_mut()
+                        .ok_or_else(|| runtime_error(ErrorStage::Ipc, "output without workload"))?;
+                    if workload.error.is_none() {
+                        if workload.output_bytes.saturating_add(bytes.len() as u64)
+                            > max_output_bytes
+                        {
+                            workload.fail(runtime_error(
+                                ErrorStage::StdioCreate,
+                                "workload exceeded policy maxOutputBytes",
+                            ))?;
+                        } else {
+                            workload.output_bytes += bytes.len() as u64;
+                            send(
+                                client,
+                                &mut sequence,
+                                session_id,
+                                if stdout {
+                                    IpcMessage::Stdout(bytes)
+                                } else {
+                                    IpcMessage::Stderr(bytes)
+                                },
+                            )?;
                         }
-                    } else {
-                        send_error(&client, &sequence, session_id, "no workload is running")?;
                     }
                 }
-                IpcMessage::CloseStdin => {
-                    if let Some(workload) = &active {
-                        if let Ok(mut stdin) = workload.stdin.lock() {
-                            *stdin = None;
-                        }
+                Ok(Event::StreamClosed) => {
+                    if let Some(workload) = &mut active {
+                        workload.streams -= 1;
                     }
                 }
-                IpcMessage::Terminate { reason: _ } => {
-                    if let Some(workload) = &active {
-                        if let Ok(mut child) = workload.child.lock() {
-                            let _ = child.kill();
-                        }
+                Ok(Event::InputClosed) => {
+                    if let Some(workload) = &mut active {
+                        workload.input_closed = true;
                     }
                 }
-                IpcMessage::Resize { rows: _, cols: _ } => {
-                    send_error(
-                        &client,
-                        &sequence,
-                        session_id,
-                        "workload resize is not available on pipe mode",
-                    )?;
+                Ok(Event::ConsoleClosed) => {
+                    if let Some(workload) = &mut active {
+                        workload.console_closed = true;
+                        workload.stop_input();
+                    }
                 }
-                _ => send_error(
-                    &client,
-                    &sequence,
-                    session_id,
-                    "unsupported runner control message",
-                )?,
-            },
-            RuntimeEvent::Exited(code) => {
-                send_frame(
-                    &client,
-                    &sequence,
-                    session_id,
-                    IpcMessage::Exit {
-                        code: code.and_then(|value| value.code()),
-                    },
-                )?;
-                active = None;
+                Ok(Event::IoError(error)) => {
+                    if let Some(workload) = &mut active {
+                        workload.fail(error)?;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            if let Some(workload) = &mut active {
+                if workload.exit.is_none() {
+                    if let Some(code) = workload.process.try_wait()? {
+                        workload.exit = Some(code as i32);
+                        // A root exiting does not authorize detached descendants to outlive it.
+                        workload.process.terminate(1)?;
+                        workload.close_console(tx.clone());
+                        if workload.console_closed {
+                            workload.stop_input();
+                        }
+                    } else if workload.started.elapsed() >= Duration::from_millis(timeout_ms) {
+                        workload.fail(runtime_error(
+                            ErrorStage::Terminate,
+                            "workload exceeded policy timeoutMs",
+                        ))?;
+                    }
+                }
+                if workload.exit.is_some()
+                    && workload.streams == 0
+                    && workload.console_closed
+                    && workload.input_closed
+                {
+                    let message = match workload.error.take() {
+                        Some(error) => IpcMessage::Error(error),
+                        None => IpcMessage::Exit {
+                            code: workload.exit,
+                        },
+                    };
+                    // No worker from this workload can enqueue a later event now.
+                    active = None;
+                    send(client, &mut sequence, session_id, message)?;
+                }
             }
         }
     }
-    Ok(())
-}
 
-#[cfg(windows)]
-struct ActiveWorkload {
-    process_id: u32,
-    child: Arc<Mutex<Child>>,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-}
-
-#[cfg(windows)]
-fn start_workload(
-    request: crate::api::SpawnRequest,
-    client: Arc<NamedPipeClient>,
-    sequence: Arc<AtomicU64>,
-    events_tx: mpsc::Sender<RuntimeEvent>,
-    session_id: Uuid,
-    max_output_bytes: u64,
-    timeout_ms: u64,
-) -> Result<ActiveWorkload, SandboxError> {
-    let mut child = spawn_workload(&request.argv, &request.cwd, &request.env)?;
-    let process_id = child.id();
-    let stdin = Arc::new(Mutex::new(Some(child.stdin.take().ok_or_else(|| {
-        runtime_error(ErrorStage::StdioCreate, "workload stdin was not created")
-    })?)));
-    let child = Arc::new(Mutex::new(child));
-    let output_budget = Arc::new(AtomicU64::new(0));
-    let output_limit_triggered = Arc::new(AtomicBool::new(false));
-    spawn_output_thread(
-        child_stdout(&child)?,
-        Arc::clone(&child),
-        Arc::clone(&client),
-        Arc::clone(&sequence),
-        Arc::clone(&output_budget),
-        Arc::clone(&output_limit_triggered),
-        max_output_bytes,
-        session_id,
-        true,
-    );
-    spawn_output_thread(
-        child_stderr(&child)?,
-        Arc::clone(&child),
-        Arc::clone(&client),
-        Arc::clone(&sequence),
-        Arc::clone(&output_budget),
-        Arc::clone(&output_limit_triggered),
-        max_output_bytes,
-        session_id,
-        false,
-    );
-    let timeout_client = Arc::clone(&client);
-    let timeout_sequence = Arc::clone(&sequence);
-    let timeout_child = Arc::clone(&child);
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(timeout_ms));
-        let still_running = timeout_child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.try_wait().ok().map(|status| status.is_none()))
-            .unwrap_or(false);
-        if still_running {
-            if let Ok(mut child) = timeout_child.lock() {
-                let _ = child.kill();
-            }
-            let _ = send_error(
-                &timeout_client,
-                &timeout_sequence,
-                session_id,
-                "workload exceeded policy timeoutMs",
-            );
-        }
-    });
-    let waiter_child = Arc::clone(&child);
-    thread::spawn(move || {
-        let exit = waiter_child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.wait().ok());
-        let _ = events_tx.send(RuntimeEvent::Exited(exit));
-    });
-    Ok(ActiveWorkload {
-        process_id,
-        child,
-        stdin,
-    })
-}
-
-#[cfg(windows)]
-enum RuntimeEvent {
-    Control(IpcFrame),
-    Exited(Option<std::process::ExitStatus>),
-}
-
-#[cfg(windows)]
-fn spawn_workload(argv: &[String], cwd: &str, env: &Environment) -> Result<Child, SandboxError> {
-    let executable = argv
-        .first()
-        .ok_or_else(|| runtime_error(ErrorStage::ProcessCreate, "workload argv is empty"))?;
-    let executable = crate::policy::normalize_windows_path(executable).map_err(|_| {
-        runtime_error(
-            ErrorStage::ProcessCreate,
-            "workload executable must be an absolute Windows path",
-        )
-    })?;
-    let cwd = crate::policy::normalize_windows_path(cwd).map_err(|_| {
-        runtime_error(
-            ErrorStage::ProcessCreate,
-            "workload cwd must be an absolute Windows path",
-        )
-    })?;
-    if argv.iter().any(|value| value.contains('\0')) {
-        return Err(runtime_error(
-            ErrorStage::ProcessCreate,
-            "workload contains NUL",
-        ));
+    enum Event {
+        Control(IpcFrame),
+        Disconnected(SandboxError),
+        Output { stdout: bool, bytes: Vec<u8> },
+        StreamClosed,
+        InputClosed,
+        ConsoleClosed,
+        IoError(SandboxError),
     }
-    for (name, value) in &env.values {
-        if name.is_empty()
-            || !name.bytes().enumerate().all(|(index, byte)| {
-                if index == 0 {
-                    byte.is_ascii_alphabetic() || byte == b'_'
-                } else {
-                    byte.is_ascii_alphanumeric() || byte == b'_'
+
+    struct Workload {
+        process: SpawnedProcess,
+        input: Option<mpsc::SyncSender<Vec<u8>>>,
+        input_thread: thread::JoinHandle<()>,
+        started: Instant,
+        streams: usize,
+        output_bytes: u64,
+        error: Option<SandboxError>,
+        exit: Option<i32>,
+        input_closed: bool,
+        console_closed: bool,
+    }
+
+    impl Workload {
+        fn start(
+            request: SpawnRequest,
+            session_id: Uuid,
+            tx: mpsc::SyncSender<Event>,
+        ) -> Result<Self, SandboxError> {
+            if request.session_id != session_id {
+                return Err(runtime_error(
+                    ErrorStage::Ipc,
+                    "workload session id mismatch",
+                ));
+            }
+            validate_request(&request)?;
+            let mut process = SpawnedProcess::spawn_current(&ProcessSpec {
+                application_path: request.argv[0].clone(),
+                argv: request.argv,
+                current_directory: request.cwd,
+                environment: request.env.values.into_iter().collect(),
+                tty: request.tty,
+                desktop: None,
+                job_limits: JobLimits::default(),
+            })?;
+            let input = process
+                .take_stdin()
+                .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdin missing"))?;
+            let stdout = process
+                .take_stdout()
+                .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdout missing"))?;
+            let stderr = process.take_stderr();
+            let streams = 1 + usize::from(stderr.is_some());
+            spawn_output(stdout, true, tx.clone());
+            if let Some(stderr) = stderr {
+                spawn_output(stderr, false, tx.clone());
+            }
+            let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            let input_thread = thread::spawn(move || {
+                let mut file = into_file(input);
+                for bytes in input_rx {
+                    if let Err(error) = file.write_all(&bytes) {
+                        // A workload may legitimately close stdin before its parent does.
+                        if !matches!(error.raw_os_error(), Some(109 | 232 | 995)) {
+                            let _ = tx.send(Event::IoError(io_error(error)));
+                        }
+                        break;
+                    }
                 }
+                drop(file); // CloseStdin really closes the host writer, including ConPTY.
+                let _ = tx.send(Event::InputClosed);
+            });
+            Ok(Self {
+                process,
+                input: Some(input_tx),
+                input_thread,
+                started: Instant::now(),
+                streams,
+                output_bytes: 0,
+                error: None,
+                exit: None,
+                input_closed: false,
+                console_closed: !request.tty,
             })
-            || value.contains(['\0', '\r', '\n'])
-        {
+        }
+
+        fn control(&mut self, message: IpcMessage) -> Result<(), SandboxError> {
+            match message {
+                IpcMessage::Stdin(bytes) => self
+                    .input
+                    .as_ref()
+                    .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdin is closed"))?
+                    .try_send(bytes)
+                    .map_err(|_| {
+                        runtime_error(ErrorStage::StdioCreate, "stdin queue is full or closed")
+                    }),
+                IpcMessage::CloseStdin => {
+                    self.input = None;
+                    Ok(())
+                }
+                IpcMessage::Terminate { .. } => self.process.terminate(1),
+                IpcMessage::Resize { rows, cols } => self.process.resize(rows, cols),
+                _ => Err(runtime_error(
+                    ErrorStage::Ipc,
+                    "unsupported runner control message",
+                )),
+            }
+        }
+
+        fn fail(&mut self, error: SandboxError) -> Result<(), SandboxError> {
+            self.error.get_or_insert(error);
+            self.process.terminate(1)?;
+            self.stop_input();
+            Ok(())
+        }
+
+        fn stop_input(&mut self) {
+            self.input = None;
+            unsafe {
+                CancelSynchronousIo(self.input_thread.as_raw_handle());
+            }
+        }
+
+        fn close_console(&mut self, tx: mpsc::SyncSender<Event>) {
+            if let Some(pty) = self.process.take_pseudoconsole() {
+                thread::spawn(move || {
+                    drop(pty);
+                    let _ = tx.send(Event::ConsoleClosed);
+                });
+            }
+        }
+    }
+
+    impl Drop for Workload {
+        fn drop(&mut self) {
+            let _ = self.process.terminate(1);
+            self.stop_input();
+            // Keep ClosePseudoConsole off the thread consuming the bounded output queue.
+            if let Some(pty) = self.process.take_pseudoconsole() {
+                thread::spawn(move || drop(pty));
+            }
+        }
+    }
+
+    fn into_file(handle: OwnedHandle) -> File {
+        unsafe { File::from_raw_handle(handle.into_raw()) }
+    }
+
+    fn spawn_output(handle: OwnedHandle, stdout: bool, tx: mpsc::SyncSender<Event>) {
+        thread::spawn(move || {
+            let mut stream = into_file(handle);
+            let mut buffer = [0; 16 * 1024];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if tx
+                            .send(Event::Output {
+                                stdout,
+                                bytes: buffer[..read].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if !matches!(error.raw_os_error(), Some(109 | 232)) {
+                            let _ = tx.send(Event::IoError(io_error(error)));
+                        }
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(Event::StreamClosed);
+        });
+    }
+
+    fn validate_request(request: &SpawnRequest) -> Result<(), SandboxError> {
+        let executable = request
+            .argv
+            .first()
+            .ok_or_else(|| runtime_error(ErrorStage::ProcessCreate, "workload argv is empty"))?;
+        crate::policy::normalize_windows_path(executable)?;
+        crate::policy::normalize_windows_path(&request.cwd)?;
+        if request.argv.iter().any(|v| v.contains('\0')) {
             return Err(runtime_error(
                 ErrorStage::ProcessCreate,
-                "workload environment contains an invalid entry",
+                "workload contains NUL",
             ));
         }
-    }
-    let mut command = Command::new(executable);
-    command.args(argv.iter().skip(1));
-    command.current_dir(cwd);
-    command.env_clear();
-    command.envs(&env.values);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command
-        .spawn()
-        .map_err(|error| runtime_error(ErrorStage::ProcessCreate, error.to_string()))
-}
-
-#[cfg(windows)]
-fn child_stdout(child: &Arc<Mutex<Child>>) -> Result<std::process::ChildStdout, SandboxError> {
-    child
-        .lock()
-        .map_err(|_| runtime_error(ErrorStage::StdioCreate, "child store poisoned"))?
-        .stdout
-        .take()
-        .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "workload stdout missing"))
-}
-
-#[cfg(windows)]
-fn child_stderr(child: &Arc<Mutex<Child>>) -> Result<std::process::ChildStderr, SandboxError> {
-    child
-        .lock()
-        .map_err(|_| runtime_error(ErrorStage::StdioCreate, "child store poisoned"))?
-        .stderr
-        .take()
-        .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "workload stderr missing"))
-}
-
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn spawn_output_thread<R: Read + Send + 'static>(
-    mut stream: R,
-    child: Arc<Mutex<Child>>,
-    client: Arc<NamedPipeClient>,
-    sequence: Arc<AtomicU64>,
-    output_budget: Arc<AtomicU64>,
-    output_limit_triggered: Arc<AtomicBool>,
-    max_output_bytes: u64,
-    session_id: Uuid,
-    stdout: bool,
-) {
-    thread::spawn(move || {
-        let mut buffer = [0u8; 16 * 1024];
-        while let Ok(read) = stream.read(&mut buffer) {
-            if read == 0 {
-                break;
+        for (name, value) in &request.env.values {
+            if name.is_empty()
+                || !name.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())
+                })
+                || value.contains(['\0', '\r', '\n'])
+            {
+                return Err(runtime_error(
+                    ErrorStage::ProcessCreate,
+                    "invalid workload environment",
+                ));
             }
-            let consumed = output_budget.fetch_add(read as u64, Ordering::Relaxed);
-            if consumed.saturating_add(read as u64) > max_output_bytes {
-                if !output_limit_triggered.swap(true, Ordering::AcqRel) {
-                    let _ = send_error(
-                        &client,
-                        &sequence,
-                        session_id,
-                        "workload output exceeded policy maxOutputBytes",
-                    );
-                    if let Ok(mut child) = child.lock() {
-                        let _ = child.kill();
-                    }
-                }
-                break;
-            }
-            let message = if stdout {
-                IpcMessage::Stdout(buffer[..read].to_vec())
-            } else {
-                IpcMessage::Stderr(buffer[..read].to_vec())
-            };
-            let _ = send_frame(&client, &sequence, session_id, message);
         }
-    });
-}
+        Ok(())
+    }
 
-#[cfg(windows)]
-fn send_error(
-    client: &NamedPipeClient,
-    sequence: &AtomicU64,
-    session_id: Uuid,
-    message: &str,
-) -> Result<(), SandboxError> {
-    send_frame(
-        client,
-        sequence,
-        session_id,
-        IpcMessage::Error(runtime_error(ErrorStage::ProcessCreate, message)),
-    )
-}
+    fn send(
+        client: &NamedPipeClient,
+        sequence: &mut u64,
+        session: Uuid,
+        message: IpcMessage,
+    ) -> Result<(), SandboxError> {
+        client.send_frame(&IpcFrame::new(*sequence, session, message))?;
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| runtime_error(ErrorStage::Ipc, "sequence overflow"))?;
+        Ok(())
+    }
 
-#[cfg(windows)]
-fn send_frame(
-    client: &NamedPipeClient,
-    sequence: &AtomicU64,
-    session_id: Uuid,
-    message: IpcMessage,
-) -> Result<(), SandboxError> {
-    let sequence = sequence.fetch_add(1, Ordering::Relaxed);
-    client.send_frame(&IpcFrame::new(sequence, session_id, message))
-}
+    fn runtime_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
+        SandboxError::new(stage, "sandbox-runner", message)
+    }
 
-#[cfg(windows)]
-fn runtime_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
-    SandboxError::new(stage, "sandbox-runner", message)
+    fn io_error(error: std::io::Error) -> SandboxError {
+        runtime_error(ErrorStage::StdioCreate, "workload I/O failed")
+            .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
+    }
 }

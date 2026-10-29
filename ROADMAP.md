@@ -108,3 +108,21 @@
 ## 当前声明
 
 当前仓库已经把主要原语组成 Windows Service coordinator，并提供真实 SCM dispatcher/install 命令。仍需在管理员 Windows 主机完成安装、启动、停止、崩溃恢复和多 workload 验收；AppContainer/MXC 读取后端也必须在真实 token 下验证后才能把默认 enforcement 提升为 full。
+
+## Runner 生命周期阶段（2026-10-30）
+
+- 修复三路 pipe 方向、STARTUPINFOEX 大小、HPCON attribute 值及空环境块双 NUL。
+- runner 子进程统一使用当前 token 的 CreateProcessW，在 suspended 状态挂接独立
+  kill-on-close Job 后恢复；Job assignment 失败会终止尚未挂接的进程。
+- 单一事件写入循环、有界 I/O 队列、非阻塞进程退出检查；取消/超时不再被 Child::wait
+  持锁阻塞。正常/失败终态均在输出排空及 ConPTY/input 清理后发送。
+- NamedPipeClient 改为双向 overlapped I/O；取消和超时等待 completion 后才释放缓冲区。
+  server pipe 拒绝远程连接。
+- 真实 Windows runner 集成测试覆盖多 workload、EOF、大输出、取消、超时、限额、
+  断连、runner crash，以及 ConPTY 输入/resize/关闭/顺序复用。
+- cmd、PowerShell、Python、Node、CNG、DLL 初始化的 pipe/TTY 共 12 项在当前
+  用户 token 下通过；这不能替代 provisioned service 下的隔离兼容性验收。
+
+仍待完成：管理员 SCM/Firewall/recovery 验收、真实 AppContainer 低盒或 MXC token、
+动态 read confinement、service control 并发与断连资源归属、完整隔离兼容性矩阵。
+当前宿主 token 未提升，默认 provisioning.json 不存在，因此不宣称管理员验收已通过。

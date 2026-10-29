@@ -55,3 +55,22 @@ the authenticated multi-workload client can be run with:
 
 It performs Hello, CreateSession, two sequential cmd workloads, ReadEvent
 polling until each Exit, and ReleaseSession through the broker pipe.
+
+## Runner transport runtime verification (2026-10-30)
+
+Run `cargo test --locked --test windows_runner`. The integration harness starts
+real `sandbox-runner` processes with the current test user's token and a random
+PID-checked named pipe. It executes every available descriptor in both pipe and
+ConPTY modes, checks the stdout marker and exit code, and writes
+`target/windows-runner-compatibility-report.json`. Missing tools are explicit
+skips. On the current host all six descriptors passed in both modes (12 results).
+The report has `scope=current-user-runner-transport` and `isolation_verified=false`:
+these results verify runtime/transport compatibility, not the provisioned
+sandbox account, restricted-token access checks, Firewall or SCM startup.
+
+The same suite exercises large dual-stream output, sequential workloads, stdin
+EOF, cancellation during blocked input, timeout/output-budget terminal errors,
+ConPTY input/resize/hangup, pipe disconnect and runner crash cleanup. ConPTY
+combines stderr with stdout and includes terminal control sequences. Closing
+ConPTY input is a hangup and may end the workload; applications requiring a
+normal EOF should use pipe mode.

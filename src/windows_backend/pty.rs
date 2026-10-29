@@ -22,6 +22,8 @@ pub struct ConPtyStreams {
     pub input: OwnedHandle,
     /// Host reads combined workload output from this handle.
     pub output: OwnedHandle,
+    // Keep console-facing endpoints open until the child has attached.
+    pub(crate) console_ends: Vec<OwnedHandle>,
 }
 
 impl ConPty {
@@ -34,7 +36,7 @@ impl ConPty {
         let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
                 as u32,
-            bInheritHandle: 1,
+            bInheritHandle: 0,
             ..Default::default()
         };
         let ok = unsafe {
@@ -81,14 +83,11 @@ impl ConPty {
         if result < 0 || raw == 0 {
             return Err(pty_hresult_error("CreatePseudoConsole", result));
         }
-        // HPCON owns these endpoints after creation. The host retains the
-        // opposite ends for stdin/stdout I/O.
-        drop(input_read);
-        drop(output_write);
         Ok(ConPtyStreams {
             pty: ConPty { handle: raw },
             input: input_write,
             output: output_read,
+            console_ends: vec![input_read, output_write],
         })
     }
 

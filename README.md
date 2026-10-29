@@ -69,13 +69,13 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence、每个 workload 的 active/terminal 状态和 stdout+stderr 预算校验 runner event；跨顺序 workload 保留全局 sequence、重置单 workload 预算，并拒绝前一 workload 未退出时的并发 Spawn。
 - runner 在每个 workload 成功创建后发送 `SpawnStarted(process_id)` event；control-pipe client 可在 ReadEvent 中获得真实 workload PID，再消费 stdout/stderr/Exit，而不需要伪造 SpawnResponse。
-- `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。
-- `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner watchdog；超时发送 Error、kill workload，并由 wait path 发送 Exit，避免失控进程无限占用 Job/session。
+- `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 终止 workload Job，排空并丢弃超限后的输出，清理完成后只发送一个终态 Error。
+- `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner 控制循环检查；超时终止 workload Job、排空输出并释放 ConPTY 后只发送一个终态 Error，session 可继续顺序执行。
 - coordinator 启动 runner 时把 `process.maxProcesses` 映射到 Job Object 的 active-process limit；Job 默认仍为 `KILL_ON_JOB_CLOSE`，不会因空 `JobLimits` 绕过策略。
 - `read_isolation.rs` 提供 bounded deny-read materialization：glob 展开受 maxDepth/maxEntries 限制，拒绝 symlink/reparse object，并记录 policy hash、scan roots、时间和 concrete deny paths；它明确保持 snapshot/hard-link 限制。
 - `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - `Policy.denyWrite` 现在也会 bounded materialize concrete paths，应用 account-SID Deny Write/Delete ACE、保存 DACL snapshot，并在每次 Spawn 前检测路径集合漂移；失败或 session release 会逆序恢复原始 DACL。
-- `read_isolation_backend` 支持 `snapshot-acl`、`app-container` 和 `mxc` 明确选择；AppContainer-derived 后端为每个 session 创建随机 profile，把 profile SID 加入 Restricted Token 的 restricting SID，并对 read roots 设置继承性读取 ACE，监控线程只检测变化，下一次 Spawn 在 coordinator 中增量应用/恢复 deny-read ACL 并先写 recovery journal；轮询或 ACL 错误会 fail-closed。它不宣称完整低盒 token，`mxc` 未安装时明确拒绝启动，不会回退到 ambient token。
+- `read_isolation_backend` 支持 `snapshot-acl`、`app-container` 和 `mxc` 明确选择；AppContainer-derived 后端为每个 session 创建随机 profile，把 profile SID 加入 Restricted Token 的 restricting SID，并对 read roots 设置继承性读取 ACE，监控线程只检测变化，下一次 Spawn 在 coordinator 中增量应用/恢复 deny-read ACL ；动态 ACL 与 recovery journal 的写入顺序仍需修复验证，轮询或 ACL 错误会 fail-closed。它不宣称完整低盒 token，`mxc` 未安装时明确拒绝启动，不会回退到 ambient token。
 - Windows materialization 还读取 `BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`，遇到 hard-linked object 直接拒绝进入 deny-read snapshot，避免把 path-based deny 误报成 object-level read confinement。
 - 每次 `send_spawn` 前会重新运行 bounded deny-read materialization，并和 session 初始 concrete path 集合比较；deny snapshot 变化时拒绝执行并要求重建 session，给动态目录变化提供启动 watcher 前的 fail-closed 检查。
 - Windows session ACL 阶段会启动 `ReadIsolationMonitor` 每秒重跑 bounded materialization；扫描异常或 concrete deny 集合变化会标记 session，后续 Spawn 立即拒绝，monitor 在 lease release 时停止。
@@ -108,3 +108,20 @@ token、Job、stdio、Firewall 或 runner 验证失败都会拒绝启动 workloa
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+### Runner 生命周期实测
+
+`cargo test --locked --test windows_runner` 会运行真实 runner 与随机 named pipe，覆盖
+顺序 workload、stdout/stderr 排空、stdin EOF、阻塞 stdin 时取消、超时、输出限额、
+broker 断连和 runner 崩溃后 Job 清理，以及 ConPTY 输入/resize/关闭/复用。
+runner 由单个控制循环串行发送事件：`SpawnStarted` 先于输出，清理完成后发送
+唯一的 `Exit` 或 `Error`；失败 workload 后可继续 Spawn。输入和输出采用有界队列。
+子进程使用 runner 当前受限身份的 `CreateProcessW`，不会重新登录或回退身份。
+
+TTY 的 stdout/stderr 合并为包含终端转义序列的 stdout；`CloseStdin` 关闭真实输入
+句柄，在 ConPTY 下表示终端 hangup，可能结束进程，不能当作普通 pipe 的 EOF。
+正常退出时先关闭 pseudoconsole 并继续排空输出，再关闭输入，避免截断终端输出。
+
+该测试使用当前测试用户身份，不证明专用账户、ACL、Firewall 或 SCM 的隔离。
+六类兼容性用例的 pipe/TTY 实测报告写入
+`target/windows-runner-compatibility-report.json`，其中明确标记 `isolation_verified=false`。

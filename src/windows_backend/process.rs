@@ -2,330 +2,251 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::error::{ErrorStage, SandboxError};
-
 use super::handles::{OwnedHandle, empty_handle};
-use super::{ConPty, ConPtyStreams};
-use super::{JobLimits, JobObject, RestrictedToken};
-use super::{wide, win32_error};
+use super::{ConPty, ConPtyStreams, JobLimits, JobObject, RestrictedToken, wide, win32_error};
+use crate::error::{ErrorStage, SandboxError};
 
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
-    /// Fully qualified executable path selected by the broker. PATH lookup is
-    /// deliberately not used by this backend.
     pub application_path: String,
     pub argv: Vec<String>,
     pub current_directory: String,
     pub environment: Vec<(String, String)>,
     pub tty: bool,
-    /// Fully qualified `window-station\desktop` selected by broker.
+    /// Broker-selected window-station\desktop. A runner child inherits its desktop.
     pub desktop: Option<String>,
     pub job_limits: JobLimits,
 }
 
 #[derive(Debug)]
 pub struct SpawnedProcess {
+    // Dropping the job kills the whole tree before any remaining streams close.
     job: JobObject,
     process: OwnedHandle,
-    stdin: OwnedHandle,
-    stdout: OwnedHandle,
+    stdin: Option<OwnedHandle>,
+    stdout: Option<OwnedHandle>,
     stderr: Option<OwnedHandle>,
-    _pty: Option<ConPty>,
+    pty: Option<ConPty>,
     pid: u32,
 }
 
-unsafe impl Send for SpawnedProcess {}
-unsafe impl Sync for SpawnedProcess {}
-
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
+        Self::spawn_impl(Some(token.raw()), spec)
+    }
+
+    /// Only for a child of the already restricted runner. CreateProcessW inherits
+    /// the current primary token without requiring the runner to retain privileges.
+    /// This is never a retry/fallback for the broker's explicit-token launch.
+    pub fn spawn_current(spec: &ProcessSpec) -> Result<Self, SandboxError> {
+        Self::spawn_impl(None, spec)
+    }
+
+    fn spawn_impl(token: Option<HANDLE>, spec: &ProcessSpec) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
-        if spec.tty {
-            return Self::spawn_with_conpty(token, spec);
-        }
-        let mut pipe_attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            bInheritHandle: 1,
-            ..Default::default()
-        };
-        let stdin_pipe = create_pipe(&mut pipe_attributes)?;
-        let stdout_pipe = create_pipe(&mut pipe_attributes)?;
-        let stderr_pipe = create_pipe(&mut pipe_attributes)?;
+        let mut attributes = ProcThreadAttributeList::new()?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         let mut desktop = spec.desktop.as_ref().map(|value| wide(value));
-
-        // Only the child ends are inheritable. The parent ends must never leak
-        // into the workload or the pipe will not observe EOF.
-        clear_inherit(stdin_pipe.parent.raw())?;
-        clear_inherit(stdout_pipe.parent.raw())?;
-        clear_inherit(stderr_pipe.parent.raw())?;
-
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: stdin_pipe.child.raw(),
-            hStdOutput: stdout_pipe.child.raw(),
-            hStdError: stderr_pipe.child.raw(),
-            lpDesktop: desktop
-                .as_mut()
-                .map_or(null_mut(), |value| value.as_mut_ptr()),
-            ..Default::default()
+        startup.StartupInfo.lpDesktop = desktop.as_mut().map_or(null_mut(), |v| v.as_mut_ptr());
+        // Values referenced by the attribute list must remain alive until CreateProcess.
+        let mut inherited = Vec::new();
+        let (stdin, stdout, stderr, pty, child_ends) = if spec.tty {
+            // Explicitly clear redirected parent std handles. Leaving the flag
+            // unset copies the runner's pipe/null handles into the child and
+            // bypasses ConPTY even though it successfully attaches a console.
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            let ConPtyStreams {
+                pty,
+                input,
+                output,
+                console_ends,
+            } = ConPty::create(30, 120)?;
+            attributes.set_pseudoconsole(pty.raw())?;
+            (input, output, None, Some(pty), console_ends)
+        } else {
+            let input = create_pipe(true)?;
+            let output = create_pipe(false)?;
+            let error = create_pipe(false)?;
+            inherited.extend([input.child.raw(), output.child.raw(), error.child.raw()]);
+            attributes.set_handle_list(&inherited)?;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = input.child.raw();
+            startup.StartupInfo.hStdOutput = output.child.raw();
+            startup.StartupInfo.hStdError = error.child.raw();
+            (
+                input.parent,
+                output.parent,
+                Some(error.parent),
+                None,
+                vec![input.child, output.child, error.child],
+            )
         };
-        let mut attribute_storage = ProcThreadAttributeList::new()?;
-        let inherited_handles = [
-            stdin_pipe.child.raw(),
-            stdout_pipe.child.raw(),
-            stderr_pipe.child.raw(),
-        ];
-        attribute_storage.set_handle_list(&inherited_handles)?;
-        let startup_ex = STARTUPINFOEXW {
-            StartupInfo: startup,
-            lpAttributeList: attribute_storage.as_ptr(),
-        };
-        let mut process_info = PROCESS_INFORMATION::default();
-        let mut command_line = build_command_line(&spec.application_path, &spec.argv);
-        let current_directory = wide(&spec.current_directory);
+        startup.lpAttributeList = attributes.as_ptr();
+        // Create the job before the process so no error can leave an unowned child.
+        let job = JobObject::create(spec.job_limits)?;
+        let mut info = PROCESS_INFORMATION::default();
+        let mut command = build_command_line(&spec.application_path, &spec.argv);
+        let application = wide(&spec.application_path);
+        let cwd = wide(&spec.current_directory);
         let environment = build_environment(&spec.environment)?;
         let mut flags =
             CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
         if !spec.tty {
             flags |= CREATE_NO_WINDOW;
         }
+        let inherit = i32::from(!spec.tty);
         let ok = unsafe {
-            CreateProcessAsUserW(
-                token.raw(),
-                wide(&spec.application_path).as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags,
-                environment.as_ptr() as *const c_void,
-                current_directory.as_ptr(),
-                &startup_ex.StartupInfo,
-                &mut process_info,
-            )
+            match token {
+                Some(token) => CreateProcessAsUserW(
+                    token,
+                    application.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    inherit,
+                    flags,
+                    environment.as_ptr().cast(),
+                    cwd.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut info,
+                ),
+                None => CreateProcessW(
+                    application.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    inherit,
+                    flags,
+                    environment.as_ptr().cast(),
+                    cwd.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut info,
+                ),
+            }
         };
         if ok == 0 {
             return Err(win32_error(
                 ErrorStage::ProcessCreate,
-                "CreateProcessAsUserW",
+                if token.is_some() {
+                    "CreateProcessAsUserW"
+                } else {
+                    "CreateProcessW"
+                },
             ));
         }
-
-        // The process has its own copies now. Drop the broker's child ends.
-        drop(stdin_pipe.child);
-        drop(stdout_pipe.child);
-        drop(stderr_pipe.child);
-        drop(attribute_storage);
-        let process =
-            unsafe { OwnedHandle::from_raw(process_info.hProcess, "CreateProcessAsUserW")? };
-        let thread =
-            unsafe { OwnedHandle::from_raw(process_info.hThread, "CreateProcessAsUserW")? };
-        let job = match JobObject::create(spec.job_limits) {
-            Ok(job) => job,
-            Err(error) => {
-                unsafe {
-                    let _ = TerminateProcess(process.raw(), 1);
-                }
-                drop(thread);
-                drop(process);
-                return Err(error);
-            }
-        };
+        let process = unsafe { OwnedHandle::from_raw(info.hProcess, "CreateProcess")? };
+        let thread = unsafe { OwnedHandle::from_raw(info.hThread, "CreateProcess")? };
+        drop(child_ends);
         if let Err(error) = job.assign(&process) {
-            let _ = job.terminate(1);
-            drop(thread);
-            drop(process);
+            // The suspended process is not in the job if assignment failed.
+            unsafe {
+                TerminateProcess(process.raw(), 1);
+            }
             return Err(error);
         }
         if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
             let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread");
             let _ = job.terminate(1);
-            drop(thread);
-            drop(process);
             return Err(error);
         }
-        drop(thread);
         Ok(Self {
             job,
             process,
-            stdin: stdin_pipe.parent,
-            stdout: stdout_pipe.parent,
-            stderr: Some(stderr_pipe.parent),
-            _pty: None,
-            pid: process_info.dwProcessId,
-        })
-    }
-
-    fn spawn_with_conpty(
-        token: &RestrictedToken,
-        spec: &ProcessSpec,
-    ) -> Result<Self, SandboxError> {
-        let ConPtyStreams { pty, input, output } = ConPty::create(30, 120)?;
-        let desktop = spec.desktop.as_ref().map(|value| wide(value));
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: desktop
-                .as_ref()
-                .map_or(null_mut(), |value| value.as_ptr() as *mut u16),
-            ..Default::default()
-        };
-        let mut attributes = ProcThreadAttributeList::new()?;
-        attributes.set_pseudoconsole(pty.raw())?;
-        let startup_ex = STARTUPINFOEXW {
-            StartupInfo: startup,
-            lpAttributeList: attributes.as_ptr(),
-        };
-        let mut process_info = PROCESS_INFORMATION::default();
-        let mut command_line = build_command_line(&spec.application_path, &spec.argv);
-        let application_path = wide(&spec.application_path);
-        let current_directory = wide(&spec.current_directory);
-        let environment = build_environment(&spec.environment)?;
-        let flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
-        let ok = unsafe {
-            CreateProcessAsUserW(
-                token.raw(),
-                application_path.as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                0,
-                flags,
-                environment.as_ptr() as *const c_void,
-                current_directory.as_ptr(),
-                &startup_ex.StartupInfo,
-                &mut process_info,
-            )
-        };
-        if ok == 0 {
-            return Err(win32_error(
-                ErrorStage::ProcessCreate,
-                "CreateProcessAsUserW(ConPTY)",
-            ));
-        }
-        drop(attributes);
-        let process = unsafe {
-            OwnedHandle::from_raw(process_info.hProcess, "CreateProcessAsUserW(ConPTY)")?
-        };
-        let thread =
-            unsafe { OwnedHandle::from_raw(process_info.hThread, "CreateProcessAsUserW(ConPTY)")? };
-        let job = match JobObject::create(spec.job_limits) {
-            Ok(job) => job,
-            Err(error) => {
-                unsafe {
-                    let _ = TerminateProcess(process.raw(), 1);
-                }
-                drop(thread);
-                drop(process);
-                return Err(error);
-            }
-        };
-        if let Err(error) = job.assign(&process) {
-            let _ = job.terminate(1);
-            drop(thread);
-            drop(process);
-            return Err(error);
-        }
-        if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
-            let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread(ConPTY)");
-            let _ = job.terminate(1);
-            drop(thread);
-            drop(process);
-            return Err(error);
-        }
-        drop(thread);
-        // ConPTY combines stdout and stderr. The stderr accessor returns the
-        // same host output stream for compatibility with stream consumers.
-        Ok(Self {
-            job,
-            process,
-            stdin: input,
-            stdout: output,
-            stderr: None,
-            _pty: Some(pty),
-            pid: process_info.dwProcessId,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr,
+            pty,
+            pid: info.dwProcessId,
         })
     }
 
     pub fn process_id(&self) -> u32 {
         self.pid
     }
-
-    pub fn stdin(&self) -> HANDLE {
-        self.stdin.raw()
+    pub fn take_stdin(&mut self) -> Option<OwnedHandle> {
+        self.stdin.take()
+    }
+    pub fn take_stdout(&mut self) -> Option<OwnedHandle> {
+        self.stdout.take()
+    }
+    pub fn take_stderr(&mut self) -> Option<OwnedHandle> {
+        self.stderr.take()
+    }
+    /// Close on a separate thread while the output reader continues draining.
+    /// ClosePseudoConsole may wait for its final output to be consumed.
+    pub fn take_pseudoconsole(&mut self) -> Option<ConPty> {
+        self.pty.take()
     }
 
-    pub fn stdout(&self) -> HANDLE {
-        self.stdout.raw()
-    }
-
-    pub fn stderr(&self) -> HANDLE {
-        self.stderr
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<(), SandboxError> {
+        self.pty
             .as_ref()
-            .map_or(std::ptr::null_mut(), OwnedHandle::raw)
+            .ok_or_else(|| {
+                SandboxError::new(
+                    ErrorStage::StdioCreate,
+                    "ResizePseudoConsole",
+                    "workload requires tty=true",
+                )
+            })?
+            .resize(rows, cols)
+    }
+
+    pub fn try_wait(&self) -> Result<Option<u32>, SandboxError> {
+        self.wait_for(0)
     }
 
     pub fn wait(&self) -> Result<u32, SandboxError> {
-        let result = unsafe { WaitForSingleObject(self.process.raw(), INFINITE) };
-        if result != 0 {
-            return Err(win32_error(
+        self.wait_for(INFINITE)?
+            .ok_or_else(|| win32_error(ErrorStage::ProcessCreate, "WaitForSingleObject"))
+    }
+
+    fn wait_for(&self, timeout: u32) -> Result<Option<u32>, SandboxError> {
+        match unsafe { WaitForSingleObject(self.process.raw(), timeout) } {
+            WAIT_TIMEOUT => Ok(None),
+            0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(self.process.raw(), &mut code) } == 0 {
+                    return Err(win32_error(ErrorStage::ProcessCreate, "GetExitCodeProcess"));
+                }
+                Ok(Some(code))
+            }
+            _ => Err(win32_error(
                 ErrorStage::ProcessCreate,
                 "WaitForSingleObject",
-            ));
+            )),
         }
-        let mut code = 0;
-        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
-        if ok == 0 {
-            return Err(win32_error(ErrorStage::ProcessCreate, "GetExitCodeProcess"));
-        }
-        Ok(code)
     }
 
     pub fn terminate(&self, exit_code: u32) -> Result<(), SandboxError> {
         self.job.terminate(exit_code)
     }
-
     pub fn is_running(&self) -> Result<bool, SandboxError> {
-        let mut code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
-        if ok == 0 {
-            return Err(win32_error(ErrorStage::ProcessCreate, "GetExitCodeProcess"));
-        }
-        Ok(code == 259)
+        Ok(self.try_wait()?.is_none())
     }
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), SandboxError> {
-    if spec.application_path.is_empty() || spec.application_path.contains('\0') {
+    crate::policy::normalize_windows_path(&spec.application_path)?;
+    crate::policy::normalize_windows_path(&spec.current_directory)?;
+    if spec.argv.is_empty() || spec.argv.iter().any(|v| v.contains('\0')) {
         return Err(SandboxError::new(
             ErrorStage::ProcessCreate,
-            "CreateProcessAsUserW",
-            "application path is empty or contains NUL",
-        ));
-    }
-    if spec.argv.is_empty() || spec.argv.iter().any(|value| value.contains('\0')) {
-        return Err(SandboxError::new(
-            ErrorStage::ProcessCreate,
-            "CreateProcessAsUserW",
-            "argv must be non-empty and contain no NUL",
-        ));
-    }
-    if spec.current_directory.is_empty() || spec.current_directory.contains('\0') {
-        return Err(SandboxError::new(
-            ErrorStage::ProcessCreate,
-            "CreateProcessAsUserW",
-            "current directory is empty or contains NUL",
+            "CreateProcess",
+            "argv is empty or contains NUL",
         ));
     }
     if let Some(desktop) = &spec.desktop {
@@ -336,8 +257,8 @@ fn validate_spec(spec: &ProcessSpec) -> Result<(), SandboxError> {
         {
             return Err(SandboxError::new(
                 ErrorStage::Desktop,
-                "CreateProcessAsUserW",
-                "desktop must be a broker-selected window-station\\desktop name",
+                "CreateProcess",
+                "invalid broker desktop",
             ));
         }
     }
@@ -349,25 +270,28 @@ struct PipeEnds {
     parent: OwnedHandle,
 }
 
-fn create_pipe(attributes: &mut SECURITY_ATTRIBUTES) -> Result<PipeEnds, SandboxError> {
-    let mut child = empty_handle();
-    let mut parent = empty_handle();
-    let ok = unsafe { CreatePipe(&mut child, &mut parent, attributes, 0) };
-    if ok == 0 {
+fn create_pipe(child_reads: bool) -> Result<PipeEnds, SandboxError> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: 1,
+        ..Default::default()
+    };
+    let mut read = empty_handle();
+    let mut write = empty_handle();
+    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
         return Err(win32_error(ErrorStage::StdioCreate, "CreatePipe"));
     }
-    let child = unsafe { OwnedHandle::from_raw(child, "CreatePipe")? };
-    let parent = unsafe { OwnedHandle::from_raw(parent, "CreatePipe")? };
-    Ok(PipeEnds { child, parent })
-}
-
-fn clear_inherit(handle: HANDLE) -> Result<(), SandboxError> {
-    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-    if ok == 0 {
-        Err(win32_error(ErrorStage::StdioCreate, "SetHandleInformation"))
+    let read = unsafe { OwnedHandle::from_raw(read, "CreatePipe")? };
+    let write = unsafe { OwnedHandle::from_raw(write, "CreatePipe")? };
+    let (child, parent) = if child_reads {
+        (read, write)
     } else {
-        Ok(())
+        (write, read)
+    };
+    if unsafe { SetHandleInformation(parent.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(win32_error(ErrorStage::StdioCreate, "SetHandleInformation"));
     }
+    Ok(PipeEnds { child, parent })
 }
 
 fn build_environment(values: &[(String, String)]) -> Result<Vec<u16>, SandboxError> {
@@ -404,6 +328,9 @@ fn build_environment(values: &[(String, String)]) -> Result<Vec<u16>, SandboxErr
         block.extend(name.encode_utf16());
         block.push('=' as u16);
         block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
         block.push(0);
     }
     block.push(0);
@@ -511,7 +438,7 @@ impl ProcThreadAttributeList {
                 self.list,
                 0,
                 windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                &pty as *const _ as *const c_void,
+                pty as *const c_void,
                 size_of::<windows_sys::Win32::System::Console::HPCON>(),
                 null_mut(),
                 null(),

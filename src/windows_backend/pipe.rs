@@ -1,4 +1,5 @@
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
@@ -17,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -52,6 +53,7 @@ pub struct PipeConnection {
 #[derive(Debug)]
 pub struct NamedPipeClient {
     handle: OwnedHandle,
+    canceled: AtomicBool,
 }
 
 impl NamedPipeServer {
@@ -106,7 +108,7 @@ impl NamedPipeServer {
             CreateNamedPipeW(
                 wide(&name).as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
@@ -141,7 +143,7 @@ impl NamedPipeServer {
                 let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
                 if wait == WAIT_TIMEOUT {
                     unsafe {
-                        let _ = CancelIoEx(self.handle.raw(), &overlapped);
+                        cancel_and_drain(self.handle.raw(), &overlapped);
                     }
                     let _ = self.disconnect();
                     return Err(SandboxError::new(
@@ -152,8 +154,12 @@ impl NamedPipeServer {
                     .with_win32_error(WAIT_TIMEOUT));
                 }
                 if wait != 0 {
+                    let error = win32_error(ErrorStage::Ipc, "WaitForSingleObject");
+                    unsafe {
+                        cancel_and_drain(self.handle.raw(), &overlapped);
+                    }
                     let _ = self.disconnect();
-                    return Err(win32_error(ErrorStage::Ipc, "WaitForSingleObject"));
+                    return Err(error);
                 }
                 let mut transferred = 0u32;
                 let completed = unsafe {
@@ -348,7 +354,7 @@ impl NamedPipeServer {
         let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
         if wait == WAIT_TIMEOUT {
             unsafe {
-                let _ = CancelIoEx(self.handle.raw(), overlapped);
+                cancel_and_drain(self.handle.raw(), overlapped);
             }
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -358,7 +364,11 @@ impl NamedPipeServer {
             .with_win32_error(WAIT_TIMEOUT));
         }
         if wait != 0 {
-            return Err(win32_error(ErrorStage::Ipc, "WaitForSingleObject"));
+            let error = win32_error(ErrorStage::Ipc, "WaitForSingleObject");
+            unsafe {
+                cancel_and_drain(self.handle.raw(), overlapped);
+            }
+            return Err(error);
         }
         let mut transferred = 0u32;
         let ok = unsafe { GetOverlappedResult(self.handle.raw(), overlapped, &mut transferred, 0) };
@@ -375,104 +385,190 @@ impl NamedPipeServer {
 
 impl NamedPipeClient {
     pub fn connect(name: &str) -> Result<Self, SandboxError> {
-        let name_wide = wide(name);
-        let ok = unsafe {
+        let name = wide(name);
+        if unsafe {
             windows_sys::Win32::System::Pipes::WaitNamedPipeW(
-                name_wide.as_ptr(),
+                name.as_ptr(),
                 PIPE_CONNECT_TIMEOUT_MS,
             )
-        };
-        if ok == 0 {
+        } == 0
+        {
             return Err(win32_error(ErrorStage::Ipc, "WaitNamedPipeW"));
         }
         let raw = unsafe {
             CreateFileW(
-                name_wide.as_ptr(),
+                name.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                null_mut(),
             )
         };
-        let handle = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? };
-        Ok(Self { handle })
+        Ok(Self {
+            handle: unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? },
+            canceled: AtomicBool::new(false),
+        })
+    }
+
+    pub fn cancel_io(&self) {
+        self.canceled.store(true, Ordering::Release);
+        unsafe {
+            let _ = CancelIoEx(self.handle.raw(), null_mut());
+        }
     }
 
     pub fn send_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
         let bytes = frame.encode()?;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                self.handle.raw(),
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(win32_error(ErrorStage::Ipc, "WriteFile(named pipe)"));
-        }
-        if written as usize != bytes.len() {
+        let written = self.transfer(bytes.as_ptr() as *mut u8, bytes.len(), false)?;
+        if written != bytes.len() {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
                 "WriteFile(named pipe)",
-                "runner handshake frame was only partially written",
+                "partial frame write",
             ));
         }
         Ok(())
     }
 
     pub fn wait_for_close(&self) -> Result<(), SandboxError> {
-        let mut byte = [0u8; 1];
-        let mut read = 0u32;
+        let mut byte = [0u8];
         loop {
-            let ok = unsafe {
-                ReadFile(
-                    self.handle.raw(),
-                    byte.as_mut_ptr(),
-                    1,
-                    &mut read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let error = unsafe { GetLastError() };
-                if is_pipe_disconnect_code(error) {
+            match self.transfer(byte.as_mut_ptr(), 1, true) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.win32_error.is_some_and(is_pipe_disconnect_code) => {
                     return Ok(());
                 }
-                return Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ReadFile(named pipe)",
-                    "runner pipe wait failed",
-                )
-                .with_win32_error(error));
-            }
-            if read == 0 {
-                return Ok(());
+                Err(error) => return Err(error),
             }
         }
     }
 
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
         let mut prefix = [0u8; 4];
-        read_sync(self.handle.raw(), &mut prefix)?;
+        self.read_exact(&mut prefix)?;
         let length = u32::from_le_bytes(prefix) as usize;
         if length > MAX_FRAME_LEN {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
                 "ReadFile(named pipe)",
-                "runner control frame exceeds maximum length",
+                "frame too large",
             ));
         }
-        let mut encoded = Vec::with_capacity(4 + length);
-        encoded.extend_from_slice(&prefix);
-        let mut payload = vec![0u8; length];
-        read_sync(self.handle.raw(), &mut payload)?;
-        encoded.extend_from_slice(&payload);
+        let mut encoded = vec![0; 4 + length];
+        encoded[..4].copy_from_slice(&prefix);
+        self.read_exact(&mut encoded[4..])?;
         IpcFrame::decode(&encoded)
+    }
+
+    fn read_exact(&self, buffer: &mut [u8]) -> Result<(), SandboxError> {
+        let mut offset = 0;
+        while offset < buffer.len() {
+            let read = self.transfer(buffer[offset..].as_mut_ptr(), buffer.len() - offset, true)?;
+            if read == 0 {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ReadFile(named pipe)",
+                    "broker disconnected",
+                )
+                .with_win32_error(ERROR_BROKEN_PIPE));
+            }
+            offset += read;
+        }
+        Ok(())
+    }
+
+    // Each direction has its own OVERLAPPED; a pending read cannot block writes.
+    fn transfer(&self, buffer: *mut u8, length: usize, read: bool) -> Result<usize, SandboxError> {
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(
+                SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "pipe canceled")
+                    .with_win32_error(ERROR_OPERATION_ABORTED),
+            );
+        }
+        let event = unsafe {
+            OwnedHandle::from_raw(CreateEventW(null_mut(), 1, 0, null_mut()), "CreateEventW")?
+        };
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
+        let ok = unsafe {
+            if read {
+                ReadFile(
+                    self.handle.raw(),
+                    buffer,
+                    length as u32,
+                    null_mut(),
+                    &mut overlapped,
+                )
+            } else {
+                WriteFile(
+                    self.handle.raw(),
+                    buffer,
+                    length as u32,
+                    null_mut(),
+                    &mut overlapped,
+                )
+            }
+        };
+        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return Err(win32_error(ErrorStage::Ipc, "named pipe I/O"));
+        }
+        if self.canceled.load(Ordering::Acquire) {
+            unsafe {
+                cancel_and_drain(self.handle.raw(), &overlapped);
+            }
+            return Err(
+                SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "pipe canceled")
+                    .with_win32_error(ERROR_OPERATION_ABORTED),
+            );
+        }
+        let wait = unsafe {
+            WaitForSingleObject(
+                event.raw(),
+                if read {
+                    u32::MAX
+                } else {
+                    PIPE_CONNECT_TIMEOUT_MS
+                },
+            )
+        };
+        if wait != 0 {
+            let error = if wait == WAIT_TIMEOUT {
+                WAIT_TIMEOUT
+            } else {
+                unsafe { GetLastError() }
+            };
+            unsafe {
+                cancel_and_drain(self.handle.raw(), &overlapped);
+            }
+            return Err(
+                SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "I/O wait failed")
+                    .with_win32_error(error),
+            );
+        }
+        let mut transferred = 0;
+        if unsafe { GetOverlappedResult(self.handle.raw(), &overlapped, &mut transferred, 0) } == 0
+        {
+            return Err(win32_error(ErrorStage::Ipc, "GetOverlappedResult"));
+        }
+        Ok(transferred as usize)
+    }
+}
+
+// CancelIoEx only requests cancellation. OVERLAPPED and buffers must stay alive
+// until completion has been observed, including on timeout/error paths.
+unsafe fn cancel_and_drain(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    overlapped: &OVERLAPPED,
+) {
+    unsafe {
+        let _ = CancelIoEx(handle, overlapped);
+        let mut transferred = 0;
+        let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
     }
 }
 
@@ -485,30 +581,6 @@ pub(crate) fn is_pipe_disconnect_code(error: u32) -> bool {
             | ERROR_OPERATION_ABORTED
             | ERROR_HANDLE_EOF
     )
-}
-
-fn read_sync(
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    buffer: &mut [u8],
-) -> Result<(), SandboxError> {
-    let mut offset = 0usize;
-    while offset < buffer.len() {
-        let mut read = 0u32;
-        let ok = unsafe {
-            ReadFile(
-                handle,
-                buffer[offset..].as_mut_ptr(),
-                (buffer.len() - offset) as u32,
-                &mut read,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || read == 0 {
-            return Err(win32_error(ErrorStage::Ipc, "ReadFile(named pipe)"));
-        }
-        offset += read as usize;
-    }
-    Ok(())
 }
 
 fn build_pipe_sddl(sids: &[String]) -> String {

@@ -43,7 +43,7 @@
 - 将 `Broker` trait 的所有操作映射到 service endpoint 的统一实现；
 - 完整低盒对象级读取隔离。deny-read 仍然是有边界的路径快照加 ACL/轮询监控；
 - AppContainer-derived 模式把 profile SID 作为 Restricted Token 的 restricting SID，提供 read-root 约束但不伪装成完整 AppContainer token；MXC 仍需真实管理员主机验收；
-- 当前 runner workload 路径中的完整 TTY/ConPTY 接入。Windows `ProcessSpec`/`ConPty` 原语已存在，但 coordinator 启动 runner 时使用 `tty=false`，runner runtime 对 `SpawnRequest.tty=true` 会拒绝并提示需要外层 ConPTY；
+- provisioned service 身份下的 TTY/ConPTY 兼容性验收。runner workload 已支持独立创建 ConPTY，当前用户 token 下的输入、resize、退出排空和复用测试已通过；
 - `preserve_descendants=true` 的真正 breakaway 语义。默认 Job Object 仍使用 `KILL_ON_JOB_CLOSE`，该请求会在策略中保留但不会绕过默认收敛行为。
 
 ## 3. 总体架构
@@ -347,9 +347,9 @@ Windows named pipe 侧使用随机名、`FILE_FLAG_FIRST_PIPE_INSTANCE`、messag
 4. 对 executable、cwd、argv、环境变量做第二次校验；
 5. 使用受限 runner token 启动 workload；
 6. 由独立线程读取 stdout/stderr；
-7. 共享 `maxOutputBytes` 预算，超过后发送 Error 并 kill child；
-8. watchdog 按 `timeoutMs` kill 超时 child，发送 Error；
-9. 等待 child 结束后发送 Exit，session 可继续接受下一个 Spawn。
+7. stdout/stderr 经有界队列进入单一事件循环，`SpawnStarted` 先于任何输出；
+8. 超出 `maxOutputBytes` 或 `timeoutMs` 时终止 workload Job，清理期间丢弃后续输出；
+9. 等待进程退出、输出 EOF、ConPTY 关闭和输入线程关闭后，只发送一个终态 `Exit` 或 `Error`，session 可继续接受下一个 Spawn。
 
 runner 自身是“受限执行代理”，不是第二个策略引擎。broker coordinator 仍会在发送 Spawn 前重新验证 policy、cwd、deny-read 快照、环境变量和 TTY。
 
@@ -580,8 +580,8 @@ temp\\<session-id>\\
 ### 9.2 当前最重要的缺口
 
 1. **外部控制面仍需真实验收**：authenticated named-pipe endpoint、OS token 鉴权、Hello/sequence/replay gating 和 service dispatch 已落地；仍需在真实 host 验证客户端并发、事件订阅、取消幂等和断开恢复。
-2. **严格读取和动态 token 仍需端到端验收**：AppContainer-derived 后端已实现 profile、restricting SID、read-root ACL 和动态 deny-read 更新，MXC 缺少 provider 时会 fail-closed；需要真实 Windows build 验证 Restricted Token 二次检查、工具兼容性和重启恢复。
-3. **TTY 路径未贯通**：ConPTY 原语和 `ProcessSpec` 已有，但 runner workload loop 只支持 pipe mode；需要决定 ConPTY 在 coordinator 侧创建并传递，还是 runner 内部统一创建。
+2. **严格读取 token 仍未实现**：当前 AppContainer-derived 分支只把 profile SID 加到 WRITE_RESTRICTED token，不能因此限制读取；必须实现真实低盒/AppContainer token 或 MXC provider，并验证动态 read confinement、工具兼容性和重启恢复。
+3. **TTY 仍需隔离身份验收**：runner 内部已贯通 ConPTY，当前用户下通过真实输入、resize、关闭、超时及顺序复用测试；仍需验证专用账户、private desktop 和未来低盒 token 下的行为。
 4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。
 5. **安装/修复流程仍在 service 外部**：账户创建、密码轮换、local group standing grant、workspace 父目录 ACL 和 firewall drift 修复需要一个受保护 provisioning 工具或安装器。
 6. **端到端 Windows 验证不足**：仓库现在提供管理员 SCM install/start/stop/crash-restart 脚本和兼容性矩阵预检；仍需要在真实 provisioned host 运行它，并记录真实 Firewall profile、非英文用户名、Unicode argv、PowerShell/cmd/Python/Node、长路径、GUI 初始化和多 workload 结果。
@@ -599,7 +599,7 @@ temp\\<session-id>\\
 ### P1：完成策略执行一致性
 
 - 为 denyWrite 的 concrete materialization、Deny ACE、snapshot、revalidate 增加真实管理员端到端矩阵；
-- 打通 TTY/ConPTY 生命周期并验证 resize、stderr 合并和客户端事件语义；
+- 在 provisioned service 下复验已贯通的 TTY/ConPTY、resize、stderr 合并和客户端事件语义；
 - 为 `preserveDescendants` 给出明确的支持/拒绝结果；
 - 将 policy limitations 从静态字符串升级为结构化 capability/limitation 枚举。
 
@@ -621,10 +621,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test`：当前 57 个测试全部通过；
+- `cargo test --locked`：64 个单元测试及 9 个真实 Windows runner 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
-- 尚未由这两条命令证明真实 SCM、Firewall、账户、ACL、Desktop、ConPTY 和跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
+- 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
 
 ## 12. 代码索引
 
