@@ -215,10 +215,10 @@ impl Drop for AppContainerReadIsolation {
     }
 }
 
-/// Polls a dynamic AppContainer ACL lease and applies new deny-read objects
-/// instead of converting every file creation into a false positive. Any scan
-/// or ACL failure marks the monitor failed, after which the coordinator must
-/// reject the next workload.
+/// Polls a dynamic AppContainer ACL lease without mutating DACLs from the
+/// worker. A path-set change is handed to the coordinator's foreground
+/// refresh; a scan failure marks the monitor failed and blocks the next
+/// workload.
 #[derive(Debug)]
 pub struct AppContainerReadMonitor {
     stop: Arc<AtomicBool>,
