@@ -17,7 +17,7 @@ mod pty;
 mod secret;
 mod token;
 
-pub use account::{AccountToken, SandboxAccount};
+pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
 pub use desktop::PrivateDesktop;
 pub use firewall::NetFwBackend;
