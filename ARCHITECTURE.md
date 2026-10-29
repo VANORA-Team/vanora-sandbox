@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：72 个单元测试及 18 个真实 Windows 集成测试通过（2026-10-30）；
+- `cargo test --locked`：72 个单元测试及 25 个真实 Windows 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
@@ -671,3 +671,14 @@ standalone coordinator 的 startup_ready 也移到 ready marker 成功之后。
 当前真实启动测试只覆盖配置读取失败与非 SCM 进程的 dispatcher 1063；完整 SCM 和
 服务 session 0 行为仍需管理员验收。listener shutdown/join、长 startup checkpoint 和
 Event Log 仍是待办。
+
+### Control listener ownership
+
+ServiceControlListener 在启动事务内创建暂停线程；SCM Running 后才激活，ready 失败时
+Drop 可直接取消并 join 暂停线程。正常停止先 request_stop 阻止新请求并取消内核 I/O，
+之后 join 再清理 application。NamedPipeServer 不会在取消后重新入队 I/O；每个调用者
+负责等待自己的 OVERLAPPED completion，owner 保持句柄直到线程退出。
+
+已经准入的同步业务 callback 仍需完成后才能 join；本阶段消除了管道 30 秒等待，尚未
+为整个 provisioning 引入可取消上下文。7 项真实 Windows listener/pipe 测试通过，管理员
+SCM、长启动 checkpoint 和跨重启资源恢复仍需各自验收。

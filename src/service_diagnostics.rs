@@ -24,6 +24,7 @@ pub enum ServiceEvent {
     ServiceStarting,
     ApplicationStarted,
     ControlEndpointPrepared,
+    ControlListenerFailed,
     ServiceReady,
     StartupFailed,
     ScmStatusFailed,

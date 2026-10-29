@@ -64,20 +64,34 @@ impl ControlPipeServer {
         self.pipe.name()
     }
 
+    pub fn cancel_io(&self) {
+        self.pipe.cancel_io();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.pipe.is_cancelled()
+    }
+
     pub fn accept_peer(&self) -> Result<Option<ControlPeerIdentity>, SandboxError> {
         let connection = match self.pipe.accept(None) {
             Ok(connection) => connection,
-            Err(_error) => {
-                // Connect timeout or a malformed one-off client must not
-                // permanently terminate the service's control listener.
-                let _ = self.pipe.disconnect();
-                return Ok(None);
+            Err(error) => {
+                if self.is_cancelled() {
+                    return Err(error);
+                }
+                if error.win32_error.is_some_and(|code| {
+                    code == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                        || super::pipe::is_pipe_disconnect_code(code)
+                }) {
+                    self.pipe.disconnect()?;
+                    return Ok(None);
+                }
+                return Err(error);
             }
         };
         match self.authenticator.authenticate_pid(connection.client_pid) {
             Ok(identity) => Ok(Some(identity)),
             Err(_error) => {
-                let _ = self.pipe.disconnect();
+                self.pipe.disconnect()?;
                 // Authentication failures are isolated to this connection;
                 // the listener remains available for the next legitimate
                 // client. The detailed error is intentionally not sent to an

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError};
 use windows_sys::Win32::System::Services::{
@@ -289,7 +289,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                         config.control_user_sid.as_deref(),
                     ) {
                         (Some(name), Some(sid)) => {
-                            ControlPipeServer::create(name, sid, config.control_min_integrity_level)
+                            let server = ControlPipeServer::create(
+                                name,
+                                sid,
+                                config.control_min_integrity_level,
+                            )?;
+                            ServiceControlListener::prepare(server, dispatch_control_frame)
                                 .map(Some)
                         }
                         (None, None) => Ok(None),
@@ -305,7 +310,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
             Err(error)
         });
-    let control_server = match start_result {
+    let mut listener = match start_result {
         Ok(server) => server,
         Err(error) => {
             report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
@@ -319,29 +324,49 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         0,
         0,
     ) {
+        if let Some(listener) = &mut listener {
+            if let Err(cleanup) = listener.stop() {
+                diagnostics.report_failure(ServiceEvent::CleanupFailed, &cleanup);
+            }
+        }
         let _cleanup_result = stop_application(&diagnostics); // failure is reported by the helper
         diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
         report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
         return;
     }
-    if let Some(server) = control_server {
-        if let Err(io_error) = std::thread::Builder::new()
-            .name("sandbox-control".into())
-            .spawn(move || run_control_server(server))
-        {
-            let error = service_error("control listener thread creation failed")
-                .with_win32_error(io_error.raw_os_error().unwrap_or(0) as u32);
+    if let Some(listener) = &mut listener {
+        if let Err(error) = listener.activate() {
+            if let Err(cleanup) = listener.stop() {
+                diagnostics.report_failure(ServiceEvent::CleanupFailed, &cleanup);
+            }
             let _cleanup_result = stop_application(&diagnostics);
             diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
             report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
             return;
         }
     }
-    let stop_signal = receiver
-        .recv()
-        .map_err(|_| service_error("service stop channel disconnected"));
+    let stop_signal = loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(_) => break Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(service_error("service stop channel disconnected"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if listener
+                    .as_ref()
+                    .is_some_and(ServiceControlListener::is_finished) =>
+            {
+                break Err(service_error("control listener exited unexpectedly"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    if let Some(listener) = &mut listener {
+        listener.request_stop();
+    }
     let mut failure = stop_signal.err();
     if let Err(error) = set_status(status_handle, SERVICE_STOP_PENDING, 0, 30_000, 0) {
+        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
         failure.get_or_insert(error);
     }
     if let Err(error) =
@@ -350,6 +375,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         failure.get_or_insert(error);
     }
     // Cleanup is mandatory even if the stopping marker or SCM update fails.
+    if let Some(listener) = &mut listener {
+        if let Err(error) = listener.stop() {
+            diagnostics.report_failure(ServiceEvent::ControlListenerFailed, &error);
+            failure.get_or_insert(error);
+        }
+    }
     if let Err(error) = stop_application(&diagnostics) {
         failure.get_or_insert(error);
     }
@@ -368,21 +399,125 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
 }
 
-fn run_control_server(server: ControlPipeServer) {
-    loop {
+fn dispatch_control_frame(
+    peer: &ControlPeerIdentity,
+    frame: ControlFrame,
+) -> Result<ControlReply, SandboxError> {
+    APPLICATION
+        .get()
+        .and_then(|application| application.lock().ok())
+        .and_then(|mut application| {
+            application
+                .as_mut()
+                .map(|application| application.handle_control(peer, frame))
+        })
+        .unwrap_or_else(|| Err(service_error("service application missing")))
+}
+
+/// Owns the listener thread and its handle through shutdown. Prepared listeners
+/// cannot dispatch requests until the host explicitly activates them.
+pub struct ServiceControlListener {
+    server: Option<Arc<ControlPipeServer>>,
+    worker: Option<std::thread::JoinHandle<Result<(), SandboxError>>>,
+    activation: Option<Sender<()>>,
+}
+
+impl ServiceControlListener {
+    pub fn prepare(
+        server: ControlPipeServer,
+        dispatch: impl FnMut(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>
+        + Send
+        + 'static,
+    ) -> Result<Self, SandboxError> {
+        let server = Arc::new(server);
+        let worker_server = Arc::clone(&server);
+        let (activation, activated) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("sandbox-control".into())
+            .spawn(move || {
+                if activated.recv().is_err() {
+                    return Ok(());
+                }
+                run_control_server(&worker_server, dispatch)
+            })
+            .map_err(|error| {
+                service_error("control listener thread creation failed")
+                    .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
+            })?;
+        Ok(Self {
+            server: Some(server),
+            worker: Some(worker),
+            activation: Some(activation),
+        })
+    }
+
+    pub fn activate(&mut self) -> Result<(), SandboxError> {
+        self.activation
+            .take()
+            .ok_or_else(|| service_error("listener is stopped or already active"))?
+            .send(())
+            .map_err(|_| service_error("control listener exited before activation"))
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    pub fn request_stop(&mut self) {
+        self.activation.take(); // Wake a prepared thread that was never activated.
+        if let Some(server) = &self.server {
+            server.cancel_io();
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<(), SandboxError> {
+        self.request_stop();
+        let server = self.server.take();
+        let result = match self.worker.take() {
+            Some(worker) => worker
+                .join()
+                .map_err(|_| service_error("control listener panicked"))?,
+            None => Ok(()),
+        };
+        drop(server); // Release the pipe only after all pending I/O has completed.
+        result
+    }
+}
+
+impl Drop for ServiceControlListener {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn run_control_server(
+    server: &ControlPipeServer,
+    mut dispatch: impl FnMut(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>,
+) -> Result<(), SandboxError> {
+    while !server.is_cancelled() {
         let peer = match server.accept_peer() {
             Ok(Some(peer)) => peer,
             Ok(None) => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
-            Err(_) => break,
+            Err(_) if server.is_cancelled() => break,
+            Err(error) => return Err(error),
         };
         let mut last_sequence = 0u64;
         let mut reply_sequence = 1u64;
         let mut hello_seen = false;
         let mut request_ids = std::collections::BTreeSet::new();
-        while let Ok(frame) = server.read_frame() {
+        while !server.is_cancelled() {
+            let frame = match server.read_frame() {
+                Ok(frame) => frame,
+                Err(_) => break,
+            };
+            if server.is_cancelled() {
+                break;
+            }
             let request_id = frame.request_id;
             let request_budget_exceeded = request_ids.len() >= 4_096;
             let result = if frame.sequence <= last_sequence {
@@ -420,15 +555,10 @@ fn run_control_server(server: ControlPipeServer) {
                 if matches!(&frame.message, ControlMessage::Hello { .. }) {
                     hello_seen = true;
                 }
-                APPLICATION
-                    .get()
-                    .and_then(|application| application.lock().ok())
-                    .and_then(|mut application| {
-                        application
-                            .as_mut()
-                            .map(|application| application.handle_control(&peer, frame))
-                    })
-                    .unwrap_or_else(|| Err(service_error("service application missing")))
+                if server.is_cancelled() {
+                    break;
+                }
+                dispatch(&peer, frame)
             };
             let reply = match result {
                 Ok(reply) => reply,
@@ -445,8 +575,9 @@ fn run_control_server(server: ControlPipeServer) {
             }
             reply_sequence = reply_sequence.saturating_add(1);
         }
-        let _ = server.disconnect();
+        server.disconnect()?;
     }
+    Ok(())
 }
 
 unsafe extern "system" fn service_handler(

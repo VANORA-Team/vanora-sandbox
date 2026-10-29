@@ -43,6 +43,7 @@ pub struct NamedPipeSpec {
 pub struct NamedPipeServer {
     name: String,
     handle: OwnedHandle,
+    canceled: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,11 +137,36 @@ impl NamedPipeServer {
             let _ = LocalFree(descriptor as _);
         }
         let handle = unsafe { OwnedHandle::from_raw(handle, "CreateNamedPipeW")? };
-        Ok(Self { name, handle })
+        Ok(Self {
+            name,
+            handle,
+            canceled: AtomicBool::new(false),
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Permanent shutdown. Owners must join active I/O users before dropping
+    /// the handle. Each operation drains its own OVERLAPPED completion.
+    pub fn cancel_io(&self) {
+        self.canceled.store(true, Ordering::Release);
+        unsafe {
+            let _ = CancelIoEx(self.handle.raw(), null_mut());
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    fn check_cancelled(&self) -> Result<(), SandboxError> {
+        if self.is_cancelled() {
+            Err(pipe_cancelled())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn accept(&self, expected_pid: Option<u32>) -> Result<PipeConnection, SandboxError> {
@@ -152,6 +178,7 @@ impl NamedPipeServer {
         expected_pid: Option<u32>,
         timeout_ms: u32,
     ) -> Result<PipeConnection, SandboxError> {
+        self.check_cancelled()?;
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
         let mut overlapped = OVERLAPPED {
@@ -164,6 +191,13 @@ impl NamedPipeServer {
             if error == ERROR_PIPE_CONNECTED {
                 // The client connected between CreateNamedPipeW and this call.
             } else if error == ERROR_IO_PENDING {
+                // Close the race where shutdown precedes queueing this I/O.
+                if self.is_cancelled() {
+                    unsafe {
+                        cancel_and_drain(self.handle.raw(), &overlapped);
+                    }
+                    return Err(pipe_cancelled());
+                }
                 let wait = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
                 if wait == WAIT_TIMEOUT {
                     unsafe {
@@ -209,6 +243,7 @@ impl NamedPipeServer {
                 .with_win32_error(error));
             }
         }
+        self.check_cancelled()?;
         let mut client_pid = 0u32;
         let ok = unsafe { GetNamedPipeClientProcessId(self.handle.raw(), &mut client_pid) };
         if ok == 0 || client_pid == 0 {
@@ -290,6 +325,7 @@ impl NamedPipeServer {
     /// Poll one complete message without creating a pending read or consuming
     /// a partial frame. The owner must serialize readers for this pipe.
     pub fn try_read_frame(&self) -> Result<Option<IpcFrame>, SandboxError> {
+        self.check_cancelled()?;
         let mut available = 0;
         let mut message_bytes = 0;
         if unsafe {
@@ -334,6 +370,7 @@ impl NamedPipeServer {
     }
 
     fn overlapped_read(&self, buffer: &mut [u8]) -> Result<u32, SandboxError> {
+        self.check_cancelled()?;
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
         let mut overlapped = OVERLAPPED {
@@ -372,6 +409,7 @@ impl NamedPipeServer {
     }
 
     fn overlapped_write(&self, buffer: &[u8]) -> Result<u32, SandboxError> {
+        self.check_cancelled()?;
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
         let mut overlapped = OVERLAPPED {
@@ -406,6 +444,12 @@ impl NamedPipeServer {
         event: &OwnedHandle,
         overlapped: &OVERLAPPED,
     ) -> Result<u32, SandboxError> {
+        if self.is_cancelled() {
+            unsafe {
+                cancel_and_drain(self.handle.raw(), overlapped);
+            }
+            return Err(pipe_cancelled());
+        }
         let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
         if wait == WAIT_TIMEOUT {
             unsafe {
@@ -625,6 +669,11 @@ unsafe fn cancel_and_drain(
         let mut transferred = 0;
         let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
     }
+}
+
+fn pipe_cancelled() -> SandboxError {
+    SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "pipe is shutting down")
+        .with_win32_error(ERROR_OPERATION_ABORTED)
 }
 
 pub(crate) fn is_pipe_disconnect_code(error: u32) -> bool {

@@ -173,3 +173,13 @@
   18 Windows 集成测试及 clippy/fmt 通过。此证据不替代管理员 SCM 生命周期验收。
 - 尚待：长启动 SCM checkpoint、服务 stop 时 listener cancel/join、Windows Event Log、
   管理员 provisioning/SCM/Firewall/recovery 全链路，以及其余读取隔离/兼容性缺口。
+
+## Service listener 回收阶段（2026-10-30）
+
+- NamedPipeServer 增加永久 cancel flag + CancelIoEx，关闭入队竞态并在 I/O 完成后释放
+  OVERLAPPED；ControlPipeServer 区分停止、短暂连接失败和 listener 致命错误。
+- listener owner 持有 server/thread，启动事务内先 prepare，SCM Running 后才 activate；
+  stop 请求先 cancel，再 join，最终释放 pipe handle。异常退出会唤醒 service shutdown。
+- application cleanup 在 listener join 之后，停止/错误 marker 写入失败也不跳过回收。
+- 7 项真实新测试覆盖 accept/read/write cancel、暂停准入、拒绝客户端、in-flight callback、
+  stop 幂等及同名 pipe 复用；这些不替代管理员 SCM 和长 provisioning 取消验收。

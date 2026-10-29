@@ -156,4 +156,16 @@ sink，错误会显式报告。SCM status 更新错误也会记录。
 `tests/windows_service_bootstrap.rs` 运行真实 broker 进程，验证配置缺失、敏感 JSON
 解析值不落日志，以及未连接 SCM 时的 1063 诊断；不会安装服务或修改账户/Firewall。
 当前 72 个单元测试和 18 个 Windows 集成测试通过。管理员 install/start/stop/crash
-验收、Event Log 接入、长启动 checkpoint heartbeat 与 listener 取消/join 仍待完成。
+验收、Event Log 接入、长启动 checkpoint heartbeat 与 provisioning 主动取消仍待完成。
+
+### Control listener 停止与句柄回收
+
+服务在启动事务中创建 paused listener thread，Ready 持久化并发布 SCM Running 后才
+activate，提前连接的客户端不会触发业务 dispatch。停止信号到达后立即关闭请求准入、
+取消 pipe I/O，随后 join listener，再清理 application 并发布 Stopped。
+NamedPipeServer 的永久取消同时覆盖 pending accept/read/write 及取消前后入队竞态；
+OVERLAPPED 完成前不释放事件或缓冲区。listener 异常退出会触发 service shutdown。
+
+`tests/windows_listener.rs` 的 7 项真实 Windows 测试覆盖暂停/accept/idle read/写背压、
+未授权客户端、in-flight dispatch、重复 stop 和同名 pipe 重新绑定。已经准入的 callback
+仍需执行结束后才能 join；provisioning 的主动取消与管理员 SCM 整体验收仍待补齐。
