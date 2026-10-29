@@ -20,6 +20,7 @@
 | 当前阶段 | 4C | ConPTY RAII、resize、pseudoconsole process attribute，TTY 失败不降级 |
 | 当前阶段 | 4D | runner 首帧 handshake、session/PID/policy/image hash 校验和有超时 overlapped pipe I/O |
 | 当前阶段 | 4E | broker-owned `AccountToken` 到 `RestrictedToken` 的安全派生边界 |
+| 当前阶段 | 4F | coordinator capability binding：key 与 broker SID 分离，绑定先于 temp/ACL/runtime |
 
 ## 下一阶段：Windows Service 集成
 

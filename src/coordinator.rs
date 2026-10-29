@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::api::{Backend, Enforcement, Session, SessionId};
-use crate::capability::CapabilitySet;
+use crate::capability::{CapabilityBindings, CapabilitySet};
 #[cfg(test)]
 use crate::error::ErrorStage;
 use crate::error::SandboxError;
@@ -19,11 +19,12 @@ use crate::provisioning::ProvisioningState;
 #[repr(u8)]
 pub enum ProvisionStage {
     Setup = 0,
-    Temp = 1,
-    Acl = 2,
-    Firewall = 3,
-    Runtime = 4,
-    RunnerHandshake = 5,
+    Capabilities = 1,
+    Temp = 2,
+    Acl = 3,
+    Firewall = 4,
+    Runtime = 5,
+    RunnerHandshake = 6,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,9 @@ impl Default for CoordinatorConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceLease {
+    pub session_id: Option<SessionId>,
+    pub capability_bindings: Option<CapabilityBindings>,
+    pub capabilities_bound: bool,
     pub temp_path: Option<String>,
     pub acl_applied: bool,
     pub firewall_applied: bool,
@@ -59,16 +63,23 @@ pub struct ResourceLease {
 
 pub trait CoordinatorBackend: Send + Sync {
     fn verify_host(&self, setup: &ProvisioningState) -> Result<(), SandboxError>;
+    fn bind_capabilities(
+        &self,
+        session_id: SessionId,
+        capabilities: &CapabilitySet,
+    ) -> Result<CapabilityBindings, SandboxError>;
     fn create_temp(
         &self,
         session_id: SessionId,
         root: Option<&Path>,
         capabilities: &CapabilitySet,
+        bindings: &CapabilityBindings,
     ) -> Result<Option<String>, SandboxError>;
     fn apply_acl(
         &self,
         policy: &PolicySnapshot,
         capabilities: &CapabilitySet,
+        bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError>;
     fn apply_firewall(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
     fn create_runtime(
@@ -76,12 +87,14 @@ pub trait CoordinatorBackend: Send + Sync {
         session_id: SessionId,
         policy: &PolicySnapshot,
         capabilities: &CapabilitySet,
+        bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError>;
     fn runner_handshake(
         &self,
         session_id: SessionId,
         policy_hash: &str,
         capabilities: &CapabilitySet,
+        bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError>;
     fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError>;
 }
@@ -160,18 +173,26 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
         capabilities: &CapabilitySet,
         account_sid: &str,
     ) -> Result<(), SandboxError> {
+        lease.session_id = Some(session_id);
         self.backend
             .verify_host(&self.setup)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
+        let bindings = self
+            .backend
+            .bind_capabilities(session_id, capabilities)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.capability_bindings = Some(bindings.clone());
+        lease.capabilities_bound = true;
+
         let root = self.config.temp_root.as_deref().map(Path::new);
         lease.temp_path = self
             .backend
-            .create_temp(session_id, root, capabilities)
+            .create_temp(session_id, root, capabilities, &bindings)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
         self.backend
-            .apply_acl(policy, capabilities)
+            .apply_acl(policy, capabilities, &bindings)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.acl_applied = true;
 
@@ -183,12 +204,12 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
         lease.firewall_applied = true;
 
         self.backend
-            .create_runtime(session_id, policy, capabilities)
+            .create_runtime(session_id, policy, capabilities, &bindings)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.runtime_ready = true;
 
         self.backend
-            .runner_handshake(session_id, &policy.policy_hash, capabilities)
+            .runner_handshake(session_id, &policy.policy_hash, capabilities, &bindings)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.runner_ready = true;
         Ok(())
@@ -260,11 +281,21 @@ mod tests {
             self.call("verify_host")
         }
 
+        fn bind_capabilities(
+            &self,
+            _session_id: SessionId,
+            _capabilities: &CapabilitySet,
+        ) -> Result<CapabilityBindings, SandboxError> {
+            self.call("bind_capabilities")?;
+            CapabilityBindings::new("S-1-5-21-1", "S-1-5-21-2", "S-1-5-21-3", "S-1-5-21-4")
+        }
+
         fn create_temp(
             &self,
             _session_id: SessionId,
             _root: Option<&Path>,
             _capabilities: &CapabilitySet,
+            _bindings: &CapabilityBindings,
         ) -> Result<Option<String>, SandboxError> {
             self.call("create_temp")?;
             Ok(Some(r"C:\SandboxTemp\session".into()))
@@ -274,6 +305,7 @@ mod tests {
             &self,
             _policy: &PolicySnapshot,
             _capabilities: &CapabilitySet,
+            _bindings: &CapabilityBindings,
         ) -> Result<(), SandboxError> {
             self.call("apply_acl")
         }
@@ -287,6 +319,7 @@ mod tests {
             _session_id: SessionId,
             _policy: &PolicySnapshot,
             _capabilities: &CapabilitySet,
+            _bindings: &CapabilityBindings,
         ) -> Result<(), SandboxError> {
             self.call("create_runtime")
         }
@@ -296,6 +329,7 @@ mod tests {
             _session_id: SessionId,
             _policy_hash: &str,
             _capabilities: &CapabilitySet,
+            _bindings: &CapabilityBindings,
         ) -> Result<(), SandboxError> {
             self.call("runner_handshake")
         }
@@ -369,6 +403,7 @@ mod tests {
             *calls.lock().expect("calls"),
             vec![
                 "verify_host",
+                "bind_capabilities",
                 "create_temp",
                 "apply_acl",
                 "apply_firewall",

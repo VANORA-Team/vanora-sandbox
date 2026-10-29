@@ -23,6 +23,45 @@ pub struct CapabilitySet {
     pub network_key: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityBindings {
+    pub workspace_sid: String,
+    pub session_sid: String,
+    pub temp_sid: String,
+    pub network_sid: String,
+}
+
+impl CapabilityBindings {
+    pub fn new(
+        workspace_sid: impl Into<String>,
+        session_sid: impl Into<String>,
+        temp_sid: impl Into<String>,
+        network_sid: impl Into<String>,
+    ) -> Result<Self, SandboxError> {
+        let value = Self {
+            workspace_sid: workspace_sid.into(),
+            session_sid: session_sid.into(),
+            temp_sid: temp_sid.into(),
+            network_sid: network_sid.into(),
+        };
+        for sid in [
+            &value.workspace_sid,
+            &value.session_sid,
+            &value.temp_sid,
+            &value.network_sid,
+        ] {
+            if sid.is_empty() || !sid.starts_with("S-") || sid.contains('\0') {
+                return Err(SandboxError::new(
+                    ErrorStage::SessionCreate,
+                    "CapabilityBindings",
+                    "capability binding must be a broker SID",
+                ));
+            }
+        }
+        Ok(value)
+    }
+}
+
 impl CapabilitySet {
     pub fn for_workspace(workspace: &str) -> Result<Self, SandboxError> {
         let workspace = normalize_windows_path(workspace)?;
