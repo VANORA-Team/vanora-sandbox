@@ -151,4 +151,19 @@ mod tests {
         invalid.runner_path = "runner.exe".into();
         assert!(invalid.validate().is_err());
     }
+
+    #[test]
+    fn control_pipe_identity_is_all_or_nothing() {
+        let mut invalid = config();
+        invalid.control_pipe_name = Some(r"\\.\pipe\sandbox-control".into());
+        assert!(invalid.validate().is_err());
+
+        let mut valid = config();
+        valid.control_pipe_name = Some(r"\\.\pipe\sandbox-control".into());
+        valid.control_user_sid = Some("S-1-5-21-1".into());
+        valid.validate().expect("complete control identity");
+
+        valid.control_pipe_name = Some(r"C:\not-a-pipe".into());
+        assert!(valid.validate().is_err());
+    }
 }
