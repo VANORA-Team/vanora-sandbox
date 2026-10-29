@@ -76,6 +76,7 @@ pub enum ControlReply {
     Session(Session),
     Spawn(SpawnResponse),
     Event(IpcFrame),
+    NoEvent,
     Status(Session),
     Accepted,
     Error(SandboxError),
@@ -405,5 +406,12 @@ mod tests {
         let decoded = ControlReplyFrame::decode(&encoded).expect("decode reply");
         assert_eq!(decoded.request_id, request_id);
         assert_eq!(decoded.reply, ControlReply::Accepted);
+    }
+
+    #[test]
+    fn idle_poll_has_an_explicit_non_error_reply() {
+        let frame = ControlReplyFrame::new(3, Uuid::new_v4(), ControlReply::NoEvent);
+        let decoded = ControlReplyFrame::decode(&frame.encode().unwrap()).unwrap();
+        assert_eq!(decoded, frame);
     }
 }

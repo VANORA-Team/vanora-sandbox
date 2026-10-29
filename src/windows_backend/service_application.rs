@@ -99,6 +99,13 @@ impl ProvisionedServiceApplication {
             .read_event(session_id)
     }
 
+    pub fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .poll_event(session_id)
+    }
+
     pub fn write_stdin(
         &self,
         session_id: crate::api::SessionId,
@@ -179,9 +186,9 @@ impl ProvisionedServiceApplication {
             ControlMessage::GetStatus { session_id } => {
                 self.get_status(session_id).map(ControlReply::Status)
             }
-            ControlMessage::ReadEvent { session_id } => {
-                self.read_event(session_id).map(ControlReply::Event)
-            }
+            ControlMessage::ReadEvent { session_id } => self
+                .poll_event(session_id)
+                .map(|event| event.map_or(ControlReply::NoEvent, ControlReply::Event)),
             ControlMessage::ReleaseSession { session_id } => {
                 self.release_session(session_id)?;
                 Ok(ControlReply::Accepted)

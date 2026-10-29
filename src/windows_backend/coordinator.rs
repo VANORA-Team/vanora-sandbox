@@ -769,6 +769,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         WindowsCoordinatorBackend::read_event(self, session_id)
     }
 
+    fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
+        WindowsCoordinatorBackend::poll_event(self, session_id)
+    }
+
     fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
         WindowsCoordinatorBackend::write_stdin(self, session_id, bytes)
     }
@@ -1062,35 +1066,56 @@ impl WindowsCoordinatorBackend {
         result
     }
 
+    /// Blocking library read; external control requests use poll_event instead.
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
-        let mut pipe_failed = false;
+        self.read_event_inner(session_id, false)?
+            .ok_or_else(|| backend_error(ErrorStage::Ipc, "blocking event read returned empty"))
+    }
+
+    pub fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
+        self.read_event_inner(session_id, true)
+    }
+
+    fn read_event_inner(
+        &self,
+        session_id: SessionId,
+        poll: bool,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
         let result = self.with_lease_mut(session_id, |lease| {
-            let frame = lease
+            let pipe = lease
                 .pipe
                 .as_ref()
-                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?
-                .read_frame();
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(error) => {
-                    // A broken pipe is a terminal control-plane failure. The
-                    // runner may have crashed, or it may still be executing
-                    // after losing its broker; both cases must fail closed.
-                    pipe_failed = true;
-                    return Err(error);
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
+            let frame = if poll {
+                pipe.try_read_frame()?
+            } else {
+                Some(pipe.read_frame()?)
+            };
+            let Some(frame) = frame else {
+                if !lease
+                    .runner
+                    .as_ref()
+                    .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner process is missing"))?
+                    .is_running()?
+                {
+                    return Err(backend_error(
+                        ErrorStage::Ipc,
+                        "runner exited without another event",
+                    ));
                 }
+                return Ok(None);
             };
             lease
                 .event_validator
                 .as_mut()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .accept(&frame)?;
-            Ok(frame)
+            Ok(Some(frame))
         });
-        if pipe_failed {
-            self.fail_closed_after_pipe_error(session_id);
-        }
+        // Transport errors, dead runners and malformed events all invalidate the
+        // control channel. Idle polls are successful and never terminate it.
         if result.is_err() {
+            self.fail_closed_after_pipe_error(session_id);
             let _ = self.persist_recovery(session_id);
         }
         result

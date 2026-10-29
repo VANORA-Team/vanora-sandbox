@@ -118,6 +118,10 @@ try {
                 type = 'read_event'
                 payload = @{ session_id = $sessionId }
             })
+            if ([string]$eventReply.type -eq 'no_event') {
+                Start-Sleep -Milliseconds 25
+                continue
+            }
             if ([string]$eventReply.type -ne 'event') { throw "Expected event for $text." }
             $event = $eventReply.payload
             if ([string]$event.message.type -eq 'spawn_started') {

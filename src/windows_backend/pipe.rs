@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -261,6 +261,37 @@ impl NamedPipeServer {
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
         let bytes = self.read_message()?;
         IpcFrame::decode(&bytes)
+    }
+
+    /// Poll one complete message without creating a pending read or consuming
+    /// a partial frame. The owner must serialize readers for this pipe.
+    pub fn try_read_frame(&self) -> Result<Option<IpcFrame>, SandboxError> {
+        let mut available = 0;
+        let mut message_bytes = 0;
+        if unsafe {
+            PeekNamedPipe(
+                self.handle.raw(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                &mut message_bytes,
+            )
+        } == 0
+        {
+            return Err(win32_error(ErrorStage::Ipc, "PeekNamedPipe"));
+        }
+        if available == 0 {
+            return Ok(None);
+        }
+        if message_bytes == 0 || message_bytes as usize > MAX_FRAME_LEN + 4 {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "PeekNamedPipe",
+                "invalid runner message size",
+            ));
+        }
+        self.read_frame().map(Some)
     }
 
     pub(crate) fn read_message(&self) -> Result<Vec<u8>, SandboxError> {

@@ -143,6 +143,13 @@ pub trait CoordinatorBackend: Send + Sync {
             "backend does not support workload events",
         ))
     }
+    fn poll_event(&self, _session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support event polling",
+        ))
+    }
     fn write_stdin(&self, _session_id: SessionId, _bytes: Vec<u8>) -> Result<(), SandboxError> {
         Err(SandboxError::new(
             ErrorStage::Ipc,
@@ -287,6 +294,10 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
 
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
         self.backend.read_event(session_id)
+    }
+
+    pub fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
+        self.backend.poll_event(session_id)
     }
 
     pub fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {

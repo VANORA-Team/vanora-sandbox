@@ -125,3 +125,11 @@ TTY 的 stdout/stderr 合并为包含终端转义序列的 stdout；`CloseStdin`
 该测试使用当前测试用户身份，不证明专用账户、ACL、Firewall 或 SCM 的隔离。
 六类兼容性用例的 pipe/TTY 实测报告写入
 `target/windows-runner-compatibility-report.json`，其中明确标记 `isolation_verified=false`。
+
+### 控制端点空闲事件轮询
+
+控制协议 `ReadEvent` 现在使用 `poll_event`：有完整 runner 消息时返回 `event`，
+空闲且 runner 存活时立即返回 `no_event`。空闲读取不会启动 30 秒阻塞 read、终止
+runner 或改变 workload 状态；传输错误、runner 意外退出和非法事件仍会 fail-closed。
+客户端收到 `no_event` 后应等待再请求，避免空转并消耗每连接 4096 个 request-id
+预算。底层库的 `read_event` 仍是有超时的阻塞接口，服务 RPC 使用非阻塞分支。

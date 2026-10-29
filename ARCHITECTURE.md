@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：64 个单元测试及 9 个真实 Windows runner 集成测试通过（2026-10-30）；
+- `cargo test --locked`：65 个单元测试及 10 个真实 Windows runner 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
@@ -647,3 +647,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 | Recovery | [`src/recovery.rs`](src/recovery.rs)、[`src/capability_registry.rs`](src/capability_registry.rs) |
 | Windows Service/CLI | [`src/service_host.rs`](src/service_host.rs)、[`src/windows_backend/service_application.rs`](src/windows_backend/service_application.rs)、[`src/bin/sandbox-broker.rs`](src/bin/sandbox-broker.rs)、[`src/bin/sandbox-runner.rs`](src/bin/sandbox-runner.rs) |
 
+
+### 控制事件轮询语义
+
+service `ReadEvent` 调用 `poll_event`，使用 PeekNamedPipe 只读取已到达的完整消息。
+无事件返回 `no_event`，不触发 timeout，也不持锁等待下一条事件；客户端负责延迟重试。
+断连、runner 已退出或非法事件会终止 runtime 并持久化 recovery。
+库的阻塞 `read_event` 保留原来的超时语义，不用于 service 控制请求。

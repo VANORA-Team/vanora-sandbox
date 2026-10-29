@@ -292,7 +292,7 @@ fn runner_crash_kills_job_owned_workload() {
     runner.child.wait().unwrap();
     // The runner's per-workload KILL_ON_JOB_CLOSE handle dies with it.
     assert_eq!(unsafe { WaitForSingleObject(workload.raw(), 5000) }, 0);
-    assert!(runner.pipe.read_frame().is_err());
+    assert!(runner.pipe.try_read_frame().is_err());
 }
 
 #[test]
@@ -361,4 +361,32 @@ fn required_compatibility_cases_run_through_pipe_and_conpty() {
         .join("target/windows-runner-compatibility-report.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+#[test]
+fn idle_poll_is_nonblocking_preserves_process_and_observes_later_exit() {
+    let mut runner = Runner::new(1024 * 1024, 10_000);
+    let pid = sleeping(&mut runner, false);
+    let workload = process_handle(pid);
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert!(runner.pipe.try_read_frame().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(unsafe { WaitForSingleObject(workload.raw(), 0) }, 258); // WAIT_TIMEOUT, still alive
+    runner.control(IpcMessage::Terminate {
+        reason: "poll test".into(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(event) = runner.pipe.try_read_frame().unwrap() {
+            runner.validator.accept(&event).unwrap();
+            assert!(matches!(event.message, IpcMessage::Exit { .. }));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runner.spawn(&cmd(), &["/d", "/s", "/c", "echo poll-reused"], false);
+    assert_eq!(runner.finish().2, IpcMessage::Exit { code: Some(0) });
 }

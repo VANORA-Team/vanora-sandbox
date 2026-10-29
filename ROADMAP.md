@@ -126,3 +126,14 @@
 仍待完成：管理员 SCM/Firewall/recovery 验收、真实 AppContainer 低盒或 MXC token、
 动态 read confinement、service control 并发与断连资源归属、完整隔离兼容性矩阵。
 当前宿主 token 未提升，默认 provisioning.json 不存在，因此不宣称管理员验收已通过。
+
+## 非破坏性事件轮询阶段（2026-10-30）
+
+- 为 runner pipe 增加 PeekNamedPipe 完整消息探测，空闲时不创建/取消 pending read。
+- `poll_event` 贯通 backend、provisioner、service adapter；控制 `ReadEvent` 返回
+  `event` 或 `no_event`，PowerShell E2E client 遇到空结果会延迟重试。
+- malformed event 与 transport failure 均立即使 session runtime fail-closed。
+- 真实 Windows 测试证明连续空轮询立即返回且 workload 仍存活，随后可以取消并接收
+  Exit、复用 session；runner crash 的 poll 返回断连错误。
+- 该阶段消除了空闲 ReadEvent 长时间持有 service/lease 锁的问题；其他阻塞操作、
+  多客户端并发、连接归属/断连清理和 listener stop/join 仍待完善。
