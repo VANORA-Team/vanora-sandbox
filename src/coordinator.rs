@@ -103,6 +103,9 @@ pub trait CoordinatorBackend: Send + Sync {
         bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError>;
     fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError>;
+    fn shutdown(&self) -> Result<(), SandboxError> {
+        Ok(())
+    }
 }
 
 pub struct SessionProvisioner<B> {
@@ -169,6 +172,10 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
                 &session.session.policy_hash,
             )
         })
+    }
+
+    pub fn shutdown(&self) -> Result<(), SandboxError> {
+        self.backend.shutdown()
     }
 
     fn provision_inner(
