@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use crate::error::{ErrorStage, SandboxError};
 
+use super::account::AccountToken;
 use super::handles::{OwnedHandle, OwnedSid, empty_handle};
 use super::win32_error;
 
@@ -50,6 +51,20 @@ impl RestrictedToken {
     /// `WRITE_RESTRICTED`. The caller owns the base token and must keep it
     /// broker-controlled.
     pub fn from_base(base: &OwnedHandle, spec: &RestrictedTokenSpec) -> Result<Self, SandboxError> {
+        Self::from_raw_base(base.raw(), spec)
+    }
+
+    pub fn from_account_token(
+        base: &AccountToken,
+        spec: &RestrictedTokenSpec,
+    ) -> Result<Self, SandboxError> {
+        Self::from_raw_base(base.raw(), spec)
+    }
+
+    fn from_raw_base(
+        base: windows_sys::Win32::Foundation::HANDLE,
+        spec: &RestrictedTokenSpec,
+    ) -> Result<Self, SandboxError> {
         if spec.restricting_sids.is_empty() {
             return Err(SandboxError::new(
                 ErrorStage::TokenCreate,
@@ -72,7 +87,7 @@ impl RestrictedToken {
         let mut raw = empty_handle();
         let ok = unsafe {
             CreateRestrictedToken(
-                base.raw(),
+                base,
                 DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
                 0,
                 null(),

@@ -19,6 +19,7 @@
 | 当前阶段 | 4B | `AclSnapshot`/`AclTransaction` 原始 security descriptor 捕获、回滚和未提交自动恢复 |
 | 当前阶段 | 4C | ConPTY RAII、resize、pseudoconsole process attribute，TTY 失败不降级 |
 | 当前阶段 | 4D | runner 首帧 handshake、session/PID/policy/image hash 校验和有超时 overlapped pipe I/O |
+| 当前阶段 | 4E | broker-owned `AccountToken` 到 `RestrictedToken` 的安全派生边界 |
 
 ## 下一阶段：Windows Service 集成
 
