@@ -31,8 +31,8 @@
 | 当前阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
 | 当前阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
 | 当前阶段 | 5N | runner session 多次顺序 Spawn、单 active child、Exit 后复用 session |
-| `pending` | 5O | broker event validator 跨顺序 workload 状态机：每次 Spawn begin、全局 sequence 保留、单 workload 输出预算和并发 Spawn 拒绝 |
-| 当前阶段 | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
+| `93a123d` | 5O | broker event validator 跨顺序 workload 状态机：每次 Spawn begin、全局 sequence 保留、单 workload 输出预算和并发 Spawn 拒绝 |
+| `41729e5` | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
@@ -60,12 +60,12 @@
 | 当前阶段 | 6J | terminate grace period、runner running probe、超时 Job tree terminate |
 | 当前阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
 | 当前阶段 | 6L | recovery startup capability hook 与 resource journal 协同，避免重复 revoke |
-| `pending` | 7I | account-scoped Firewall 共享、按 broker rule group 枚举 stale 规则并在启动时回收；profile 查询失败继续 fail-closed |
+| `2e57ade` | 7I | account-scoped Firewall 共享、按 broker rule group 枚举 stale 规则并在启动时回收；profile 查询失败继续 fail-closed |
 | `2e57ade` | 7J | pipe EOF/broken-pipe/写失败统一 fail-closed，关闭失效句柄、终止 runner 并保留 PID journal 供重启回收 |
-| `pending` | 8A | 显式 read-isolation backend 选择；AppContainer profile、read-root inheritance、动态 deny-read ACL monitor 和 crash recovery journal；MXC 缺失时 fail-closed |
-| `pending` | 7K | SCM 正常停止后写入 `stopped` marker，失败保持 `degraded` 并保留安全错误摘要 |
-| `pending` | 9A | Rust 兼容性 smoke matrix（PowerShell/cmd/Python/Node/CNG/DLL）与管理员 SCM install/start/stop/crash-restart 验收脚本 |
-| `pending` | 7I | Firewall COM 删除错误分类：规则不存在可幂等，权限/传输错误保留到 recovery |
+| `6bd9874` | 8A | 显式 read-isolation backend 选择；AppContainer-derived restricting SID、read-root inheritance、动态 deny-read ACL monitor 和 crash recovery journal；MXC 缺失时 fail-closed |
+| `cb16894` | 7K | SCM 正常停止后写入 `stopped` marker，失败保持 `degraded` 并保留安全错误摘要 |
+| `bd1f6f1` | 9A | Rust 兼容性 smoke matrix（PowerShell/cmd/Python/Node/CNG/DLL）与管理员 SCM install/start/stop/crash-restart 验收脚本 |
+| `10f644c` | 7I | Firewall COM 删除错误分类：规则不存在可幂等，权限/传输错误保留到 recovery |
 
 ## 下一阶段：Windows Service 验收与严格读取后端
 
