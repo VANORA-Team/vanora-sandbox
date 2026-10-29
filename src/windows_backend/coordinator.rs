@@ -226,6 +226,16 @@ impl WindowsCoordinatorBackend {
         self.startup_ready.load(Ordering::Acquire)
     }
 
+    pub fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
+        Ok(self
+            .leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .keys()
+            .copied()
+            .collect())
+    }
+
     pub fn shutdown(&self) -> Result<(), SandboxError> {
         self.startup_ready.store(false, Ordering::Release);
         self.write_service_state(ServiceLifecycle::Stopping, None)
@@ -614,6 +624,19 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
 
     fn shutdown(&self) -> Result<(), SandboxError> {
         self.shutdown_all()
+    }
+
+    fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
+        WindowsCoordinatorBackend::active_session_ids(self)
+    }
+
+    fn terminate_session(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        grace_ms: u64,
+    ) -> Result<(), SandboxError> {
+        self.terminate_with_grace(session_id, reason, grace_ms)
     }
 }
 

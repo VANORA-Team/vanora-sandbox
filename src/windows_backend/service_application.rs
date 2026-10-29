@@ -78,7 +78,23 @@ impl ServiceApplication for ProvisionedServiceApplication {
         let Some(provisioner) = self.provisioner.take() else {
             return Ok(());
         };
-        provisioner.shutdown()
+        let mut first_error = None;
+        let active = provisioner
+            .backend_active_session_ids()
+            .map_err(|error| {
+                first_error.get_or_insert(error);
+            })
+            .unwrap_or_default();
+        for session_id in active {
+            if let Err(error) = provisioner.backend_terminate(session_id, "service shutdown", 5_000)
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Err(error) = provisioner.shutdown() {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 

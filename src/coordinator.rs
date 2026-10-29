@@ -4,11 +4,11 @@
 //! one privileged operation at a time; they cannot expose a session until the
 //! final runner handshake succeeds.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::api::{Backend, Enforcement, Session, SessionId};
 use crate::capability::{CapabilityBindings, CapabilitySet};
-#[cfg(test)]
 use crate::error::ErrorStage;
 use crate::error::SandboxError;
 use crate::firewall::FirewallPlan;
@@ -106,6 +106,21 @@ pub trait CoordinatorBackend: Send + Sync {
     fn shutdown(&self) -> Result<(), SandboxError> {
         Ok(())
     }
+    fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
+        Ok(BTreeSet::new())
+    }
+    fn terminate_session(
+        &self,
+        _session_id: SessionId,
+        _reason: &str,
+        _grace_ms: u64,
+    ) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Terminate,
+            "CoordinatorBackend",
+            "backend does not support session termination",
+        ))
+    }
 }
 
 pub struct SessionProvisioner<B> {
@@ -176,6 +191,19 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
 
     pub fn shutdown(&self) -> Result<(), SandboxError> {
         self.backend.shutdown()
+    }
+
+    pub fn backend_active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
+        self.backend.active_session_ids()
+    }
+
+    pub fn backend_terminate(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        grace_ms: u64,
+    ) -> Result<(), SandboxError> {
+        self.backend.terminate_session(session_id, reason, grace_ms)
     }
 
     fn provision_inner(
