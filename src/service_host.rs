@@ -14,8 +14,10 @@ use windows_sys::Win32::System::Services::{
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
+use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
 use crate::error::{ErrorStage, SandboxError};
 use crate::service_state::{ServiceLifecycle, ServiceState};
+use crate::windows_backend::ControlPipeServer;
 
 static APPLICATION: OnceLock<Mutex<Option<Box<dyn ServiceApplication>>>> = OnceLock::new();
 static CONTROL: OnceLock<Mutex<Option<Sender<ServiceControl>>>> = OnceLock::new();
@@ -26,11 +28,21 @@ pub struct ServiceHostConfig {
     pub service_name: String,
     pub runtime_version: String,
     pub state_path: PathBuf,
+    pub control_pipe_name: Option<String>,
+    pub control_user_sid: Option<String>,
+    pub control_min_integrity_level: u32,
 }
 
 pub trait ServiceApplication: Send {
     fn start(&mut self) -> Result<(), SandboxError>;
     fn stop(&mut self) -> Result<(), SandboxError>;
+    fn handle_control(
+        &mut self,
+        _peer: &ControlPeerIdentity,
+        _frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError> {
+        Err(service_error("service application has no control adapter"))
+    }
 }
 
 pub fn install_service(
@@ -228,6 +240,40 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
         return;
     }
+    let control_server = match (
+        config.control_pipe_name.as_deref(),
+        config.control_user_sid.as_deref(),
+    ) {
+        (Some(pipe_name), Some(user_sid)) => {
+            match ControlPipeServer::create(pipe_name, user_sid, config.control_min_integrity_level)
+            {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
+                    if let Some(application) = APPLICATION.get() {
+                        if let Ok(mut application) = application.lock() {
+                            if let Some(application) = application.as_mut() {
+                                let _ = application.stop();
+                            }
+                        }
+                    }
+                    let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
+                    return;
+                }
+            }
+        }
+        (None, None) => None,
+        _ => {
+            let error =
+                service_error("control pipe name and control user SID must be configured together");
+            let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
+            let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
+            return;
+        }
+    };
+    if let Some(server) = control_server {
+        std::thread::spawn(move || run_control_server(server));
+    }
     let _ = set_status(
         status_handle,
         SERVICE_RUNNING,
@@ -265,6 +311,74 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 error.win32_error.unwrap_or(1),
             );
         }
+    }
+}
+
+fn run_control_server(server: ControlPipeServer) {
+    loop {
+        let peer = match server.accept_peer() {
+            Ok(Some(peer)) => peer,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        let mut last_sequence = 0u64;
+        let mut reply_sequence = 1u64;
+        let mut hello_seen = false;
+        let mut request_ids = std::collections::BTreeSet::new();
+        while let Ok(frame) = server.read_frame() {
+            let request_id = frame.request_id;
+            let result = if frame.sequence <= last_sequence {
+                Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlServer",
+                    "control sequence is duplicated or out of order",
+                ))
+            } else if !request_ids.insert(request_id) {
+                Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlServer",
+                    "control request id was replayed",
+                ))
+            } else if !hello_seen && !matches!(&frame.message, ControlMessage::Hello { .. }) {
+                Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlServer",
+                    "control Hello is required before service requests",
+                ))
+            } else if hello_seen && matches!(&frame.message, ControlMessage::Hello { .. }) {
+                Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlServer",
+                    "control Hello may only be sent once",
+                ))
+            } else {
+                last_sequence = frame.sequence;
+                if matches!(&frame.message, ControlMessage::Hello { .. }) {
+                    hello_seen = true;
+                }
+                APPLICATION
+                    .get()
+                    .and_then(|application| application.lock().ok())
+                    .and_then(|mut application| {
+                        application
+                            .as_mut()
+                            .map(|application| application.handle_control(&peer, frame))
+                    })
+                    .unwrap_or_else(|| Err(service_error("service application missing")))
+            };
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(error) => ControlReply::Error(error),
+            };
+            if server
+                .write_reply(reply_sequence, request_id, reply)
+                .is_err()
+            {
+                break;
+            }
+            reply_sequence = reply_sequence.saturating_add(1);
+        }
+        let _ = server.disconnect();
     }
 }
 

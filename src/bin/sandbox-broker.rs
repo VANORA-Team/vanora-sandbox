@@ -88,6 +88,9 @@ fn main() {
                 service_name: "WindowsAgentSandboxBroker".into(),
                 runtime_version: config.runtime_version,
                 state_path,
+                control_pipe_name: config.control_pipe_name,
+                control_user_sid: config.control_user_sid,
+                control_min_integrity_level: config.control_min_integrity_level,
             },
         ) {
             eprintln!("sandbox-broker service: {error}");

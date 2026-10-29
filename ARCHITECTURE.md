@@ -180,11 +180,14 @@ release_session(session_id)
   "recovery_registry": "C:\\ProgramData\\WindowsAgentSandbox\\recovery.json",
   "capability_registry": "C:\\ProgramData\\WindowsAgentSandbox\\capabilities.json",
   "service_state": "C:\\ProgramData\\WindowsAgentSandbox\\service-state.json",
-  "firewall_group": "WindowsAgentSandbox"
+  "firewall_group": "WindowsAgentSandbox",
+  "control_pipe_name": "\\\\.\\pipe\\WindowsAgentSandboxBroker",
+  "control_user_sid": "S-1-5-21-...",
+  "control_min_integrity_level": 8192
 }
 ```
 
-所有路径必须是绝对路径。密码通过 DPAPI machine scope 保存，service 读取后进入会清零的 `SecretBytes`/`AccountPassword`，不进入配置文件和 service state。
+所有路径必须是绝对路径。control pipe name 和 allowlisted client SID 必须成对配置；缺少它们时 service 不监听控制端点。密码通过 DPAPI machine scope 保存，service 读取后进入会清零的 `SecretBytes`/`AccountPassword`，不进入配置文件和 service state。
 
 ### 4.4 事务协调器：`src/coordinator.rs`
 

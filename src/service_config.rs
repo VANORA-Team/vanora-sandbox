@@ -24,6 +24,12 @@ pub struct ProvisioningConfig {
     pub service_state: PathBuf,
     pub firewall_group: String,
     #[serde(default)]
+    pub control_pipe_name: Option<String>,
+    #[serde(default)]
+    pub control_user_sid: Option<String>,
+    #[serde(default = "default_control_integrity_level")]
+    pub control_min_integrity_level: u32,
+    #[serde(default)]
     pub read_isolation_backend: ReadIsolationBackendKind,
     #[serde(default = "default_read_isolation_interval_ms")]
     pub read_isolation_interval_ms: u64,
@@ -59,6 +65,30 @@ impl ProvisioningConfig {
                 "readIsolationIntervalMs must be greater than zero",
             ));
         }
+        if self.control_min_integrity_level == 0 {
+            return Err(config_error(
+                "controlMinIntegrityLevel must be greater than zero",
+            ));
+        }
+        if self.control_pipe_name.is_some() != self.control_user_sid.is_some() {
+            return Err(config_error(
+                "controlPipeName and controlUserSid must be configured together",
+            ));
+        }
+        if let Some(pipe) = &self.control_pipe_name {
+            if !pipe.starts_with(r"\\.\pipe\") || pipe.contains('\0') {
+                return Err(config_error(
+                    "controlPipeName must use the Windows named-pipe namespace",
+                ));
+            }
+        }
+        if let Some(sid) = &self.control_user_sid {
+            if sid.is_empty() || !sid.starts_with("S-") || sid.contains('\0') {
+                return Err(config_error(
+                    "controlUserSid must be a broker-validated SID",
+                ));
+            }
+        }
         for (name, path) in [
             ("markerPath", &self.marker_path),
             ("runnerPath", &self.runner_path),
@@ -78,6 +108,10 @@ impl ProvisioningConfig {
 
 fn default_read_isolation_interval_ms() -> u64 {
     1_000
+}
+
+fn default_control_integrity_level() -> u32 {
+    8_192
 }
 
 fn config_error(message: impl Into<String>) -> SandboxError {
@@ -104,6 +138,9 @@ mod tests {
             firewall_group: "WindowsAgentSandbox".into(),
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
+            control_pipe_name: None,
+            control_user_sid: None,
+            control_min_integrity_level: 8_192,
         }
     }
 

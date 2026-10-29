@@ -64,13 +64,17 @@ impl ControlPipeServer {
         self.pipe.name()
     }
 
-    pub fn accept_peer(&self) -> Result<ControlPeerIdentity, SandboxError> {
+    pub fn accept_peer(&self) -> Result<Option<ControlPeerIdentity>, SandboxError> {
         let connection = self.pipe.accept(None)?;
         match self.authenticator.authenticate_pid(connection.client_pid) {
-            Ok(identity) => Ok(identity),
-            Err(error) => {
+            Ok(identity) => Ok(Some(identity)),
+            Err(_error) => {
                 let _ = self.pipe.disconnect();
-                Err(error)
+                // Authentication failures are isolated to this connection;
+                // the listener remains available for the next legitimate
+                // client. The detailed error is intentionally not sent to an
+                // unauthenticated peer.
+                Ok(None)
             }
         }
     }

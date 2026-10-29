@@ -1,8 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::api::SpawnRequest;
+use crate::api::{Session, SessionId};
+use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
 use crate::coordinator::{CoordinatorConfig, ProvisionedSession, SessionProvisioner};
 use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::IpcFrame;
@@ -19,6 +21,7 @@ use crate::windows_backend::{
 pub struct ProvisionedServiceApplication {
     config: ProvisioningConfig,
     provisioner: Option<SessionProvisioner<WindowsCoordinatorBackend>>,
+    sessions: Mutex<BTreeMap<SessionId, ProvisionedSession>>,
 }
 
 impl ProvisionedServiceApplication {
@@ -27,10 +30,11 @@ impl ProvisionedServiceApplication {
         Ok(Self {
             config,
             provisioner: None,
+            sessions: Mutex::new(BTreeMap::new()),
         })
     }
 
-    pub fn create_session(
+    fn create_session_lease(
         &self,
         policy: Policy,
         agent_id: &str,
@@ -41,14 +45,47 @@ impl ProvisionedServiceApplication {
             .provision_policy(policy, agent_id)
     }
 
-    pub fn release_session(&self, session: ProvisionedSession) -> Result<(), SandboxError> {
+    pub fn create_session(&self, policy: Policy, agent_id: &str) -> Result<Session, SandboxError> {
+        let lease = self.create_session_lease(policy, agent_id)?;
+        let session = lease.session.clone();
+        self.sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .insert(session.session_id, lease);
+        Ok(session)
+    }
+
+    pub fn release_session(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        let lease = self
+            .sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .remove(&session_id)
+            .ok_or_else(|| service_error("unknown service session"))?;
         self.provisioner
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
-            .release(session)
+            .release(lease)
+    }
+
+    pub fn get_status(&self, session_id: SessionId) -> Result<Session, SandboxError> {
+        self.sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .get(&session_id)
+            .map(|lease| lease.session.clone())
+            .ok_or_else(|| service_error("unknown service session"))
     }
 
     pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        if !self
+            .sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .contains_key(&request.session_id)
+        {
+            return Err(service_error("unknown service session"));
+        }
         self.provisioner
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
@@ -101,6 +138,52 @@ impl ProvisionedServiceApplication {
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
             .terminate_workload(session_id, reason)
+    }
+
+    pub fn handle_control_message(
+        &self,
+        _peer: &ControlPeerIdentity,
+        message: ControlMessage,
+    ) -> Result<ControlReply, SandboxError> {
+        match message {
+            ControlMessage::Hello { .. } => Ok(ControlReply::HelloAccepted {
+                protocol_version: crate::control::CONTROL_PROTOCOL_VERSION,
+            }),
+            ControlMessage::CreateSession { agent_id, policy } => self
+                .create_session(policy, &agent_id)
+                .map(ControlReply::Session),
+            ControlMessage::Spawn(request) => {
+                self.send_spawn(request)?;
+                Ok(ControlReply::Accepted)
+            }
+            ControlMessage::WriteStdin { session_id, bytes } => {
+                self.write_stdin(session_id, bytes)?;
+                Ok(ControlReply::Accepted)
+            }
+            ControlMessage::CloseStdin { session_id } => {
+                self.close_stdin(session_id)?;
+                Ok(ControlReply::Accepted)
+            }
+            ControlMessage::Resize {
+                session_id,
+                rows,
+                cols,
+            } => {
+                self.resize(session_id, rows, cols)?;
+                Ok(ControlReply::Accepted)
+            }
+            ControlMessage::Terminate { session_id, reason } => {
+                self.terminate_workload(session_id, &reason)?;
+                Ok(ControlReply::Accepted)
+            }
+            ControlMessage::GetStatus { session_id } => {
+                self.get_status(session_id).map(ControlReply::Status)
+            }
+            ControlMessage::ReleaseSession { session_id } => {
+                self.release_session(session_id)?;
+                Ok(ControlReply::Accepted)
+            }
+        }
     }
 }
 
@@ -169,10 +252,21 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 first_error.get_or_insert(error);
             }
         }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
         if let Err(error) = provisioner.shutdown() {
             first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn handle_control(
+        &mut self,
+        peer: &ControlPeerIdentity,
+        frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError> {
+        self.handle_control_message(peer, frame.message)
     }
 }
 
