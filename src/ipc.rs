@@ -22,6 +22,65 @@ pub struct RunnerExpectation {
     pub image_hash: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct IpcEventValidator {
+    session_id: SessionId,
+    last_sequence: u64,
+    output_bytes: u64,
+    max_output_bytes: u64,
+    terminal: bool,
+}
+
+impl IpcEventValidator {
+    pub fn new(session_id: SessionId, max_output_bytes: u64) -> Result<Self, SandboxError> {
+        if max_output_bytes == 0 {
+            return Err(ipc_error("max output bytes must be non-zero"));
+        }
+        Ok(Self {
+            session_id,
+            last_sequence: 0,
+            output_bytes: 0,
+            max_output_bytes,
+            terminal: false,
+        })
+    }
+
+    pub fn accept(&mut self, frame: &IpcFrame) -> Result<(), SandboxError> {
+        if self.terminal {
+            return Err(ipc_error("runner emitted an event after terminal state"));
+        }
+        if frame.session_id != self.session_id {
+            return Err(ipc_error("runner event session id mismatch"));
+        }
+        if frame.sequence <= self.last_sequence {
+            return Err(ipc_error(
+                "runner event sequence is duplicated or out of order",
+            ));
+        }
+        self.last_sequence = frame.sequence;
+        match &frame.message {
+            IpcMessage::Stdout(bytes) | IpcMessage::Stderr(bytes) => {
+                self.output_bytes = self
+                    .output_bytes
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| ipc_error("runner output byte counter overflow"))?;
+                if self.output_bytes > self.max_output_bytes {
+                    return Err(ipc_error("runner output exceeded broker policy budget"));
+                }
+            }
+            IpcMessage::Exit { .. } | IpcMessage::Error(_) => {
+                self.terminal = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn output_bytes(&self) -> u64 {
+        self.output_bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum IpcMessage {
@@ -252,5 +311,17 @@ mod tests {
         let frames = decoder.push(&bytes[2..]).expect("complete");
         assert_eq!(frames.len(), 2);
         assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn event_validator_rejects_replay_and_output_overflow() {
+        let session = SessionId::new_v4();
+        let mut validator = IpcEventValidator::new(session, 3).expect("validator");
+        let first = IpcFrame::new(1, session, IpcMessage::Stdout(vec![1, 2]));
+        validator.accept(&first).expect("first");
+        assert_eq!(validator.output_bytes(), 2);
+        assert!(validator.accept(&first).is_err());
+        let overflow = IpcFrame::new(2, session, IpcMessage::Stderr(vec![3, 4]));
+        assert!(validator.accept(&overflow).is_err());
     }
 }

@@ -50,6 +50,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - runner runtime 在 spawn 失败前先通过 IPC 发送 `Error`，并二次拒绝相对 executable/cwd、非法环境变量、NUL/换行值，避免只关闭 pipe 造成 broker 无法诊断。
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
+- `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。
 - `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner watchdog；超时发送 Error、kill workload，并由 wait path 发送 Exit，避免失控进程无限占用 Job/session。
 - coordinator 启动 runner 时把 `process.maxProcesses` 映射到 Job Object 的 active-process limit；Job 默认仍为 `KILL_ON_JOB_CLOSE`，不会因空 `JobLimits` 绕过策略。

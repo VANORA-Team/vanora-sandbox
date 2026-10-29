@@ -10,7 +10,7 @@ use crate::capability::{CapabilityBindings, CapabilitySet, SessionTemp};
 use crate::coordinator::{CoordinatorBackend, ResourceLease};
 use crate::error::{ErrorStage, SandboxError};
 use crate::firewall::{FirewallBackend, FirewallPlan};
-use crate::ipc::{IpcFrame, IpcMessage};
+use crate::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 use crate::read_isolation::ReadMaterializerConfig;
@@ -121,7 +121,7 @@ struct WindowsLease {
     policy: Option<PolicySnapshot>,
     policy_hash: Option<String>,
     next_sequence: AtomicU64,
-    last_inbound_sequence: u64,
+    event_validator: Option<IpcEventValidator>,
 }
 
 pub struct WindowsCoordinatorBackend {
@@ -207,7 +207,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     policy: None,
                     policy_hash: None,
                     next_sequence: AtomicU64::new(1),
-                    last_inbound_sequence: 0,
+                    event_validator: None,
                 },
             );
         Ok(bindings)
@@ -448,6 +448,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             lease.desktop = Some(desktop);
             lease.pipe = Some(pipe);
             lease.runner = Some(runner);
+            lease.event_validator = Some(IpcEventValidator::new(
+                session_id,
+                policy.policy.process.max_output_bytes,
+            )?);
             Ok(())
         })
     }
@@ -609,8 +613,11 @@ impl WindowsCoordinatorBackend {
                 .as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?
                 .read_frame()?;
-            validate_inbound_event(&frame, session_id, lease.last_inbound_sequence)?;
-            lease.last_inbound_sequence = frame.sequence;
+            lease
+                .event_validator
+                .as_mut()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
+                .accept(&frame)?;
             Ok(frame)
         })
     }
@@ -712,26 +719,6 @@ fn validate_spawn_request(
                 "workload environment is not allowed",
             ));
         }
-    }
-    Ok(())
-}
-
-fn validate_inbound_event(
-    frame: &IpcFrame,
-    session_id: SessionId,
-    previous_sequence: u64,
-) -> Result<(), SandboxError> {
-    if frame.session_id != session_id {
-        return Err(backend_error(
-            ErrorStage::Ipc,
-            "runner event session id mismatch",
-        ));
-    }
-    if frame.sequence <= previous_sequence {
-        return Err(backend_error(
-            ErrorStage::Ipc,
-            "runner event sequence is duplicated or out of order",
-        ));
     }
     Ok(())
 }
