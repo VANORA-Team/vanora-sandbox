@@ -249,7 +249,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             {
                 Ok(server) => Some(server),
                 Err(error) => {
-                    let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
                     if let Some(application) = APPLICATION.get() {
                         if let Ok(mut application) = application.lock() {
                             if let Some(application) = application.as_mut() {
@@ -257,6 +256,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                             }
                         }
                     }
+                    let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
                     let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
                     return;
                 }
@@ -266,6 +266,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         _ => {
             let error =
                 service_error("control pipe name and control user SID must be configured together");
+            if let Some(application) = APPLICATION.get() {
+                if let Ok(mut application) = application.lock() {
+                    if let Some(application) = application.as_mut() {
+                        let _ = application.stop();
+                    }
+                }
+            }
             let _ = write_state(config, ServiceLifecycle::Degraded, Some(&error));
             let _ = set_status(status_handle, SERVICE_STOPPED, 0, 0, 1);
             return;
