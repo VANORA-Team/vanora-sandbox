@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{ErrorStage, SandboxError};
@@ -45,6 +45,16 @@ pub struct FirewallPlan {
     pub mode: NetworkMode,
     pub allow_local_binding: bool,
     pub rules: Vec<FirewallRuleSpec>,
+}
+
+/// Result of reconciling rules owned by the broker's firewall group.
+///
+/// Rule names are returned so startup logs can explain exactly which stale
+/// objects were removed without exposing policy contents or command lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallReconcileReport {
+    pub removed_rule_names: Vec<String>,
+    pub preserved_rule_prefixes: Vec<String>,
 }
 
 impl FirewallPlan {
@@ -152,6 +162,20 @@ pub trait FirewallBackend: Send + Sync {
     fn apply(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
     fn verify(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
     fn remove(&self, plan: &FirewallPlan) -> Result<(), SandboxError>;
+
+    /// Remove broker-owned rules that do not belong to one of the currently
+    /// active rule prefixes. Implementations must leave rules outside their
+    /// configured broker group untouched. The default is intentionally a
+    /// no-op so test and future backends remain fail-closed until they opt in.
+    fn reconcile_stale(
+        &self,
+        active_rule_prefixes: &BTreeSet<String>,
+    ) -> Result<FirewallReconcileReport, SandboxError> {
+        Ok(FirewallReconcileReport {
+            preserved_rule_prefixes: active_rule_prefixes.iter().cloned().collect(),
+            ..FirewallReconcileReport::default()
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -166,9 +190,10 @@ impl FirewallBackend for InMemoryFirewall {
             .plans
             .lock()
             .map_err(|_| firewall_error("firewall plan store poisoned"))?;
-        if plans.contains_key(&plan.rule_prefix) {
-            return Err(firewall_error("firewall rule prefix already exists"));
-        }
+        // Account-scoped plans are deliberately shareable by sequential or
+        // concurrent sessions. Re-applying the same prefix replaces the
+        // broker-owned desired state after verification instead of treating a
+        // second session as a provisioning conflict.
         plans.insert(plan.rule_prefix.clone(), plan.clone());
         Ok(())
     }
@@ -189,16 +214,33 @@ impl FirewallBackend for InMemoryFirewall {
     }
 
     fn remove(&self, plan: &FirewallPlan) -> Result<(), SandboxError> {
-        let removed = self
-            .plans
+        self.plans
             .lock()
             .map_err(|_| firewall_error("firewall plan store poisoned"))?
             .remove(&plan.rule_prefix);
-        if removed.is_some() {
-            Ok(())
-        } else {
-            Err(firewall_error("firewall rule prefix does not exist"))
+        Ok(())
+    }
+
+    fn reconcile_stale(
+        &self,
+        active_rule_prefixes: &BTreeSet<String>,
+    ) -> Result<FirewallReconcileReport, SandboxError> {
+        let mut plans = self
+            .plans
+            .lock()
+            .map_err(|_| firewall_error("firewall plan store poisoned"))?;
+        let stale = plans
+            .keys()
+            .filter(|prefix| !active_rule_prefixes.contains(*prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        for prefix in &stale {
+            plans.remove(prefix);
         }
+        Ok(FirewallReconcileReport {
+            removed_rule_names: stale,
+            preserved_rule_prefixes: active_rule_prefixes.iter().cloned().collect(),
+        })
     }
 }
 
@@ -307,6 +349,23 @@ mod tests {
         firewall.apply(&plan).expect("apply");
         firewall.verify(&plan).expect("verify");
         firewall.remove(&plan).expect("remove");
+        assert!(firewall.verify(&plan).is_err());
+        firewall.remove(&plan).expect("idempotent remove");
+    }
+
+    #[test]
+    fn account_scoped_plan_can_be_shared_and_reconciled() {
+        let firewall = InMemoryFirewall::default();
+        let plan = FirewallPlan::from_policy(&policy(NetworkMode::Offline, false), "S-1-5-21-1")
+            .expect("plan");
+        firewall.apply(&plan).expect("first apply");
+        firewall.apply(&plan).expect("shared apply");
+        let active = BTreeSet::from([plan.rule_prefix.clone()]);
+        let report = firewall.reconcile_stale(&active).expect("reconcile");
+        assert!(report.removed_rule_names.is_empty());
+        firewall
+            .reconcile_stale(&BTreeSet::new())
+            .expect("stale reconcile");
         assert!(firewall.verify(&plan).is_err());
     }
 }

@@ -2,8 +2,9 @@ use std::ptr::null_mut;
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, LocalFree, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -193,7 +194,19 @@ impl NamedPipeServer {
     pub fn disconnect(&self) -> Result<(), SandboxError> {
         let ok = unsafe { DisconnectNamedPipe(self.handle.raw()) };
         if ok == 0 {
-            return Err(win32_error(ErrorStage::Ipc, "DisconnectNamedPipe"));
+            let error = unsafe { GetLastError() };
+            // Disconnect is intentionally idempotent. The peer may already
+            // have closed the pipe, which is the exact state cleanup is
+            // trying to establish.
+            if is_pipe_disconnect_code(error) {
+                return Ok(());
+            }
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "DisconnectNamedPipe",
+                "failed to disconnect named pipe",
+            )
+            .with_win32_error(error));
         }
         Ok(())
     }
@@ -219,6 +232,14 @@ impl NamedPipeServer {
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
         let mut bytes = vec![0u8; MAX_FRAME_LEN + 4];
         let read = self.overlapped_read(&mut bytes)? as usize;
+        if read == 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ReadFile(named pipe)",
+                "runner named pipe disconnected",
+            )
+            .with_win32_error(ERROR_BROKEN_PIPE));
+        }
         bytes.truncate(read);
         IpcFrame::decode(&bytes)
     }
@@ -391,7 +412,7 @@ impl NamedPipeClient {
             };
             if ok == 0 {
                 let error = unsafe { GetLastError() };
-                if error == 109 || error == 232 {
+                if is_pipe_disconnect_code(error) {
                     return Ok(());
                 }
                 return Err(SandboxError::new(
@@ -400,6 +421,9 @@ impl NamedPipeClient {
                     "runner pipe wait failed",
                 )
                 .with_win32_error(error));
+            }
+            if read == 0 {
+                return Ok(());
             }
         }
     }
@@ -422,6 +446,17 @@ impl NamedPipeClient {
         encoded.extend_from_slice(&payload);
         IpcFrame::decode(&encoded)
     }
+}
+
+pub(crate) fn is_pipe_disconnect_code(error: u32) -> bool {
+    matches!(
+        error,
+        ERROR_BROKEN_PIPE
+            | ERROR_PIPE_NOT_CONNECTED
+            | ERROR_NO_DATA
+            | ERROR_OPERATION_ABORTED
+            | ERROR_HANDLE_EOF
+    )
 }
 
 fn read_sync(
@@ -466,5 +501,15 @@ mod tests {
             build_pipe_sddl(&["S-1-5-18".into(), "S-1-5-32-545".into()]),
             "D:(A;;GA;;;S-1-5-18)(A;;GA;;;S-1-5-32-545)"
         );
+    }
+
+    #[test]
+    fn classifies_all_terminal_pipe_disconnects() {
+        assert!(is_pipe_disconnect_code(ERROR_BROKEN_PIPE));
+        assert!(is_pipe_disconnect_code(ERROR_PIPE_NOT_CONNECTED));
+        assert!(is_pipe_disconnect_code(ERROR_NO_DATA));
+        assert!(is_pipe_disconnect_code(ERROR_OPERATION_ABORTED));
+        assert!(is_pipe_disconnect_code(ERROR_HANDLE_EOF));
+        assert!(!is_pipe_disconnect_code(5));
     }
 }

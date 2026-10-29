@@ -591,8 +591,19 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         drop(owned.pipe.take());
         let mut first_error = None;
         if let Some(plan) = owned.firewall_plan.take() {
-            if let Err(error) = self.firewall.remove(&plan) {
-                first_error.get_or_insert(error);
+            // Firewall rules are account-scoped and may be shared by more
+            // than one session. Only remove the rule prefix when no other
+            // live lease still references it.
+            let still_in_use = state.values().any(|other| {
+                other
+                    .firewall_plan
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.rule_prefix == plan.rule_prefix)
+            });
+            if !still_in_use {
+                if let Err(error) = self.firewall.remove(&plan) {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         for snapshot in owned.acl_snapshots.iter().rev() {
@@ -668,12 +679,29 @@ impl WindowsCoordinatorBackend {
         &self,
         active_sessions: &BTreeSet<SessionId>,
     ) -> Result<Vec<SessionId>, SandboxError> {
+        let capability_recovered = self.capabilities.reconcile_stale(active_sessions)?;
+        let capability_recovered = capability_recovered.into_iter().collect::<BTreeSet<_>>();
+        let mut registry = self
+            .config
+            .recovery_registry
+            .as_ref()
+            .map(RecoveryRegistry::load)
+            .transpose()?
+            .unwrap_or_else(RecoveryRegistry::empty);
+        let active_rule_prefixes = registry
+            .leases
+            .iter()
+            .filter(|lease| active_sessions.contains(&lease.session_id))
+            .filter_map(|lease| lease.firewall_plan.as_ref())
+            .map(|plan| plan.rule_prefix.clone())
+            .collect::<BTreeSet<_>>();
+        // Enumerate the configured broker group on every service start. This
+        // handles crashes that happened before a recovery lease was journaled
+        // and removes old rules whose session record is gone.
+        self.firewall.reconcile_stale(&active_rule_prefixes)?;
         let Some(path) = &self.config.recovery_registry else {
             return Ok(Vec::new());
         };
-        let capability_recovered = self.capabilities.reconcile_stale(active_sessions)?;
-        let capability_recovered = capability_recovered.into_iter().collect::<BTreeSet<_>>();
-        let mut registry = RecoveryRegistry::load(path)?;
         let stale = registry.stale(active_sessions);
         let mut recovered = Vec::new();
         for lease in stale {
@@ -684,8 +712,10 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if let Some(plan) = &lease.firewall_plan {
-                if let Err(error) = self.firewall.remove(plan) {
-                    failed.get_or_insert(error);
+                if !active_rule_prefixes.contains(&plan.rule_prefix) {
+                    if let Err(error) = self.firewall.remove(plan) {
+                        failed.get_or_insert(error);
+                    }
                 }
             }
             for snapshot in lease.acl_snapshots.iter().rev() {
@@ -821,6 +851,7 @@ impl WindowsCoordinatorBackend {
     }
 
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
+        let mut pipe_failed = false;
         let result = self.with_lease_mut(session_id, |lease| {
             let frame = lease
                 .pipe
@@ -830,17 +861,10 @@ impl WindowsCoordinatorBackend {
             let frame = match frame {
                 Ok(frame) => frame,
                 Err(error) => {
-                    if lease
-                        .runner
-                        .as_ref()
-                        .and_then(|runner| runner.is_running().ok())
-                        .unwrap_or(false)
-                    {
-                        if let Some(runner) = &lease.runner {
-                            let _ = runner.terminate(1);
-                        }
-                    }
-                    lease.lifecycle = LeaseLifecycle::Exited;
+                    // A broken pipe is a terminal control-plane failure. The
+                    // runner may have crashed, or it may still be executing
+                    // after losing its broker; both cases must fail closed.
+                    pipe_failed = true;
                     return Err(error);
                 }
             };
@@ -851,6 +875,9 @@ impl WindowsCoordinatorBackend {
                 .accept(&frame)?;
             Ok(frame)
         });
+        if pipe_failed {
+            self.fail_closed_after_pipe_error(session_id);
+        }
         if result.is_err() {
             let _ = self.persist_recovery(session_id);
         }
@@ -941,14 +968,38 @@ impl WindowsCoordinatorBackend {
     }
 
     fn send_control(&self, session_id: SessionId, message: IpcMessage) -> Result<(), SandboxError> {
-        self.with_lease_mut(session_id, |lease| {
+        let result = self.with_lease_mut(session_id, |lease| {
             let pipe = lease
                 .pipe
                 .as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
             let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
             pipe.write_frame(&IpcFrame::new(sequence, session_id, message))
-        })
+        });
+        if result.is_err() {
+            self.fail_closed_after_pipe_error(session_id);
+            let _ = self.persist_recovery(session_id);
+        }
+        result
+    }
+
+    /// Tear down the control handles immediately after any pipe read/write
+    /// failure. The recovery journal is kept with the runner PID so a service
+    /// restart can terminate a process whose handle was lost with the pipe.
+    fn fail_closed_after_pipe_error(&self, session_id: SessionId) {
+        let _ = self.with_lease_mut(session_id, |lease| {
+            let runner = lease.runner.take();
+            if let Some(process) = runner.as_ref() {
+                let running = process.is_running().unwrap_or(true);
+                if running {
+                    let _ = process.terminate(1);
+                }
+            }
+            drop(runner);
+            lease.pipe.take();
+            lease.lifecycle = LeaseLifecycle::Exited;
+            Ok(())
+        });
     }
 }
 

@@ -59,10 +59,12 @@
 | 当前阶段 | 6J | terminate grace period、runner running probe、超时 Job tree terminate |
 | 当前阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
 | 当前阶段 | 6L | recovery startup capability hook 与 resource journal 协同，避免重复 revoke |
+| `pending` | 7I | account-scoped Firewall 共享、按 broker rule group 枚举 stale 规则并在启动时回收；profile 查询失败继续 fail-closed |
+| `pending` | 7J | pipe EOF/broken-pipe/写失败统一 fail-closed，关闭失效句柄、终止 runner 并保留 PID journal 供重启回收 |
 
-## 下一阶段：Windows Service 集成
+## 下一阶段：Windows Service 验收与严格读取后端
 
-需要新增一个受保护的 service coordinator，把下列步骤串成单个 fail-closed 事务：
+现有受保护的 service coordinator 已把下列步骤串成单个 fail-closed 事务，下一步要在真实管理员主机逐项验收并补齐严格读取后端：
 
 1. 读取并验证 setup marker 和 runner hash；
 2. 检查 offline/online 账户、SID、服务目录 DACL 和 Firewall profile；
@@ -87,4 +89,4 @@
 
 ## 当前声明
 
-当前仓库已经有可编译、可测试的 Windows 原语，但尚未把它们组成可直接部署的 Windows Service。命令行 broker/runner 在 service backend 缺失时仍然明确拒绝执行。任何把当前工程用于实际 Agent workload 的集成，都必须先完成上面的 coordinator 和验收 gate。
+当前仓库已经把主要原语组成 Windows Service coordinator，并提供真实 SCM dispatcher/install 命令。仍需在管理员 Windows 主机完成安装、启动、停止、崩溃恢复和多 workload 验收；AppContainer/MXC 读取后端也必须在真实 token 下验证后才能把默认 enforcement 提升为 full。

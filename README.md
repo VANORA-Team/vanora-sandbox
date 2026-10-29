@@ -31,7 +31,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `NamedPipeServer`，使用随机 pipe 名、首实例检查、仅允许 broker 指定 SID 的 SDDL、message mode、overlapped 连接超时和 runner client PID 校验。
 - `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 - `capability.rs` 为 workspace 生成 canonical path 稳定 key，为 session/temp/network 生成独立随机 key，并为每个 session 创建只属于该 session 的 `TEMP`/`TMP` 目录。
-- `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；`FirewallBackend` 的 apply/verify/remove 是后续 Windows Firewall/WFP 实现的 fail-closed 接口，当前 `InMemoryFirewall` 只用于协议测试。
+- `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；同一账户的多个 session 可以共享规则前缀，启动时按 broker rule group 枚举并回收 stale 规则。
 - Windows backend 已提供 `NetFwBackend`，通过 `INetFwPolicy2`/`INetFwRule3` 创建、替换、回读和删除 account-SID 规则；COM 初始化、规则操作或 SID 回读失败都会返回 Firewall 错误。
 - `PrivateDesktop` 生成 broker 控制的 desktop handle，`ProcessSpec.desktop` 可把经过校验的 `winsta0\\desktop` 写入 `STARTUPINFOW.lpDesktop`；desktop DACL participant 配置仍必须由 provisioning 完成。
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
@@ -57,7 +57,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - service application 现在从 `SANDBOX_PROVISIONING_CONFIG`（默认 ProgramData provisioning.json）加载无密码配置，读取 DPAPI machine credential blob，创建 `AccountToken`、local-group provider、Firewall backend 和 `WindowsCoordinatorBackend`，成功执行 `startup()` 后才进入 Ready。
 - coordinator startup 会验证 Windows Firewall Domain/Private/Public profiles 都已启用；profile disabled 或 COM 查询失败会写 degraded 并拒绝新 session。
 - service stop 会枚举 coordinator active sessions，先执行 grace terminate（超时 kill Job tree），再 shutdown coordinator；第一个终止/清理错误会返回并写入 degraded 状态。
-- `read_event` 遇到 named-pipe disconnect/ReadFile 错误时，会检查 runner 是否仍在运行，必要时立即 terminate Job、标记 session exited 并持久化 recovery，避免 runner 脱离 broker 控制。
+- `read_event` 遇到 named-pipe disconnect/ReadFile 错误时，会立即终止仍存活的 runner、关闭失效的 pipe handle、标记 session exited 并持久化 recovery；写控制帧失败走同一 fail-closed 路径，避免 runner 脱离 broker 控制。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。
@@ -84,11 +84,12 @@ ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 
 
 ## 当前边界
 
-当前版本还没有把 Windows 原语接入 Windows Service、账户 provisioning、named-pipe
-broker 或统一 `Broker` 实现，也没有完成 Firewall/WFP、Private Desktop、ConPTY 和
-严格读取隔离。`PolicySnapshot` 中显式记录了 deny glob 是启动快照、hard link 是基于
-路径等限制。接入 service 时必须保留每一步的 structured error，并在 setup、ACL、token、
-Job、stdio 或 runner 验证失败时拒绝启动 workload。
+SCM service、账户登录、named-pipe runner、Firewall、Private Desktop、ConPTY、ACL
+回滚和 recovery journal 已接入 Windows coordinator。严格读取隔离仍分为两个层次：默认
+ACL backend 对 deny glob 做 bounded materialization，并在每次 Spawn 前和后台轮询中
+fail-closed；AppContainer/MXC backend 需要显式启用并在目标 Windows 版本上完成真实 token
+和兼容性验收。`PolicySnapshot` 会保留这些 enforcement limitations，任何 setup、ACL、
+token、Job、stdio、Firewall 或 runner 验证失败都会拒绝启动 workload。
 
 ## 验证
 
