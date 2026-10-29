@@ -183,3 +183,20 @@
 - application cleanup 在 listener join 之后，停止/错误 marker 写入失败也不跳过回收。
 - 7 项真实新测试覆盖 accept/read/write cancel、暂停准入、拒绝客户端、in-flight callback、
   stop 幂等及同名 pipe 复用；这些不替代管理员 SCM 和长 provisioning 取消验收。
+
+## Firewall Automation 枚举与 recovery 身份阶段（2026-10-30）
+
+- 真实只读枚举复现 IEnumUnknown QI 返回 0x80004002；改用 IEnumVARIANT 后，本机
+  574 条规则枚举成功。新增 read-only inventory，和 stale cleanup 复用 selector。
+- 修复 fetched=0 会掩盖 HRESULT 失败的问题，VARIANT 在所有退出路径释放。
+- 将 stale runner quiesce 移到 capability/Firewall/ACL 清理前；失败会保留资源与 journal。
+- 新 journal 绑定 PID + creation FILETIME，恢复沿用同一 process handle 终止与等待；
+  不误杀复用 PID。旧记录能读取，存活但缺身份绑定时 fail-closed，避免按裸 PID 杀进程。
+- 新增只读 Firewall COM 测试、2 项真实 process recovery 测试、旧 schema/坏绑定测试。
+  管理员 Firewall 变更、SCM crash-restart 和跨进程树网络边界仍待完整验收。
+
+- RecoveryProgress 对部分失败保留 journal 并返回 Err，避免残留 ACL/资源被误报 Ready；
+  Desktop open/close 错误也进入结果。重复启动通过 SID 不再映射的 OS 证据确认旧 group
+  已撤销，不把缺失 registry 文件当作完成。全量 75 单元 + 28 Windows 集成测试通过。
+- 后续实际验证优先项：PrivateDesktop 所需 handle access 与 service 当前 window station；
+  Firewall detached rule 的 SID SDDL/协议端口表达，再做管理员真实网络与恢复测试。

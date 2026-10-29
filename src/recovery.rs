@@ -43,6 +43,8 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub runner_pid: Option<u32>,
     #[serde(default)]
+    pub runner_creation_time_100ns: Option<u64>,
+    #[serde(default)]
     pub pipe_name: Option<String>,
     pub created_unix_ms: u128,
     #[serde(default = "default_lifecycle")]
@@ -78,6 +80,7 @@ impl RecoveryRegistry {
 
     pub fn upsert(&mut self, lease: RecoveryLease) -> Result<(), SandboxError> {
         self.validate()?;
+        validate_runner_binding(&lease)?;
         if lease.policy_hash.is_empty()
             || lease.acl_snapshots.is_empty() && lease.firewall_plan.is_none()
         {
@@ -141,12 +144,59 @@ impl RecoveryRegistry {
         }
         let mut sessions = BTreeSet::new();
         for lease in &self.leases {
+            validate_runner_binding(lease)?;
             if lease.policy_hash.is_empty() || !sessions.insert(lease.session_id) {
                 return Err(recovery_error("recovery registry contains invalid lease"));
             }
         }
         Ok(())
     }
+}
+
+/// Persist successful cleanup while retaining failed leases. A failed batch
+/// must never become a successful startup merely because retry state was saved.
+pub(crate) struct RecoveryProgress {
+    registry: RecoveryRegistry,
+    recovered: Vec<Uuid>,
+    failure: Option<SandboxError>,
+}
+impl RecoveryProgress {
+    pub(crate) fn new(registry: RecoveryRegistry) -> Self {
+        Self {
+            registry,
+            recovered: Vec::new(),
+            failure: None,
+        }
+    }
+    pub(crate) fn record(&mut self, lease: &RecoveryLease, error: Option<SandboxError>) {
+        if let Some(error) = error {
+            self.failure.get_or_insert(
+                error
+                    .with_session(lease.session_id)
+                    .with_policy_hash(&lease.policy_hash),
+            );
+        } else {
+            self.registry.remove(lease.session_id);
+            self.recovered.push(lease.session_id);
+        }
+    }
+    pub(crate) fn finish(self, path: &Path) -> Result<Vec<Uuid>, SandboxError> {
+        self.registry.write_atomic(path)?;
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        Ok(self.recovered)
+    }
+}
+
+fn validate_runner_binding(lease: &RecoveryLease) -> Result<(), SandboxError> {
+    if lease.runner_pid == Some(0)
+        || lease.runner_creation_time_100ns == Some(0)
+        || (lease.runner_creation_time_100ns.is_some() && lease.runner_pid.is_none())
+    {
+        return Err(recovery_error("invalid recovery runner identity binding"));
+    }
+    Ok(())
 }
 
 fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
@@ -234,10 +284,58 @@ mod tests {
             app_container_name: None,
             app_container_sid: None,
             runner_pid: None,
+            runner_creation_time_100ns: None,
             pipe_name: None,
             created_unix_ms: 0,
             lifecycle: LeaseLifecycle::Ready,
         }
+    }
+
+    #[test]
+    fn partial_cleanup_persists_retry_state_and_fails_the_readiness_gate() {
+        let dir = std::env::temp_dir().join(format!("recovery-batch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery.json");
+        let successful = lease(Uuid::new_v4());
+        let failed = lease(Uuid::new_v4());
+        let mut registry = RecoveryRegistry::empty();
+        registry.upsert(successful.clone()).unwrap();
+        registry.upsert(failed.clone()).unwrap();
+        let mut progress = RecoveryProgress::new(registry);
+        progress.record(&successful, None);
+        progress.record(
+            &failed,
+            Some(
+                SandboxError::new(ErrorStage::Acl, "SetFileSecurityW", "injected failure")
+                    .with_win32_error(5),
+            ),
+        );
+        let error = progress.finish(&path).unwrap_err();
+        assert_eq!(error.session_id, Some(failed.session_id));
+        assert_eq!(error.win32_error, Some(5));
+        let saved = RecoveryRegistry::load(&path).unwrap();
+        assert_eq!(saved.leases.len(), 1);
+        assert_eq!(saved.leases[0].session_id, failed.session_id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accepts_legacy_identity_but_rejects_invalid_new_bindings() {
+        let mut old = lease(Uuid::new_v4());
+        old.runner_pid = Some(1234);
+        let mut encoded = serde_json::to_value(&old).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("runner_creation_time_100ns");
+        let decoded: RecoveryLease = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.runner_creation_time_100ns, None);
+        RecoveryRegistry::empty().upsert(decoded).unwrap();
+        old.runner_creation_time_100ns = Some(0);
+        assert!(RecoveryRegistry::empty().upsert(old.clone()).is_err());
+        old.runner_creation_time_100ns = Some(123);
+        old.runner_pid = None;
+        assert!(RecoveryRegistry::empty().upsert(old).is_err());
     }
 
     #[test]

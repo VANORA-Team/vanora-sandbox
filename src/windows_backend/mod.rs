@@ -37,12 +37,12 @@ pub use coordinator::{
     WindowsCoordinatorConfig,
 };
 pub use desktop::PrivateDesktop;
-pub use firewall::NetFwBackend;
+pub use firewall::{FirewallRuleInventory, NetFwBackend};
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
 pub use local_group::LocalGroupCapabilityProvisioner;
 pub use pipe::{NamedPipeClient, NamedPipeServer, NamedPipeSpec, PipeConnection};
-pub use process::{ProcessSpec, SpawnedProcess};
+pub use process::{ProcessSpec, SpawnedProcess, reap_recorded_process};
 pub use pty::{ConPty, ConPtyStreams};
 pub use read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};

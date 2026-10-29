@@ -27,15 +27,10 @@ use super::account::AccountToken;
 use super::acl::{AclSnapshot, apply_writable_root, writable_root_acl_paths};
 use super::desktop::PrivateDesktop;
 use super::firewall::NetFwBackend;
-use super::handles::OwnedHandle;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
 use super::read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 use super::token::{RestrictedToken, RestrictedTokenSpec};
-use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-};
 
 pub trait CapabilityProvisioner: Send + Sync {
     fn bind(
@@ -56,6 +51,16 @@ pub trait CapabilityProvisioner: Send + Sync {
         account_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError>;
+    /// Verify a prior startup already revoked a journal's bindings. The default
+    /// delegates to the provider's idempotent revoke contract.
+    fn confirm_stale_revoked(
+        &self,
+        _session_id: SessionId,
+        bindings: &CapabilityBindings,
+    ) -> Result<(), SandboxError> {
+        self.revoke(bindings)
+    }
+
     fn reconcile_stale(
         &self,
         _active_sessions: &BTreeSet<SessionId>,
@@ -152,6 +157,7 @@ struct WindowsLease {
     pipe: Option<NamedPipeServer>,
     runner: Option<SpawnedProcess>,
     runner_pid: Option<u32>,
+    runner_creation_time_100ns: Option<u64>,
     pipe_name: Option<String>,
     policy: Option<PolicySnapshot>,
     policy_hash: Option<String>,
@@ -331,6 +337,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     pipe: None,
                     runner: None,
                     runner_pid: None,
+                    runner_creation_time_100ns: None,
                     pipe_name: None,
                     policy: None,
                     policy_hash: None,
@@ -670,6 +677,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             image_hash: setup.runner.sha256,
         };
         let runner_pid = runner.process_id();
+        let runner_creation_time = runner.creation_time_100ns()?;
         let pipe_name = pipe.name().to_owned();
         self.with_lease_mut(session_id, |lease| {
             lease.token = Some(token);
@@ -677,6 +685,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             lease.pipe = Some(pipe);
             lease.runner = Some(runner);
             lease.runner_pid = Some(runner_pid);
+            lease.runner_creation_time_100ns = Some(runner_creation_time);
             lease.pipe_name = Some(pipe_name);
             lease.event_validator = Some(IpcEventValidator::new(
                 session_id,
@@ -842,15 +851,29 @@ impl WindowsCoordinatorBackend {
         &self,
         active_sessions: &BTreeSet<SessionId>,
     ) -> Result<Vec<SessionId>, SandboxError> {
-        let capability_recovered = self.capabilities.reconcile_stale(active_sessions)?;
-        let capability_recovered = capability_recovered.into_iter().collect::<BTreeSet<_>>();
-        let mut registry = self
+        let registry = self
             .config
             .recovery_registry
             .as_ref()
             .map(RecoveryRegistry::load)
             .transpose()?
             .unwrap_or_else(RecoveryRegistry::empty);
+        let stale = registry.stale(active_sessions);
+        // Never remove a network block, ACL or capability while a stale
+        // runner could still execute. Ambiguous/failed process queries abort
+        // startup before any resource cleanup, keeping the journal for retry.
+        for lease in &stale {
+            if let Some(pid) = lease.runner_pid {
+                super::process::reap_recorded_process(pid, lease.runner_creation_time_100ns)
+                    .map_err(|error| {
+                        error
+                            .with_session(lease.session_id)
+                            .with_policy_hash(&lease.policy_hash)
+                    })?;
+            }
+        }
+        let capability_recovered = self.capabilities.reconcile_stale(active_sessions)?;
+        let capability_recovered = capability_recovered.into_iter().collect::<BTreeSet<_>>();
         let active_rule_prefixes = registry
             .leases
             .iter()
@@ -865,15 +888,9 @@ impl WindowsCoordinatorBackend {
         let Some(path) = &self.config.recovery_registry else {
             return Ok(Vec::new());
         };
-        let stale = registry.stale(active_sessions);
-        let mut recovered = Vec::new();
+        let mut progress = crate::recovery::RecoveryProgress::new(registry);
         for lease in stale {
             let mut failed = None;
-            if let Some(pid) = lease.runner_pid {
-                if let Err(error) = terminate_stale_runner(pid) {
-                    failed.get_or_insert(error);
-                }
-            }
             if let Some(plan) = &lease.firewall_plan {
                 if !active_rule_prefixes.contains(&plan.rule_prefix) {
                     if let Err(error) = self.firewall.remove(plan) {
@@ -899,13 +916,25 @@ impl WindowsCoordinatorBackend {
             if let (Some(desktop_name), Some(descriptor)) =
                 (&lease.desktop_name, &lease.desktop_descriptor)
             {
-                if let Some(handle) = PrivateDesktop::open_for_recovery(desktop_name)? {
-                    let restore = unsafe { PrivateDesktop::restore_descriptor(handle, descriptor) };
-                    unsafe {
-                        let _ =
-                            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+                match PrivateDesktop::open_for_recovery(desktop_name) {
+                    Ok(Some(handle)) => {
+                        if let Err(error) =
+                            unsafe { PrivateDesktop::restore_descriptor(handle, descriptor) }
+                        {
+                            failed.get_or_insert(error);
+                        }
+                        if unsafe {
+                            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle)
+                        } == 0
+                        {
+                            failed.get_or_insert(super::win32_error(
+                                ErrorStage::Desktop,
+                                "CloseDesktop(recovery)",
+                            ));
+                        }
                     }
-                    if let Err(error) = restore {
+                    Ok(None) => {}
+                    Err(error) => {
                         failed.get_or_insert(error);
                     }
                 }
@@ -916,17 +945,16 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if !capability_recovered.contains(&lease.session_id) {
-                if let Err(error) = self.capabilities.revoke(&lease.bindings) {
+                if let Err(error) = self
+                    .capabilities
+                    .confirm_stale_revoked(lease.session_id, &lease.bindings)
+                {
                     failed.get_or_insert(error);
                 }
             }
-            if failed.is_none() {
-                registry.remove(lease.session_id);
-                recovered.push(lease.session_id);
-            }
+            progress.record(&lease, failed);
         }
-        registry.write_atomic(path)?;
-        Ok(recovered)
+        progress.finish(path)
     }
 
     fn persist_recovery(&self, session_id: SessionId) -> Result<(), SandboxError> {
@@ -976,6 +1004,7 @@ impl WindowsCoordinatorBackend {
                 app_container_name,
                 app_container_sid,
                 runner_pid: lease.runner_pid,
+                runner_creation_time_100ns: lease.runner_creation_time_100ns,
                 pipe_name: lease
                     .pipe
                     .as_ref()
@@ -1356,44 +1385,4 @@ impl WindowsCoordinatorBackend {
 
 fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
     SandboxError::new(stage, "WindowsCoordinatorBackend", message)
-}
-
-fn terminate_stale_runner(pid: u32) -> Result<(), SandboxError> {
-    let raw = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if raw.is_null() {
-        // A missing process is already clean from a recovery perspective.
-        return Ok(());
-    }
-    let process = unsafe { OwnedHandle::from_raw(raw, "OpenProcess(recovery)")? };
-    let mut exit_code = 0u32;
-    let ok = unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) };
-    if ok == 0 {
-        return Err(backend_error(
-            ErrorStage::Terminate,
-            "GetExitCodeProcess failed during stale runner recovery",
-        ));
-    }
-    if exit_code == 259 {
-        let ok = unsafe { TerminateProcess(process.raw(), 1) };
-        if ok == 0 {
-            return Err(backend_error(
-                ErrorStage::Terminate,
-                "TerminateProcess failed during stale runner recovery",
-            ));
-        }
-        let wait = unsafe { WaitForSingleObject(process.raw(), 10_000) };
-        if wait != 0 {
-            return Err(backend_error(
-                ErrorStage::Terminate,
-                "stale runner did not terminate during recovery",
-            ));
-        }
-    }
-    Ok(())
 }

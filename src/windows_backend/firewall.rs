@@ -8,14 +8,21 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IEnumUnknown,
 };
+use windows::Win32::System::Ole::IEnumVARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN, VariantClear};
 use windows::core::{BSTR, Interface};
 
 use crate::error::{ErrorStage, SandboxError};
 use crate::firewall::{
     FirewallAction, FirewallBackend, FirewallDirection, FirewallPlan, FirewallReconcileReport,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRuleInventory {
+    pub enumerated_rules: usize,
+    pub owned_rule_names: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct NetFwBackend {
@@ -36,6 +43,21 @@ impl NetFwBackend {
     fn policy(&self) -> Result<INetFwPolicy2, SandboxError> {
         unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| com_error("CoCreateInstance(NetFwPolicy2)", error))
+    }
+
+    /// Read only: enumerate this broker group's managed rule names. This does
+    /// not change rules or require enabled profiles merely to inspect them.
+    pub fn owned_rule_names(&self) -> Result<Vec<String>, SandboxError> {
+        self.rule_inventory()
+            .map(|inventory| inventory.owned_rule_names)
+    }
+
+    pub fn rule_inventory(&self) -> Result<FirewallRuleInventory, SandboxError> {
+        with_com(|| {
+            let rules = unsafe { self.policy()?.Rules() }
+                .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
+            enumerate_owned_rules(&rules, &self.group)
+        })
     }
 
     pub fn verify_host_profiles(&self) -> Result<(), SandboxError> {
@@ -230,51 +252,15 @@ impl FirewallBackend for NetFwBackend {
             let policy = self.policy()?;
             let rules = unsafe { policy.Rules() }
                 .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
-            let enumerator = unsafe { rules._NewEnum() }
-                .map_err(|error| com_error("INetFwRules::_NewEnum", error))?
-                .cast::<IEnumUnknown>()
-                .map_err(|error| com_error("INetFwRules::_NewEnum::cast", error))?;
-            let mut stale_names = Vec::new();
-            loop {
-                let mut values = [None];
-                let mut fetched = 0u32;
-                let status = unsafe { enumerator.Next(&mut values, Some(&mut fetched)) };
-                // IEnumUnknown returns S_FALSE after the final item.
-                if status.0 == 1 || fetched == 0 {
-                    break;
-                }
-                if status.0 < 0 {
-                    return Err(com_error("IEnumUnknown::Next", status.into()));
-                }
-                let unknown = values[0]
-                    .take()
-                    .ok_or_else(|| firewall_error("firewall rule enumerator returned no item"))?;
-                let rule: INetFwRule = unknown
-                    .cast()
-                    .map_err(|error| com_error("IEnumUnknown::cast(INetFwRule)", error))?;
-                let grouping = unsafe { rule.Grouping() }
-                    .map_err(|error| com_error("INetFwRule::Grouping", error))?;
-                let grouping = String::try_from(&grouping).map_err(|error| {
-                    firewall_error(format!("invalid firewall grouping: {error}"))
-                })?;
-                if grouping != self.group {
-                    continue;
-                }
-                let name =
-                    unsafe { rule.Name() }.map_err(|error| com_error("INetFwRule::Name", error))?;
-                let name = String::try_from(&name).map_err(|error| {
-                    firewall_error(format!("invalid firewall rule name: {error}"))
-                })?;
-                if name.starts_with("AgentSandbox-")
-                    && !active_rule_prefixes
+            let stale_names = enumerate_owned_rules(&rules, &self.group)?
+                .owned_rule_names
+                .into_iter()
+                .filter(|name| {
+                    !active_rule_prefixes
                         .iter()
-                        .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}-")))
-                {
-                    stale_names.push(name);
-                }
-            }
-            stale_names.sort_unstable();
-            stale_names.dedup();
+                        .any(|prefix| *name == *prefix || name.starts_with(&format!("{prefix}-")))
+                })
+                .collect::<Vec<_>>();
             for name in &stale_names {
                 let name = BSTR::from(name.as_str());
                 remove_rule_if_present(&rules, &name)?;
@@ -285,6 +271,87 @@ impl FirewallBackend for NetFwBackend {
             })
         })
     }
+}
+
+fn enumerate_owned_rules(
+    rules: &windows::Win32::NetworkManagement::WindowsFirewall::INetFwRules,
+    group: &str,
+) -> Result<FirewallRuleInventory, SandboxError> {
+    // INetFwRules::_NewEnum is an Automation enumerator, not IEnumUnknown.
+    let enumerator = unsafe { rules._NewEnum() }
+        .map_err(|error| com_error("INetFwRules::_NewEnum", error))?
+        .cast::<IEnumVARIANT>()
+        .map_err(|error| com_error("INetFwRules::_NewEnum::cast(IEnumVARIANT)", error))?;
+    struct OwnedVariant(VARIANT);
+    impl Drop for OwnedVariant {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VariantClear(&mut self.0);
+            }
+        }
+    }
+    let mut stale_names = Vec::new();
+    let mut enumerated_rules = 0;
+    loop {
+        let mut value = OwnedVariant(VARIANT::default());
+        let mut fetched = 0;
+        let status = unsafe { enumerator.Next(std::slice::from_mut(&mut value.0), &mut fetched) };
+        // A failure must not be mistaken for end-of-enumeration when fetched=0.
+        if status.is_err() {
+            return Err(com_error("IEnumVARIANT::Next", status.into()));
+        }
+        if fetched == 0 {
+            if status.0 == 1 {
+                break;
+            }
+            return Err(firewall_error(
+                "firewall enumerator returned no item without S_FALSE",
+            ));
+        }
+        if fetched != 1 {
+            return Err(firewall_error("invalid firewall enumeration count"));
+        }
+        let inner = unsafe { &value.0.Anonymous.Anonymous };
+        let rule: INetFwRule = unsafe {
+            match inner.vt {
+                VT_DISPATCH => inner
+                    .Anonymous
+                    .pdispVal
+                    .as_ref()
+                    .ok_or_else(|| firewall_error("empty firewall dispatch"))?
+                    .cast()
+                    .map_err(|error| com_error("IDispatch::cast(INetFwRule)", error))?,
+                VT_UNKNOWN => inner
+                    .Anonymous
+                    .punkVal
+                    .as_ref()
+                    .ok_or_else(|| firewall_error("empty firewall unknown"))?
+                    .cast()
+                    .map_err(|error| com_error("IUnknown::cast(INetFwRule)", error))?,
+                _ => return Err(firewall_error("unexpected firewall VARIANT type")),
+            }
+        };
+        enumerated_rules += 1;
+        let grouping =
+            unsafe { rule.Grouping() }.map_err(|error| com_error("INetFwRule::Grouping", error))?;
+        let grouping = String::try_from(&grouping)
+            .map_err(|error| firewall_error(format!("invalid firewall grouping: {error}")))?;
+        if grouping != group {
+            continue;
+        }
+        let name = unsafe { rule.Name() }.map_err(|error| com_error("INetFwRule::Name", error))?;
+        let name = String::try_from(&name)
+            .map_err(|error| firewall_error(format!("invalid firewall rule name: {error}")))?;
+        if name.starts_with("AgentSandbox-") {
+            stale_names.push(name);
+        }
+    }
+    stale_names.sort_unstable();
+    stale_names.dedup();
+    Ok(FirewallRuleInventory {
+        enumerated_rules,
+        owned_rule_names: stale_names,
+    })
 }
 
 fn remove_rule_if_present(

@@ -83,7 +83,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `LocalGroupCapabilityProvisioner` 支持 `with_registry(...)` 和 `reconcile(active_sessions)`：绑定成功后持久化 workspace/temporary groups，启动恢复会删除 stale 临时组、更新 registry，workspace standing group 保留。
 - `recovery.rs` 持久化完整 resource journal（policy hash、bindings、ACL snapshots、Firewall plan、temp path、desktop name）；Windows coordinator 在 ACL/Firewall/runtime 阶段 atomic upsert，release 成功才 remove，`reconcile_recovery` 对 stale lease 做清理，失败记录保留重试。
 - recovery lease 还记录 runner PID/pipe name；启动 reconcile 会先打开并终止仍存活的 stale runner（等待确认退出），再处理 Firewall/ACL/temp/capability，避免 crash 后后台 descendant 继续运行。
-- coordinator startup reconcile 先调用 `CapabilityProvisioner::reconcile_stale`；若 local-group provider 已删除 stale 临时组，resource journal 不会再次误调用内存 lease revoke，避免 restart recovery 因“lease 不存在”失败。
+- coordinator startup reconcile 在确认记录的 stale runner 已退出后调用 `CapabilityProvisioner::reconcile_stale`；若 local-group provider 已删除 stale 临时组，resource journal 不会再次误调用内存 lease revoke，避免 restart recovery 因“lease 不存在”失败。
 - `WindowsCoordinatorBackend::terminate_with_grace` 先发 Terminate control frame，等待 runner 退出；grace 超时后调用 runner Job Object terminate，保证进程树最终收敛。
 - recovery lease 现在还保存原始 Private Desktop descriptor；startup 可打开残留 desktop、恢复 participant DACL 后关闭 handle，desktop 不存在时视为已清理，恢复失败则保留 journal 重试。
 - terminate-with-grace 会先把 recovery lifecycle 写成 `terminating`，优雅退出或 Job 强杀后写成 `exited`；service restart 可识别正在关闭的 session 并继续清理。
@@ -169,3 +169,20 @@ OVERLAPPED 完成前不释放事件或缓冲区。listener 异常退出会触发
 `tests/windows_listener.rs` 的 7 项真实 Windows 测试覆盖暂停/accept/idle read/写背压、
 未授权客户端、in-flight dispatch、重复 stop 和同名 pipe 重新绑定。已经准入的 callback
 仍需执行结束后才能 join；provisioning 的主动取消与管理员 SCM 整体验收仍待补齐。
+
+### Firewall 枚举与恢复顺序
+
+真实只读测试证实 INetFwRules::_NewEnum 不支持 IEnumUnknown（0x80004002）。现已使用
+IEnumVARIANT，处理 VT_DISPATCH/VT_UNKNOWN 并释放每个 VARIANT；枚举失败不会被当作
+集合结束。只读 inventory 和 stale reconcile 共用该路径，仅选择 configured group 中
+带 AgentSandbox- 前缀的规则。当前宿主成功枚举 574 条规则，测试未修改 Firewall。
+
+recovery 在删除 capability/group、Firewall rule 或恢复 ACL 前，先等待记录的 runner
+退出。新 journal 记录 PID + GetProcessTimes 的 creation FILETIME；PID 被复用时不会
+终止新进程，实际终止始终使用同一个已校验 handle。进程打开/查询失败会拒绝 startup。
+旧 journal 的存活 PID 缺少 creation time 时也会拒绝自动清理，要求管理员核实；该 PID 不存在或打开的对象已退出时仍可回收。真实管理员规则删除、生效性和完整进程树/网络恢复验收仍未完成。
+
+部分资源 cleanup 失败时，现在持久化剩余 lease 并向 startup 返回错误，阻止 Ready。
+此前已回收的 capability 不依赖 registry 缺席来猜测：通过 Windows LookupAccountSidW
+确认记录 SID 已不存在，避免重复恢复或丢失 catalog 后误报完成。当前全量回归为
+75 个单元测试与 28 个 Windows 集成测试；管理员资源变更验收仍待完成。

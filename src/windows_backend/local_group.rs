@@ -199,6 +199,48 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
         Ok(())
     }
 
+    fn confirm_stale_revoked(
+        &self,
+        _session_id: SessionId,
+        bindings: &CapabilityBindings,
+    ) -> Result<(), SandboxError> {
+        // Absence from the registry alone is not proof: the file may have been
+        // lost. Check the recorded SIDs against Windows before accepting an
+        // already-reconciled lease. Never delete an unowned group here.
+        for value in [
+            &bindings.session_sid,
+            &bindings.temp_sid,
+            &bindings.network_sid,
+        ] {
+            let sid = parse_broker_sid(value)?;
+            let mut name_size = 0;
+            let mut domain_size = 0;
+            let mut kind = 0;
+            let ok = unsafe {
+                windows_sys::Win32::Security::LookupAccountSidW(
+                    std::ptr::null(),
+                    sid.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut name_size,
+                    std::ptr::null_mut(),
+                    &mut domain_size,
+                    &mut kind,
+                )
+            };
+            let code = unsafe { GetLastError() };
+            if ok == 0 && code == windows_sys::Win32::Foundation::ERROR_NONE_MAPPED {
+                continue;
+            }
+            if ok != 0 || code == windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+                return Err(group_error(
+                    "stale capability SID still resolves; refusing to forget its recovery record",
+                ));
+            }
+            return Err(net_error("LookupAccountSidW(recovery)", code));
+        }
+        Ok(())
+    }
+
     fn grant_desktop(
         &self,
         desktop: &PrivateDesktop,
@@ -460,6 +502,33 @@ fn group_error(message: impl Into<String>) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prior_group_cleanup_requires_sid_absence_not_missing_registry() {
+        let provider = LocalGroupCapabilityProvisioner::new("test", "S-1-5-18").unwrap();
+        let absent = CapabilityBindings::new(
+            "S-1-5-32-545",
+            "S-1-5-32-4294967295",
+            "S-1-5-32-4294967294",
+            "S-1-5-32-4294967293",
+        )
+        .unwrap();
+        provider
+            .confirm_stale_revoked(SessionId::new_v4(), &absent)
+            .unwrap();
+        let existing = CapabilityBindings::new(
+            "S-1-5-32-545",
+            "S-1-5-32-545",
+            "S-1-5-32-544",
+            "S-1-5-32-546",
+        )
+        .unwrap();
+        assert!(
+            provider
+                .confirm_stale_revoked(SessionId::new_v4(), &existing)
+                .is_err()
+        );
+    }
 
     #[test]
     fn group_names_are_broker_scoped() {

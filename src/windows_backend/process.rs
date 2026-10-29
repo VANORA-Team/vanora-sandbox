@@ -253,6 +253,10 @@ impl SpawnedProcess {
         unsafe { AppContainerIdentity::for_process(self.process.raw()) }
     }
 
+    pub fn creation_time_100ns(&self) -> Result<u64, SandboxError> {
+        process_creation_time(self.process.raw())
+    }
+
     pub fn process_id(&self) -> u32 {
         self.pid
     }
@@ -316,6 +320,105 @@ impl SpawnedProcess {
     pub fn is_running(&self) -> Result<bool, SandboxError> {
         Ok(self.try_wait()?.is_none())
     }
+}
+
+fn process_creation_time(process: HANDLE) -> Result<u64, SandboxError> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe {
+        windows_sys::Win32::System::Threading::GetProcessTimes(
+            process,
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(win32_error(
+            ErrorStage::Terminate,
+            "GetProcessTimes(recovery)",
+        ));
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Reap only the process instance recorded by the broker's protected journal.
+/// A reused PID is already a dead recorded process and is left untouched.
+/// Live legacy entries without creation time fail closed, without cleanup.
+pub fn reap_recorded_process(pid: u32, expected_creation: Option<u64>) -> Result<(), SandboxError> {
+    if pid == 0 || expected_creation == Some(0) {
+        return Err(SandboxError::new(
+            ErrorStage::Setup,
+            "RecoveryIdentity",
+            "invalid recorded process identity",
+        ));
+    }
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        if unsafe { windows_sys::Win32::Foundation::GetLastError() }
+            == windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
+        {
+            return Ok(());
+        }
+        return Err(win32_error(ErrorStage::Terminate, "OpenProcess(recovery)"));
+    }
+    let process = unsafe { OwnedHandle::from_raw(raw, "OpenProcess(recovery)")? };
+    match unsafe { WaitForSingleObject(process.raw(), 0) } {
+        0 => return Ok(()),
+        WAIT_TIMEOUT => {}
+        _ => {
+            return Err(win32_error(
+                ErrorStage::Terminate,
+                "WaitForSingleObject(recovery)",
+            ));
+        }
+    }
+    let expected = expected_creation.ok_or_else(|| {
+        SandboxError::new(
+            ErrorStage::Setup,
+            "RecoveryIdentity",
+            "live legacy runner has no creation-time binding; manual verification is required",
+        )
+    })?;
+    if process_creation_time(process.raw())? != expected {
+        return Ok(());
+    }
+    if unsafe { TerminateProcess(process.raw(), 1) } == 0 {
+        return Err(win32_error(
+            ErrorStage::Terminate,
+            "TerminateProcess(recovery)",
+        ));
+    }
+    // Keep this exact handle: reopening the PID after comparison would race reuse.
+    let wait = unsafe { WaitForSingleObject(process.raw(), 10_000) };
+    if wait == WAIT_TIMEOUT {
+        return Err(SandboxError::new(
+            ErrorStage::Terminate,
+            "WaitForSingleObject(recovery)",
+            "recorded process termination timed out",
+        )
+        .with_win32_error(wait));
+    }
+    if wait != 0 {
+        return Err(win32_error(
+            ErrorStage::Terminate,
+            "WaitForSingleObject(recovery)",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), SandboxError> {

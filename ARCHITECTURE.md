@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：72 个单元测试及 25 个真实 Windows 集成测试通过（2026-10-30）；
+- `cargo test --locked`：75 个单元测试及 28 个真实 Windows 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
@@ -682,3 +682,18 @@ Drop 可直接取消并 join 暂停线程。正常停止先 request_stop 阻止�
 已经准入的同步业务 callback 仍需完成后才能 join；本阶段消除了管道 30 秒等待，尚未
 为整个 provisioning 引入可取消上下文。7 项真实 Windows listener/pipe 测试通过，管理员
 SCM、长启动 checkpoint 和跨重启资源恢复仍需各自验收。
+
+### Reconcile 的进程身份与网络边界
+
+startup 先从 recovery journal 读取 stale lease，再核对 PID + creation FILETIME 并等待
+记录的 runner 退出，随后才回收 capability/Firewall/ACL。打开/查询/等待失败均拒绝
+继续 cleanup。PID 复用表示旧实例已不存在，不终止新实例；旧记录缺创建时间而 PID
+仍存活时拒绝自动处理。该策略依赖 provisioning 对 recovery journal 的保护。
+
+Firewall Automation 集合使用 IEnumVARIANT，支持对象 VARIANT、及时 VariantClear，
+检查 HRESULT 后再处理 fetched 数量。只读 inventory 已在当前宿主枚举 574 条规则；
+这证明枚举路径可用，不证明管理员 rule apply/remove 和网络策略已正确生效。
+
+RecoveryProgress 在批次结束时保存成功清理的删除结果与失败 lease，再将首个失败返回
+startup，避免“已保存重试状态”被当成恢复成功。跨启动 capability 的撤销确认使用
+LookupAccountSidW 的 ERROR_NONE_MAPPED，仍可解析或查询失败都会拒绝完成清理。
