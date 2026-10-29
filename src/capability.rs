@@ -4,6 +4,7 @@
 //! are not SIDs by themselves and are never accepted as SID strings from an
 //! Agent. The broker maps them to provisioned capability SIDs.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy::normalize_windows_path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySet {
     pub workspace_key: String,
     pub session_key: String,

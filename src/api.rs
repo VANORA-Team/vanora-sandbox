@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+use crate::capability::{CapabilitySet, SessionTemp};
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy::{Policy, PolicySnapshot, is_same_or_child, normalize_windows_path};
 
@@ -57,6 +58,9 @@ pub struct Session {
     pub backend: Backend,
     pub enforcement: Enforcement,
     pub limitations: Vec<String>,
+    pub capabilities: CapabilitySet,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +68,7 @@ pub struct BrokerConfig {
     pub backend: Backend,
     pub enforcement: Enforcement,
     pub setup_ready: bool,
+    pub temp_root: Option<std::path::PathBuf>,
 }
 
 impl Default for BrokerConfig {
@@ -72,6 +77,7 @@ impl Default for BrokerConfig {
             backend: Backend::WindowsElevated,
             enforcement: Enforcement::Partial,
             setup_ready: false,
+            temp_root: None,
         }
     }
 }
@@ -96,6 +102,7 @@ pub struct InMemoryBroker {
 struct SessionRecord {
     session: Session,
     policy: PolicySnapshot,
+    _temp: Option<SessionTemp>,
 }
 
 impl InMemoryBroker {
@@ -123,12 +130,24 @@ impl Broker for InMemoryBroker {
             return Err(self.setup_error(ErrorStage::SessionCreate, "agent id must not be empty"));
         }
         let snapshot: PolicySnapshot = policy.resolve()?;
+        let capabilities = CapabilitySet::for_workspace(&snapshot.policy.workspace)?;
+        let session_id = SessionId::new_v4();
+        let temp = self
+            .config
+            .temp_root
+            .as_ref()
+            .map(|root| SessionTemp::create(root, session_id))
+            .transpose()?;
         let session = Session {
-            session_id: SessionId::new_v4(),
+            session_id,
             policy_hash: snapshot.policy_hash.clone(),
             backend: self.config.backend,
             enforcement: self.config.enforcement,
             limitations: snapshot.limitations.clone(),
+            temp_path: temp
+                .as_ref()
+                .map(|value| value.path().to_string_lossy().into_owned()),
+            capabilities,
         };
         self.sessions
             .lock()
@@ -138,6 +157,7 @@ impl Broker for InMemoryBroker {
                 SessionRecord {
                     session: session.clone(),
                     policy: snapshot,
+                    _temp: temp,
                 },
             );
         Ok(session)
@@ -319,5 +339,21 @@ mod tests {
         assert_eq!(error.stage, ErrorStage::ProcessCreate);
         assert_eq!(error.session_id, Some(session.session_id));
         assert_eq!(error.policy_hash, Some(session.policy_hash));
+    }
+
+    #[test]
+    fn session_temp_is_released_with_session() {
+        let root = std::env::temp_dir().join(format!("broker-temp-{}", SessionId::new_v4()));
+        let broker = InMemoryBroker::new(BrokerConfig {
+            setup_ready: true,
+            temp_root: Some(root.clone()),
+            ..BrokerConfig::default()
+        });
+        let session = broker.create_session(policy(), "agent").expect("session");
+        let temp_path = session.temp_path.clone().expect("temp path");
+        assert!(std::path::Path::new(&temp_path).exists());
+        broker.release_session(session.session_id).expect("release");
+        assert!(!std::path::Path::new(&temp_path).exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
