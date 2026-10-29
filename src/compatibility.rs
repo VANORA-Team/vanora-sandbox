@@ -66,6 +66,7 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
             &[
                 r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe",
                 "powershell.exe",
+                "pwsh.exe",
             ],
             &[
                 "-NoLogo",
@@ -99,6 +100,7 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
             &[
                 r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe",
                 "powershell.exe",
+                "pwsh.exe",
             ],
             &[
                 "-NoLogo",
@@ -116,6 +118,7 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
             &[
                 r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe",
                 "powershell.exe",
+                "pwsh.exe",
             ],
             &[
                 "-NoLogo",
