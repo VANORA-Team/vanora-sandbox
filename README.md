@@ -55,6 +55,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。
 - service application 现在从 `SANDBOX_PROVISIONING_CONFIG`（默认 ProgramData provisioning.json）加载无密码配置，读取 DPAPI machine credential blob，创建 `AccountToken`、local-group provider、Firewall backend 和 `WindowsCoordinatorBackend`，成功执行 `startup()` 后才进入 Ready。
 - service stop 会枚举 coordinator active sessions，先执行 grace terminate（超时 kill Job tree），再 shutdown coordinator；第一个终止/清理错误会返回并写入 degraded 状态。
+- `read_event` 遇到 named-pipe disconnect/ReadFile 错误时，会检查 runner 是否仍在运行，必要时立即 terminate Job、标记 session exited 并持久化 recovery，避免 runner 脱离 broker 控制。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。

@@ -820,19 +820,40 @@ impl WindowsCoordinatorBackend {
     }
 
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
-        self.with_lease_mut(session_id, |lease| {
+        let result = self.with_lease_mut(session_id, |lease| {
             let frame = lease
                 .pipe
                 .as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?
-                .read_frame()?;
+                .read_frame();
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    if lease
+                        .runner
+                        .as_ref()
+                        .and_then(|runner| runner.is_running().ok())
+                        .unwrap_or(false)
+                    {
+                        if let Some(runner) = &lease.runner {
+                            let _ = runner.terminate(1);
+                        }
+                    }
+                    lease.lifecycle = LeaseLifecycle::Exited;
+                    return Err(error);
+                }
+            };
             lease
                 .event_validator
                 .as_mut()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .accept(&frame)?;
             Ok(frame)
-        })
+        });
+        if result.is_err() {
+            let _ = self.persist_recovery(session_id);
+        }
+        result
     }
 
     pub fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
