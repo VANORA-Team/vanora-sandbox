@@ -61,6 +61,9 @@ pub enum ControlMessage {
     GetStatus {
         session_id: SessionId,
     },
+    ReadEvent {
+        session_id: SessionId,
+    },
     ReleaseSession {
         session_id: SessionId,
     },
@@ -272,6 +275,7 @@ fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
         | ControlMessage::Resize { session_id, .. }
         | ControlMessage::Terminate { session_id, .. }
         | ControlMessage::GetStatus { session_id }
+        | ControlMessage::ReadEvent { session_id }
         | ControlMessage::ReleaseSession { session_id }
             if session_id.is_nil() =>
         {
@@ -373,6 +377,17 @@ mod tests {
                 1,
                 Uuid::new_v4(),
                 ControlMessage::GetStatus {
+                    session_id: SessionId::nil()
+                }
+            )
+            .encode()
+            .is_err()
+        );
+        assert!(
+            ControlFrame::new(
+                1,
+                Uuid::new_v4(),
+                ControlMessage::ReadEvent {
                     session_id: SessionId::nil()
                 }
             )

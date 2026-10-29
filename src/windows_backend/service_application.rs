@@ -179,6 +179,9 @@ impl ProvisionedServiceApplication {
             ControlMessage::GetStatus { session_id } => {
                 self.get_status(session_id).map(ControlReply::Status)
             }
+            ControlMessage::ReadEvent { session_id } => {
+                self.read_event(session_id).map(ControlReply::Event)
+            }
             ControlMessage::ReleaseSession { session_id } => {
                 self.release_session(session_id)?;
                 Ok(ControlReply::Accepted)
