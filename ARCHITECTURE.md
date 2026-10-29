@@ -125,7 +125,7 @@ release_session(session_id)
 
 `InMemoryBroker` 是协议和测试实现，负责策略解析、session 记录和 temp 生命周期，但故意不执行 workload。即使 `setup_ready=true`，它的 `spawn` 也返回 `ProcessCreate` 错误，不能回退到当前用户 token。
 
-当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`control.rs` 已固定未来 transport 的 frame 和 peer identity 基础约束，`ControlPeerAuthenticator` 可根据 named-pipe client PID 读取真实 user SID/integrity token，`ControlPipeServer` 复用 SDDL 和 overlapped message transport；仍需在 `sandbox-broker` 中把它们接到业务 dispatch 和 session/event lifetime。这是控制面集成的主要缺口。
+当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`ControlPeerAuthenticator`、`ControlPipeServer` 和 service host dispatch 已把它们接到可选的 authenticated named-pipe endpoint；仍需在真实 provisioned host 上验证 client/session/event lifetime 和多客户端并发语义。
 
 ### 4.2 策略解析：`src/policy.rs`
 
@@ -579,7 +579,7 @@ temp\\<session-id>\\
 
 ### 9.2 当前最重要的缺口
 
-1. **外部控制面尚未落地**：control frame schema 已存在，但仍需要把 `Broker` trait 或等价 service adapter 接到 named-pipe transport，并完成客户端 OS token 鉴权、请求并发、事件订阅、取消幂等和版本协商。
+1. **外部控制面仍需真实验收**：authenticated named-pipe endpoint、OS token 鉴权、Hello/sequence/replay gating 和 service dispatch 已落地；仍需在真实 host 验证客户端并发、事件订阅、取消幂等和断开恢复。
 2. **严格读取和动态 token 仍需端到端验收**：AppContainer-derived 后端已实现 profile、restricting SID、read-root ACL 和动态 deny-read 更新，MXC 缺少 provider 时会 fail-closed；需要真实 Windows build 验证 Restricted Token 二次检查、工具兼容性和重启恢复。
 3. **TTY 路径未贯通**：ConPTY 原语和 `ProcessSpec` 已有，但 runner workload loop 只支持 pipe mode；需要决定 ConPTY 在 coordinator 侧创建并传递，还是 runner 内部统一创建。
 4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。
