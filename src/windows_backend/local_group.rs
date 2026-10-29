@@ -20,8 +20,11 @@ use super::wide;
 struct GroupLease {
     bindings: CapabilityBindings,
     session_name: String,
+    session_created: bool,
     temp_name: String,
+    temp_created: bool,
     network_name: String,
+    network_created: bool,
 }
 
 #[derive(Debug)]
@@ -127,6 +130,9 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
                 session_id,
                 GroupLease {
                     bindings: bindings.clone(),
+                    session_created: was_created(&created, &session_name),
+                    temp_created: was_created(&created, &temp_name),
+                    network_created: was_created(&created, &network_name),
                     session_name,
                     temp_name,
                     network_name,
@@ -150,8 +156,14 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
             ));
         };
         let lease = leases.remove(&lease).expect("lease exists");
-        for name in [&lease.session_name, &lease.temp_name, &lease.network_name] {
-            delete_group(name)?;
+        for (name, was_created) in [
+            (&lease.session_name, lease.session_created),
+            (&lease.temp_name, lease.temp_created),
+            (&lease.network_name, lease.network_created),
+        ] {
+            if was_created {
+                delete_group(name)?;
+            }
         }
         // workspace_name intentionally remains as a standing grant.
         Ok(())
@@ -210,6 +222,13 @@ fn rollback_created(groups: &[(String, bool)]) {
             let _ = delete_group(name);
         }
     }
+}
+
+fn was_created(groups: &[(String, bool)], name: &str) -> bool {
+    groups
+        .iter()
+        .find(|(group, _)| group == name)
+        .is_some_and(|(_, created)| *created)
 }
 
 fn add_member(group: &str, sid: windows_sys::Win32::Security::PSID) -> Result<(), SandboxError> {
