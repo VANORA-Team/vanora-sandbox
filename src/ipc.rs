@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize};
+use std::convert::TryInto;
+
+use crate::api::{SessionId, SpawnRequest};
+use crate::error::{ErrorStage, SandboxError};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_FRAME_LEN: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerIdentity {
+    pub pid: u32,
+    pub image_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum IpcMessage {
+    SpawnRequest(SpawnRequest),
+    SpawnReady {
+        process_id: u32,
+        runner: RunnerIdentity,
+    },
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Stdin(Vec<u8>),
+    CloseStdin,
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Terminate {
+        reason: String,
+    },
+    Exit {
+        code: Option<i32>,
+    },
+    Error(SandboxError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcFrame {
+    pub version: u16,
+    pub sequence: u64,
+    pub session_id: SessionId,
+    pub message: IpcMessage,
+}
+
+/// Incremental decoder for named-pipe reads.  Windows pipe reads are allowed
+/// to return a partial frame, so callers feed arbitrary chunks and receive all
+/// complete frames currently buffered.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buffer: Vec<u8>,
+}
+
+impl FrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<IpcFrame>, SandboxError> {
+        self.buffer.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        loop {
+            if self.buffer.len() < 4 {
+                break;
+            }
+            let length =
+                u32::from_le_bytes(self.buffer[..4].try_into().expect("four bytes")) as usize;
+            if length > MAX_FRAME_LEN {
+                self.buffer.clear();
+                return Err(ipc_error("frame exceeds maximum length"));
+            }
+            if self.buffer.len() < 4 + length {
+                break;
+            }
+            let encoded = self.buffer.drain(..4 + length).collect::<Vec<_>>();
+            frames.push(IpcFrame::decode(&encoded)?);
+        }
+        Ok(frames)
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+impl IpcFrame {
+    pub fn new(sequence: u64, session_id: SessionId, message: IpcMessage) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            sequence,
+            session_id,
+            message,
+        }
+    }
+
+    /// Encode a frame as a little-endian length-prefixed JSON record.  The
+    /// length prefix is bounded before allocation by the decoder.
+    pub fn encode(&self) -> Result<Vec<u8>, SandboxError> {
+        let payload = serde_json::to_vec(self)
+            .map_err(|error| ipc_error(format!("failed to encode frame: {error}")))?;
+        if payload.len() > MAX_FRAME_LEN {
+            return Err(ipc_error("frame exceeds maximum length"));
+        }
+        let length =
+            u32::try_from(payload.len()).map_err(|_| ipc_error("frame length overflow"))?;
+        let mut output = Vec::with_capacity(4 + payload.len());
+        output.extend_from_slice(&length.to_le_bytes());
+        output.extend_from_slice(&payload);
+        Ok(output)
+    }
+
+    pub fn decode(encoded: &[u8]) -> Result<Self, SandboxError> {
+        if encoded.len() < 4 {
+            return Err(ipc_error("truncated frame length"));
+        }
+        let length = u32::from_le_bytes(encoded[..4].try_into().expect("four bytes")) as usize;
+        if length > MAX_FRAME_LEN {
+            return Err(ipc_error("frame exceeds maximum length"));
+        }
+        if encoded.len() != 4 + length {
+            return Err(ipc_error("frame length does not match payload"));
+        }
+        let frame: Self = serde_json::from_slice(&encoded[4..])
+            .map_err(|error| ipc_error(format!("invalid frame payload: {error}")))?;
+        if frame.version != PROTOCOL_VERSION {
+            return Err(ipc_error(format!(
+                "unsupported protocol version {}",
+                frame.version
+            )));
+        }
+        Ok(frame)
+    }
+}
+
+fn ipc_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorStage::Ipc, "IpcFrame", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{Environment, SpawnRequest};
+
+    #[test]
+    fn round_trips_versioned_frame() {
+        let session = SessionId::new_v4();
+        let frame = IpcFrame::new(
+            4,
+            session,
+            IpcMessage::SpawnRequest(SpawnRequest {
+                session_id: session,
+                argv: vec!["cmd.exe".into(), "/c".into(), "echo ok".into()],
+                cwd: r"C:\Repo".into(),
+                env: Environment::default(),
+                tty: false,
+            }),
+        );
+        let encoded = frame.encode().expect("encode");
+        assert_eq!(IpcFrame::decode(&encoded).expect("decode"), frame);
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_and_wrong_version() {
+        let session = SessionId::new_v4();
+        let frame = IpcFrame::new(0, session, IpcMessage::CloseStdin);
+        let mut encoded = frame.encode().expect("encode");
+        encoded.push(0);
+        assert!(IpcFrame::decode(&encoded).is_err());
+
+        let mut wrong = frame;
+        wrong.version = 99;
+        assert!(IpcFrame::decode(&wrong.encode().expect("encode")).is_err());
+    }
+
+    #[test]
+    fn incremental_decoder_handles_partial_and_multiple_frames() {
+        let session = SessionId::new_v4();
+        let first = IpcFrame::new(0, session, IpcMessage::CloseStdin)
+            .encode()
+            .expect("encode");
+        let second = IpcFrame::new(1, session, IpcMessage::Exit { code: Some(0) })
+            .encode()
+            .expect("encode");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        let mut decoder = FrameDecoder::new();
+        assert!(decoder.push(&bytes[..2]).expect("partial").is_empty());
+        let frames = decoder.push(&bytes[2..]).expect("complete");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(decoder.buffered_len(), 0);
+    }
+}

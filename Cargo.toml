@@ -1,0 +1,25 @@
+[package]
+name = "windows-agent-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fail-closed policy and runner protocol for a Windows Agent sandbox"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "agent_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sandbox-broker"
+path = "src/bin/sandbox-broker.rs"
+
+[[bin]]
+name = "sandbox-runner"
+path = "src/bin/sandbox-runner.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.18", features = ["serde", "v4"] }

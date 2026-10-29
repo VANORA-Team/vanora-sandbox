@@ -1,0 +1,18 @@
+//! Core, platform-neutral pieces of the Windows Agent sandbox.
+//!
+//! This crate intentionally does not perform privileged Windows operations.  It
+//! provides the immutable policy snapshot, broker API types, authenticated
+//! runner protocol, and structured failures that the Windows service will use.
+#![allow(clippy::result_large_err)]
+
+//! A caller must not fall back to the ambient user when a broker operation
+//! fails.
+
+pub mod api;
+pub mod error;
+pub mod ipc;
+pub mod policy;
+
+pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
+pub use error::{ErrorStage, SandboxError};
+pub use policy::{Policy, PolicySnapshot};
