@@ -113,6 +113,7 @@ struct WindowsLease {
     runner: Option<SpawnedProcess>,
     policy: Option<PolicySnapshot>,
     next_sequence: AtomicU64,
+    last_inbound_sequence: u64,
 }
 
 pub struct WindowsCoordinatorBackend {
@@ -197,6 +198,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     runner: None,
                     policy: None,
                     next_sequence: AtomicU64::new(1),
+                    last_inbound_sequence: 0,
                 },
             );
         Ok(bindings)
@@ -485,11 +487,14 @@ impl WindowsCoordinatorBackend {
 
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
         self.with_lease_mut(session_id, |lease| {
-            lease
+            let frame = lease
                 .pipe
                 .as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?
-                .read_frame()
+                .read_frame()?;
+            validate_inbound_event(&frame, session_id, lease.last_inbound_sequence)?;
+            lease.last_inbound_sequence = frame.sequence;
+            Ok(frame)
         })
     }
 
@@ -590,6 +595,26 @@ fn validate_spawn_request(
                 "workload environment is not allowed",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_inbound_event(
+    frame: &IpcFrame,
+    session_id: SessionId,
+    previous_sequence: u64,
+) -> Result<(), SandboxError> {
+    if frame.session_id != session_id {
+        return Err(backend_error(
+            ErrorStage::Ipc,
+            "runner event session id mismatch",
+        ));
+    }
+    if frame.sequence <= previous_sequence {
+        return Err(backend_error(
+            ErrorStage::Ipc,
+            "runner event sequence is duplicated or out of order",
+        ));
     }
     Ok(())
 }

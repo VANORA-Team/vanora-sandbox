@@ -152,6 +152,9 @@ pub fn validate_spawn_ready(
     frame: &IpcFrame,
     expectation: &RunnerExpectation,
 ) -> Result<(), SandboxError> {
+    if frame.sequence != 0 {
+        return Err(ipc_error("runner handshake must use sequence zero"));
+    }
     if frame.session_id != expectation.session_id {
         return Err(ipc_error("runner handshake session id mismatch"));
     }
