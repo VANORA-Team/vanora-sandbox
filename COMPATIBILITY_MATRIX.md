@@ -19,7 +19,7 @@ policy hash and session lifecycle are recorded.
 Run the host prerequisite report with:
 
 ```powershell
-.scripts\windows-compatibility-preflight.ps1 `
+.\scripts\windows-compatibility-preflight.ps1 `
   -BrokerBinary C:\path\to\sandbox-broker.exe
 ```
 
@@ -33,7 +33,7 @@ The SCM lifecycle test is separate because it requires an administrator and a
 pre-provisioned account/DPAPI setup:
 
 ```powershell
-.scripts\windows-service-e2e.ps1 `
+.\scripts\windows-service-e2e.ps1 `
   -BrokerBinary C:\path\to\sandbox-broker.exe `
   -ConfigPath C:\ProgramData\WindowsAgentSandbox\provisioning.json `
   -ResetExisting
@@ -43,3 +43,15 @@ It verifies `starting -> ready`, a clean `stopping -> stopped` marker, and a
 forced service-process restart that must reconcile stale state before returning
 to `ready`. It does not create accounts, passwords, Firewall policy, or DPAPI
 secrets; those remain an explicit provisioning step.
+
+After the service is running with `control_pipe_name` and `control_user_sid`,
+the authenticated multi-workload client can be run with:
+
+```powershell
+.\scripts\windows-control-e2e.ps1 `
+  -ConfigPath C:\ProgramData\WindowsAgentSandbox\provisioning.json `
+  -Workspace C:\path\to\provisioned\workspace
+```
+
+It performs Hello, CreateSession, two sequential cmd workloads, ReadEvent
+polling until each Exit, and ReleaseSession through the broker pipe.

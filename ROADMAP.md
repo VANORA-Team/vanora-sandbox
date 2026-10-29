@@ -41,6 +41,7 @@
 | `7fb93cc` | 5U | service host 可选 control pipe lifecycle、replay/sequence/Hello gating、session map dispatch 和未授权连接继续监听 |
 | `d58c45e` | 5V | control pipe accept timeout/单次坏连接 backoff，避免空闲或未授权连接导致 listener 退出 |
 | `pending` | 5W | ControlMessage::ReadEvent 轮询 runner stdout/stderr/Exit/Error，闭合 Spawn 后事件回传路径 |
+| `pending` | 9B | authenticated PowerShell control-pipe client：Hello/CreateSession、双顺序 cmd workload、ReadEvent/Exit、ReleaseSession |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
