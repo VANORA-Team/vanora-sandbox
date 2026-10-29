@@ -58,3 +58,11 @@ PrivateDesktop 现在持有独立、非交互的 station 和 desktop，授权不
 本机普通 AppContainer 的 USER32 hidden-window 与 CNG 初始化实测通过；严格 legacy
 WRITE_RESTRICTED 在同一测试中仍返回 0xC0000142，未通过，也没有重试宽松身份。
 没有发布自动加入 Everyone 的兼容模式。详细权限和测试边界见 DESKTOP_SCOPE.md。
+
+## 网络阶段
+
+coordinator 已接入持久 WFP，以及按唯一 package SID 记录意图、合并、回读和撤销的
+outbound loopback exemption。原生 exemption 增删/幂等/保留其他条目测试通过；普通
+临时账户的 WFP 真实流量已验证。这两项尚未组合为专用账户低盒代理流量验收。
+AppContainer inbound loopback authorization 未配置，local binding 请求显式拒绝。
+网络证据及限制见 NETWORK_ISOLATION.md。

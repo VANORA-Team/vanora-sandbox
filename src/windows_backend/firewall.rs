@@ -3,8 +3,8 @@ use windows::Win32::Foundation::VARIANT_TRUE;
 
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRule3, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
-    NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
-    NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT, NetFwPolicy2, NetFwRule,
+    NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC,
+    NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT, NetFwPolicy2, NetFwRule,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -60,6 +60,20 @@ impl NetFwBackend {
         })
     }
 
+    /// Validate newly constructed COM objects without adding any rule to the
+    /// host policy. This checks property/API compatibility, not packet enforcement.
+    pub fn validate_detached_rule(
+        &self,
+        spec: &crate::firewall::FirewallRuleSpec,
+    ) -> Result<(), SandboxError> {
+        with_com(|| {
+            let rule: INetFwRule =
+                unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| com_error("CoCreateInstance(NetFwRule)", e))?;
+            configure_rule(&rule, &self.group, spec)
+        })
+    }
+
     pub fn verify_host_profiles(&self) -> Result<(), SandboxError> {
         with_com(|| {
             let policy = self.policy()?;
@@ -80,160 +94,40 @@ impl NetFwBackend {
 }
 
 impl FirewallBackend for NetFwBackend {
-    fn apply(&self, plan: &FirewallPlan) -> Result<(), SandboxError> {
-        plan.verify_shape()?;
-        with_com(|| {
-            let policy = self.policy()?;
-            let rules = unsafe { policy.Rules() }
-                .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
-            for spec in &plan.rules {
-                let name = BSTR::from(spec.name.as_str());
-                remove_rule_if_present(&rules, &name)?;
-                let rule: INetFwRule =
-                    unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
-                        .map_err(|error| com_error("CoCreateInstance(NetFwRule)", error))?;
-                configure_rule(&rule, &self.group, spec)?;
-                unsafe { rules.Add(&rule) }
-                    .map_err(|error| com_error("INetFwRules::Add", error))?;
-            }
-            Ok(())
-        })
+    fn apply(&self, _plan: &FirewallPlan) -> Result<(), SandboxError> {
+        Err(firewall_error(
+            "Defender rule adapter is inspection/legacy-cleanup only; use WFP",
+        ))
     }
 
-    fn verify(&self, plan: &FirewallPlan) -> Result<(), SandboxError> {
-        plan.verify_shape()?;
-        with_com(|| {
-            let policy = self.policy()?;
-            let rules = unsafe { policy.Rules() }
-                .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
-            for spec in &plan.rules {
-                let name = BSTR::from(spec.name.as_str());
-                let rule = unsafe { rules.Item(&name) }
-                    .map_err(|error| com_error("INetFwRules::Item", error))?;
-                let enabled = unsafe { rule.Enabled() }
-                    .map_err(|error| com_error("INetFwRule::Enabled", error))?;
-                if enabled != VARIANT_TRUE {
-                    return Err(firewall_error(format!(
-                        "firewall rule is disabled: {}",
-                        spec.name
-                    )));
-                }
-                let grouping = unsafe { rule.Grouping() }
-                    .map_err(|error| com_error("INetFwRule::Grouping", error))?;
-                let grouping = String::try_from(&grouping).map_err(|error| {
-                    firewall_error(format!("invalid firewall grouping: {error}"))
-                })?;
-                if grouping != self.group {
-                    return Err(firewall_error(format!(
-                        "firewall rule group mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let direction = unsafe { rule.Direction() }
-                    .map_err(|error| com_error("INetFwRule::Direction", error))?;
-                let expected_direction = match spec.direction {
-                    FirewallDirection::Inbound => NET_FW_RULE_DIR_IN,
-                    FirewallDirection::Outbound => NET_FW_RULE_DIR_OUT,
-                };
-                if direction != expected_direction {
-                    return Err(firewall_error(format!(
-                        "firewall rule direction mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let action = unsafe { rule.Action() }
-                    .map_err(|error| com_error("INetFwRule::Action", error))?;
-                let expected_action = match spec.action {
-                    FirewallAction::Allow => NET_FW_ACTION_ALLOW,
-                    FirewallAction::Block => NET_FW_ACTION_BLOCK,
-                };
-                if action != expected_action {
-                    return Err(firewall_error(format!(
-                        "firewall rule action mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let profiles = unsafe { rule.Profiles() }
-                    .map_err(|error| com_error("INetFwRule::Profiles", error))?;
-                if profiles != NET_FW_PROFILE2_ALL.0 {
-                    return Err(firewall_error(format!(
-                        "firewall rule profile mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let protocol = unsafe { rule.Protocol() }
-                    .map_err(|error| com_error("INetFwRule::Protocol", error))?;
-                if protocol != NET_FW_IP_PROTOCOL_ANY.0 {
-                    return Err(firewall_error(format!(
-                        "firewall rule protocol mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let local_addresses = unsafe { rule.LocalAddresses() }
-                    .map_err(|error| com_error("INetFwRule::LocalAddresses", error))?;
-                let local_addresses = String::try_from(&local_addresses).map_err(|error| {
-                    firewall_error(format!("invalid local address list: {error}"))
-                })?;
-                if local_addresses != spec.local_addresses {
-                    return Err(firewall_error(format!(
-                        "firewall rule local address mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let remote_addresses = unsafe { rule.RemoteAddresses() }
-                    .map_err(|error| com_error("INetFwRule::RemoteAddresses", error))?;
-                let remote_addresses = String::try_from(&remote_addresses).map_err(|error| {
-                    firewall_error(format!("invalid remote address list: {error}"))
-                })?;
-                if remote_addresses != spec.remote_addresses {
-                    return Err(firewall_error(format!(
-                        "firewall rule remote address mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let local_ports = unsafe { rule.LocalPorts() }
-                    .map_err(|error| com_error("INetFwRule::LocalPorts", error))?;
-                let local_ports = String::try_from(&local_ports)
-                    .map_err(|error| firewall_error(format!("invalid local port list: {error}")))?;
-                let expected_ports = spec
-                    .local_ports
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if !expected_ports.is_empty() && local_ports != expected_ports {
-                    return Err(firewall_error(format!(
-                        "firewall rule local port mismatch: {}",
-                        spec.name
-                    )));
-                }
-                let user_rule: INetFwRule3 = rule
-                    .cast()
-                    .map_err(|error| com_error("INetFwRule3::cast", error))?;
-                let users = unsafe { user_rule.LocalUserAuthorizedList() }
-                    .map_err(|error| com_error("INetFwRule3::LocalUserAuthorizedList", error))?;
-                let users = String::try_from(&users).map_err(|error| {
-                    firewall_error(format!("invalid firewall SID list: {error}"))
-                })?;
-                if users != spec.account_sid {
-                    return Err(firewall_error(format!(
-                        "firewall rule SID mismatch: {}",
-                        spec.name
-                    )));
-                }
-            }
-            Ok(())
-        })
+    fn verify(&self, _plan: &FirewallPlan) -> Result<(), SandboxError> {
+        Err(firewall_error(
+            "Defender adapter is not a WFP enforcement verifier",
+        ))
     }
 
     fn remove(&self, plan: &FirewallPlan) -> Result<(), SandboxError> {
-        plan.verify_shape()?;
+        plan.verify_legacy_cleanup_scope()?;
         with_com(|| {
             let policy = self.policy()?;
             let rules = unsafe { policy.Rules() }
                 .map_err(|error| com_error("INetFwPolicy2::Rules", error))?;
             for spec in &plan.rules {
                 let name = BSTR::from(spec.name.as_str());
+                let existing = match unsafe { rules.Item(&name) } {
+                    Ok(rule) => rule,
+                    Err(error) if matches!(error.code().0 as u32, 0x80070002 | 0x80070490) => {
+                        continue;
+                    }
+                    Err(error) => return Err(com_error("INetFwRules::Item(cleanup)", error)),
+                };
+                let group = unsafe { existing.Grouping() }
+                    .map_err(|e| com_error("INetFwRule::Grouping", e))?;
+                if String::try_from(&group).map_err(|_| firewall_error("invalid rule group"))?
+                    != self.group
+                {
+                    return Err(firewall_error("refusing to remove a foreign rule"));
+                }
                 remove_rule_if_present(&rules, &name)?;
             }
             Ok(())
@@ -387,7 +281,8 @@ fn configure_rule(
         .collect::<Vec<_>>()
         .join(",");
     let ports = BSTR::from(ports.as_str());
-    let sid = BSTR::from(spec.account_sid.as_str());
+    crate::firewall::validate_sid(&spec.account_sid)?;
+    let sid = BSTR::from(format!("D:(A;;CC;;;{})", spec.account_sid));
     unsafe { rule.SetName(&name) }.map_err(|error| com_error("INetFwRule::SetName", error))?;
     unsafe { rule.SetDescription(&description) }
         .map_err(|error| com_error("INetFwRule::SetDescription", error))?;
@@ -411,8 +306,15 @@ fn configure_rule(
         .map_err(|error| com_error("INetFwRule::SetEnabled", error))?;
     unsafe { rule.SetProfiles(NET_FW_PROFILE2_ALL.0) }
         .map_err(|error| com_error("INetFwRule::SetProfiles", error))?;
-    unsafe { rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0) }
-        .map_err(|error| com_error("INetFwRule::SetProtocol", error))?;
+    unsafe {
+        rule.SetProtocol(match spec.protocol.as_str() {
+            "ANY" => 256,
+            "TCP" => 6,
+            "UDP" => 17,
+            _ => return Err(firewall_error("invalid rule protocol")),
+        })
+    }
+    .map_err(|error| com_error("INetFwRule::SetProtocol", error))?;
     unsafe { rule.SetLocalAddresses(&local_addresses) }
         .map_err(|error| com_error("INetFwRule::SetLocalAddresses", error))?;
     unsafe { rule.SetRemoteAddresses(&remote_addresses) }
@@ -420,6 +322,17 @@ fn configure_rule(
     if !spec.local_ports.is_empty() {
         unsafe { rule.SetLocalPorts(&ports) }
             .map_err(|error| com_error("INetFwRule::SetLocalPorts", error))?;
+    }
+    if !spec.remote_ports.is_empty() {
+        let ports = BSTR::from(
+            spec.remote_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        unsafe { rule.SetRemotePorts(&ports) }
+            .map_err(|e| com_error("INetFwRule::SetRemotePorts", e))?;
     }
     let user_rule: INetFwRule3 = rule
         .cast()

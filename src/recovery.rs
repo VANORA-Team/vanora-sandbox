@@ -45,6 +45,8 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub app_container_sid: Option<String>,
     #[serde(default)]
+    pub loopback_exemption_owned: bool,
+    #[serde(default)]
     pub runner_pid: Option<u32>,
     #[serde(default)]
     pub runner_creation_time_100ns: Option<u64>,
@@ -194,6 +196,14 @@ impl RecoveryProgress {
 }
 
 fn validate_lease_identity(lease: &RecoveryLease) -> Result<(), SandboxError> {
+    if lease.loopback_exemption_owned
+        && !lease
+            .app_container_sid
+            .as_ref()
+            .is_some_and(|sid| sid.starts_with("S-1-15-2-"))
+    {
+        return Err(recovery_error("loopback intent lacks package identity"));
+    }
     if let Some(station) = &lease.window_station_name {
         if !station
             .strip_prefix("AgentSandbox-Ws-")
@@ -282,6 +292,8 @@ mod tests {
             temp_path: Some(r"C:\Temp\session".into()),
             acl_snapshots: vec![],
             firewall_plan: Some(crate::firewall::FirewallPlan {
+                schema_version: 1,
+                loopback_ports: vec![],
                 rule_prefix: "AgentSandbox-test".into(),
                 account_sid: "S-1-5-21-1".into(),
                 mode: NetworkMode::Offline,
@@ -294,6 +306,7 @@ mod tests {
                     local_addresses: "*".into(),
                     remote_addresses: "*".into(),
                     local_ports: vec![],
+                    remote_ports: vec![],
                     protocol: "ANY".into(),
                 }],
             }),
@@ -303,6 +316,7 @@ mod tests {
             window_station_descriptor: None,
             app_container_name: None,
             app_container_sid: None,
+            loopback_exemption_owned: false,
             runner_pid: None,
             runner_creation_time_100ns: None,
             pipe_name: None,

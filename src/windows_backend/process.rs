@@ -44,6 +44,7 @@ pub struct SpawnedProcess {
     stderr: Option<OwnedHandle>,
     pty: Option<ConPty>,
     pid: u32,
+    primary_thread: Option<OwnedHandle>,
 }
 
 struct ChildErrorMode(u32);
@@ -67,7 +68,7 @@ impl Drop for ChildErrorMode {
 
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
-        Self::spawn_impl(Some(token.raw()), spec)
+        Self::spawn_impl(Some(token.raw()), spec, false)
     }
 
     pub fn spawn_app_container(
@@ -81,13 +82,69 @@ impl SpawnedProcess {
                 "package identity is mandatory for this token source",
             ));
         }
-        Self::spawn_impl(Some(token.raw()), spec)
+        Self::spawn_impl(Some(token.raw()), spec, false)
+    }
+
+    pub fn spawn_suspended(
+        token: &RestrictedToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_impl(Some(token.raw()), spec, true)
+    }
+    pub fn spawn_app_container_suspended(
+        token: &super::AppContainerToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        if spec.app_container.is_none() {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "AppContainer launch",
+                "package identity is mandatory",
+            ));
+        }
+        Self::spawn_impl(Some(token.raw()), spec, true)
+    }
+    pub fn resume(&mut self) -> Result<(), SandboxError> {
+        let thread = self.primary_thread.take().ok_or_else(|| {
+            SandboxError::new(
+                ErrorStage::ProcessCreate,
+                "ResumeThread",
+                "process is already resumed",
+            )
+        })?;
+        if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+            let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread");
+            let _ = self.job.terminate(1);
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn terminate_tree_and_wait(&self, timeout_ms: u64) -> Result<(), SandboxError> {
+        self.job.terminate_and_wait(1, timeout_ms)?;
+        if self
+            .wait_for(timeout_ms.min(u64::from(u32::MAX - 1)) as u32)?
+            .is_none()
+        {
+            return Err(SandboxError::new(
+                ErrorStage::Terminate,
+                "WaitForSingleObject(job root)",
+                "job root did not exit",
+            )
+            .with_win32_error(258));
+        }
+        Ok(())
     }
 
     /// Only for a child of the already restricted runner. CreateProcessW inherits
     /// the current primary token without requiring the runner to retain privileges.
     /// This is never a retry/fallback for the broker's explicit-token launch.
     pub fn spawn_current(spec: &ProcessSpec) -> Result<Self, SandboxError> {
+        Self::spawn_current_mode(spec, false)
+    }
+    pub fn spawn_current_suspended(spec: &ProcessSpec) -> Result<Self, SandboxError> {
+        Self::spawn_current_mode(spec, true)
+    }
+    fn spawn_current_mode(spec: &ProcessSpec, suspended: bool) -> Result<Self, SandboxError> {
         let identity = unsafe {
             AppContainerIdentity::for_process(
                 windows_sys::Win32::System::Threading::GetCurrentProcess(),
@@ -112,10 +169,14 @@ impl SpawnedProcess {
             }
             spec.app_container = Some(inherited);
         }
-        Self::spawn_impl(None, &spec)
+        Self::spawn_impl(None, &spec, suspended)
     }
 
-    fn spawn_impl(token: Option<HANDLE>, spec: &ProcessSpec) -> Result<Self, SandboxError> {
+    fn spawn_impl(
+        token: Option<HANDLE>,
+        spec: &ProcessSpec,
+        suspended: bool,
+    ) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
         let _station_context = super::desktop::lock_station_context()?;
         let _child_error_mode = ChildErrorMode::suppress_dialogs();
@@ -278,12 +339,7 @@ impl SpawnedProcess {
                 return Err(error);
             }
         }
-        if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
-            let error = win32_error(ErrorStage::ProcessCreate, "ResumeThread");
-            let _ = job.terminate(1);
-            return Err(error);
-        }
-        Ok(Self {
+        let mut result = Self {
             job,
             process,
             stdin: Some(stdin),
@@ -291,7 +347,12 @@ impl SpawnedProcess {
             stderr,
             pty,
             pid: info.dwProcessId,
-        })
+            primary_thread: Some(thread),
+        };
+        if !suspended {
+            result.resume()?;
+        }
+        Ok(result)
     }
 
     pub fn app_container_identity(&self) -> Result<AppContainerIdentity, SandboxError> {

@@ -62,7 +62,7 @@ flowchart LR
     W --> T[AccountToken + RestrictedToken]
     W --> G[LocalGroupCapabilityProvisioner]
     W --> ACL[ACL / deny-read materializer]
-    W --> FW[NetFwBackend / Windows Firewall]
+    W --> FW[WfpBackend / persistent ALE filters]
     W --> D[Private Desktop]
     W --> J[JobObject + Process]
     W --> P[NamedPipeServer]
@@ -291,17 +291,13 @@ deny-read 流程为：
 
 ### 4.9 Firewall
 
-`FirewallPlan::from_policy()` 将网络策略编译为 account-scoped 规则：
+`FirewallPlan::from_policy()` 生成 version 2 canonical WFP intent，hash 包含账户 SID、网络模式、排序去重后的端口和 local binding。旧 Defender 规则只能用于迁移清理，不能重新激活；其 broad block 会压过 loopback allow，混合地址族及 ANY+端口属性也不能表达原计划。
 
-- 所有 outbound block；
-- 所有 inbound block；
-- 允许 `127.0.0.1,::1` 到配置 proxy ports 的 outbound；
-- `allowLocalBinding=true` 时额外允许 loopback inbound；
-- 每条规则带稳定 prefix、sandbox account SID、固定 group 和 `ANY` protocol。
+`WfpBackend` 在 ALE AUTH_CONNECT、RECV_ACCEPT、LISTEN 的 v4/v6 层各设置按用户 SID 匹配的 fallback block；同一 sublayer 中更高 filter weight 的 TCP permit 仅匹配指定 loopback 地址和端口。客户端匹配 remote port，监听/接收匹配 local port；绑定权限必须显式开启。所有对象持久化，关闭 engine 或 broker 崩溃不会撤掉 deny。
 
-`NetFwBackend` 通过 `INetFwPolicy2`/`INetFwRule3` 执行 COM 操作，apply 后必须回读 verify：规则启用、group 相同、LocalUserAuthorizedList 与 account SID 相同。验证失败会主动 remove；COM 初始化、profile 查询、规则写入或回读失败均为 fail-closed。
+BFE 分配的高优先级 sublayer weight 与计划绑定后写入 providerData，并在事务提交前及后续 verify 中严格回读；filter verifier 检查完整 owned set、SID descriptor、条件、动作及 behavioral flags，只容许系统自动加入的 INDEXED bit。permit 不清除 action-write right，不能绕过其他 provider 的拒绝。
 
-`FirewallBackend` 还定义了 `reconcile_stale(active_rule_prefixes)`，用于只删除 broker 自己管理的、且不再属于活动 prefix 的规则；Windows 实现会先确认三个 Firewall profile 仍启用，再按规则 group 和 `AgentSandbox-` 命名空间清理。当前 coordinator 的恢复路径会先根据 active session 的 prefix 集合执行 stale-rule reconcile，再处理 `recovery.json` 中的具体 `FirewallPlan`。session release 也会检查其他 live lease 是否仍引用同一 prefix，避免提前删除共享规则。
+网络意图先写 journal，runner 先 suspended 创建、记录 PID/creation time，随后 Resume 和握手。release 在 Job/root 静止后才撤销过滤；失败保留 lease 与网络限制。`reconcile_stale` 仅清理自身 provider/旧 Defender group 的非活动 prefix，保留其他 namespace 和活动计划，失败阻止 readiness。AppContainer 出站 exemption 按唯一 package SID 合并、回读、撤销；inbound authorization 未配置时拒绝 local binding。详见 [NETWORK_ISOLATION.md](NETWORK_ISOLATION.md)。
 
 ### 4.10 Private Desktop
 
@@ -640,7 +636,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 | Windows coordinator | [`src/windows_backend/coordinator.rs`](src/windows_backend/coordinator.rs) |
 | token/account/secret | [`src/windows_backend/account.rs`](src/windows_backend/account.rs)、[`src/windows_backend/token.rs`](src/windows_backend/token.rs)、[`src/windows_backend/secret.rs`](src/windows_backend/secret.rs) |
 | ACL/读取隔离 | [`src/windows_backend/acl.rs`](src/windows_backend/acl.rs)、[`src/read_isolation.rs`](src/read_isolation.rs) |
-| Firewall | [`src/firewall.rs`](src/firewall.rs)、[`src/windows_backend/firewall.rs`](src/windows_backend/firewall.rs) |
+| Firewall | [`src/firewall.rs`](src/firewall.rs)、[`src/windows_backend/wfp.rs`](src/windows_backend/wfp.rs)、[`src/windows_backend/firewall.rs`](src/windows_backend/firewall.rs) |
 | Capability/local groups | [`src/capability.rs`](src/capability.rs)、[`src/windows_backend/local_group.rs`](src/windows_backend/local_group.rs) |
 | Job/process/ConPTY | [`src/windows_backend/job.rs`](src/windows_backend/job.rs)、[`src/windows_backend/process.rs`](src/windows_backend/process.rs)、[`src/windows_backend/pty.rs`](src/windows_backend/pty.rs) |
 | Desktop/named pipe | [`src/windows_backend/desktop.rs`](src/windows_backend/desktop.rs)、[`src/windows_backend/pipe.rs`](src/windows_backend/pipe.rs) |

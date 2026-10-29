@@ -218,3 +218,24 @@
 - 强化低盒 world-RWX 目录隔离、缺 package launch 拒绝，以及 UI 恢复检查。非提升
   测试通过 fresh NETCREDENTIALS_ONLY logon ID 创建匿名非交互 station；具名管理员
   station、专用账户/session 0、完整六类低盒矩阵仍需验收。
+
+## 持久 WFP 与临时账户真实流量阶段（2026-10-30）
+
+- 原生复现旧 Defender 表达问题，改为 canonical version 2 intent + 六层持久 ALE
+  filters；旧 COM adapter 仅检查 profile、枚举和迁移清理。
+- 修复零 layerKey 枚举错误；null template 跨层枚举后按 provider 选择。BFE 的
+  INDEXED bit 允许自动加入，其他 behavioral flags 必须与计划一致。
+- sublayer 实际分配权重在事务内持久绑定，后续严格回读；多账户计划共存、重新打开、
+  active/其他 namespace 保留及 stale 清理已通过管理员原生验收。
+- network intent 先 journal；runner suspended/Job/PID+creation time 记录先于 Resume。
+  cleanup 等待 Job/root 静止，失败保留 lease 与限制。新增 root 先退出、descendant
+  仍运行的原生测试，修复计数归零早于 handle signaled 和 pipe error 提前丢 Job 的竞态。
+- 管理员脚本以临时普通账户完成 28 项 IPv4/IPv6 本地 TCP/UDP/监听/撤销/宿主对照
+  观察；UDP 检查实际接收，所有测试对象清理成功。AppContainer outbound exemption
+  原生增删与其他条目保留通过；inbound binding 仍拒绝。
+- 本阶段全量回归 79 单元 + 38 Windows 集成测试通过，clippy/fmt 通过；两个默认
+  ignored 的管理员 traffic/exemption 测试已由管理员脚本显式执行并通过。desktop
+  child fixture 仍由父测试调用。管理员报告保存在 target/windows-wfp-elevated/。
+- 尚待：SCM/专用账户/session 0 全链路，AppContainer 代理流量和完整矩阵，legacy
+  Defender 实际删除，外部网络/GPO，动态 deny 与 ACL WAL/refcount，以及 MXC。
+  本阶段不改变整体 partial enforcement 声明。详见 NETWORK_ISOLATION.md。

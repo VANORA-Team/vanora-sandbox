@@ -26,11 +26,11 @@ use super::JobLimits;
 use super::account::AccountToken;
 use super::acl::{AclSnapshot, apply_writable_root, writable_root_acl_paths};
 use super::desktop::PrivateDesktop;
-use super::firewall::NetFwBackend;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
 use super::read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 use super::token::{RestrictedToken, RestrictedTokenSpec};
+use super::wfp::WfpBackend;
 
 pub trait CapabilityProvisioner: Send + Sync {
     fn bind(
@@ -173,12 +173,13 @@ struct WindowsLease {
     read_monitor: Option<ReadIsolationMonitor>,
     app_container: Option<Arc<Mutex<AppContainerReadIsolation>>>,
     app_container_monitor: Option<AppContainerReadMonitor>,
+    loopback_exemption_owned: bool,
     lifecycle: LeaseLifecycle,
 }
 
 pub struct WindowsCoordinatorBackend {
     account_token: AccountToken,
-    firewall: NetFwBackend,
+    firewall: WfpBackend,
     capabilities: Arc<dyn CapabilityProvisioner>,
     config: WindowsCoordinatorConfig,
     setup: Mutex<Option<ProvisioningState>>,
@@ -189,7 +190,7 @@ pub struct WindowsCoordinatorBackend {
 impl WindowsCoordinatorBackend {
     pub fn new(
         account_token: AccountToken,
-        firewall: NetFwBackend,
+        firewall: WfpBackend,
         capabilities: Arc<dyn CapabilityProvisioner>,
         config: WindowsCoordinatorConfig,
     ) -> Self {
@@ -353,6 +354,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     read_monitor: None,
                     app_container: None,
                     app_container_monitor: None,
+                    loopback_exemption_owned: false,
                     lifecycle: LeaseLifecycle::Provisioning,
                 },
             );
@@ -496,23 +498,52 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         session_id: SessionId,
         plan: &FirewallPlan,
     ) -> Result<(), SandboxError> {
-        self.firewall.apply(plan)?;
-        if let Err(error) = self.firewall.verify(plan) {
-            let _ = self.firewall.remove(plan);
-            return Err(error);
-        }
         if plan.account_sid != self.account_token.sid() {
-            let _ = self.firewall.remove(plan);
             return Err(backend_error(
                 ErrorStage::Firewall,
-                "firewall plan account SID does not match account token",
+                "network account SID mismatch",
             ));
         }
+        if self.config.read_isolation_backend == ReadIsolationBackendKind::AppContainer
+            && plan.allow_local_binding
+        {
+            return Err(backend_error(
+                ErrorStage::Firewall,
+                "AppContainer inbound loopback authorization is not configured",
+            ));
+        }
+        // Intent is durable before any persistent network object is created.
         self.with_lease_mut(session_id, |lease| {
             lease.firewall_plan = Some(plan.clone());
             Ok(())
         })?;
-        self.persist_recovery(session_id)
+        self.persist_recovery(session_id)?;
+        self.firewall.apply(plan)?;
+        self.firewall.verify(plan)?;
+        if self.config.read_isolation_backend == ReadIsolationBackendKind::AppContainer
+            && !plan.loopback_ports.is_empty()
+        {
+            let sid = self.with_lease_mut(session_id, |lease| {
+                let profile = lease.app_container.as_ref().ok_or_else(|| {
+                    backend_error(ErrorStage::Firewall, "package missing for loopback policy")
+                })?;
+                let sid = profile
+                    .lock()
+                    .map_err(|_| backend_error(ErrorStage::Firewall, "package lock poisoned"))?
+                    .app_container_sid()
+                    .to_owned();
+                Ok(sid)
+            })?;
+            if !super::loopback::contains(&sid)? {
+                self.with_lease_mut(session_id, |lease| {
+                    lease.loopback_exemption_owned = true;
+                    Ok(())
+                })?;
+                self.persist_recovery(session_id)?;
+                super::loopback::set_owned(&sid, true)?;
+            }
+        }
+        Ok(())
     }
 
     fn create_runtime(
@@ -675,9 +706,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             },
         };
         let launched = match &token {
-            SessionToken::Restricted(token) => SpawnedProcess::spawn(token, &process_spec),
+            SessionToken::Restricted(token) => {
+                SpawnedProcess::spawn_suspended(token, &process_spec)
+            }
             SessionToken::AppContainer(token) => {
-                SpawnedProcess::spawn_app_container(token, &process_spec)
+                SpawnedProcess::spawn_app_container_suspended(token, &process_spec)
             }
         };
         let runner = match launched {
@@ -691,20 +724,9 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 return Err(error);
             }
         };
-        let connection = match pipe.accept(Some(runner.process_id())) {
-            Ok(connection) => connection,
-            Err(error) => {
-                let _ = self.capabilities.revoke_desktop(
-                    &desktop,
-                    self.account_token.sid(),
-                    &bindings.session_sid,
-                );
-                return Err(error);
-            }
-        };
         let expected = crate::ipc::RunnerExpectation {
             session_id,
-            process_id: connection.client_pid,
+            process_id: runner.process_id(),
             policy_hash: policy_hash.to_owned(),
             image_hash: setup.runner.sha256,
         };
@@ -723,17 +745,26 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 session_id,
                 policy.policy.process.max_output_bytes,
             )?);
-            lease.lifecycle = LeaseLifecycle::Ready;
+            lease.lifecycle = LeaseLifecycle::Provisioning;
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
         self.with_lease_mut(session_id, |lease| {
             lease
+                .runner
+                .as_mut()
+                .ok_or_else(|| Self::lease_error("suspended runner missing"))?
+                .resume()?;
+            let pipe = lease
                 .pipe
                 .as_ref()
-                .ok_or_else(|| Self::lease_error("runner pipe missing after lease insertion"))?
-                .runner_handshake(&expected)
-        })
+                .ok_or_else(|| Self::lease_error("runner pipe missing"))?;
+            pipe.accept(Some(expected.process_id))?;
+            pipe.runner_handshake(&expected)?;
+            lease.lifecycle = LeaseLifecycle::Ready;
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)
     }
 
     fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError> {
@@ -741,7 +772,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             .leases
             .lock()
             .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
-        let Some(mut owned) = state.remove(&lease.session_id.unwrap_or(SessionId::nil())) else {
+        let id = lease.session_id.unwrap_or(SessionId::nil());
+        if let Some(runner) = state.get(&id).and_then(|lease| lease.runner.as_ref()) {
+            // Keep every grant/deny and the lease alive if quiescence fails.
+            runner.terminate_tree_and_wait(10_000)?;
+        }
+        let Some(mut owned) = state.remove(&id) else {
             return Ok(());
         };
         drop(owned.runner.take());
@@ -751,6 +787,25 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         // deleting the session's profile. The worker owns no authority after
         // this point and cannot race cleanup with a late refresh.
         drop(owned.app_container_monitor.take());
+        if owned.loopback_exemption_owned {
+            if let Some(profile) = &owned.app_container {
+                match profile.lock() {
+                    Ok(profile) => {
+                        if let Err(error) =
+                            super::loopback::set_owned(profile.app_container_sid(), false)
+                        {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    Err(_) => {
+                        first_error.get_or_insert(backend_error(
+                            ErrorStage::Firewall,
+                            "package lock poisoned during loopback cleanup",
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(isolation) = owned.app_container.take() {
             match isolation.lock() {
                 Ok(mut isolation) => {
@@ -978,6 +1033,13 @@ impl WindowsCoordinatorBackend {
                     failed.get_or_insert(error);
                 }
             }
+            if lease.loopback_exemption_owned {
+                if let Some(sid) = &lease.app_container_sid {
+                    if let Err(error) = super::loopback::set_owned(sid, false) {
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
             if let Some(profile_name) = &lease.app_container_name {
                 if let Err(error) = AppContainerReadIsolation::delete_profile(profile_name) {
                     failed.get_or_insert(error);
@@ -1052,6 +1114,7 @@ impl WindowsCoordinatorBackend {
                     .flatten(),
                 app_container_name,
                 app_container_sid,
+                loopback_exemption_owned: lease.loopback_exemption_owned,
                 runner_pid: lease.runner_pid,
                 runner_creation_time_100ns: lease.runner_creation_time_100ns,
                 pipe_name: lease
@@ -1097,6 +1160,9 @@ impl WindowsCoordinatorBackend {
             let temp_path = temp.path().to_string_lossy().into_owned();
             request.env.values.insert("TEMP".into(), temp_path.clone());
             request.env.values.insert("TMP".into(), temp_path);
+            if let Some(plan) = &lease.firewall_plan {
+                self.firewall.verify(plan)?;
+            }
             if let Some(app_container) = &lease.app_container {
                 if lease
                     .app_container_monitor
@@ -1337,20 +1403,17 @@ impl WindowsCoordinatorBackend {
         result
     }
 
-    /// Tear down the control handles immediately after any pipe read/write
-    /// failure. The recovery journal is kept with the runner PID so a service
-    /// restart can terminate a process whose handle was lost with the pipe.
+    /// Invalidate transport, then quiesce the owned Job. Retain its handle on
+    /// failure so cleanup cannot remove persistent denies while descendants
+    /// are still exiting. The journal retains the process-instance identity.
     fn fail_closed_after_pipe_error(&self, session_id: SessionId) {
         let _ = self.with_lease_mut(session_id, |lease| {
-            let runner = lease.runner.take();
-            if let Some(process) = runner.as_ref() {
-                let running = process.is_running().unwrap_or(true);
-                if running {
-                    let _ = process.terminate(1);
-                }
-            }
-            drop(runner);
             lease.pipe.take();
+            lease.lifecycle = LeaseLifecycle::Terminating;
+            if let Some(process) = lease.runner.as_ref() {
+                process.terminate_tree_and_wait(10_000)?;
+            }
+            lease.runner.take();
             lease.lifecycle = LeaseLifecycle::Exited;
             Ok(())
         });

@@ -35,11 +35,17 @@ pub struct FirewallRuleSpec {
     pub local_addresses: String,
     pub remote_addresses: String,
     pub local_ports: Vec<u16>,
+    #[serde(default)]
+    pub remote_ports: Vec<u16>,
     pub protocol: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallPlan {
+    #[serde(default = "legacy_plan_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub loopback_ports: Vec<u16>,
     pub rule_prefix: String,
     pub account_sid: String,
     pub mode: NetworkMode,
@@ -57,99 +63,143 @@ pub struct FirewallReconcileReport {
     pub preserved_rule_prefixes: Vec<String>,
 }
 
+fn legacy_plan_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkOperation {
+    Connect,
+    Receive,
+    Listen,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkFamily {
+    V4,
+    V6,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkFilter {
+    pub operation: NetworkOperation,
+    pub family: NetworkFamily,
+    pub permit_port: Option<u16>,
+}
+impl NetworkFilter {
+    pub fn suffix(&self) -> String {
+        format!(
+            "{:?}-{:?}-{}",
+            self.operation,
+            self.family,
+            self.permit_port
+                .map_or_else(|| "block".into(), |port| format!("tcp-{port}"))
+        )
+        .to_ascii_lowercase()
+    }
+}
+
 impl FirewallPlan {
     pub fn from_policy(policy: &Policy, account_sid: &str) -> Result<Self, SandboxError> {
+        Self::network(
+            account_sid,
+            policy.network.mode.clone(),
+            policy.network.proxy_ports.clone(),
+            policy.network.allow_local_binding,
+        )
+    }
+    fn network(
+        account_sid: &str,
+        mode: NetworkMode,
+        mut ports: Vec<u16>,
+        binding: bool,
+    ) -> Result<Self, SandboxError> {
         validate_sid(account_sid)?;
-        let network = &policy.network;
-        if matches!(network.mode, NetworkMode::ProxyOnly) && network.proxy_ports.is_empty() {
-            return Err(firewall_error("proxy-only mode requires proxy ports"));
+        ports.sort_unstable();
+        ports.dedup();
+        if ports.contains(&0) || ports.len() > 256 {
+            return Err(firewall_error("invalid or excessive loopback ports"));
         }
-        let rule_prefix = format!(
-            "AgentSandbox-{}",
-            hex_digest(&Sha256::digest(
-                format!(
-                    "{}|{:?}|{:?}",
-                    account_sid, network.mode, network.proxy_ports
-                )
-                .as_bytes(),
-            ))[..16]
-                .to_owned()
-        );
-        let mut rules = Vec::new();
-        let all_ports = Vec::new();
-        rules.push(rule(
-            &rule_prefix,
-            0,
-            FirewallDirection::Outbound,
-            FirewallAction::Block,
-            account_sid,
-            "*",
-            "*",
-            all_ports.clone(),
-        ));
-        rules.push(rule(
-            &rule_prefix,
-            1,
-            FirewallDirection::Inbound,
-            FirewallAction::Block,
-            account_sid,
-            "*",
-            "*",
-            all_ports,
-        ));
-        let loopback_ports = network.proxy_ports.clone();
-        rules.push(rule(
-            &rule_prefix,
-            2,
-            FirewallDirection::Outbound,
-            FirewallAction::Allow,
-            account_sid,
-            "127.0.0.1,::1",
-            "127.0.0.1,::1",
-            loopback_ports.clone(),
-        ));
-        if network.allow_local_binding {
-            rules.push(rule(
-                &rule_prefix,
-                3,
-                FirewallDirection::Inbound,
-                FirewallAction::Allow,
-                account_sid,
-                "127.0.0.1,::1",
-                "127.0.0.1,::1",
-                loopback_ports,
+        if (mode == NetworkMode::ProxyOnly || binding) && ports.is_empty() {
+            return Err(firewall_error(
+                "proxy or local binding requires explicit loopback ports",
             ));
         }
-        if matches!(network.mode, NetworkMode::Offline) {
-            // Offline mode has no legitimate remote exception. The explicit
-            // block rules remain in the plan so verification can detect a
-            // globally permissive profile or a conflicting policy.
-        }
+        let material = serde_json::to_vec(&(2u32, account_sid, &mode, &ports, binding))
+            .map_err(|_| firewall_error("network policy encoding failed"))?;
         Ok(Self {
-            rule_prefix,
-            account_sid: account_sid.to_owned(),
-            mode: network.mode.clone(),
-            allow_local_binding: network.allow_local_binding,
-            rules,
+            schema_version: 2,
+            loopback_ports: ports,
+            rule_prefix: format!(
+                "AgentSandbox-wfp-{}",
+                &hex_digest(&Sha256::digest(material))[..16]
+            ),
+            account_sid: account_sid.into(),
+            mode,
+            allow_local_binding: binding,
+            rules: Vec::new(),
         })
     }
-
+    /// Current plans contain canonical WFP intent, never overlapping Defender
+    /// block/allow rules. Legacy rule vectors remain readable only for cleanup.
     pub fn verify_shape(&self) -> Result<(), SandboxError> {
-        validate_sid(&self.account_sid)?;
-        if self.rules.len() < 3 {
-            return Err(firewall_error(
-                "firewall plan is missing mandatory block/loopback rules",
-            ));
+        if self.schema_version != 2 {
+            return Err(firewall_error("legacy network plan cannot be activated"));
         }
-        for rule in &self.rules {
-            if rule.account_sid != self.account_sid || !rule.name.starts_with(&self.rule_prefix) {
-                return Err(firewall_error(
-                    "firewall rule is not bound to this account and plan",
-                ));
+        if Self::network(
+            &self.account_sid,
+            self.mode.clone(),
+            self.loopback_ports.clone(),
+            self.allow_local_binding,
+        )? != *self
+        {
+            return Err(firewall_error("network plan is not canonical"));
+        }
+        Ok(())
+    }
+    pub fn filters(&self) -> Result<Vec<NetworkFilter>, SandboxError> {
+        self.verify_shape()?;
+        let mut filters = Vec::new();
+        for family in [NetworkFamily::V4, NetworkFamily::V6] {
+            for operation in [
+                NetworkOperation::Connect,
+                NetworkOperation::Receive,
+                NetworkOperation::Listen,
+            ] {
+                filters.push(NetworkFilter {
+                    operation,
+                    family,
+                    permit_port: None,
+                });
+                if operation == NetworkOperation::Connect || self.allow_local_binding {
+                    for port in &self.loopback_ports {
+                        filters.push(NetworkFilter {
+                            operation,
+                            family,
+                            permit_port: Some(*port),
+                        });
+                    }
+                }
             }
-            if rule.protocol != "ANY" {
-                return Err(firewall_error("unexpected protocol in firewall plan"));
-            }
+        }
+        Ok(filters)
+    }
+    pub fn verify_legacy_cleanup_scope(&self) -> Result<(), SandboxError> {
+        validate_sid(&self.account_sid)?;
+        if !self.rule_prefix.starts_with("AgentSandbox-")
+            || self.rule_prefix.len() > 160
+            || !self
+                .rule_prefix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err(firewall_error("unowned legacy rule prefix"));
+        }
+        if self.rules.iter().any(|rule| {
+            rule.account_sid != self.account_sid
+                || !rule.name.starts_with(&format!("{}-", self.rule_prefix))
+        }) {
+            return Err(firewall_error("legacy cleanup is not account/prefix bound"));
         }
         Ok(())
     }
@@ -244,33 +294,22 @@ impl FirewallBackend for InMemoryFirewall {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rule(
-    prefix: &str,
-    index: usize,
-    direction: FirewallDirection,
-    action: FirewallAction,
-    account_sid: &str,
-    local_addresses: &str,
-    remote_addresses: &str,
-    local_ports: Vec<u16>,
-) -> FirewallRuleSpec {
-    FirewallRuleSpec {
-        name: format!("{prefix}-{index}"),
-        direction,
-        action,
-        account_sid: account_sid.to_owned(),
-        local_addresses: local_addresses.to_owned(),
-        remote_addresses: remote_addresses.to_owned(),
-        local_ports,
-        protocol: "ANY".to_owned(),
-    }
-}
-
-fn validate_sid(value: &str) -> Result<(), SandboxError> {
-    if value.is_empty() || !value.starts_with("S-") || value.contains('\0') {
+pub(crate) fn validate_sid(value: &str) -> Result<(), SandboxError> {
+    let parts = value.split('-').collect::<Vec<_>>();
+    if parts.len() < 4
+        || parts.len() > 18
+        || parts[0] != "S"
+        || parts[1] != "1"
+        || parts[2..]
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        || parts[2]
+            .parse::<u64>()
+            .map_or(true, |v| v > 0x0000_ffff_ffff_ffff)
+        || parts[3..].iter().any(|part| part.parse::<u32>().is_err())
+    {
         return Err(firewall_error(
-            "firewall account identity must be a broker SID",
+            "network account identity is not a canonical SID",
         ));
     }
     Ok(())
@@ -313,31 +352,92 @@ mod tests {
     }
 
     #[test]
+    fn network_intent_has_no_implicit_all_port_or_binding_allowance() {
+        for binding in [false, true] {
+            let plan =
+                FirewallPlan::from_policy(&policy(NetworkMode::ProxyOnly, binding), "S-1-5-21-1")
+                    .unwrap();
+            for family in [NetworkFamily::V4, NetworkFamily::V6] {
+                for operation in [
+                    NetworkOperation::Connect,
+                    NetworkOperation::Receive,
+                    NetworkOperation::Listen,
+                ] {
+                    let filters = plan
+                        .filters()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|filter| filter.family == family && filter.operation == operation)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        filters
+                            .iter()
+                            .filter(|filter| filter.permit_port.is_none())
+                            .count(),
+                        1
+                    );
+                    for port in [1, 53, 445, 18079, 18080, 18081, 65535] {
+                        let allowed = filters
+                            .iter()
+                            .any(|filter| filter.permit_port == Some(port));
+                        assert_eq!(
+                            allowed,
+                            port == 18080 && (operation == NetworkOperation::Connect || binding)
+                        );
+                    }
+                }
+            }
+        }
+        let mut offline = policy(NetworkMode::Offline, false);
+        offline.network.proxy_ports.clear();
+        assert!(
+            FirewallPlan::from_policy(&offline, "S-1-5-21-1")
+                .unwrap()
+                .filters()
+                .unwrap()
+                .iter()
+                .all(|filter| filter.permit_port.is_none())
+        );
+    }
+    #[test]
+    fn plan_hash_covers_binding_and_tampered_intents_are_rejected() {
+        let plan = FirewallPlan::from_policy(&policy(NetworkMode::ProxyOnly, false), "S-1-5-21-1")
+            .unwrap();
+        let binding =
+            FirewallPlan::from_policy(&policy(NetworkMode::ProxyOnly, true), "S-1-5-21-1").unwrap();
+        assert_ne!(plan.rule_prefix, binding.rule_prefix);
+        let mut bad = plan.clone();
+        bad.allow_local_binding = true;
+        assert!(bad.verify_shape().is_err());
+        let mut bad = plan;
+        bad.loopback_ports.push(53);
+        assert!(bad.verify_shape().is_err());
+        assert!(validate_sid("S-1-5-18)(A;;CC;;;WD)").is_err());
+    }
+
+    #[test]
     fn creates_account_scoped_proxy_plan() {
         let plan = FirewallPlan::from_policy(&policy(NetworkMode::ProxyOnly, false), "S-1-5-21-1")
             .expect("plan");
         plan.verify_shape().expect("shape");
-        assert_eq!(plan.rules.len(), 3);
-        assert!(
-            plan.rules
-                .iter()
-                .all(|rule| rule.account_sid == "S-1-5-21-1")
-        );
-        assert!(
-            plan.rules
-                .iter()
-                .all(|rule| rule.name.starts_with(&plan.rule_prefix))
-        );
+        assert_eq!(plan.filters().unwrap().len(), 8);
+        assert!(plan.rules.is_empty());
+        assert_eq!(plan.account_sid, "S-1-5-21-1");
+        assert_eq!(plan.loopback_ports, [18080]);
+        assert!(plan.rule_prefix.starts_with("AgentSandbox-wfp-"));
     }
 
     #[test]
     fn local_binding_adds_explicit_inbound_loopback_rule() {
         let plan = FirewallPlan::from_policy(&policy(NetworkMode::Offline, true), "S-1-5-21-1")
             .expect("plan");
-        assert_eq!(plan.rules.len(), 4);
-        assert_eq!(
-            plan.rules.last().unwrap().direction,
-            FirewallDirection::Inbound
+        assert_eq!(plan.filters().unwrap().len(), 12);
+        assert!(
+            plan.filters()
+                .unwrap()
+                .iter()
+                .any(|filter| filter.operation == NetworkOperation::Listen
+                    && filter.permit_port == Some(18080))
         );
     }
 

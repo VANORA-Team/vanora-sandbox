@@ -14,7 +14,7 @@ use crate::service_config::ProvisioningConfig;
 use crate::service_host::ServiceApplication;
 use crate::windows_backend::unprotect_machine;
 use crate::windows_backend::{
-    AccountPassword, LocalGroupCapabilityProvisioner, NetFwBackend, SandboxAccount,
+    AccountPassword, LocalGroupCapabilityProvisioner, SandboxAccount, WfpBackend,
     WindowsCoordinatorBackend, WindowsCoordinatorConfig,
 };
 
@@ -218,7 +218,7 @@ impl ServiceApplication for ProvisionedServiceApplication {
             account_token.sid().to_owned(),
             &self.config.capability_registry,
         )?;
-        let firewall = NetFwBackend::new(self.config.firewall_group.clone())?;
+        let firewall = WfpBackend::new(self.config.firewall_group.clone())?;
         let coordinator = WindowsCoordinatorBackend::new(
             account_token,
             firewall,

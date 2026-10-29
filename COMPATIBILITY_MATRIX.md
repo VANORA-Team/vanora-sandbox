@@ -88,3 +88,11 @@ The current non-elevated host uses fresh NETCREDENTIALS_ONLY logon IDs and the
 explicit anonymous-station test API. This does not verify privileged named-station
 creation or the service's dedicated account/session 0. The ignored child fixture
 is actually invoked by the parent tests; it is not a skipped workload test.
+
+## Native WFP network verification
+
+`scripts/windows-wfp-e2e.ps1` requires administrator rights and runs persistent
+metadata/stale reconciliation, 28 temporary-standard-account traffic observations,
+and owned AppContainer outbound-exemption roundtrip. All passed on the current host.
+These results do not upgrade the current-user six-tool matrix to provisioned
+AppContainer/service compatibility. Scope and reports: NETWORK_ISOLATION.md.

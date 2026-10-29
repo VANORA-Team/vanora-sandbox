@@ -32,7 +32,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 - `capability.rs` 为 workspace 生成 canonical path 稳定 key，为 session/temp/network 生成独立随机 key，并为每个 session 创建只属于该 session 的 `TEMP`/`TMP` 目录。
 - `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；同一账户的多个 session 可以共享规则前缀，启动时按 broker rule group 枚举并回收 stale 规则。
-- Windows backend 已提供 `NetFwBackend`，通过 `INetFwPolicy2`/`INetFwRule3` 创建、替换、回读和删除 account-SID 规则；COM 初始化、规则操作或 SID 回读失败都会返回 Firewall 错误，规则不存在与真实删除失败分开处理。
+- Windows 网络 enforcement 使用 `WfpBackend` 的持久、按账户 SID 匹配的 ALE filters；`NetFwBackend` 保留 profile 检查、规则枚举和旧规则清理。新计划不会使用 Defender 重叠 block/allow 规则表达代理例外。详见 [NETWORK_ISOLATION.md](NETWORK_ISOLATION.md)。
 - `PrivateDesktop` 生成 broker 控制的 desktop handle，`ProcessSpec.desktop` 可把经过校验的 `winsta0\\desktop` 写入 `STARTUPINFOW.lpDesktop`；desktop DACL participant 配置仍必须由 provisioning 完成。
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
 - `coordinator.rs` 提供 `SessionProvisioner` 事务骨架，固定 `verify_host → temp → ACL → Firewall → runtime → runner handshake` 顺序；失败时调用 cleanup，只有 handshake 成功后才返回 `ProvisionedSession`。
@@ -195,3 +195,15 @@ station/desktop 名称打开并恢复原始 DACL 及其保护位。详见 [DESKT
 AppContainer 现在使用只能执行强制低盒 launch 的独立 token 来源，且不加传统自定义
 restricting SIDs。内核身份在 Resume 前核对。其 USER32/CNG 私有桌面测试通过，传统
 strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加入 Everyone 重试。
+
+### 持久 WFP 与实际流量验收
+
+管理员运行 `scripts/windows-wfp-e2e.ps1`：验证持久对象回读、多策略共存、stale reconcile
+和 namespace 保留，再用一个临时普通账户执行真实 IPv4/IPv6 TCP、UDP 和监听测试。
+当前宿主 28 项观察通过，账户、进程、filters、sublayers 和测试目录清理成功；宿主用户
+对照连接正常。UDP 同时检查接收端，避免把 WSASend 的异步成功误判为放行。
+
+网络意图先写 recovery journal，runner 在记录 PID/creation time 后才 Resume；释放
+网络限制前必须确认 Job 已静止。AppContainer outbound loopback exemption 的原生
+增删/保留其他条目测试通过，inbound binding 仍显式拒绝。完整 SCM/专用账户低盒链路、
+外部网络和全部低盒工具矩阵尚未验收。详细证据范围见 [NETWORK_ISOLATION.md](NETWORK_ISOLATION.md)。

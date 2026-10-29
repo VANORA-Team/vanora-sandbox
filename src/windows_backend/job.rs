@@ -92,6 +92,159 @@ impl JobObject {
         Ok(())
     }
 
+    pub fn terminate_and_wait(&self, exit_code: u32, timeout_ms: u64) -> Result<(), SandboxError> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.min(u64::from(u32::MAX - 1)));
+        // Accounting can reach zero before process handles become signaled.
+        // Retain real handles before termination so already-exited roots do
+        // not hide a descendant still completing its teardown.
+        let processes = self.process_handles();
+        // Enumeration/access failure must not prevent the kill request. The
+        // owner retains this Job and its deny state when the join fails.
+        self.terminate(exit_code)?;
+        let processes = processes?;
+        loop {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            if unsafe {
+                QueryInformationJobObject(
+                    self.handle.raw(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(win32_error(
+                    ErrorStage::Terminate,
+                    "QueryInformationJobObject(active processes)",
+                ));
+            }
+            if info.ActiveProcesses == 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(SandboxError::new(
+                    ErrorStage::Terminate,
+                    "Job quiescence",
+                    "job processes did not exit",
+                )
+                .with_win32_error(258));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for process in processes {
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32;
+            match unsafe { WaitForSingleObject(process.raw(), remaining) } {
+                0 => {}
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT => {
+                    return Err(SandboxError::new(
+                        ErrorStage::Terminate,
+                        "WaitForSingleObject(job process)",
+                        "job process did not finish teardown",
+                    )
+                    .with_win32_error(258));
+                }
+                _ => {
+                    return Err(win32_error(
+                        ErrorStage::Terminate,
+                        "WaitForSingleObject(job process)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_handles(&self) -> Result<Vec<OwnedHandle>, SandboxError> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError,
+        };
+        use windows_sys::Win32::System::JobObjects::{
+            IsProcessInJob, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+            QueryInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        let mut storage = vec![0usize; 32];
+        loop {
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle.raw(),
+                    JobObjectBasicProcessIdList,
+                    storage.as_mut_ptr().cast(),
+                    (storage.len() * size_of::<usize>()) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            let info = unsafe { &*storage.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_MORE_DATA && storage.len() < 65538 {
+                    let required = (info.NumberOfAssignedProcesses as usize).saturating_add(2);
+                    storage.resize(required.max(storage.len() * 2).min(65538), 0);
+                    continue;
+                }
+                return Err(SandboxError::new(
+                    ErrorStage::Terminate,
+                    "QueryInformationJobObject(process list)",
+                    "cannot enumerate job processes",
+                )
+                .with_win32_error(code));
+            }
+            let count = info.NumberOfProcessIdsInList as usize;
+            let header_bytes = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+            if count > (storage.len() * size_of::<usize>() - header_bytes) / size_of::<usize>() {
+                return Err(SandboxError::new(
+                    ErrorStage::Terminate,
+                    "Job process list",
+                    "invalid process count",
+                ));
+            }
+            let ids = unsafe { std::slice::from_raw_parts(info.ProcessIdList.as_ptr(), count) };
+            let mut handles = Vec::new();
+            for id in ids {
+                let raw = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        *id as u32,
+                    )
+                };
+                if raw.is_null() {
+                    let code = unsafe { GetLastError() };
+                    if code == ERROR_INVALID_PARAMETER {
+                        continue;
+                    } // Instance already gone.
+                    return Err(SandboxError::new(
+                        ErrorStage::Terminate,
+                        "OpenProcess(job member)",
+                        "cannot retain job member",
+                    )
+                    .with_win32_error(code));
+                }
+                let process = unsafe { OwnedHandle::from_raw(raw, "OpenProcess(job member)")? };
+                let mut belongs = 0;
+                if unsafe { IsProcessInJob(process.raw(), self.handle.raw(), &mut belongs) } == 0 {
+                    return Err(win32_error(ErrorStage::Terminate, "IsProcessInJob"));
+                }
+                if belongs != 0 {
+                    handles.push(process);
+                } // A reused PID is never acted on.
+            }
+            return Ok(handles);
+        }
+    }
+
     pub fn raw(&self) -> HANDLE {
         self.handle.raw()
     }

@@ -15,6 +15,7 @@ mod firewall;
 mod handles;
 mod job;
 mod local_group;
+mod loopback;
 mod pipe;
 mod process;
 mod pty;
@@ -22,6 +23,7 @@ mod read_isolation;
 mod secret;
 mod service_application;
 mod token;
+mod wfp;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
@@ -48,6 +50,7 @@ pub use read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, Mxc
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use service_application::ProvisionedServiceApplication;
 pub use token::{AppContainerToken, RestrictedToken, RestrictedTokenSpec};
+pub use wfp::{WfpBackend, WfpLayerFacts};
 
 use crate::error::{ErrorStage, SandboxError};
 use windows_sys::Win32::Foundation::GetLastError;
