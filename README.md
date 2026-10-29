@@ -48,6 +48,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - capability lease 记录各 session/temp/network group 是否由当前 binding 创建，revoke 只删除本次创建的临时组，避免恢复流程误删已存在的 group。
 - `runner_runtime.rs` 让受限 runner 接收首个 `SpawnRequest`，使用当前 restricted token 启动 workload，清理环境并固定 cwd，转发 stdout/stderr/Exit，支持 Stdin、CloseStdin 和 Terminate；没有合法首帧或 TTY 外层资源时返回 Error。
 - runner runtime 在 spawn 失败前先通过 IPC 发送 `Error`，并二次拒绝相对 executable/cwd、非法环境变量、NUL/换行值，避免只关闭 pipe 造成 broker 无法诊断。
+- 同一 runner session 现在可顺序处理多个 `SpawnRequest`：前一个 workload 必须先发送 Exit，随后才接受下一个；并发 Spawn 会返回 Error，避免 child/stdio 状态串线。
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `IpcEventValidator` 作为 broker 第二道防线，按 session/sequence/终态和 stdout+stderr 累计字节校验 runner event；即使 runner 预算逻辑失效，broker 也会拒绝重放、错序和超预算事件。

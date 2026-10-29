@@ -3,7 +3,7 @@
 #[cfg(windows)]
 use std::io::{Read, Write};
 #[cfg(windows)]
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
@@ -34,43 +34,138 @@ pub fn run(
 ) -> Result<(), SandboxError> {
     let client = Arc::new(client);
     let sequence = Arc::new(AtomicU64::new(1));
-    let first = client.read_frame()?;
-    let IpcMessage::SpawnRequest(request) = first.message else {
-        return send_error(
-            &client,
-            &sequence,
-            session_id,
-            "first workload frame must be SpawnRequest",
-        );
-    };
-    if request.session_id != session_id {
-        return send_error(
-            &client,
-            &sequence,
-            session_id,
-            "workload session id mismatch",
-        );
-    }
-    if request.tty {
-        return send_error(
-            &client,
-            &sequence,
-            session_id,
-            "runner workload TTY must be provisioned through the outer ConPTY",
-        );
-    }
-    let mut child = match spawn_workload(&request.argv, &request.cwd, &request.env) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = send_frame(
-                &client,
-                &sequence,
-                session_id,
-                IpcMessage::Error(error.clone()),
-            );
-            return Err(error);
+    let (events_tx, events_rx) = mpsc::channel();
+    let reader_client = Arc::clone(&client);
+    let reader_tx = events_tx.clone();
+    thread::spawn(move || {
+        while let Ok(frame) = reader_client.read_frame() {
+            if reader_tx.send(RuntimeEvent::Control(frame)).is_err() {
+                break;
+            }
         }
-    };
+    });
+    let mut active = None;
+    for event in events_rx {
+        match event {
+            RuntimeEvent::Control(frame) => match frame.message {
+                IpcMessage::SpawnRequest(request) => {
+                    if active.is_some() {
+                        send_error(
+                            &client,
+                            &sequence,
+                            session_id,
+                            "workload is already running",
+                        )?;
+                    } else if request.session_id != session_id {
+                        send_error(
+                            &client,
+                            &sequence,
+                            session_id,
+                            "workload session id mismatch",
+                        )?;
+                    } else if request.tty {
+                        send_error(
+                            &client,
+                            &sequence,
+                            session_id,
+                            "workload TTY requires outer ConPTY",
+                        )?;
+                    } else {
+                        match start_workload(
+                            request,
+                            Arc::clone(&client),
+                            Arc::clone(&sequence),
+                            events_tx.clone(),
+                            session_id,
+                            max_output_bytes,
+                            timeout_ms,
+                        ) {
+                            Ok(workload) => active = Some(workload),
+                            Err(error) => {
+                                let _ = send_frame(
+                                    &client,
+                                    &sequence,
+                                    session_id,
+                                    IpcMessage::Error(error),
+                                );
+                            }
+                        }
+                    }
+                }
+                IpcMessage::Stdin(bytes) => {
+                    if let Some(workload) = &active {
+                        if let Ok(mut stdin) = workload.stdin.lock() {
+                            if let Some(stdin) = stdin.as_mut() {
+                                let _ = stdin.write_all(&bytes);
+                                let _ = stdin.flush();
+                            }
+                        }
+                    } else {
+                        send_error(&client, &sequence, session_id, "no workload is running")?;
+                    }
+                }
+                IpcMessage::CloseStdin => {
+                    if let Some(workload) = &active {
+                        if let Ok(mut stdin) = workload.stdin.lock() {
+                            *stdin = None;
+                        }
+                    }
+                }
+                IpcMessage::Terminate { reason: _ } => {
+                    if let Some(workload) = &active {
+                        if let Ok(mut child) = workload.child.lock() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+                IpcMessage::Resize { rows: _, cols: _ } => {
+                    send_error(
+                        &client,
+                        &sequence,
+                        session_id,
+                        "workload resize is not available on pipe mode",
+                    )?;
+                }
+                _ => send_error(
+                    &client,
+                    &sequence,
+                    session_id,
+                    "unsupported runner control message",
+                )?,
+            },
+            RuntimeEvent::Exited(code) => {
+                send_frame(
+                    &client,
+                    &sequence,
+                    session_id,
+                    IpcMessage::Exit {
+                        code: code.and_then(|value| value.code()),
+                    },
+                )?;
+                active = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ActiveWorkload {
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+}
+
+#[cfg(windows)]
+fn start_workload(
+    request: crate::api::SpawnRequest,
+    client: Arc<NamedPipeClient>,
+    sequence: Arc<AtomicU64>,
+    events_tx: mpsc::Sender<RuntimeEvent>,
+    session_id: Uuid,
+    max_output_bytes: u64,
+    timeout_ms: u64,
+) -> Result<ActiveWorkload, SandboxError> {
+    let mut child = spawn_workload(&request.argv, &request.cwd, &request.env)?;
     let stdin = Arc::new(Mutex::new(Some(child.stdin.take().ok_or_else(|| {
         runtime_error(ErrorStage::StdioCreate, "workload stdin was not created")
     })?)));
@@ -99,7 +194,6 @@ pub fn run(
         session_id,
         false,
     );
-
     let timeout_client = Arc::clone(&client);
     let timeout_sequence = Arc::clone(&sequence);
     let timeout_child = Arc::clone(&child);
@@ -122,17 +216,6 @@ pub fn run(
             );
         }
     });
-
-    let (events_tx, events_rx) = mpsc::channel();
-    let reader_client = Arc::clone(&client);
-    let reader_tx = events_tx.clone();
-    thread::spawn(move || {
-        while let Ok(frame) = reader_client.read_frame() {
-            if reader_tx.send(RuntimeEvent::Control(frame)).is_err() {
-                break;
-            }
-        }
-    });
     let waiter_child = Arc::clone(&child);
     thread::spawn(move || {
         let exit = waiter_child
@@ -141,51 +224,7 @@ pub fn run(
             .and_then(|mut child| child.wait().ok());
         let _ = events_tx.send(RuntimeEvent::Exited(exit));
     });
-
-    for event in events_rx {
-        match event {
-            RuntimeEvent::Control(frame) => match frame.message {
-                IpcMessage::Stdin(bytes) => {
-                    if let Ok(mut stdin) = stdin.lock() {
-                        if let Some(stdin) = stdin.as_mut() {
-                            let _ = stdin.write_all(&bytes);
-                            let _ = stdin.flush();
-                        }
-                    }
-                }
-                IpcMessage::CloseStdin => {
-                    if let Ok(mut stdin) = stdin.lock() {
-                        *stdin = None;
-                    }
-                }
-                IpcMessage::Terminate { reason: _ } => {
-                    if let Ok(mut child) = child.lock() {
-                        let _ = child.kill();
-                    }
-                }
-                _ => {
-                    send_error(
-                        &client,
-                        &sequence,
-                        session_id,
-                        "unsupported runner control message",
-                    )?;
-                }
-            },
-            RuntimeEvent::Exited(code) => {
-                send_frame(
-                    &client,
-                    &sequence,
-                    session_id,
-                    IpcMessage::Exit {
-                        code: code.and_then(|value| value.code()),
-                    },
-                )?;
-                break;
-            }
-        }
-    }
-    Ok(())
+    Ok(ActiveWorkload { child, stdin })
 }
 
 #[cfg(windows)]
