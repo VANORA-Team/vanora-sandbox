@@ -117,8 +117,12 @@ fn validate_object(path: &Path) -> Result<(), SandboxError> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
         };
         let wide = path
             .as_os_str()
@@ -132,6 +136,33 @@ fn validate_object(path: &Path) -> Result<(), SandboxError> {
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(read_error(
                 "deny-read materialization encountered a reparse point",
+            ));
+        }
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(read_error("failed to open deny-read object for identity"));
+        }
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut information) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok == 0 {
+            return Err(read_error("failed to read deny-read object identity"));
+        }
+        if information.nNumberOfLinks > 1 {
+            return Err(read_error(
+                "deny-read materialization encountered a hard-linked object",
             ));
         }
     }
