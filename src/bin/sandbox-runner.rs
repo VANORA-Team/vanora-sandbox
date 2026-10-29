@@ -4,6 +4,7 @@
 #[cfg(windows)]
 fn main() {
     use agent_sandbox::ipc::{IpcFrame, IpcMessage, RunnerIdentity};
+    use agent_sandbox::runner_runtime;
     use agent_sandbox::windows_backend::NamedPipeClient;
     use std::env;
     use std::process;
@@ -56,7 +57,7 @@ fn main() {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }
-    if let Err(error) = client.wait_for_close() {
+    if let Err(error) = runner_runtime::run(client, session) {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }

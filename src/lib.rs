@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod policy;
 pub mod provisioning;
 pub mod runner;
+pub mod runner_runtime;
 pub mod setup;
 
 #[cfg(windows)]

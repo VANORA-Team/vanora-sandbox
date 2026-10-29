@@ -403,6 +403,49 @@ impl NamedPipeClient {
             }
         }
     }
+
+    pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
+        let mut prefix = [0u8; 4];
+        read_sync(self.handle.raw(), &mut prefix)?;
+        let length = u32::from_le_bytes(prefix) as usize;
+        if length > MAX_FRAME_LEN {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ReadFile(named pipe)",
+                "runner control frame exceeds maximum length",
+            ));
+        }
+        let mut encoded = Vec::with_capacity(4 + length);
+        encoded.extend_from_slice(&prefix);
+        let mut payload = vec![0u8; length];
+        read_sync(self.handle.raw(), &mut payload)?;
+        encoded.extend_from_slice(&payload);
+        IpcFrame::decode(&encoded)
+    }
+}
+
+fn read_sync(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    buffer: &mut [u8],
+) -> Result<(), SandboxError> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buffer[offset..].as_mut_ptr(),
+                (buffer.len() - offset) as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read == 0 {
+            return Err(win32_error(ErrorStage::Ipc, "ReadFile(named pipe)"));
+        }
+        offset += read as usize;
+    }
+    Ok(())
 }
 
 fn build_pipe_sddl(sids: &[String]) -> String {

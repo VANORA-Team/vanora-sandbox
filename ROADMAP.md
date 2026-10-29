@@ -28,6 +28,7 @@
 | 当前阶段 | 5C | capability group binding rollback：部分创建/成员加入失败时删除本次新建 group |
 | 当前阶段 | 5D | capability lease created-state：revoke 只删除本次创建的 session/temp/network group |
 | 当前阶段 | 5E | Private Desktop security descriptor capture、participant Allow ACE、revoke/drop DACL restore |
+| 当前阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
 
 ## 下一阶段：Windows Service 集成
 
