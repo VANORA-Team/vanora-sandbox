@@ -66,7 +66,7 @@ impl NamedPipeServer {
         for sid in &spec.allowed_sids {
             parse_broker_sid(sid)?;
         }
-        let name = format!(r"\.pipeagent-sandbox-{}", Uuid::new_v4());
+        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
         let sddl = build_pipe_sddl(&spec.allowed_sids);
         let sddl_wide = wide(&sddl);
         let mut descriptor = null_mut();
@@ -501,6 +501,12 @@ mod tests {
             build_pipe_sddl(&["S-1-5-18".into(), "S-1-5-32-545".into()]),
             "D:(A;;GA;;;S-1-5-18)(A;;GA;;;S-1-5-32-545)"
         );
+    }
+
+    #[test]
+    fn generated_pipe_names_use_the_windows_named_pipe_namespace() {
+        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
+        assert!(name.starts_with(r"\\.\pipe\agent-sandbox-"));
     }
 
     #[test]

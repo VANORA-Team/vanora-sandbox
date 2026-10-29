@@ -28,7 +28,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `JobObject`，默认 `KILL_ON_JOB_CLOSE`，可选最大进程数、进程内存、Job 内存和 CPU 时间限制；
 - `SpawnedProcess`，使用 `CreateProcessAsUserW`、受控的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`、三路显式 stdio 和挂接 Job 后再恢复主线程；
 - `apply_writable_root`，拒绝路径组件中的 reparse point，给 capability SID 授予有限写入权限，并在安全的父目录拒绝 Everyone 的 `FILE_DELETE_CHILD`。
-- `NamedPipeServer`，使用随机 pipe 名、首实例检查、仅允许 broker 指定 SID 的 SDDL、message mode、overlapped 连接超时和 runner client PID 校验。
+- `NamedPipeServer`，使用合法的 `\\.\pipe\agent-sandbox-*` 随机 pipe 名、首实例检查、仅允许 broker 指定 SID 的 SDDL、message mode、overlapped 连接超时和 runner client PID 校验。
 - `SandboxAccount::logon_batch` 只从 broker 控制的账户和临时密码 buffer 创建 batch token；`SecretBytes` 提供清零析构，DPAPI machine scope 封装位于 `secret.rs`。
 - `capability.rs` 为 workspace 生成 canonical path 稳定 key，为 session/temp/network 生成独立随机 key，并为每个 session 创建只属于该 session 的 `TEMP`/`TMP` 目录。
 - `firewall.rs` 将 offline/proxy-only 网络边界解析为 account-scoped `FirewallPlan`，要求规则带稳定 prefix、sandbox SID、loopback 例外和显式 block 规则；同一账户的多个 session 可以共享规则前缀，启动时按 broker rule group 枚举并回收 stale 规则。
