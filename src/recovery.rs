@@ -21,6 +21,10 @@ pub struct RecoveryLease {
     pub acl_snapshots: Vec<AclSnapshot>,
     pub firewall_plan: Option<FirewallPlan>,
     pub desktop_name: Option<String>,
+    #[serde(default)]
+    pub runner_pid: Option<u32>,
+    #[serde(default)]
+    pub pipe_name: Option<String>,
     pub created_unix_ms: u128,
 }
 
@@ -205,6 +209,8 @@ mod tests {
                 }],
             }),
             desktop_name: Some("winsta0\\AgentSandbox-test".into()),
+            runner_pid: None,
+            pipe_name: None,
             created_unix_ms: 0,
         }
     }

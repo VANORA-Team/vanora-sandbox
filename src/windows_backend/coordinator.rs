@@ -21,9 +21,14 @@ use super::account::AccountToken;
 use super::acl::{AclSnapshot, apply_writable_root, writable_root_acl_paths};
 use super::desktop::PrivateDesktop;
 use super::firewall::NetFwBackend;
+use super::handles::OwnedHandle;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
 use super::token::{RestrictedToken, RestrictedTokenSpec};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 
 pub trait CapabilityProvisioner: Send + Sync {
     fn bind(
@@ -118,6 +123,8 @@ struct WindowsLease {
     desktop: Option<PrivateDesktop>,
     pipe: Option<NamedPipeServer>,
     runner: Option<SpawnedProcess>,
+    runner_pid: Option<u32>,
+    pipe_name: Option<String>,
     policy: Option<PolicySnapshot>,
     policy_hash: Option<String>,
     next_sequence: AtomicU64,
@@ -204,6 +211,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     desktop: None,
                     pipe: None,
                     runner: None,
+                    runner_pid: None,
+                    pipe_name: None,
                     policy: None,
                     policy_hash: None,
                     next_sequence: AtomicU64::new(1),
@@ -435,24 +444,28 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             policy_hash: policy_hash.to_owned(),
             image_hash: setup.runner.sha256,
         };
-        if let Err(error) = pipe.runner_handshake(&expected) {
-            let _ = self.capabilities.revoke_desktop(
-                &desktop,
-                self.account_token.sid(),
-                &bindings.session_sid,
-            );
-            return Err(error);
-        }
+        let runner_pid = runner.process_id();
+        let pipe_name = pipe.name().to_owned();
         self.with_lease_mut(session_id, |lease| {
             lease.token = Some(token);
             lease.desktop = Some(desktop);
             lease.pipe = Some(pipe);
             lease.runner = Some(runner);
+            lease.runner_pid = Some(runner_pid);
+            lease.pipe_name = Some(pipe_name);
             lease.event_validator = Some(IpcEventValidator::new(
                 session_id,
                 policy.policy.process.max_output_bytes,
             )?);
             Ok(())
+        })?;
+        self.persist_recovery(session_id)?;
+        self.with_lease_mut(session_id, |lease| {
+            lease
+                .pipe
+                .as_ref()
+                .ok_or_else(|| Self::lease_error("runner pipe missing after lease insertion"))?
+                .runner_handshake(&expected)
         })
     }
 
@@ -514,6 +527,11 @@ impl WindowsCoordinatorBackend {
         let mut recovered = Vec::new();
         for lease in stale {
             let mut failed = None;
+            if let Some(pid) = lease.runner_pid {
+                if let Err(error) = terminate_stale_runner(pid) {
+                    failed.get_or_insert(error);
+                }
+            }
             if let Some(plan) = &lease.firewall_plan {
                 if let Err(error) = self.firewall.remove(plan) {
                     failed.get_or_insert(error);
@@ -567,6 +585,12 @@ impl WindowsCoordinatorBackend {
                     .desktop
                     .as_ref()
                     .map(|desktop| desktop.qualified_name().to_owned()),
+                runner_pid: lease.runner_pid,
+                pipe_name: lease
+                    .pipe
+                    .as_ref()
+                    .map(|pipe| pipe.name().to_owned())
+                    .or_else(|| lease.pipe_name.clone()),
                 created_unix_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| backend_error(ErrorStage::Setup, "system clock is before epoch"))?
@@ -742,4 +766,44 @@ impl WindowsCoordinatorBackend {
 
 fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
     SandboxError::new(stage, "WindowsCoordinatorBackend", message)
+}
+
+fn terminate_stale_runner(pid: u32) -> Result<(), SandboxError> {
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        // A missing process is already clean from a recovery perspective.
+        return Ok(());
+    }
+    let process = unsafe { OwnedHandle::from_raw(raw, "OpenProcess(recovery)")? };
+    let mut exit_code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) };
+    if ok == 0 {
+        return Err(backend_error(
+            ErrorStage::Terminate,
+            "GetExitCodeProcess failed during stale runner recovery",
+        ));
+    }
+    if exit_code == 259 {
+        let ok = unsafe { TerminateProcess(process.raw(), 1) };
+        if ok == 0 {
+            return Err(backend_error(
+                ErrorStage::Terminate,
+                "TerminateProcess failed during stale runner recovery",
+            ));
+        }
+        let wait = unsafe { WaitForSingleObject(process.raw(), 10_000) };
+        if wait != 0 {
+            return Err(backend_error(
+                ErrorStage::Terminate,
+                "stale runner did not terminate during recovery",
+            ));
+        }
+    }
+    Ok(())
 }
