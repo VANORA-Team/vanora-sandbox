@@ -14,7 +14,9 @@ use crate::firewall::{FirewallBackend, FirewallPlan};
 use crate::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
-use crate::read_isolation::{ReadMaterialization, ReadMaterializerConfig, materialize_deny_read};
+use crate::read_isolation::{
+    ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig, materialize_deny_read,
+};
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 
 use super::JobLimits;
@@ -144,6 +146,7 @@ struct WindowsLease {
     next_sequence: AtomicU64,
     event_validator: Option<IpcEventValidator>,
     read_materialization: Option<ReadMaterialization>,
+    read_monitor: Option<ReadIsolationMonitor>,
     lifecycle: LeaseLifecycle,
 }
 
@@ -234,6 +237,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
                     read_materialization: None,
+                    read_monitor: None,
                     lifecycle: LeaseLifecycle::Provisioning,
                 },
             );
@@ -308,6 +312,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             lease.acl_snapshots.extend(read_snapshots);
             lease.policy_hash = Some(policy.policy_hash.clone());
             lease.read_materialization = Some(read_materialization);
+            lease.read_monitor = Some(ReadIsolationMonitor::start(
+                policy.clone(),
+                self.config.read_materializer.clone(),
+                Duration::from_secs(1),
+            )?);
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
@@ -663,6 +672,12 @@ impl WindowsCoordinatorBackend {
                 backend_error(ErrorStage::ProcessCreate, "session policy is missing")
             })?;
             if let Some(initial) = &lease.read_materialization {
+                if lease.read_monitor.as_ref().is_some_and(ReadIsolationMonitor::changed) {
+                    return Err(backend_error(
+                        ErrorStage::PolicyResolve,
+                        "read isolation monitor detected a policy object change; recreate the session",
+                    ));
+                }
                 let current = materialize_deny_read(policy, &materializer_config)?;
                 if current.deny_paths != initial.deny_paths {
                     return Err(backend_error(

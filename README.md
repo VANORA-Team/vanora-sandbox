@@ -59,6 +59,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - Windows materialization 还读取 `BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`，遇到 hard-linked object 直接拒绝进入 deny-read snapshot，避免把 path-based deny 误报成 object-level read confinement。
 - 每次 `send_spawn` 前会重新运行 bounded deny-read materialization，并和 session 初始 concrete path 集合比较；deny snapshot 变化时拒绝执行并要求重建 session，给动态目录变化提供启动 watcher 前的 fail-closed 检查。
+- Windows session ACL 阶段会启动 `ReadIsolationMonitor` 每秒重跑 bounded materialization；扫描异常或 concrete deny 集合变化会标记 session，后续 Spawn 立即拒绝，monitor 在 lease release 时停止。
 - `capability_registry.rs` 持久化 session key/SID/group ownership registry，使用 atomic replace；启动可列出不在 active session 集合中的 stale lease，供 NetAPI group reconcile 删除。
 - `LocalGroupCapabilityProvisioner` 支持 `with_registry(...)` 和 `reconcile(active_sessions)`：绑定成功后持久化 workspace/temporary groups，启动恢复会删除 stale 临时组、更新 registry，workspace standing group 保留。
 - `recovery.rs` 持久化完整 resource journal（policy hash、bindings、ACL snapshots、Firewall plan、temp path、desktop name）；Windows coordinator 在 ACL/Firewall/runtime 阶段 atomic upsert，release 成功才 remove，`reconcile_recovery` 对 stale lease 做清理，失败记录保留重试。

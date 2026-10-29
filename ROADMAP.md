@@ -41,6 +41,7 @@
 | 当前阶段 | 6B | concrete deny-read ACL、account SID Deny Read ACE、snapshot/rollback 和 coordinator lease 接入 |
 | 当前阶段 | 6E | deny-read object identity：Windows file ID/number-of-links 检查，hard link fail-closed |
 | 当前阶段 | 6M | 每次 Spawn 前 deny-read snapshot revalidation，检测新增/删除 concrete paths 后拒绝执行 |
+| 当前阶段 | 6N | read isolation polling monitor：周期扫描、变化/错误 fail-closed、lease release 停止 worker |
 | 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
 | 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 | 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |

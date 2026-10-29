@@ -8,6 +8,10 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{ErrorStage, SandboxError};
@@ -36,6 +40,65 @@ pub struct ReadMaterialization {
     pub max_entries: usize,
     pub scan_unix_ms: u128,
     pub deny_paths: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ReadIsolationMonitor {
+    stop: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ReadIsolationMonitor {
+    pub fn start(
+        snapshot: PolicySnapshot,
+        config: ReadMaterializerConfig,
+        interval: Duration,
+    ) -> Result<Self, SandboxError> {
+        if interval.is_zero() {
+            return Err(read_error(
+                "read isolation monitor interval must be non-zero",
+            ));
+        }
+        let baseline = materialize_deny_read(&snapshot, &config)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_changed = Arc::clone(&changed);
+        let worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                thread::sleep(interval);
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match materialize_deny_read(&snapshot, &config) {
+                    Ok(current) if current.deny_paths == baseline.deny_paths => {}
+                    Ok(_) | Err(_) => {
+                        worker_changed.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            changed,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ReadIsolationMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 pub fn materialize_deny_read(
@@ -218,5 +281,39 @@ mod tests {
         assert!(glob_match(r"C:\ROOT\*.SECRET", r"c:\root\token.secret"));
         assert!(glob_match(r"C:\ROOT\file?.txt", r"C:\ROOT\file1.txt"));
         assert!(!glob_match(r"C:\ROOT\file?.txt", r"C:\ROOT\file12.txt"));
+    }
+
+    #[test]
+    fn monitor_rejects_zero_interval() {
+        let snapshot = crate::policy::Policy {
+            workspace: r"C:\Repo".into(),
+            read_roots: vec![r"C:\Repo".into()],
+            write_roots: vec![r"C:\Repo".into()],
+            deny_read: vec![],
+            deny_write: vec![],
+            network: crate::policy::NetworkPolicy {
+                mode: crate::policy::NetworkMode::Offline,
+                proxy_ports: vec![],
+                allow_local_binding: false,
+            },
+            process: crate::policy::ProcessPolicy {
+                tty: false,
+                preserve_descendants: false,
+                max_processes: 4,
+                max_output_bytes: 1024,
+                timeout_ms: 1000,
+            },
+            environment: crate::policy::EnvironmentPolicy { allow: vec![] },
+        }
+        .resolve()
+        .expect("policy");
+        assert!(
+            ReadIsolationMonitor::start(
+                snapshot,
+                ReadMaterializerConfig::default(),
+                Duration::ZERO,
+            )
+            .is_err()
+        );
     }
 }
