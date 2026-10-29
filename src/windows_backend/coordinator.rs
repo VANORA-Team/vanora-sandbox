@@ -380,7 +380,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             environment: vec![],
             tty: false,
             desktop: Some(desktop.qualified_name().to_owned()),
-            job_limits: JobLimits::default(),
+            job_limits: JobLimits {
+                max_processes: Some(policy.policy.process.max_processes),
+                ..JobLimits::default()
+            },
         };
         let runner = match SpawnedProcess::spawn(&token, &process_spec) {
             Ok(runner) => runner,
