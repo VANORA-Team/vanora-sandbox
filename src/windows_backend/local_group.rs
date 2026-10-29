@@ -61,14 +61,64 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
         let temp_name = group_name(&keys.temp_key);
         let network_name = group_name(&keys.network_key);
 
-        let workspace_sid = ensure_group(&workspace_name)?;
-        let session_sid = ensure_group(&session_name)?;
-        let temp_sid = ensure_group(&temp_name)?;
-        let network_sid = ensure_group(&network_name)?;
-        let bindings = CapabilityBindings::new(workspace_sid, session_sid, temp_sid, network_sid)?;
-        let account_sid = parse_broker_sid(&self.account_sid)?;
+        let mut created = Vec::new();
+        let workspace_sid = match ensure_group(&workspace_name) {
+            Ok((sid, was_created)) => {
+                created.push((workspace_name.clone(), was_created));
+                sid
+            }
+            Err(error) => return Err(error),
+        };
+        let session_sid = match ensure_group(&session_name) {
+            Ok((sid, was_created)) => {
+                created.push((session_name.clone(), was_created));
+                sid
+            }
+            Err(error) => {
+                rollback_created(&created);
+                return Err(error);
+            }
+        };
+        let temp_sid = match ensure_group(&temp_name) {
+            Ok((sid, was_created)) => {
+                created.push((temp_name.clone(), was_created));
+                sid
+            }
+            Err(error) => {
+                rollback_created(&created);
+                return Err(error);
+            }
+        };
+        let network_sid = match ensure_group(&network_name) {
+            Ok((sid, was_created)) => {
+                created.push((network_name.clone(), was_created));
+                sid
+            }
+            Err(error) => {
+                rollback_created(&created);
+                return Err(error);
+            }
+        };
+        let bindings =
+            match CapabilityBindings::new(workspace_sid, session_sid, temp_sid, network_sid) {
+                Ok(bindings) => bindings,
+                Err(error) => {
+                    rollback_created(&created);
+                    return Err(error);
+                }
+            };
+        let account_sid = match parse_broker_sid(&self.account_sid) {
+            Ok(sid) => sid,
+            Err(error) => {
+                rollback_created(&created);
+                return Err(error);
+            }
+        };
         for name in [&workspace_name, &session_name, &temp_name, &network_name] {
-            add_member(name, account_sid.as_ptr())?;
+            if let Err(error) = add_member(name, account_sid.as_ptr()) {
+                rollback_created(&created);
+                return Err(error);
+            }
         }
         self.leases
             .lock()
@@ -132,7 +182,7 @@ fn group_name(key: &str) -> String {
     format!("AgentSandbox-{key}")
 }
 
-fn ensure_group(name: &str) -> Result<String, SandboxError> {
+fn ensure_group(name: &str) -> Result<(String, bool), SandboxError> {
     let name_wide = wide(name);
     let comment_wide = wide("windows-agent-sandbox capability");
     let info = LOCALGROUP_INFO_1 {
@@ -151,7 +201,15 @@ fn ensure_group(name: &str) -> Result<String, SandboxError> {
     if status != 0 && status != NERR_GroupExists {
         return Err(net_error("NetLocalGroupAdd", status));
     }
-    lookup_account_sid(name)
+    Ok((lookup_account_sid(name)?, status == 0))
+}
+
+fn rollback_created(groups: &[(String, bool)]) {
+    for (name, was_created) in groups.iter().rev() {
+        if *was_created {
+            let _ = delete_group(name);
+        }
+    }
 }
 
 fn add_member(group: &str, sid: windows_sys::Win32::Security::PSID) -> Result<(), SandboxError> {
