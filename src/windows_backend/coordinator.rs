@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::SessionId;
@@ -712,6 +713,42 @@ impl WindowsCoordinatorBackend {
                 reason: reason.into(),
             },
         )
+    }
+
+    pub fn terminate_with_grace(
+        &self,
+        session_id: SessionId,
+        reason: impl Into<String>,
+        grace_ms: u64,
+    ) -> Result<(), SandboxError> {
+        self.terminate(session_id, reason)?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(grace_ms);
+        loop {
+            let running = self.with_lease_mut(session_id, |lease| {
+                lease
+                    .runner
+                    .as_ref()
+                    .ok_or_else(|| {
+                        backend_error(ErrorStage::Terminate, "runner process is missing")
+                    })?
+                    .is_running()
+            })?;
+            if !running {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return self.with_lease_mut(session_id, |lease| {
+                    lease
+                        .runner
+                        .as_ref()
+                        .ok_or_else(|| {
+                            backend_error(ErrorStage::Terminate, "runner process is missing")
+                        })?
+                        .terminate(1)
+                });
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn send_control(&self, session_id: SessionId, message: IpcMessage) -> Result<(), SandboxError> {

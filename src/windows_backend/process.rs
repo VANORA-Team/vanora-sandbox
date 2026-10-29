@@ -295,6 +295,15 @@ impl SpawnedProcess {
     pub fn terminate(&self, exit_code: u32) -> Result<(), SandboxError> {
         self.job.terminate(exit_code)
     }
+
+    pub fn is_running(&self) -> Result<bool, SandboxError> {
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
+        if ok == 0 {
+            return Err(win32_error(ErrorStage::ProcessCreate, "GetExitCodeProcess"));
+        }
+        Ok(code == 259)
+    }
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), SandboxError> {
