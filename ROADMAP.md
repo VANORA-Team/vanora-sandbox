@@ -45,6 +45,7 @@
 | `pending` | 9B | authenticated PowerShell control-pipe client：Hello/CreateSession、双顺序 cmd workload、ReadEvent/Exit、ReleaseSession |
 | `8b35fad` | 5X | 每个 control connection 的 request-id replay 集合上限 4096，超限后发送错误并关闭连接 |
 | `3c95cef` | 5Y | control endpoint 创建/配置失败时先停止 coordinator，再持久化 degraded marker，避免 ready 资源残留 |
+| `ee575f0` | 5AA | control pipe 配置在 provisioning 阶段拒绝空 leaf、通配符、控制字符、过长 namespace |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
