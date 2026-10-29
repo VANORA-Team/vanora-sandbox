@@ -82,7 +82,7 @@ flowchart LR
 
 | 层 | 主要代码 | 作用 | 依赖方向 |
 | --- | --- | --- | --- |
-| 控制面 API | `src/api.rs` | 定义 Broker、Session、SpawnRequest、生命周期操作 | 依赖 policy/capability/error |
+| 控制面 API | `src/api.rs`、`src/control.rs` | 定义 Broker、Session、SpawnRequest、版本化 control frame 和 peer identity 约束 | 依赖 policy/capability/error |
 | 策略与身份 | `src/policy.rs`、`src/capability.rs` | 规范化输入、计算 hash、生成 capability key 和 temp | 不依赖 Windows backend |
 | provisioning 状态 | `src/setup.rs`、`src/provisioning.rs`、`src/service_config.rs`、`src/service_state.rs` | 验证安装状态、runner 镜像、服务 readiness 和原子持久化 | 平台中立，Windows 服务调用 |
 | 事务协调器 | `src/coordinator.rs` | 固定资源申请顺序、租约状态和失败清理 | 依赖抽象 `CoordinatorBackend` |
@@ -125,7 +125,7 @@ release_session(session_id)
 
 `InMemoryBroker` 是协议和测试实现，负责策略解析、session 记录和 temp 生命周期，但故意不执行 workload。即使 `setup_ready=true`，它的 `spawn` 也返回 `ProcessCreate` 错误，不能回退到当前用户 token。
 
-当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法；仍需在 `sandbox-broker` 中把它们接到带鉴权的本机 RPC/named-pipe `Broker` endpoint。这是控制面集成的主要缺口。
+当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`control.rs` 已固定未来 transport 的 frame 和 peer identity 基础约束；仍需在 `sandbox-broker` 中把它们接到实际完成 OS token 校验的本机 RPC/named-pipe `Broker` endpoint。这是控制面集成的主要缺口。
 
 ### 4.2 策略解析：`src/policy.rs`
 
@@ -576,7 +576,7 @@ temp\\<session-id>\\
 
 ### 9.2 当前最重要的缺口
 
-1. **外部控制面尚未落地**：需要把 `Broker` trait 或等价 service adapter 暴露给 Agent，并定义客户端鉴权、请求并发、事件订阅、取消幂等和版本协商。
+1. **外部控制面尚未落地**：control frame schema 已存在，但仍需要把 `Broker` trait 或等价 service adapter 接到 named-pipe transport，并完成客户端 OS token 鉴权、请求并发、事件订阅、取消幂等和版本协商。
 2. **严格读取和动态 token 仍需端到端验收**：AppContainer-derived 后端已实现 profile、restricting SID、read-root ACL 和动态 deny-read 更新，MXC 缺少 provider 时会 fail-closed；需要真实 Windows build 验证 Restricted Token 二次检查、工具兼容性和重启恢复。
 3. **TTY 路径未贯通**：ConPTY 原语和 `ProcessSpec` 已有，但 runner workload loop 只支持 pipe mode；需要决定 ConPTY 在 coordinator 侧创建并传递，还是 runner 内部统一创建。
 4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。

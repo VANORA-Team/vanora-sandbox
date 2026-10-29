@@ -52,6 +52,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `SessionProvisioner` 现在通过 `CoordinatorBackend` 暴露同一组 workload 控制操作，未来 RPC adapter 可以复用事务租约而不直接依赖 Windows backend 私有类型。
 - `ProvisionedServiceApplication` 暴露 broker-owned 的 create/release/spawn/event/stdin/resize/terminate 包装方法；它们只能在 service readiness 成功后使用，SID、token、Firewall 和 capability binding 仍由 coordinator 生成。
+- `control.rs` 固化未来本机 RPC/named-pipe 控制面的 version/request-id/sequence/session 绑定、1 MiB frame 上限、分片解码和 peer PID/SID/integrity 基础校验；当前模块不自行打开 transport 或执行 workload，避免出现未鉴权端点。
 - `WindowsCoordinatorBackend::startup` 是 service readiness gate：先验证 host setup，再执行 capability/resource recovery；只有两步都成功才允许 `bind_capabilities`，失败期间 coordinator 保持 fail-closed。
 - startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`、`stopped`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready/stop 状态而不泄露密码、环境或命令参数。
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。

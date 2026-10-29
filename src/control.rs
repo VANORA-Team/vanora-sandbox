@@ -1,0 +1,325 @@
+//! Versioned broker control-plane messages.
+//!
+//! This module deliberately contains no transport or Windows authority. A
+//! local named-pipe adapter can authenticate the OS peer, decode these bounded
+//! frames, and then dispatch only the broker-owned service adapter methods.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::api::{Session, SessionId, SpawnRequest, SpawnResponse};
+use crate::error::{ErrorStage, SandboxError};
+use crate::ipc::{IpcFrame, MAX_FRAME_LEN};
+use crate::policy::Policy;
+
+pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFrame {
+    pub version: u16,
+    pub sequence: u64,
+    pub request_id: Uuid,
+    pub message: ControlMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum ControlMessage {
+    Hello {
+        client_nonce: Uuid,
+    },
+    CreateSession {
+        agent_id: String,
+        policy: Policy,
+    },
+    Spawn(SpawnRequest),
+    WriteStdin {
+        session_id: SessionId,
+        bytes: Vec<u8>,
+    },
+    CloseStdin {
+        session_id: SessionId,
+    },
+    Resize {
+        session_id: SessionId,
+        rows: u16,
+        cols: u16,
+    },
+    Terminate {
+        session_id: SessionId,
+        reason: String,
+    },
+    GetStatus {
+        session_id: SessionId,
+    },
+    ReleaseSession {
+        session_id: SessionId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum ControlReply {
+    HelloAccepted { protocol_version: u16 },
+    Session(Session),
+    Spawn(SpawnResponse),
+    Event(IpcFrame),
+    Status(Session),
+    Accepted,
+    Error(SandboxError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPeerIdentity {
+    pub pid: u32,
+    pub user_sid: String,
+    pub integrity_level: u32,
+}
+
+impl ControlPeerIdentity {
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        if self.pid == 0 {
+            return Err(control_error("control peer PID must be non-zero"));
+        }
+        if self.user_sid.is_empty()
+            || !self.user_sid.starts_with("S-")
+            || self.user_sid.contains(['\0', '\r', '\n'])
+        {
+            return Err(control_error("control peer user SID is invalid"));
+        }
+        if self.integrity_level == 0 {
+            return Err(control_error("control peer integrity level is missing"));
+        }
+        Ok(())
+    }
+}
+
+impl ControlFrame {
+    pub fn new(sequence: u64, request_id: Uuid, message: ControlMessage) -> Self {
+        Self {
+            version: CONTROL_PROTOCOL_VERSION,
+            sequence,
+            request_id,
+            message,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, SandboxError> {
+        self.validate_header()?;
+        let payload = serde_json::to_vec(self)
+            .map_err(|error| control_error(format!("failed to encode control frame: {error}")))?;
+        if payload.len() > MAX_CONTROL_FRAME_LEN {
+            return Err(control_error("control frame exceeds maximum length"));
+        }
+        let length = u32::try_from(payload.len())
+            .map_err(|_| control_error("control frame length overflow"))?;
+        let mut encoded = Vec::with_capacity(4 + payload.len());
+        encoded.extend_from_slice(&length.to_le_bytes());
+        encoded.extend_from_slice(&payload);
+        Ok(encoded)
+    }
+
+    pub fn decode(encoded: &[u8]) -> Result<Self, SandboxError> {
+        if encoded.len() < 4 {
+            return Err(control_error("truncated control frame length"));
+        }
+        let length = u32::from_le_bytes(encoded[..4].try_into().expect("four bytes")) as usize;
+        if length > MAX_CONTROL_FRAME_LEN || encoded.len() != length + 4 {
+            return Err(control_error("control frame length is invalid"));
+        }
+        let frame: Self = serde_json::from_slice(&encoded[4..])
+            .map_err(|error| control_error(format!("invalid control frame payload: {error}")))?;
+        frame.validate_header()?;
+        Ok(frame)
+    }
+
+    fn validate_header(&self) -> Result<(), SandboxError> {
+        if self.version != CONTROL_PROTOCOL_VERSION {
+            return Err(control_error(format!(
+                "unsupported control protocol version {}",
+                self.version
+            )));
+        }
+        if self.sequence == 0 {
+            return Err(control_error("control sequence must be non-zero"));
+        }
+        if self.request_id.is_nil() {
+            return Err(control_error("control request id must be non-nil"));
+        }
+        validate_message(&self.message)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ControlFrameDecoder {
+    buffer: Vec<u8>,
+}
+
+impl ControlFrameDecoder {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<ControlFrame>, SandboxError> {
+        self.buffer.extend_from_slice(chunk);
+        if self.buffer.len() > MAX_CONTROL_FRAME_LEN + 4 {
+            return Err(control_error(
+                "control decoder buffer exceeds maximum length",
+            ));
+        }
+        let mut frames = Vec::new();
+        loop {
+            if self.buffer.len() < 4 {
+                break;
+            }
+            let length =
+                u32::from_le_bytes(self.buffer[..4].try_into().expect("four bytes")) as usize;
+            if length > MAX_CONTROL_FRAME_LEN {
+                self.buffer.clear();
+                return Err(control_error("control frame exceeds maximum length"));
+            }
+            if self.buffer.len() < length + 4 {
+                break;
+            }
+            let encoded = self.buffer.drain(..length + 4).collect::<Vec<_>>();
+            frames.push(ControlFrame::decode(&encoded)?);
+        }
+        Ok(frames)
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
+    match message {
+        ControlMessage::Hello { client_nonce } if client_nonce.is_nil() => {
+            Err(control_error("control hello nonce must be non-nil"))
+        }
+        ControlMessage::CreateSession { agent_id, .. } if agent_id.trim().is_empty() => {
+            Err(control_error("control agent id must not be empty"))
+        }
+        ControlMessage::Spawn(request) if request.session_id.is_nil() => {
+            Err(control_error("spawn session id must be non-nil"))
+        }
+        ControlMessage::Spawn(request) if request.argv.is_empty() => {
+            Err(control_error("spawn argv must not be empty"))
+        }
+        ControlMessage::Resize { rows, cols, .. } if *rows == 0 || *cols == 0 => {
+            Err(control_error("control terminal size must be non-zero"))
+        }
+        ControlMessage::Terminate { reason, .. } if reason.contains(['\0', '\r', '\n']) => Err(
+            control_error("terminate reason contains control characters"),
+        ),
+        ControlMessage::WriteStdin { session_id, .. }
+        | ControlMessage::CloseStdin { session_id }
+        | ControlMessage::Resize { session_id, .. }
+        | ControlMessage::Terminate { session_id, .. }
+        | ControlMessage::GetStatus { session_id }
+        | ControlMessage::ReleaseSession { session_id }
+            if session_id.is_nil() =>
+        {
+            Err(control_error("control session id must be non-nil"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn control_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(ErrorStage::Ipc, "ControlFrame", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, ProcessPolicy};
+
+    fn policy() -> Policy {
+        Policy {
+            workspace: r"C:\Repo".into(),
+            read_roots: vec![r"C:\Repo".into()],
+            write_roots: vec![r"C:\Repo".into()],
+            deny_read: vec![],
+            deny_write: vec![],
+            network: NetworkPolicy {
+                mode: NetworkMode::Offline,
+                proxy_ports: vec![],
+                allow_local_binding: false,
+            },
+            process: ProcessPolicy {
+                tty: false,
+                preserve_descendants: false,
+                max_processes: 2,
+                max_output_bytes: 1024,
+                timeout_ms: 1000,
+            },
+            environment: EnvironmentPolicy { allow: vec![] },
+        }
+    }
+
+    #[test]
+    fn control_frames_round_trip_and_decode_partial_input() {
+        let request_id = Uuid::new_v4();
+        let encoded = ControlFrame::new(
+            1,
+            request_id,
+            ControlMessage::CreateSession {
+                agent_id: "agent".into(),
+                policy: policy(),
+            },
+        )
+        .encode()
+        .expect("encode");
+        let mut decoder = ControlFrameDecoder::default();
+        assert!(decoder.push(&encoded[..2]).expect("partial").is_empty());
+        let frames = decoder.push(&encoded[2..]).expect("complete");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].request_id, request_id);
+    }
+
+    #[test]
+    fn control_frames_reject_invalid_identity_and_header() {
+        assert!(
+            ControlPeerIdentity {
+                pid: 0,
+                user_sid: "S-1-5-21-1".into(),
+                integrity_level: 8192,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ControlPeerIdentity {
+                pid: 42,
+                user_sid: "Users".into(),
+                integrity_level: 8192,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ControlFrame::new(
+                0,
+                Uuid::new_v4(),
+                ControlMessage::Hello {
+                    client_nonce: Uuid::new_v4()
+                }
+            )
+            .encode()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn control_message_requires_bound_session_for_workload_operations() {
+        assert!(
+            ControlFrame::new(
+                1,
+                Uuid::new_v4(),
+                ControlMessage::GetStatus {
+                    session_id: SessionId::nil()
+                }
+            )
+            .encode()
+            .is_err()
+        );
+    }
+}
