@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::SessionId;
 use crate::api::SpawnRequest;
@@ -13,6 +14,7 @@ use crate::ipc::{IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 use crate::read_isolation::ReadMaterializerConfig;
+use crate::recovery::{RecoveryLease, RecoveryRegistry};
 
 use super::JobLimits;
 use super::account::AccountToken;
@@ -94,6 +96,7 @@ impl CapabilityProvisioner for StaticCapabilityProvisioner {
 pub struct WindowsCoordinatorConfig {
     pub desktop_prefix: String,
     pub read_materializer: ReadMaterializerConfig,
+    pub recovery_registry: Option<PathBuf>,
 }
 
 impl Default for WindowsCoordinatorConfig {
@@ -101,6 +104,7 @@ impl Default for WindowsCoordinatorConfig {
         Self {
             desktop_prefix: "AgentSandbox".into(),
             read_materializer: ReadMaterializerConfig::default(),
+            recovery_registry: None,
         }
     }
 }
@@ -115,6 +119,7 @@ struct WindowsLease {
     pipe: Option<NamedPipeServer>,
     runner: Option<SpawnedProcess>,
     policy: Option<PolicySnapshot>,
+    policy_hash: Option<String>,
     next_sequence: AtomicU64,
     last_inbound_sequence: u64,
 }
@@ -200,6 +205,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     pipe: None,
                     runner: None,
                     policy: None,
+                    policy_hash: None,
                     next_sequence: AtomicU64::new(1),
                     last_inbound_sequence: 0,
                 },
@@ -273,8 +279,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         )?;
         self.with_lease_mut(session_id, |lease| {
             lease.acl_snapshots.extend(read_snapshots);
+            lease.policy_hash = Some(policy.policy_hash.clone());
             Ok(())
         })?;
+        self.persist_recovery(session_id)?;
         Ok(())
     }
 
@@ -298,7 +306,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         self.with_lease_mut(session_id, |lease| {
             lease.firewall_plan = Some(plan.clone());
             Ok(())
-        })
+        })?;
+        self.persist_recovery(session_id)
     }
 
     fn create_runtime(
@@ -331,6 +340,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             lease.policy = Some(policy.clone());
             Ok(())
         })?;
+        self.persist_recovery(session_id)?;
         Ok(())
     }
 
@@ -480,11 +490,99 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         if let Err(error) = self.capabilities.revoke(&owned.bindings) {
             first_error.get_or_insert(error);
         }
+        if first_error.is_none() {
+            let _ = self.remove_recovery_record(lease.session_id.unwrap_or(SessionId::nil()));
+        }
         first_error.map_or(Ok(()), Err)
     }
 }
 
 impl WindowsCoordinatorBackend {
+    pub fn reconcile_recovery(
+        &self,
+        active_sessions: &BTreeSet<SessionId>,
+    ) -> Result<Vec<SessionId>, SandboxError> {
+        let Some(path) = &self.config.recovery_registry else {
+            return Ok(Vec::new());
+        };
+        let mut registry = RecoveryRegistry::load(path)?;
+        let stale = registry.stale(active_sessions);
+        let mut recovered = Vec::new();
+        for lease in stale {
+            let mut failed = None;
+            if let Some(plan) = &lease.firewall_plan {
+                if let Err(error) = self.firewall.remove(plan) {
+                    failed.get_or_insert(error);
+                }
+            }
+            for snapshot in lease.acl_snapshots.iter().rev() {
+                if let Err(error) = snapshot.restore() {
+                    failed.get_or_insert(error);
+                }
+            }
+            if let Some(temp_path) = &lease.temp_path {
+                if let Err(error) = std::fs::remove_dir_all(temp_path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        failed.get_or_insert(backend_error(
+                            ErrorStage::SessionCreate,
+                            format!("stale temp cleanup failed: {error}"),
+                        ));
+                    }
+                }
+            }
+            if let Err(error) = self.capabilities.revoke(&lease.bindings) {
+                failed.get_or_insert(error);
+            }
+            if failed.is_none() {
+                registry.remove(lease.session_id);
+                recovered.push(lease.session_id);
+            }
+        }
+        registry.write_atomic(path)?;
+        Ok(recovered)
+    }
+
+    fn persist_recovery(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        let Some(path) = &self.config.recovery_registry else {
+            return Ok(());
+        };
+        let lease = self.with_lease_mut(session_id, |lease| {
+            Ok(RecoveryLease {
+                session_id,
+                policy_hash: lease.policy_hash.clone().ok_or_else(|| {
+                    backend_error(ErrorStage::Setup, "policy hash missing from lease")
+                })?,
+                bindings: lease.bindings.clone(),
+                temp_path: lease
+                    .temp
+                    .as_ref()
+                    .map(|temp| temp.path().to_string_lossy().into_owned()),
+                acl_snapshots: lease.acl_snapshots.clone(),
+                firewall_plan: lease.firewall_plan.clone(),
+                desktop_name: lease
+                    .desktop
+                    .as_ref()
+                    .map(|desktop| desktop.qualified_name().to_owned()),
+                created_unix_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| backend_error(ErrorStage::Setup, "system clock is before epoch"))?
+                    .as_millis(),
+            })
+        })?;
+        let mut registry = RecoveryRegistry::load(path)?;
+        registry.upsert(lease)?;
+        registry.write_atomic(path)
+    }
+
+    fn remove_recovery_record(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        let Some(path) = &self.config.recovery_registry else {
+            return Ok(());
+        };
+        let mut registry = RecoveryRegistry::load(path)?;
+        registry.remove(session_id);
+        registry.write_atomic(path)
+    }
+
     pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
         self.with_lease_mut(request.session_id, |lease| {
             let policy = lease.policy.as_ref().ok_or_else(|| {

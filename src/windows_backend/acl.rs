@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -31,7 +32,7 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
     | FILE_DELETE_CHILD
     | DELETE;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclSnapshot {
     pub path: String,
     descriptor: Vec<u8>,

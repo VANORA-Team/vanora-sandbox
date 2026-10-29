@@ -18,6 +18,8 @@ pub mod ipc;
 pub mod policy;
 pub mod provisioning;
 pub mod read_isolation;
+#[cfg(windows)]
+pub mod recovery;
 pub mod runner;
 pub mod runner_runtime;
 pub mod setup;
