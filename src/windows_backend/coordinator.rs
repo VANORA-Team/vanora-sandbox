@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::api::SessionId;
+use crate::api::SpawnRequest;
 use crate::capability::{CapabilityBindings, CapabilitySet, SessionTemp};
 use crate::coordinator::{CoordinatorBackend, ResourceLease};
 use crate::error::{ErrorStage, SandboxError};
 use crate::firewall::{FirewallBackend, FirewallPlan};
-use crate::policy::PolicySnapshot;
+use crate::ipc::{IpcFrame, IpcMessage};
+use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 
 use super::JobLimits;
@@ -108,6 +111,8 @@ struct WindowsLease {
     desktop: Option<PrivateDesktop>,
     pipe: Option<NamedPipeServer>,
     runner: Option<SpawnedProcess>,
+    policy: Option<PolicySnapshot>,
+    next_sequence: AtomicU64,
 }
 
 pub struct WindowsCoordinatorBackend {
@@ -190,6 +195,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     desktop: None,
                     pipe: None,
                     runner: None,
+                    policy: None,
+                    next_sequence: AtomicU64::new(1),
                 },
             );
         Ok(bindings)
@@ -283,7 +290,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
     fn create_runtime(
         &self,
         session_id: SessionId,
-        _policy: &PolicySnapshot,
+        policy: &PolicySnapshot,
         _capabilities: &CapabilitySet,
         bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError> {
@@ -307,6 +314,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         self.with_lease_mut(session_id, |lease| {
             lease.token = Some(token);
             lease.desktop = Some(desktop);
+            lease.policy = Some(policy.clone());
             Ok(())
         })?;
         Ok(())
@@ -453,6 +461,137 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+impl WindowsCoordinatorBackend {
+    pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        self.with_lease_mut(request.session_id, |lease| {
+            let policy = lease.policy.as_ref().ok_or_else(|| {
+                backend_error(ErrorStage::ProcessCreate, "session policy is missing")
+            })?;
+            validate_spawn_request(policy, &request)?;
+            let pipe = lease
+                .pipe
+                .as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
+            let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
+            pipe.write_frame(&IpcFrame::new(
+                sequence,
+                request.session_id,
+                IpcMessage::SpawnRequest(request),
+            ))
+        })
+    }
+
+    pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
+        self.with_lease_mut(session_id, |lease| {
+            lease
+                .pipe
+                .as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?
+                .read_frame()
+        })
+    }
+
+    pub fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
+        self.send_control(session_id, IpcMessage::Stdin(bytes))
+    }
+
+    pub fn close_stdin(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        self.send_control(session_id, IpcMessage::CloseStdin)
+    }
+
+    pub fn resize(&self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), SandboxError> {
+        if rows == 0 || cols == 0 {
+            return Err(backend_error(
+                ErrorStage::StdioCreate,
+                "terminal size must be non-zero",
+            ));
+        }
+        self.send_control(session_id, IpcMessage::Resize { rows, cols })
+    }
+
+    pub fn terminate(
+        &self,
+        session_id: SessionId,
+        reason: impl Into<String>,
+    ) -> Result<(), SandboxError> {
+        self.send_control(
+            session_id,
+            IpcMessage::Terminate {
+                reason: reason.into(),
+            },
+        )
+    }
+
+    fn send_control(&self, session_id: SessionId, message: IpcMessage) -> Result<(), SandboxError> {
+        self.with_lease_mut(session_id, |lease| {
+            let pipe = lease
+                .pipe
+                .as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner pipe is missing"))?;
+            let sequence = lease.next_sequence.fetch_add(1, Ordering::Relaxed);
+            pipe.write_frame(&IpcFrame::new(sequence, session_id, message))
+        })
+    }
+}
+
+fn validate_spawn_request(
+    policy: &PolicySnapshot,
+    request: &SpawnRequest,
+) -> Result<(), SandboxError> {
+    if request.argv.is_empty() || request.argv.iter().any(|value| value.contains('\0')) {
+        return Err(backend_error(
+            ErrorStage::ProcessCreate,
+            "invalid workload argv",
+        ));
+    }
+    let cwd = normalize_windows_path(&request.cwd)
+        .map_err(|_| backend_error(ErrorStage::ProcessCreate, "workload cwd is not absolute"))?;
+    if !policy
+        .policy
+        .read_roots
+        .iter()
+        .any(|root| is_same_or_child(&cwd, root))
+    {
+        return Err(backend_error(
+            ErrorStage::ProcessCreate,
+            "workload cwd is outside readRoots",
+        ));
+    }
+    if policy
+        .policy
+        .deny_read
+        .iter()
+        .any(|deny| is_same_or_child(&cwd, deny))
+    {
+        return Err(backend_error(
+            ErrorStage::ProcessCreate,
+            "workload cwd is inside denyRead",
+        ));
+    }
+    if request.tty && !policy.policy.process.tty {
+        return Err(backend_error(
+            ErrorStage::StdioCreate,
+            "TTY is disabled by policy",
+        ));
+    }
+    for (name, value) in &request.env.values {
+        if !policy
+            .policy
+            .environment
+            .allow
+            .iter()
+            .any(|allowed| allowed == &name.to_ascii_uppercase())
+            || value.contains(['\0', '\r', '\n'])
+        {
+            return Err(backend_error(
+                ErrorStage::ProcessCreate,
+                "workload environment is not allowed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl WindowsCoordinatorBackend {

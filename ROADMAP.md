@@ -30,6 +30,7 @@
 | 当前阶段 | 5E | Private Desktop security descriptor capture、participant Allow ACE、revoke/drop DACL restore |
 | 当前阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
 | 当前阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
+| 当前阶段 | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
 
 ## 下一阶段：Windows Service 集成
 

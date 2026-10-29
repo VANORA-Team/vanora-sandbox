@@ -216,7 +216,7 @@ impl NamedPipeServer {
         Ok(())
     }
 
-    fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
+    pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
         let mut bytes = vec![0u8; MAX_FRAME_LEN + 4];
         let read = self.overlapped_read(&mut bytes)? as usize;
         bytes.truncate(read);
