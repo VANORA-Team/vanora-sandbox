@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
@@ -9,6 +11,7 @@ use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
 
 use crate::api::SessionId;
 use crate::capability::{CapabilityBindings, CapabilitySet};
+use crate::capability_registry::{CapabilityLeaseRecord, CapabilityRegistry};
 use crate::error::{ErrorStage, SandboxError};
 
 use super::coordinator::CapabilityProvisioner;
@@ -30,6 +33,7 @@ struct GroupLease {
 #[derive(Debug)]
 pub struct LocalGroupCapabilityProvisioner {
     account_sid: String,
+    registry_path: Option<PathBuf>,
     leases: Mutex<BTreeMap<SessionId, GroupLease>>,
 }
 
@@ -48,8 +52,19 @@ impl LocalGroupCapabilityProvisioner {
         }
         Ok(Self {
             account_sid,
+            registry_path: None,
             leases: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn with_registry(
+        account_name: impl Into<String>,
+        account_sid: impl Into<String>,
+        registry_path: impl AsRef<Path>,
+    ) -> Result<Self, SandboxError> {
+        let mut provider = Self::new(account_name, account_sid)?;
+        provider.registry_path = Some(registry_path.as_ref().to_owned());
+        Ok(provider)
     }
 }
 
@@ -133,11 +148,25 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
                     session_created: was_created(&created, &session_name),
                     temp_created: was_created(&created, &temp_name),
                     network_created: was_created(&created, &network_name),
-                    session_name,
-                    temp_name,
-                    network_name,
+                    session_name: session_name.clone(),
+                    temp_name: temp_name.clone(),
+                    network_name: network_name.clone(),
                 },
             );
+        if let Err(error) = self.persist_registry_record(
+            session_id,
+            keys,
+            &workspace_name,
+            [&session_name, &temp_name, &network_name],
+        ) {
+            let _ = self
+                .leases
+                .lock()
+                .ok()
+                .map(|mut leases| leases.remove(&session_id));
+            rollback_created(&created);
+            return Err(error);
+        }
         Ok(bindings)
     }
 
@@ -165,6 +194,7 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
                 delete_group(name)?;
             }
         }
+        self.remove_registry_record(bindings)?;
         // workspace_name intentionally remains as a standing grant.
         Ok(())
     }
@@ -185,6 +215,95 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
         _session_sid: &str,
     ) -> Result<(), SandboxError> {
         desktop.restore_participants()
+    }
+}
+
+impl LocalGroupCapabilityProvisioner {
+    pub fn reconcile(
+        &self,
+        active_sessions: &std::collections::BTreeSet<SessionId>,
+    ) -> Result<Vec<SessionId>, SandboxError> {
+        let Some(path) = &self.registry_path else {
+            return Ok(Vec::new());
+        };
+        let mut registry = CapabilityRegistry::load(path)?;
+        let stale = registry.stale(active_sessions);
+        let stale_ids = stale
+            .iter()
+            .map(|record| record.session_id)
+            .collect::<Vec<_>>();
+        for record in &stale {
+            for group in &record.temporary_groups {
+                delete_group(group)?;
+            }
+            registry.remove(record.session_id);
+        }
+        registry.write_atomic(path)?;
+        if !stale_ids.is_empty() {
+            if let Ok(mut leases) = self.leases.lock() {
+                for session_id in &stale_ids {
+                    leases.remove(session_id);
+                }
+            }
+        }
+        Ok(stale_ids)
+    }
+
+    fn persist_registry_record<I>(
+        &self,
+        session_id: SessionId,
+        keys: &CapabilitySet,
+        workspace_group: &str,
+        temporary_groups: I,
+    ) -> Result<(), SandboxError>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let Some(path) = &self.registry_path else {
+            return Ok(());
+        };
+        let mut registry = CapabilityRegistry::load(path)?;
+        let bindings = self
+            .leases
+            .lock()
+            .map_err(|_| group_error("capability lease store poisoned"))?
+            .get(&session_id)
+            .map(|lease| lease.bindings.clone())
+            .ok_or_else(|| group_error("capability lease missing while persisting registry"))?;
+        let created_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| group_error("system clock is before UNIX epoch"))?
+            .as_millis();
+        registry.upsert(CapabilityLeaseRecord {
+            session_id,
+            keys: keys.clone(),
+            bindings,
+            workspace_group: workspace_group.to_owned(),
+            temporary_groups: temporary_groups
+                .into_iter()
+                .map(|group| group.as_ref().to_owned())
+                .collect(),
+            created_unix_ms,
+        })?;
+        registry.write_atomic(path)
+    }
+
+    fn remove_registry_record(&self, bindings: &CapabilityBindings) -> Result<(), SandboxError> {
+        let Some(path) = &self.registry_path else {
+            return Ok(());
+        };
+        let mut registry = CapabilityRegistry::load(path)?;
+        if let Some(record) = registry
+            .leases
+            .iter()
+            .find(|record| &record.bindings == bindings)
+            .map(|record| record.session_id)
+        {
+            registry.remove(record);
+            registry.write_atomic(path)?;
+        }
+        Ok(())
     }
 }
 

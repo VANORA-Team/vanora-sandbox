@@ -38,6 +38,7 @@
 | 当前阶段 | 6A | bounded deny-read materialization、glob 展开、symlink/reparse 拒绝和扫描 metadata |
 | 当前阶段 | 6B | concrete deny-read ACL、account SID Deny Read ACE、snapshot/rollback 和 coordinator lease 接入 |
 | 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
+| 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 
 ## 下一阶段：Windows Service 集成
 

@@ -15,7 +15,8 @@ pub struct CapabilityLeaseRecord {
     pub session_id: Uuid,
     pub keys: CapabilitySet,
     pub bindings: CapabilityBindings,
-    pub group_names: Vec<String>,
+    pub workspace_group: String,
+    pub temporary_groups: Vec<String>,
     pub created_unix_ms: u128,
 }
 
@@ -50,8 +51,8 @@ impl CapabilityRegistry {
 
     pub fn upsert(&mut self, mut record: CapabilityLeaseRecord) -> Result<(), SandboxError> {
         self.validate()?;
-        record.group_names.sort_unstable();
-        record.group_names.dedup();
+        record.temporary_groups.sort_unstable();
+        record.temporary_groups.dedup();
         self.leases
             .retain(|item| item.session_id != record.session_id);
         self.leases.push(record);
@@ -110,7 +111,10 @@ impl CapabilityRegistry {
         }
         let mut sessions = BTreeSet::new();
         for lease in &self.leases {
-            if !sessions.insert(lease.session_id) || lease.group_names.is_empty() {
+            if !sessions.insert(lease.session_id)
+                || lease.workspace_group.is_empty()
+                || lease.temporary_groups.is_empty()
+            {
                 return Err(registry_error(
                     "capability registry contains duplicate/incomplete lease",
                 ));
@@ -180,7 +184,8 @@ mod tests {
                 "S-1-5-21-4",
             )
             .expect("bindings"),
-            group_names: vec!["AgentSandbox-session".into()],
+            workspace_group: "AgentSandbox-workspace".into(),
+            temporary_groups: vec!["AgentSandbox-session".into()],
             created_unix_ms: 0,
         }
     }
