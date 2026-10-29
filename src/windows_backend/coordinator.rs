@@ -14,7 +14,7 @@ use crate::firewall::{FirewallBackend, FirewallPlan};
 use crate::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
-use crate::read_isolation::ReadMaterializerConfig;
+use crate::read_isolation::{ReadMaterialization, ReadMaterializerConfig, materialize_deny_read};
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 
 use super::JobLimits;
@@ -143,6 +143,7 @@ struct WindowsLease {
     policy_hash: Option<String>,
     next_sequence: AtomicU64,
     event_validator: Option<IpcEventValidator>,
+    read_materialization: Option<ReadMaterialization>,
     lifecycle: LeaseLifecycle,
 }
 
@@ -232,6 +233,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     policy_hash: None,
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
+                    read_materialization: None,
                     lifecycle: LeaseLifecycle::Provisioning,
                 },
             );
@@ -297,7 +299,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 Ok(())
             })?;
         }
-        let (_, read_snapshots) = super::acl::materialize_and_apply_deny_read(
+        let (read_materialization, read_snapshots) = super::acl::materialize_and_apply_deny_read(
             policy,
             &self.config.read_materializer,
             self.account_token.sid(),
@@ -305,6 +307,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         self.with_lease_mut(session_id, |lease| {
             lease.acl_snapshots.extend(read_snapshots);
             lease.policy_hash = Some(policy.policy_hash.clone());
+            lease.read_materialization = Some(read_materialization);
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
@@ -654,10 +657,20 @@ impl WindowsCoordinatorBackend {
     }
 
     pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        let materializer_config = self.config.read_materializer.clone();
         self.with_lease_mut(request.session_id, |lease| {
             let policy = lease.policy.as_ref().ok_or_else(|| {
                 backend_error(ErrorStage::ProcessCreate, "session policy is missing")
             })?;
+            if let Some(initial) = &lease.read_materialization {
+                let current = materialize_deny_read(policy, &materializer_config)?;
+                if current.deny_paths != initial.deny_paths {
+                    return Err(backend_error(
+                        ErrorStage::PolicyResolve,
+                        "deny-read materialization changed; recreate the session",
+                    ));
+                }
+            }
             validate_spawn_request(policy, &request)?;
             let pipe = lease
                 .pipe
