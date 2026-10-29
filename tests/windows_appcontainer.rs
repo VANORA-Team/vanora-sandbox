@@ -73,19 +73,28 @@ fn lpac_enforces_access_for_files_created_after_launch() {
     apply_read_root(&allowed.to_string_lossy(), profile.sid()).unwrap();
     let initial_allowed = allowed.join("initial.txt");
     let initial_outside = outside.join("initial.txt");
+    agent_sandbox::windows_backend::apply_app_container_write_root(
+        &outside.to_string_lossy(),
+        "S-1-1-0",
+    )
+    .unwrap();
     std::fs::write(&initial_allowed, b"allowed").unwrap();
     std::fs::write(&initial_outside, b"secret").unwrap();
     let image = image.to_string_lossy().into_owned();
-    let mut process = SpawnedProcess::spawn_current(&ProcessSpec {
-        application_path: image.clone(),
-        argv: vec![image],
-        current_directory: allowed.to_string_lossy().into_owned(),
-        environment: vec![],
-        tty: false,
-        desktop: None,
-        job_limits: JobLimits::default(),
-        app_container: Some(profile.process_spec()),
-    })
+    let source = agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
+    let mut process = SpawnedProcess::spawn_app_container(
+        &source,
+        &ProcessSpec {
+            application_path: image.clone(),
+            argv: vec![image],
+            current_directory: allowed.to_string_lossy().into_owned(),
+            environment: vec![],
+            tty: false,
+            desktop: None,
+            job_limits: JobLimits::default(),
+            app_container: Some(profile.process_spec()),
+        },
+    )
     .unwrap();
     let mut input =
         unsafe { std::fs::File::from_raw_handle(process.take_stdin().unwrap().into_raw()) };
@@ -328,4 +337,26 @@ fn existing_profile_is_not_adopted_or_deleted_by_another_lease() {
     owned.delete().unwrap();
     let mut replacement = AppContainerProfile::create(session).unwrap();
     replacement.delete().unwrap();
+}
+
+#[test]
+fn appcontainer_token_source_cannot_launch_without_package_identity() {
+    let source = agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
+    let root = std::env::var("SystemRoot").unwrap();
+    let shell = format!(r"{root}\System32\cmd.exe");
+    let error = SpawnedProcess::spawn_app_container(
+        &source,
+        &ProcessSpec {
+            application_path: shell.clone(),
+            argv: vec![shell, "/d".into(), "/c".into(), "echo must-not-run".into()],
+            current_directory: root,
+            environment: vec![],
+            tty: false,
+            desktop: None,
+            job_limits: JobLimits::default(),
+            app_container: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.api, "AppContainer launch");
 }

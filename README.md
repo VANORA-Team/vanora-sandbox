@@ -186,3 +186,12 @@ recovery 在删除 capability/group、Firewall rule 或恢复 ACL 前，先等�
 此前已回收的 capability 不依赖 registry 缺席来猜测：通过 Windows LookupAccountSidW
 确认记录 SID 已不存在，避免重复恢复或丢失 catalog 后误报完成。当前全量回归为
 75 个单元测试与 28 个 Windows 集成测试；管理员资源变更验收仍待完成。
+
+### 私有 window station 与低盒 GUI
+
+PrivateDesktop 已改为每 session 独立非交互 station + desktop，避免修改共享 WinSta0
+或共享 service station 的 ACL。服务使用管理员具名 CREATE_ONLY 路径，恢复时按完整
+station/desktop 名称打开并恢复原始 DACL 及其保护位。详见 [DESKTOP_SCOPE.md](DESKTOP_SCOPE.md)。
+AppContainer 现在使用只能执行强制低盒 launch 的独立 token 来源，且不加传统自定义
+restricting SIDs。内核身份在 Resume 前核对。其 USER32/CNG 私有桌面测试通过，传统
+strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加入 Everyone 重试。

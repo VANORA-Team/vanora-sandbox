@@ -187,7 +187,9 @@ impl ControlPeerAuthenticator {
     }
 }
 
-fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Result<String, SandboxError> {
+pub(crate) fn token_user_sid(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<String, SandboxError> {
     let bytes = token_information(token, TokenUser)?;
     let value = unsafe { &*(bytes.as_ptr() as *const TOKEN_USER) };
     sid_to_string(value.User.Sid)
@@ -210,10 +212,10 @@ fn token_integrity_level(
     Ok(rid)
 }
 
-fn token_information(
+pub(crate) fn token_information(
     token: windows_sys::Win32::Foundation::HANDLE,
     class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
-) -> Result<Vec<u8>, SandboxError> {
+) -> Result<Vec<usize>, SandboxError> {
     let mut size = 0u32;
     unsafe {
         let _ = GetTokenInformation(token, class, null_mut(), 0, &mut size);
@@ -221,7 +223,7 @@ fn token_information(
     if size == 0 {
         return Err(win32_error(ErrorStage::Ipc, "GetTokenInformation(size)"));
     }
-    let mut bytes = vec![0u8; size as usize];
+    let mut bytes = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
     if unsafe { GetTokenInformation(token, class, bytes.as_mut_ptr() as *mut _, size, &mut size) }
         == 0
     {
@@ -230,7 +232,9 @@ fn token_information(
     Ok(bytes)
 }
 
-fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Result<String, SandboxError> {
+pub(crate) fn sid_to_string(
+    sid: windows_sys::Win32::Security::PSID,
+) -> Result<String, SandboxError> {
     if sid.is_null() {
         return Err(control_auth_error("control token user SID is null"));
     }

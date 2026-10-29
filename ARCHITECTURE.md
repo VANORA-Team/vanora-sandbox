@@ -621,7 +621,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 结果：
 
-- `cargo test --locked`：75 个单元测试及 28 个真实 Windows 集成测试通过（2026-10-30）；
+- `cargo test --locked`：75 个单元测试及 33 个真实 Windows 集成测试通过（2026-10-30）；
 - `cargo clippy --all-targets --all-features -- -D warnings`：通过；
 - 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
 - 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
@@ -697,3 +697,20 @@ Firewall Automation 集合使用 IEnumVARIANT，支持对象 VARIANT、及时 Va
 RecoveryProgress 在批次结束时保存成功清理的删除结果与失败 lease，再将首个失败返回
 startup，避免“已保存重试状态”被当成恢复成功。跨启动 capability 的撤销确认使用
 LookupAccountSidW 的 ERROR_NONE_MAPPED，仍可解析或查询失败都会拒绝完成清理。
+
+### Per-session station ownership
+
+PrivateDesktop owns a noninteractive station plus desktop; setup uses a protected
+owner/System DACL and applies participant grants only to these session objects.
+Station selection and all library process creation share a process-context mutex;
+the previous station and thread desktop are restored, and failed restoration
+poisons future launches. This assumes a dedicated service process without external
+threads independently changing its UI context. Saved station descriptors join the
+recovery journal; only owned named-station bindings may be restored.
+
+AppContainer launches use a privilege-filtered AppContainerToken source with no
+legacy restricting SID list. Its API requires a package identity; source user and
+lowbox identity are verified before Resume. Traditional strict launches retain
+their original SID restriction policy. Current native GUI characterization marks
+strict as unsupported and AppContainer as supported; neither supplies administrator
+SCM/session-0 evidence. Detailed results and limitations are in DESKTOP_SCOPE.md.

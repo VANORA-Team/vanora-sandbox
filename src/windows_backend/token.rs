@@ -116,6 +116,71 @@ impl RestrictedToken {
     }
 }
 
+pub(crate) fn verify_child_token(
+    source: windows_sys::Win32::Foundation::HANDLE,
+    process: windows_sys::Win32::Foundation::HANDLE,
+    legacy_sids: bool,
+) -> Result<(), SandboxError> {
+    let mut raw = empty_handle();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(win32_error(
+            ErrorStage::TokenCreate,
+            "OpenProcessToken(child verification)",
+        ));
+    }
+    let target = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(child verification)")? };
+    if super::control::token_user_sid(source)? != super::control::token_user_sid(target.raw())?
+        || (legacy_sids && restricting_sid_set(source)? != restricting_sid_set(target.raw())?)
+    {
+        return Err(SandboxError::new(
+            ErrorStage::TokenCreate,
+            "child token verification",
+            "child identity differs from its broker token",
+        ));
+    }
+    Ok(())
+}
+fn restricting_sid_set(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<std::collections::BTreeSet<String>, SandboxError> {
+    let data = super::control::token_information(
+        token,
+        windows_sys::Win32::Security::TokenRestrictedSids,
+    )?;
+    let count = unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<u32>()) } as usize;
+    let offset = std::mem::offset_of!(windows_sys::Win32::Security::TOKEN_GROUPS, Groups);
+    let needed = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|size| offset.checked_add(size))
+        .ok_or_else(|| {
+            SandboxError::new(
+                ErrorStage::TokenCreate,
+                "TokenRestrictedSids",
+                "SID array size overflow",
+            )
+        })?;
+    if needed > data.len() * size_of::<usize>() {
+        return Err(SandboxError::new(
+            ErrorStage::TokenCreate,
+            "TokenRestrictedSids",
+            "invalid SID array size",
+        ));
+    }
+    let entries = unsafe {
+        std::slice::from_raw_parts(
+            data.as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<SID_AND_ATTRIBUTES>(),
+            count,
+        )
+    };
+    entries
+        .iter()
+        .map(|entry| super::control::sid_to_string(entry.Sid))
+        .collect()
+}
+
 pub(crate) fn parse_broker_sid(value: &str) -> Result<OwnedSid, SandboxError> {
     if value.is_empty() || !value.starts_with("S-") || value.contains('\0') {
         return Err(SandboxError::new(
@@ -226,6 +291,79 @@ fn set_default_dacl(
         return Err(win32_error(ErrorStage::TokenCreate, "SetTokenInformation"));
     }
     Ok(())
+}
+
+/// Privilege-reduced source for an OS AppContainer token. This type is only
+/// accepted by the mandatory AppContainer launch API, never plain execution.
+#[derive(Debug)]
+pub struct AppContainerToken {
+    handle: OwnedHandle,
+}
+impl AppContainerToken {
+    pub fn from_current_process() -> Result<Self, SandboxError> {
+        let mut raw = empty_handle();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                &mut raw,
+            )
+        } == 0
+        {
+            return Err(win32_error(
+                ErrorStage::TokenCreate,
+                "OpenProcessToken(AppContainer source)",
+            ));
+        }
+        let base = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(AppContainer source)")? };
+        Self::from_raw(base.raw())
+    }
+    pub fn from_account_token(base: &AccountToken) -> Result<Self, SandboxError> {
+        Self::from_raw(base.raw())
+    }
+    fn from_raw(base: windows_sys::Win32::Foundation::HANDLE) -> Result<Self, SandboxError> {
+        let groups = super::control::token_information(
+            base,
+            windows_sys::Win32::Security::TokenRestrictedSids,
+        )?;
+        let count = unsafe { std::ptr::read_unaligned(groups.as_ptr().cast::<u32>()) };
+        if count != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "AppContainer source",
+                "base already has legacy restricting SIDs",
+            ));
+        }
+        let mut raw = empty_handle();
+        if unsafe {
+            CreateRestrictedToken(
+                base,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut raw,
+            )
+        } == 0
+        {
+            return Err(win32_error(
+                ErrorStage::TokenCreate,
+                "CreateRestrictedToken(AppContainer source)",
+            ));
+        }
+        let handle =
+            unsafe { OwnedHandle::from_raw(raw, "CreateRestrictedToken(AppContainer source)")? };
+        // The AppContainer will supply the actual package/capability access
+        // boundary at creation. Do not layer legacy custom restricting SIDs
+        // onto Win32 initialization or add Everyone as a compatibility retry.
+        Ok(Self { handle })
+    }
+    pub(crate) fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle.raw()
+    }
 }
 
 #[cfg(test)]

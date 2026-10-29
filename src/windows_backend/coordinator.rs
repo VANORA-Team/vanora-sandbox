@@ -147,12 +147,17 @@ impl Default for WindowsCoordinatorConfig {
     }
 }
 
+enum SessionToken {
+    Restricted(RestrictedToken),
+    AppContainer(super::AppContainerToken),
+}
+
 struct WindowsLease {
     bindings: CapabilityBindings,
     temp: Option<SessionTemp>,
     acl_snapshots: Vec<AclSnapshot>,
     firewall_plan: Option<FirewallPlan>,
-    token: Option<RestrictedToken>,
+    token: Option<SessionToken>,
     desktop: Option<PrivateDesktop>,
     pipe: Option<NamedPipeServer>,
     runner: Option<SpawnedProcess>,
@@ -542,7 +547,28 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             bindings.network_sid.clone(),
         ];
         let spec = RestrictedTokenSpec { restricting_sids };
-        let token = RestrictedToken::from_account_token(&self.account_token, &spec)?;
+        let token = match self.config.read_isolation_backend {
+            ReadIsolationBackendKind::AppContainer => {
+                if app_container_sid.is_none() {
+                    return Err(backend_error(
+                        ErrorStage::TokenCreate,
+                        "AppContainer profile missing",
+                    ));
+                }
+                SessionToken::AppContainer(super::AppContainerToken::from_account_token(
+                    &self.account_token,
+                )?)
+            }
+            ReadIsolationBackendKind::SnapshotAcl => SessionToken::Restricted(
+                RestrictedToken::from_account_token(&self.account_token, &spec)?,
+            ),
+            ReadIsolationBackendKind::Mxc => {
+                return Err(backend_error(
+                    ErrorStage::TokenCreate,
+                    "MXC token provider missing",
+                ));
+            }
+        };
         let desktop_name = format!("{}-{}", self.config.desktop_prefix, session_id);
         let desktop = PrivateDesktop::create(&desktop_name)?;
         self.capabilities.grant_desktop(
@@ -648,7 +674,13 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 ..JobLimits::default()
             },
         };
-        let runner = match SpawnedProcess::spawn(&token, &process_spec) {
+        let launched = match &token {
+            SessionToken::Restricted(token) => SpawnedProcess::spawn(token, &process_spec),
+            SessionToken::AppContainer(token) => {
+                SpawnedProcess::spawn_app_container(token, &process_spec)
+            }
+        };
+        let runner = match launched {
             Ok(runner) => runner,
             Err(error) => {
                 let _ = self.capabilities.revoke_desktop(
@@ -939,6 +971,13 @@ impl WindowsCoordinatorBackend {
                     }
                 }
             }
+            if let (Some(name), Some(descriptor)) =
+                (&lease.window_station_name, &lease.window_station_descriptor)
+            {
+                if let Err(error) = PrivateDesktop::restore_window_station(name, descriptor) {
+                    failed.get_or_insert(error);
+                }
+            }
             if let Some(profile_name) = &lease.app_container_name {
                 if let Err(error) = AppContainerReadIsolation::delete_profile(profile_name) {
                     failed.get_or_insert(error);
@@ -999,6 +1038,16 @@ impl WindowsCoordinatorBackend {
                     .desktop
                     .as_ref()
                     .map(|desktop| desktop.participant_descriptor())
+                    .transpose()?
+                    .flatten(),
+                window_station_name: lease
+                    .desktop
+                    .as_ref()
+                    .map(|desktop| desktop.window_station_name().to_owned()),
+                window_station_descriptor: lease
+                    .desktop
+                    .as_ref()
+                    .map(PrivateDesktop::window_station_descriptor)
                     .transpose()?
                     .flatten(),
                 app_container_name,

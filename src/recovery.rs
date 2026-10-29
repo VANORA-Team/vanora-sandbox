@@ -37,6 +37,10 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub desktop_descriptor: Option<Vec<u8>>,
     #[serde(default)]
+    pub window_station_name: Option<String>,
+    #[serde(default)]
+    pub window_station_descriptor: Option<Vec<u8>>,
+    #[serde(default)]
     pub app_container_name: Option<String>,
     #[serde(default)]
     pub app_container_sid: Option<String>,
@@ -80,7 +84,7 @@ impl RecoveryRegistry {
 
     pub fn upsert(&mut self, lease: RecoveryLease) -> Result<(), SandboxError> {
         self.validate()?;
-        validate_runner_binding(&lease)?;
+        validate_lease_identity(&lease)?;
         if lease.policy_hash.is_empty()
             || lease.acl_snapshots.is_empty() && lease.firewall_plan.is_none()
         {
@@ -144,7 +148,7 @@ impl RecoveryRegistry {
         }
         let mut sessions = BTreeSet::new();
         for lease in &self.leases {
-            validate_runner_binding(lease)?;
+            validate_lease_identity(lease)?;
             if lease.policy_hash.is_empty() || !sessions.insert(lease.session_id) {
                 return Err(recovery_error("recovery registry contains invalid lease"));
             }
@@ -189,7 +193,21 @@ impl RecoveryProgress {
     }
 }
 
-fn validate_runner_binding(lease: &RecoveryLease) -> Result<(), SandboxError> {
+fn validate_lease_identity(lease: &RecoveryLease) -> Result<(), SandboxError> {
+    if let Some(station) = &lease.window_station_name {
+        if !station
+            .strip_prefix("AgentSandbox-Ws-")
+            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok())
+            || !lease
+                .desktop_name
+                .as_ref()
+                .is_some_and(|name| name.starts_with(&format!("{station}\\")))
+        {
+            return Err(recovery_error("invalid owned window station binding"));
+        }
+    } else if lease.window_station_descriptor.is_some() {
+        return Err(recovery_error("station descriptor has no owner name"));
+    }
     if lease.runner_pid == Some(0)
         || lease.runner_creation_time_100ns == Some(0)
         || (lease.runner_creation_time_100ns.is_some() && lease.runner_pid.is_none())
@@ -281,6 +299,8 @@ mod tests {
             }),
             desktop_name: Some("winsta0\\AgentSandbox-test".into()),
             desktop_descriptor: None,
+            window_station_name: None,
+            window_station_descriptor: None,
             app_container_name: None,
             app_container_sid: None,
             runner_pid: None,

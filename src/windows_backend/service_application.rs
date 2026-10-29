@@ -246,6 +246,12 @@ impl ServiceApplication for ProvisionedServiceApplication {
             }
             .into(),
         );
+        if self.config.read_isolation_backend
+            == crate::read_isolation::ReadIsolationBackendKind::SnapshotAcl
+        {
+            limitations.push("strict-token-user32-compatibility-unverified".into());
+        }
+        limitations.push("shared-account-is-not-mutual-isolation".into());
         let provisioner = SessionProvisioner::new(
             setup,
             CoordinatorConfig {

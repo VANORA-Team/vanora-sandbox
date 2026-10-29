@@ -46,8 +46,41 @@ pub struct SpawnedProcess {
     pid: u32,
 }
 
+struct ChildErrorMode(u32);
+impl ChildErrorMode {
+    fn suppress_dialogs() -> Self {
+        use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode};
+        let previous = unsafe { GetErrorMode() };
+        unsafe {
+            SetErrorMode(previous | 0x8003);
+        } // fail-critical / no-GP / no-open-file UI
+        Self(previous)
+    }
+}
+impl Drop for ChildErrorMode {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode(self.0);
+        }
+    }
+}
+
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
+        Self::spawn_impl(Some(token.raw()), spec)
+    }
+
+    pub fn spawn_app_container(
+        token: &super::AppContainerToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        if spec.app_container.is_none() {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "AppContainer launch",
+                "package identity is mandatory for this token source",
+            ));
+        }
         Self::spawn_impl(Some(token.raw()), spec)
     }
 
@@ -84,6 +117,8 @@ impl SpawnedProcess {
 
     fn spawn_impl(token: Option<HANDLE>, spec: &ProcessSpec) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
+        let _station_context = super::desktop::lock_station_context()?;
+        let _child_error_mode = ChildErrorMode::suppress_dialogs();
         let mut attributes = ProcThreadAttributeList::new(if let Some(ac) = &spec.app_container {
             2 + usize::from(ac.less_privileged)
         } else {
@@ -224,6 +259,16 @@ impl SpawnedProcess {
                 TerminateProcess(process.raw(), 1);
             }
             return Err(error);
+        }
+        if let Some(source) = token {
+            if let Err(error) = super::token::verify_child_token(
+                source,
+                process.raw(),
+                spec.app_container.is_none(),
+            ) {
+                let _ = job.terminate(1);
+                return Err(error);
+            }
         }
         if let Some(expected) = &spec.app_container {
             let verified = unsafe { AppContainerIdentity::for_process(process.raw()) }

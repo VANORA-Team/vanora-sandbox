@@ -200,3 +200,21 @@
   已撤销，不把缺失 registry 文件当作完成。全量 75 单元 + 28 Windows 集成测试通过。
 - 后续实际验证优先项：PrivateDesktop 所需 handle access 与 service 当前 window station；
   Firewall detached rule 的 SID SDDL/协议端口表达，再做管理员真实网络与恢复测试。
+
+## Private station/desktop 与 AppContainer GUI 阶段（2026-10-30）
+
+- 原生复现 CreateDesktop handle 缺 READ_CONTROL/WRITE_DAC 导致 GetSecurityInfo=5。
+- 每 session 持有私有非交互 station 与 desktop；不借用共享 WinSta0 ACL。具名 station
+  使用 CREATE_ONLY，要求管理员；服务不回退匿名 station。显式匿名 API 仅供非提升
+  logon 场景，已有对象一律拒绝。process/thread UI context 在锁内选择并恢复。
+- 用户/限制 SID/package 同时获得 station/desktop participant 权限，不获得管理权限；
+  DACL 保护位恢复，撤销失败保留 snapshot。journal 增加 station binding 与原始 SD。
+- 所有库内 process creation 与 station selection 序列化；子进程继承禁用错误弹窗的
+  error mode，调用者 error mode 随后恢复。输入 desktop 从不被 broker 切换。
+- AppContainerToken 与传统 RestrictedToken 分型；必须以真实低盒身份启动前者，
+  source User SID 与 legacy restricting SID 也在 Resume 前核对。
+- AppContainer GUI/hidden-window/CNG 原生实测成功；传统 strict USER32 初始化仍
+  0xC0000142，明确记录 unsupported。未加入 Everyone，不提供自动权限降级。
+- 强化低盒 world-RWX 目录隔离、缺 package launch 拒绝，以及 UI 恢复检查。非提升
+  测试通过 fresh NETCREDENTIALS_ONLY logon ID 创建匿名非交互 station；具名管理员
+  station、专用账户/session 0、完整六类低盒矩阵仍需验收。

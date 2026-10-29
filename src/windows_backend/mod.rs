@@ -47,7 +47,7 @@ pub use pty::{ConPty, ConPtyStreams};
 pub use read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use service_application::ProvisionedServiceApplication;
-pub use token::{RestrictedToken, RestrictedTokenSpec};
+pub use token::{AppContainerToken, RestrictedToken, RestrictedTokenSpec};
 
 use crate::error::{ErrorStage, SandboxError};
 use windows_sys::Win32::Foundation::GetLastError;

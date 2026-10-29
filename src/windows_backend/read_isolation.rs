@@ -94,12 +94,21 @@ impl AppContainerReadIsolation {
 
     pub fn grant_runtime_path(&mut self, path: &str, writable: bool) -> Result<(), SandboxError> {
         let snapshot = AclSnapshot::capture(path)?;
-        if writable {
-            apply_app_container_write_root(path, self.profile.sid())?;
-        } else {
-            apply_read_root(path, self.profile.sid())?;
-        }
         self.root_snapshots.push(snapshot);
+        let grant = |sid: &str| {
+            if writable {
+                apply_app_container_write_root(path, sid)
+            } else {
+                apply_read_root(path, sid)
+            }
+        };
+        let result = grant(&self.enforcement_sid).and_then(|_| grant(self.profile.sid()));
+        if let Err(error) = result {
+            if self.root_snapshots.last().unwrap().restore().is_ok() {
+                self.root_snapshots.pop();
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -167,9 +176,7 @@ impl AppContainerReadIsolation {
         config: &ReadMaterializerConfig,
     ) -> Result<(), SandboxError> {
         for root in &snapshot.policy.read_roots {
-            let acl = AclSnapshot::capture(root)?;
-            apply_read_root(root, self.profile.sid())?;
-            self.root_snapshots.push(acl);
+            self.grant_runtime_path(root, false)?;
         }
         for root in &snapshot.policy.write_roots {
             self.grant_runtime_path(root, true)?;

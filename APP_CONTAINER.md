@@ -29,7 +29,7 @@ LPAC 直接进程已通过动态文件访问测试；LPAC runner 创建 child �
 cargo test --locked --test windows_appcontainer
 ```
 
-当前 5 项实测：
+此前 5 项实测（本阶段另加 mandatory-token-source 校验）：
 
 | 用例 | 观察结果 |
 | --- | --- |
@@ -42,3 +42,19 @@ cargo test --locked --test windows_appcontainer
 测试使用当前登录用户以及由其派生的 Restricted Token；未验证管理员 SCM、专用账户的
 profile/userenv、服务 session 0 private desktop、Firewall、跨重启 recovery、低盒下 ConPTY
 或完整 PowerShell/Python/Node/CNG/DLL 矩阵。MXC provider 仍未实现。
+
+## Private station 与 UI 初始化阶段
+
+coordinator 的 AppContainer 路径现在使用独立的 AppContainerToken 来源：仅移除特权，
+不加入传统 WRITE_RESTRICTED 自定义 SID；已有传统 restricting SIDs 的 base 会被拒绝。
+这个类型只能交给强制要求 package identity 的 launch API。生成的真实低盒 SID/属性与
+source 用户身份在 Resume 前回读验证，不允许缺少 AppContainer 时执行原命令。
+
+read/write/runtime/temp grant 同时覆盖 dedicated account 正常访问检查与 package SID，
+使用一个原始 snapshot 回滚。新增文件测试还验证：目录外即使显式 Everyone RWX，
+低盒仍返回 Access Denied。File ACL mutation 的 crash-intent 缺口仍没有消除。
+
+PrivateDesktop 现在持有独立、非交互的 station 和 desktop，授权不修改共享 WinSta0。
+本机普通 AppContainer 的 USER32 hidden-window 与 CNG 初始化实测通过；严格 legacy
+WRITE_RESTRICTED 在同一测试中仍返回 0xC0000142，未通过，也没有重试宽松身份。
+没有发布自动加入 Everyone 的兼容模式。详细权限和测试边界见 DESKTOP_SCOPE.md。

@@ -74,3 +74,17 @@ ConPTY input/resize/hangup, pipe disconnect and runner crash cleanup. ConPTY
 combines stderr with stdout and includes terminal control sequences. Closing
 ConPTY input is a hangup and may end the workload; applications requiring a
 normal EOF should use pipe mode.
+
+## Native private-desktop characterization
+
+`cargo test --locked --test windows_desktop` runs USER32 window creation/destruction
+(without showing the window), CNG and desktop recovery on an isolated noninteractive
+station. The native AppContainer source is supported on the current host. The
+legacy strict token reports `unsupported` with exit 0xC0000142. An unsupported
+workload is not a compatibility pass even though its characterization test passes.
+
+Per-case results are `target/windows-desktop-{grant,recovery,restricted,appcontainer}.json`.
+The current non-elevated host uses fresh NETCREDENTIALS_ONLY logon IDs and the
+explicit anonymous-station test API. This does not verify privileged named-station
+creation or the service's dedicated account/session 0. The ignored child fixture
+is actually invoked by the parent tests; it is not a skipped workload test.
