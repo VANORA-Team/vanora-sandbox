@@ -43,6 +43,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `AccountToken` 在 `LogonUserW` 成功后读取并固定 token user SID；`AccountPassword` 只保留临时 UTF-16 buffer 并在析构时清零，后续 named pipe SDDL/Firewall/Restricted Token 使用同一身份来源。
 - Windows backend 新增 `WindowsCoordinatorBackend`：按 coordinator 顺序管理 account token、capability binding、temp/ACL snapshots、Firewall、Restricted Token、Private Desktop、runner process 和 pipe handshake；pipe/runtime 失败会撤销 desktop participant，release 会逆序清理资源。
 - `LocalGroupCapabilityProvisioner` 使用 NetAPI 创建/复用 `AgentSandbox-*` 本地组，读取真实 group SID，把 account 加入组，并在 session revoke 时删除 session/temp/network 组；workspace group 作为 standing grant 保留。Desktop participant ACL 未配置时 provider 会 fail-closed。
+- `PrivateDesktop::grant_participants` 现在捕获原始 desktop security descriptor，给 account/session SID 加 Allow ACE，并在 revoke/drop 时恢复原 DACL；local-group provider 已使用此实现，不再把 desktop ACL 留作静默缺口。
 - local-group binding 采用创建事务：任一 group/SID/member 操作失败会删除本次新建的 group，避免留下半绑定 capability；workspace standing group 只有完整 binding 成功后才保留。
 - capability lease 记录各 session/temp/network group 是否由当前 binding 创建，revoke 只删除本次创建的临时组，避免恢复流程误删已存在的 group。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。

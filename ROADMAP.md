@@ -27,6 +27,7 @@
 | 当前阶段 | 5B | NetAPI local-group capability provider：真实 group SID、account membership、session/temp/network revoke 和 workspace standing grant |
 | 当前阶段 | 5C | capability group binding rollback：部分创建/成员加入失败时删除本次新建 group |
 | 当前阶段 | 5D | capability lease created-state：revoke 只删除本次创建的 session/temp/network group |
+| 当前阶段 | 5E | Private Desktop security descriptor capture、participant Allow ACE、revoke/drop DACL restore |
 
 ## 下一阶段：Windows Service 集成
 

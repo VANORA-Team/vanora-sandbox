@@ -171,22 +171,20 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
 
     fn grant_desktop(
         &self,
-        _desktop: &PrivateDesktop,
-        _account_sid: &str,
-        _session_sid: &str,
+        desktop: &PrivateDesktop,
+        account_sid: &str,
+        session_sid: &str,
     ) -> Result<(), SandboxError> {
-        Err(group_error(
-            "desktop participant ACL requires a desktop security descriptor backend",
-        ))
+        desktop.grant_participants(account_sid, session_sid)
     }
 
     fn revoke_desktop(
         &self,
-        _desktop: &PrivateDesktop,
+        desktop: &PrivateDesktop,
         _account_sid: &str,
         _session_sid: &str,
     ) -> Result<(), SandboxError> {
-        Ok(())
+        desktop.restore_participants()
     }
 }
 
