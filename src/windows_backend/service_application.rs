@@ -213,6 +213,7 @@ impl ServiceApplication for ProvisionedServiceApplication {
             domain: self.config.account_domain.clone(),
         };
         let account_token = account.logon_batch_secret(&password)?;
+        account_token.load_profile()?;
         let capability = LocalGroupCapabilityProvisioner::with_registry(
             self.config.account_name.clone(),
             account_token.sid().to_owned(),

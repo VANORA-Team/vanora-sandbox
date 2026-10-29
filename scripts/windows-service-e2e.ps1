@@ -83,13 +83,13 @@ $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
     if (-not $ResetExisting) { throw "service $ServiceName already exists; pass -ResetExisting in an isolated test environment." }
     if ($existing.Status -ne 'Stopped') { Stop-Service -Name $ServiceName -Force; Wait-Service $ServiceName 'Stopped' }
-    Invoke-Broker @('--uninstall-service')
+    Invoke-Broker @('--uninstall-service', '--service-name', $ServiceName)
     Wait-Service $ServiceName 'Absent'
 }
 
 $installed = $false
 try {
-    Invoke-Broker @('--install-service', '--config', $config)
+    Invoke-Broker @('--install-service', '--service-name', $ServiceName, '--config', $config)
     $installed = $true
     Start-Service -Name $ServiceName
     Wait-Service $ServiceName 'Running'
@@ -123,7 +123,7 @@ finally {
             Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
             Wait-Service $ServiceName 'Stopped'
         }
-        & $script:broker '--uninstall-service'
+        & $script:broker '--uninstall-service' '--service-name' $ServiceName
     }
 }
 

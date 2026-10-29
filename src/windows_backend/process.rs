@@ -68,7 +68,7 @@ impl Drop for ChildErrorMode {
 
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
-        Self::spawn_impl(Some(token.raw()), spec, false)
+        Self::spawn_impl(Some(token.raw()), spec, false, None)
     }
 
     pub fn spawn_app_container(
@@ -82,14 +82,14 @@ impl SpawnedProcess {
                 "package identity is mandatory for this token source",
             ));
         }
-        Self::spawn_impl(Some(token.raw()), spec, false)
+        Self::spawn_impl(Some(token.raw()), spec, false, token.profile_context())
     }
 
     pub fn spawn_suspended(
         token: &RestrictedToken,
         spec: &ProcessSpec,
     ) -> Result<Self, SandboxError> {
-        Self::spawn_impl(Some(token.raw()), spec, true)
+        Self::spawn_impl(Some(token.raw()), spec, true, None)
     }
     pub fn spawn_app_container_suspended(
         token: &super::AppContainerToken,
@@ -102,7 +102,7 @@ impl SpawnedProcess {
                 "package identity is mandatory",
             ));
         }
-        Self::spawn_impl(Some(token.raw()), spec, true)
+        Self::spawn_impl(Some(token.raw()), spec, true, token.profile_context())
     }
     pub fn resume(&mut self) -> Result<(), SandboxError> {
         let thread = self.primary_thread.take().ok_or_else(|| {
@@ -169,13 +169,14 @@ impl SpawnedProcess {
             }
             spec.app_container = Some(inherited);
         }
-        Self::spawn_impl(None, &spec, suspended)
+        Self::spawn_impl(None, &spec, suspended, None)
     }
 
     fn spawn_impl(
         token: Option<HANDLE>,
         spec: &ProcessSpec,
         suspended: bool,
+        profile_context: Option<HANDLE>,
     ) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
         let _station_context = super::desktop::lock_station_context()?;
@@ -272,44 +273,55 @@ impl SpawnedProcess {
             flags |= CREATE_NO_WINDOW;
         }
         let inherit = i32::from(!spec.tty);
-        let ok = unsafe {
-            match token {
-                Some(token) => CreateProcessAsUserW(
-                    token,
-                    application.as_ptr(),
-                    command.as_mut_ptr(),
-                    null(),
-                    null(),
-                    inherit,
-                    flags,
-                    environment.as_ptr().cast(),
-                    cwd.as_ptr(),
-                    &startup.StartupInfo,
-                    &mut info,
-                ),
-                None => CreateProcessW(
-                    application.as_ptr(),
-                    command.as_mut_ptr(),
-                    null(),
-                    null(),
-                    inherit,
-                    flags,
-                    environment.as_ptr().cast(),
-                    cwd.as_ptr(),
-                    &startup.StartupInfo,
-                    &mut info,
-                ),
+        let mut create = || {
+            let ok = unsafe {
+                match token {
+                    Some(token) => CreateProcessAsUserW(
+                        token,
+                        application.as_ptr(),
+                        command.as_mut_ptr(),
+                        null(),
+                        null(),
+                        inherit,
+                        flags,
+                        environment.as_ptr().cast(),
+                        cwd.as_ptr(),
+                        &startup.StartupInfo,
+                        &mut info,
+                    ),
+                    None => CreateProcessW(
+                        application.as_ptr(),
+                        command.as_mut_ptr(),
+                        null(),
+                        null(),
+                        inherit,
+                        flags,
+                        environment.as_ptr().cast(),
+                        cwd.as_ptr(),
+                        &startup.StartupInfo,
+                        &mut info,
+                    ),
+                }
+            };
+            if ok == 0 {
+                return Err(win32_error(
+                    ErrorStage::ProcessCreate,
+                    if token.is_some() {
+                        "CreateProcessAsUserW"
+                    } else {
+                        "CreateProcessW"
+                    },
+                ));
             }
+            Ok(())
         };
-        if ok == 0 {
-            return Err(win32_error(
-                ErrorStage::ProcessCreate,
-                if token.is_some() {
-                    "CreateProcessAsUserW"
-                } else {
-                    "CreateProcessW"
-                },
-            ));
+        // userenv's lowbox initialization resolves the current user profile.
+        // Only the native create call runs under the owned account context;
+        // pipe/Job setup and child identity verification stay in the broker.
+        if let Some(context) = profile_context {
+            super::impersonation::run_as(context, create)?;
+        } else {
+            create()?;
         }
         let process = unsafe { OwnedHandle::from_raw(info.hProcess, "CreateProcess")? };
         let thread = unsafe { OwnedHandle::from_raw(info.hThread, "CreateProcess")? };

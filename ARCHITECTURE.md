@@ -710,3 +710,19 @@ lowbox identity are verified before Resume. Traditional strict launches retain
 their original SID restriction policy. Current native GUI characterization marks
 strict as unsupported and AppContainer as supported; neither supplies administrator
 SCM/session-0 evidence. Detailed results and limitations are in DESKTOP_SCOPE.md.
+
+### SCM 与账户 profile 的实测进展
+
+服务名称现从 install command line 传递到 dispatcher；安装配置受限的 crash restart，
+非 crash 的启动失败 Stopped 不重启。Pending reporter 每秒更新 checkpoint，进入
+Running/Stopped 前先停止并 join。管理员已观察到 35 秒启动的 checkpoints 1..35。
+
+账户凭据使用独立 NUL-terminated 副本传给 LogonUserW，并遮蔽 secret Debug。账户
+user profile 在 service 中加载；AppContainer profile 与 native process creation 在
+对应账户 context 操作，再还原 broker 身份并验证真实低盒 token。runner canonical
+path 从已哈希 file handle 获取，仅对内核返回的合法 prefix 转换，保持 Agent 输入限制。
+
+专用账户/session 0 的顺序 cmd、带活动 workload 强杀后的自动 restart/reconcile、
+恢复后继续执行及正常停止已有原生证据。整组仍因 loaded user hive 清理失败而返回
+failed；profile load 引用跨 broker crash 的 owner 尚需修复。详见 SCM_LIFECYCLE.md，
+不把这些观察扩展成完整工具矩阵、GUI、网络或完整 crash cleanup 已验收。

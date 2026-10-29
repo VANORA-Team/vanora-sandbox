@@ -8,8 +8,13 @@ use crate::error::{ErrorStage, SandboxError};
 use super::{wide, win32_error};
 
 /// A byte buffer that is cleared before its allocation is released.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct SecretBytes(Vec<u8>);
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretBytes([REDACTED])")
+    }
+}
 
 impl SecretBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -27,7 +32,11 @@ impl SecretBytes {
 
 impl Drop for SecretBytes {
     fn drop(&mut self) {
-        self.0.fill(0);
+        for value in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(value, 0);
+            }
+        }
     }
 }
 

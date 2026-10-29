@@ -43,3 +43,9 @@ AppContainerToken 仅移除 base 特权，不添加 legacy custom restricting SI
 
 管理员 named-station、SCM service/session 0、专用 batch 账户的 profile/userenv、完整低盒
 六类 workload、低盒 ConPTY 和 MXC 仍未验证/完成；默认 enforcement 保持 partial。
+# Service session 0 补充观察
+
+真实 SYSTEM service 已通过具名 private station/desktop 创建、专用账户普通 AppContainer
+runner 和顺序 cmd workload；重启恢复后可再次创建并执行。此证据不替代 session 0
+USER32 hidden-window/CNG 的专门测试，也不改变 strict token GUI 的 unsupported 结果。
+SCM 整组仍因账户 profile hive 的 crash cleanup 缺口失败，见 SCM_LIFECYCLE.md。

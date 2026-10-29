@@ -13,6 +13,7 @@ mod coordinator;
 mod desktop;
 mod firewall;
 mod handles;
+mod impersonation;
 mod job;
 mod local_group;
 mod loopback;

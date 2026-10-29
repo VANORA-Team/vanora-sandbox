@@ -42,6 +42,23 @@ impl AppContainerReadIsolation {
         // or ACL changes.
         parse_broker_sid(enforcement_sid)?;
         let profile = AppContainerProfile::create(session_id)?;
+        Self::with_profile(profile, snapshot, config, enforcement_sid)
+    }
+    pub(crate) fn for_account(
+        session_id: Uuid,
+        snapshot: &PolicySnapshot,
+        config: &ReadMaterializerConfig,
+        account: &super::AccountToken,
+    ) -> Result<(Self, ReadMaterialization), SandboxError> {
+        let profile = AppContainerProfile::create_for_account(session_id, account)?;
+        Self::with_profile(profile, snapshot, config, account.sid())
+    }
+    fn with_profile(
+        profile: AppContainerProfile,
+        snapshot: &PolicySnapshot,
+        config: &ReadMaterializerConfig,
+        enforcement_sid: &str,
+    ) -> Result<(Self, ReadMaterialization), SandboxError> {
         let mut isolation = Self {
             profile,
             enforcement_sid: enforcement_sid.to_owned(),
@@ -78,8 +95,13 @@ impl AppContainerReadIsolation {
         self.profile.sid()
     }
 
-    pub(crate) fn delete_profile(profile_name: &str) -> Result<(), SandboxError> {
-        AppContainerProfile::delete_named(profile_name)
+    pub(crate) fn delete_profile(
+        profile_name: &str,
+        account: &super::AccountToken,
+    ) -> Result<(), SandboxError> {
+        super::impersonation::run_as(account.raw(), || {
+            AppContainerProfile::delete_named(profile_name)
+        })
     }
 
     pub fn process_spec(&self) -> super::AppContainerProcessSpec {

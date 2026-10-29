@@ -441,11 +441,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })?;
             }
             ReadIsolationBackendKind::AppContainer => {
-                let (mut isolation, read_materialization) = AppContainerReadIsolation::new(
+                let (mut isolation, read_materialization) = AppContainerReadIsolation::for_account(
                     session_id,
                     policy,
                     &self.config.read_materializer,
-                    self.account_token.sid(),
+                    &self.account_token,
                 )?;
                 let setup = self.setup_snapshot()?;
                 isolation.grant_runtime_path(&setup.runner.path.to_string_lossy(), false)?;
@@ -931,6 +931,11 @@ impl WindowsCoordinatorBackend {
             }
         }
         self.startup_ready.store(false, Ordering::Release);
+        if first_error.is_none() {
+            if let Err(error) = self.account_token.unload_profile() {
+                first_error = Some(error);
+            }
+        }
         first_error.map_or(Ok(()), Err)
     }
 
@@ -1041,7 +1046,9 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if let Some(profile_name) = &lease.app_container_name {
-                if let Err(error) = AppContainerReadIsolation::delete_profile(profile_name) {
+                if let Err(error) =
+                    AppContainerReadIsolation::delete_profile(profile_name, &self.account_token)
+                {
                     failed.get_or_insert(error);
                 }
             }

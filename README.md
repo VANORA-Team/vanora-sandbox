@@ -207,3 +207,14 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 网络限制前必须确认 Job 已静止。AppContainer outbound loopback exemption 的原生
 增删/保留其他条目测试通过，inbound binding 仍显式拒绝。完整 SCM/专用账户低盒链路、
 外部网络和全部低盒工具矩阵尚未验收。详细证据范围见 [NETWORK_ISOLATION.md](NETWORK_ISOLATION.md)。
+
+### 真实 SCM 与专用账户阶段
+
+已加入自定义 service name、受限自动 crash restart、pending checkpoint heartbeat，
+并修复真实部署发现的密码终止符、runner 内核路径、message-mode frame 写入和本地组
+复用问题。专用账户 profile 与 AppContainer profile/launch context 现绑定到正确身份。
+
+管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、带 workload 强杀后的
+自动恢复及恢复后继续执行。整组仍因强杀后的 loaded user hive 清理失败而标记 failed；
+一个 owned 临时账户和受保护状态目录尚待回收，不能宣称完整 SCM 验收完成。详见
+[SCM_LIFECYCLE.md](SCM_LIFECYCLE.md)。

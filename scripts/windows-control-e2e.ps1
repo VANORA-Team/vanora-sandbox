@@ -15,7 +15,10 @@ param(
     [string]$ConfigPath,
     [Parameter(Mandatory = $true)]
     [string]$Workspace,
-    [int]$TimeoutSeconds = 60
+    [int]$TimeoutSeconds = 60,
+    [ValidateSet('Sequential', 'LeaveActive')]
+    [string]$Mode = 'Sequential',
+    [string]$ReportPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,8 +42,12 @@ function Send-Frame($stream, [uint64]$Sequence, [string]$RequestId, $Message) {
     } | ConvertTo-Json -Depth 30 -Compress
     $payload = [Text.Encoding]::UTF8.GetBytes($frame)
     $length = [BitConverter]::GetBytes([uint32]$payload.Length)
-    $stream.Write($length, 0, $length.Length)
-    $stream.Write($payload, 0, $payload.Length)
+    # Server is a message-mode pipe: one Write must contain the entire frame.
+    # Separate prefix/payload writes create two messages and are rejected.
+    $encoded = [byte[]]::new($length.Length + $payload.Length)
+    $length.CopyTo($encoded, 0)
+    $payload.CopyTo($encoded, $length.Length)
+    $stream.Write($encoded, 0, $encoded.Length)
     $stream.Flush()
 }
 
@@ -48,7 +55,12 @@ function Read-Exact($stream, [int]$Count) {
     $buffer = New-Object byte[] $Count
     $offset = 0
     while ($offset -lt $Count) {
-        $read = $stream.Read($buffer, $offset, $Count - $offset)
+        $pending = $stream.ReadAsync($buffer, $offset, $Count - $offset)
+        if (-not $pending.Wait($TimeoutSeconds * 1000)) {
+            $stream.Dispose()
+            throw 'control pipe frame read timed out.'
+        }
+        $read = $pending.Result
         if ($read -le 0) { throw 'control pipe disconnected while reading a frame.' }
         $offset += $read
     }
@@ -70,12 +82,12 @@ function Invoke-Control($stream, [ref]$Sequence, $Message) {
     $reply = Read-Frame $stream
     if ([string]$reply.request_id -ne $requestId) { throw 'control reply request id mismatch.' }
     if ([string]$reply.reply.type -eq 'error') {
-        throw "broker control error: $($reply.reply.payload.message)"
+        throw "broker control error: $($reply.reply.payload.stage)/$($reply.reply.payload.api) win32=$($reply.reply.payload.win32_error): $($reply.reply.payload.message)"
     }
     return $reply.reply
 }
 
-$stream = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeLeaf, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::None)
+$stream = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeLeaf, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
 $stream.Connect($TimeoutSeconds * 1000)
 $sequence = [uint64]1
 try {
@@ -103,15 +115,22 @@ try {
     $sessionId = [string]$sessionReply.payload.session_id
 
     $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-    foreach ($text in @('sandbox-workload-1', 'sandbox-workload-2')) {
+    $observations = [Collections.Generic.List[object]]::new()
+    $texts = if ($Mode -eq 'LeaveActive') { @('active-workload') } else { @('sandbox-workload-1', 'sandbox-workload-2') }
+    foreach ($text in $texts) {
+        $argv = if ($Mode -eq 'LeaveActive') {
+            @((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 60')
+        } else { @($cmd, '/d', '/s', '/c', "echo $text") }
         $spawnReply = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
             type = 'spawn'
-            payload = @{ session_id = $sessionId; argv = @($cmd, '/d', '/s', '/c', "echo $text"); cwd = $workspacePath; env = @{}; tty = $false }
+            payload = @{ session_id = $sessionId; argv = $argv; cwd = $workspacePath; env = @{}; tty = $false }
         })
         if ([string]$spawnReply.type -ne 'accepted') { throw "Spawn was not accepted for $text." }
 
         $sawStart = $false
         $sawExit = $false
+        $workloadPid = 0
+        $output = [IO.MemoryStream]::new()
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         while (-not $sawExit -and [DateTime]::UtcNow -lt $deadline) {
             $eventReply = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
@@ -127,25 +146,38 @@ try {
             if ([string]$event.message.type -eq 'spawn_started') {
                 if ([uint32]$event.message.payload.process_id -eq 0) { throw "Invalid workload PID for ${text}." }
                 $sawStart = $true
+                $workloadPid = [uint32]$event.message.payload.process_id
+                if ($Mode -eq 'LeaveActive') { break }
             } elseif ([string]$event.message.type -eq 'stdout') {
-                $output = [Text.Encoding]::UTF8.GetString([byte[]]$event.message.payload)
-                if ($output -notlike "*${text}*") { throw "Unexpected output for ${text}: $output" }
+                $bytes = [byte[]]$event.message.payload
+                $output.Write($bytes, 0, $bytes.Length)
             } elseif ([string]$event.message.type -eq 'error') {
                 throw "runner error for ${text}: $($event.message.payload.message)"
             } elseif ([string]$event.message.type -eq 'exit') {
                 $sawExit = $true
+                if ([int]$event.message.payload.code -ne 0) { throw "Nonzero workload exit for ${text}: $($event.message.payload.code)" }
             }
         }
         if (-not $sawStart) { throw "Did not observe SpawnStarted for $text." }
-        if (-not $sawExit) { throw "Timed out waiting for Exit for $text." }
+        if ($Mode -eq 'Sequential') {
+            if (-not $sawExit) { throw "Timed out waiting for Exit for $text." }
+            if ([Text.Encoding]::UTF8.GetString($output.ToArray()) -notlike "*${text}*") { throw "Missing expected stdout for ${text}." }
+        }
+        $observations.Add(@{ case = $text; workload_pid = $workloadPid; exit_observed = $sawExit; stdout_bytes = $output.Length })
+        $output.Dispose()
         Write-Host "completed: $text"
     }
 
-    $release = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
-        type = 'release_session'
-        payload = @{ session_id = $sessionId }
-    })
-    if ([string]$release.type -ne 'accepted') { throw 'ReleaseSession was not accepted.' }
+    if ($Mode -eq 'Sequential') {
+        $release = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
+            type = 'release_session'
+            payload = @{ session_id = $sessionId }
+        })
+        if ([string]$release.type -ne 'accepted') { throw 'ReleaseSession was not accepted.' }
+    }
+    if ($ReportPath) {
+        [IO.File]::WriteAllText([IO.Path]::GetFullPath($ReportPath), (@{ status = 'passed'; mode = $Mode; session_id = $sessionId; policy_hash = $sessionReply.payload.policy_hash; observations = $observations.ToArray() } | ConvertTo-Json -Depth 15), [Text.UTF8Encoding]::new($false))
+    }
     Write-Host 'Authenticated control-pipe multi-workload E2E passed.'
 }
 finally {

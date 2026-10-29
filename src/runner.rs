@@ -60,8 +60,7 @@ impl RunnerImage {
                 sha256
             )));
         }
-        let path =
-            fs::canonicalize(path).map_err(|error| io_error("canonicalize runner image", error))?;
+        let path = canonical_runner_path(&file, path)?;
         Ok(Self {
             path,
             sha256,
@@ -74,6 +73,70 @@ impl RunnerImage {
         setup: &SetupSnapshot,
     ) -> Result<Self, SandboxError> {
         Self::verify(path, &setup.marker.installed_runner_hash)
+    }
+}
+
+fn canonical_runner_path(file: &File, path: &Path) -> Result<PathBuf, SandboxError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        };
+        let _ = path;
+        let mut buffer = vec![0u16; 32768];
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if count == 0 || count as usize >= buffer.len() {
+            return Err(
+                runner_error("cannot resolve verified runner handle to a DOS path")
+                    .with_win32_error(unsafe { windows_sys::Win32::Foundation::GetLastError() }),
+            );
+        }
+        let canonical = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count as usize]));
+        let mut components = canonical.components();
+        let prefix = match components.next() {
+            Some(Component::Prefix(prefix)) => prefix.kind(),
+            _ => return Err(runner_error("verified runner path has no DOS prefix")),
+        };
+        // This conversion is exclusively for kernel-returned paths from the
+        // file we hashed. Agent policy inputs still reject device namespaces.
+        let mut normalized = match prefix {
+            Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                PathBuf::from(format!("{}:\\", char::from(drive)))
+            }
+            Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                let mut value = PathBuf::from(r"\\");
+                value.push(server);
+                value.push(share);
+                value
+            }
+            _ => {
+                return Err(runner_error(
+                    "verified runner has an unsupported device namespace",
+                ));
+            }
+        };
+        for component in components {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(part) => normalized.push(part),
+                _ => return Err(runner_error("unexpected component in verified runner path")),
+            }
+        }
+        Ok(normalized)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        fs::canonicalize(path).map_err(|error| io_error("canonicalize runner image", error))
     }
 }
 
@@ -130,6 +193,11 @@ mod tests {
         let hash = hex_digest(&Sha256::digest(b"runner-image"));
         let image = RunnerImage::verify(&path, &hash).expect("valid image");
         assert_eq!(image.sha256, hash);
+        #[cfg(windows)]
+        assert!(
+            crate::policy::normalize_windows_path(image.path.to_str().unwrap()).is_ok(),
+            "verified runtime path must be usable by the ACL backend"
+        );
         assert!(RunnerImage::verify(&path, &"0".repeat(64)).is_err());
         let _ = fs::remove_dir_all(directory);
     }

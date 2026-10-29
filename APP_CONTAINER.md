@@ -66,3 +66,14 @@ outbound loopback exemption。原生 exemption 增删/幂等/保留其他条目�
 临时账户的 WFP 真实流量已验证。这两项尚未组合为专用账户低盒代理流量验收。
 AppContainer inbound loopback authorization 未配置，local binding 请求显式拒绝。
 网络证据及限制见 NETWORK_ISOLATION.md。
+
+## 专用账户 / service session 0
+
+service 现加载专用账户 user profile，在该账户 context 创建/删除 AppContainer profile，
+并仅在低盒 CreateProcessAsUserW 调用期间选择同一账户 context。线程原身份在后续
+broker 操作前恢复；子进程 User/package SID 仍在 Resume 前严格验证。
+
+真实 SYSTEM service/session 0 中的 AppContainer runner 和顺序 cmd 已通过，服务被
+强杀后的 workload 终止、自动重启和恢复后 cmd 也通过。完整六类工具/ConPTY/代理
+矩阵仍未验证。强杀会留下 loaded user hive 的问题尚未解决，整组 SCM cleanup 仍失败，
+详细证据和后续 profile lease gate 见 SCM_LIFECYCLE.md。

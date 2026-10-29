@@ -16,12 +16,36 @@ fn main() {
     }
     use agent_sandbox::service_config::ProvisioningConfig;
     use agent_sandbox::service_host::{
-        ServiceHostConfig, install_service, run_service, uninstall_service,
+        DEFAULT_SERVICE_NAME, ServiceHostConfig, install_service, run_service, uninstall_service,
+        validate_service_name,
     };
     use agent_sandbox::windows_backend::ProvisionedServiceApplication;
     use std::path::PathBuf;
 
     let args = std::env::args().collect::<Vec<_>>();
+    let names = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--service-name")
+        .collect::<Vec<_>>();
+    let service_name = match names.as_slice() {
+        [] => DEFAULT_SERVICE_NAME,
+        [(index, _)] => match args.get(index + 1).filter(|name| !name.starts_with("--")) {
+            Some(name) => name.as_str(),
+            None => {
+                eprintln!("sandbox-broker: --service-name requires a value");
+                std::process::exit(78);
+            }
+        },
+        _ => {
+            eprintln!("sandbox-broker: --service-name must be specified once");
+            std::process::exit(78);
+        }
+    };
+    if let Err(error) = validate_service_name(service_name) {
+        eprintln!("sandbox-broker: {error}");
+        std::process::exit(78);
+    }
     let argument = |name: &str| {
         args.windows(2)
             .find(|pair| pair[0] == name)
@@ -45,7 +69,7 @@ fn main() {
             }
         };
         if let Err(error) = install_service(
-            "WindowsAgentSandboxBroker",
+            service_name,
             "Windows Agent Sandbox Broker",
             &binary,
             &config_path,
@@ -59,7 +83,7 @@ fn main() {
         .iter()
         .any(|argument| argument == "--uninstall-service")
     {
-        if let Err(error) = uninstall_service("WindowsAgentSandboxBroker") {
+        if let Err(error) = uninstall_service(service_name) {
             eprintln!("sandbox-broker uninstall: {error}");
             std::process::exit(78);
         }
@@ -118,7 +142,7 @@ fn main() {
         if let Err(error) = run_service(
             Box::new(application),
             ServiceHostConfig {
-                service_name: "WindowsAgentSandboxBroker".into(),
+                service_name: service_name.into(),
                 runtime_version: config.runtime_version,
                 state_path,
                 control_pipe_name: config.control_pipe_name,

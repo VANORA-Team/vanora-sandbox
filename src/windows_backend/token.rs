@@ -298,6 +298,7 @@ fn set_default_dacl(
 #[derive(Debug)]
 pub struct AppContainerToken {
     handle: OwnedHandle,
+    profile_context: Option<OwnedHandle>,
 }
 impl AppContainerToken {
     pub fn from_current_process() -> Result<Self, SandboxError> {
@@ -319,7 +320,9 @@ impl AppContainerToken {
         Self::from_raw(base.raw())
     }
     pub fn from_account_token(base: &AccountToken) -> Result<Self, SandboxError> {
-        Self::from_raw(base.raw())
+        let mut source = Self::from_raw(base.raw())?;
+        source.profile_context = Some(base.profile_token()?);
+        Ok(source)
     }
     fn from_raw(base: windows_sys::Win32::Foundation::HANDLE) -> Result<Self, SandboxError> {
         let groups = super::control::token_information(
@@ -359,10 +362,16 @@ impl AppContainerToken {
         // The AppContainer will supply the actual package/capability access
         // boundary at creation. Do not layer legacy custom restricting SIDs
         // onto Win32 initialization or add Everyone as a compatibility retry.
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            profile_context: None,
+        })
     }
     pub(crate) fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
         self.handle.raw()
+    }
+    pub(crate) fn profile_context(&self) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        self.profile_context.as_ref().map(OwnedHandle::raw)
     }
 }
 

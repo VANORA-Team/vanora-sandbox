@@ -96,3 +96,11 @@ metadata/stale reconciliation, 28 temporary-standard-account traffic observation
 and owned AppContainer outbound-exemption roundtrip. All passed on the current host.
 These results do not upgrade the current-user six-tool matrix to provisioned
 AppContainer/service compatibility. Scope and reports: NETWORK_ISOLATION.md.
+
+## Provisioned SCM/session-0 observations
+
+The isolated administrator service harness now runs real AppContainer cmd
+workloads under a dedicated account before and after an automatic crash restart.
+Expected stdout and exit 0 are checked. PowerShell is only a live crash fixture;
+it is not a full compatibility pass. The overall harness remains failed because
+a killed broker can leave a loaded user-profile hive. See SCM_LIFECYCLE.md.

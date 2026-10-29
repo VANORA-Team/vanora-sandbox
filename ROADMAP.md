@@ -239,3 +239,18 @@
 - 尚待：SCM/专用账户/session 0 全链路，AppContainer 代理流量和完整矩阵，legacy
   Defender 实际删除，外部网络/GPO，动态 deny 与 ACL WAL/refcount，以及 MXC。
   本阶段不改变整体 partial enforcement 声明。详见 NETWORK_ISOLATION.md。
+
+## SCM 生命周期与专用账户原生阶段（2026-10-30）
+
+- service name 从 install 传递到 dispatcher/uninstall；配置受限的 5s/30s crash restart，
+  非 crash 的失败 Stopped 不重启。Pending checkpoint 每秒递增，阶段结束先 join reporter。
+- 修复 LogonUserW 密码缺 NUL、secret Debug 泄漏风险、已验证 runner 的 verbatim path
+  与 ACL 不兼容、PowerShell message framing，以及 standing group 的 1379/1378 复用。
+- 加载专用账户 profile；AppContainer profile 和 native create 使用正确账户 context，
+  后续 broker 身份还原与实际低盒身份检查保持强制，未启用 ambient fallback。
+- 管理员五项功能观察通过：35s startup heartbeat、失败 marker 无重启循环、专用账户
+  session 0 的双 cmd、活动 workload 下强杀/自动恢复/旧资源回收、恢复后执行和停止。
+- 整组验收仍失败：强杀后的 loaded user hive 不能完全清理。一个 owned 临时账户及
+  受保护状态保留，需可靠 profile lease owner/guardian；未强制卸载共享系统状态。
+- 82 单元 + 38 Windows 集成测试、clippy/fmt 通过。完整低盒矩阵、网络组合、ACL
+  WAL/refcount、动态 deny、MXC 仍继续推进。证据边界见 SCM_LIFECYCLE.md。

@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-    RegisterServiceCtrlHandlerExW, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
 use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
@@ -46,25 +48,100 @@ pub trait ServiceApplication: Send {
     }
 }
 
+pub const DEFAULT_SERVICE_NAME: &str = "WindowsAgentSandboxBroker";
+
+pub fn validate_service_name(name: &str) -> Result<(), SandboxError> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.encode_utf16().count() > 256
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | '"'))
+    {
+        return Err(service_error("invalid Windows service name"));
+    }
+    Ok(())
+}
+
+fn service_command_line(
+    service_name: &str,
+    binary: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<String, SandboxError> {
+    validate_service_name(service_name)?;
+    if !binary.is_absolute() || !config.is_absolute() {
+        return Err(service_error(
+            "service binary and provisioning config paths must be absolute",
+        ));
+    }
+    Ok(format!(
+        "{} --service --service-name {} --config {}",
+        quote_windows_argument(&binary.to_string_lossy()),
+        quote_windows_argument(service_name),
+        quote_windows_argument(&config.to_string_lossy())
+    ))
+}
+
+fn configure_failure_recovery(
+    service: windows_sys::Win32::System::Services::SC_HANDLE,
+) -> Result<(), SandboxError> {
+    // Bounded crash recovery, with no reboot/command action. Intentional
+    // nonzero SERVICE_STOPPED (e.g. invalid setup) must not restart-loop.
+    let mut actions = [
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 30000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_NONE,
+            Delay: 0,
+        },
+    ];
+    let config = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86400,
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+        ..Default::default()
+    };
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: 0,
+    };
+    for (level, data) in [
+        (
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            (&config as *const SERVICE_FAILURE_ACTIONSW).cast(),
+        ),
+        (
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast(),
+        ),
+    ] {
+        if unsafe { ChangeServiceConfig2W(service, level, data) } == 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Setup,
+                "ChangeServiceConfig2W",
+                "cannot configure bounded service crash recovery",
+            )
+            .with_win32_error(unsafe { GetLastError() }));
+        }
+    }
+    Ok(())
+}
+
 pub fn install_service(
     service_name: &str,
     display_name: &str,
     binary_path: &std::path::Path,
     config_path: &std::path::Path,
 ) -> Result<(), SandboxError> {
-    if !binary_path.is_absolute() || !config_path.is_absolute() {
-        return Err(service_error(
-            "service binary and provisioning config paths must be absolute",
-        ));
-    }
-    if service_name.trim().is_empty() || display_name.trim().is_empty() {
+    let command_line = service_command_line(service_name, binary_path, config_path)?;
+    if display_name.trim().is_empty() || display_name.contains('\0') {
         return Err(service_error("service names must be non-empty"));
     }
-    let command_line = format!(
-        "{} --service --config {}",
-        quote_windows_argument(&binary_path.to_string_lossy()),
-        quote_windows_argument(&config_path.to_string_lossy())
-    );
     let manager = unsafe {
         OpenSCManagerW(
             std::ptr::null(),
@@ -97,7 +174,17 @@ pub fn install_service(
     let result = if service.is_null() {
         Err(service_error("CreateServiceW failed").with_win32_error(unsafe { GetLastError() }))
     } else {
-        Ok(())
+        let result = configure_failure_recovery(service);
+        if result.is_err() && unsafe { DeleteService(service) } == 0 {
+            Err(SandboxError::new(
+                ErrorStage::Setup,
+                "DeleteService(install rollback)",
+                "recovery configuration failed and the newly created service could not be removed",
+            )
+            .with_win32_error(unsafe { GetLastError() }))
+        } else {
+            result
+        }
     };
     if !service.is_null() {
         unsafe {
@@ -111,6 +198,7 @@ pub fn install_service(
 }
 
 pub fn uninstall_service(service_name: &str) -> Result<(), SandboxError> {
+    validate_service_name(service_name)?;
     let manager = unsafe {
         OpenSCManagerW(
             std::ptr::null(),
@@ -151,10 +239,93 @@ enum ServiceControl {
     Stop,
 }
 
+/// The pending phase owns its reporter until it joins. No stale START_PENDING
+/// or STOP_PENDING write can arrive after Running/Stopped has been published.
+struct PendingStatusPump {
+    stop: Option<Sender<()>>,
+    worker: Option<std::thread::JoinHandle<Result<(), SandboxError>>>,
+}
+impl PendingStatusPump {
+    fn start(handle: SERVICE_STATUS_HANDLE, state: u32) -> Result<Self, SandboxError> {
+        // SCM registration remains live until service_main returns; this pump
+        // is joined before that return and before the next state transition.
+        let handle_bits = handle as usize;
+        Self::with_reporter(std::time::Duration::from_secs(1), move |checkpoint| {
+            set_status_checkpoint(
+                handle_bits as SERVICE_STATUS_HANDLE,
+                state,
+                0,
+                30_000,
+                0,
+                checkpoint,
+            )
+        })
+    }
+    fn with_reporter(
+        interval: std::time::Duration,
+        mut report: impl FnMut(u32) -> Result<(), SandboxError> + Send + 'static,
+    ) -> Result<Self, SandboxError> {
+        if interval.is_zero() {
+            return Err(service_error("pending heartbeat interval must be nonzero"));
+        }
+        report(1)?;
+        let (stop, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("scm-pending-heartbeat".into())
+            .spawn(move || {
+                let mut checkpoint = 1u32;
+                loop {
+                    match receiver.recv_timeout(interval) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            checkpoint = checkpoint
+                                .checked_add(1)
+                                .ok_or_else(|| service_error("SCM pending checkpoint exhausted"))?;
+                            report(checkpoint)?;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                service_error("cannot create SCM heartbeat thread")
+                    .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+    fn stop_and_join(&mut self) -> Result<(), SandboxError> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| service_error("SCM heartbeat thread panicked"))??;
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> Result<(), SandboxError> {
+        self.stop_and_join()
+    }
+}
+impl Drop for PendingStatusPump {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop_and_join() {
+            eprintln!(
+                "sandbox-broker heartbeat cleanup: {:?}",
+                crate::service_diagnostics::FailureSummary::from(&error)
+            );
+        }
+    }
+}
+
 pub fn run_service(
     application: Box<dyn ServiceApplication>,
     config: ServiceHostConfig,
 ) -> Result<(), SandboxError> {
+    validate_service_name(&config.service_name)?;
     APPLICATION
         .set(Mutex::new(Some(application)))
         .map_err(|_| service_error("service application was already installed"))?;
@@ -267,18 +438,21 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         diagnostics.report_failure(ServiceEvent::HandlerRegistrationFailed, &error);
         return;
     }
-    if let Err(error) = set_status(status_handle, SERVICE_START_PENDING, 0, 30_000, 0) {
-        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
-        report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
-        return;
-    }
+    let start_pending = match PendingStatusPump::start(status_handle, SERVICE_START_PENDING) {
+        Ok(pump) => pump,
+        Err(error) => {
+            diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+            report_stopped(status_handle, &diagnostics, error.win32_error.unwrap_or(1));
+            return;
+        }
+    };
     let (sender, receiver) = mpsc::channel();
     if let Some(control) = CONTROL.get() {
         if let Ok(mut slot) = control.lock() {
             *slot = Some(sender);
         }
     }
-    let start_result = APPLICATION
+    let mut start_result = APPLICATION
         .get()
         .and_then(|application| application.lock().ok())
         .and_then(|mut application| {
@@ -310,6 +484,21 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
             Err(error)
         });
+    if let Err(error) = start_pending.finish() {
+        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+        if let Ok(listener) = &mut start_result {
+            if let Some(listener) = listener {
+                if let Err(cleanup) = listener.stop() {
+                    diagnostics.report_failure(ServiceEvent::CleanupFailed, &cleanup);
+                }
+            }
+            let _cleanup_result = stop_application(&diagnostics);
+            // Cleanup errors may have replaced the marker; retain the status
+            // failure too, and never allow Running after a failed heartbeat.
+            diagnostics.report_failure(ServiceEvent::StartupFailed, &error);
+            start_result = Err(error);
+        }
+    }
     let mut listener = match start_result {
         Ok(server) => server,
         Err(error) => {
@@ -365,10 +554,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         listener.request_stop();
     }
     let mut failure = stop_signal.err();
-    if let Err(error) = set_status(status_handle, SERVICE_STOP_PENDING, 0, 30_000, 0) {
-        diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
-        failure.get_or_insert(error);
-    }
+    let stop_pending = match PendingStatusPump::start(status_handle, SERVICE_STOP_PENDING) {
+        Ok(pump) => Some(pump),
+        Err(error) => {
+            diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+            failure.get_or_insert(error);
+            None
+        }
+    };
     if let Err(error) =
         diagnostics.transition(ServiceLifecycle::Stopping, ServiceEvent::ServiceStopping)
     {
@@ -383,6 +576,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     if let Err(error) = stop_application(&diagnostics) {
         failure.get_or_insert(error);
+    }
+    if let Some(pump) = stop_pending {
+        if let Err(error) = pump.finish() {
+            diagnostics.report_failure(ServiceEvent::ScmStatusFailed, &error);
+            failure.get_or_insert(error);
+        }
     }
     if failure.is_none() {
         if let Err(error) =
@@ -605,13 +804,30 @@ fn set_status(
     wait_hint: u32,
     exit_code: u32,
 ) -> Result<(), SandboxError> {
+    set_status_checkpoint(
+        handle,
+        state,
+        accepted,
+        wait_hint,
+        exit_code,
+        if wait_hint == 0 { 0 } else { 1 },
+    )
+}
+fn set_status_checkpoint(
+    handle: SERVICE_STATUS_HANDLE,
+    state: u32,
+    accepted: u32,
+    wait_hint: u32,
+    exit_code: u32,
+    checkpoint: u32,
+) -> Result<(), SandboxError> {
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: accepted,
         dwWin32ExitCode: exit_code,
         dwServiceSpecificExitCode: 0,
-        dwCheckPoint: if wait_hint == 0 { 0 } else { 1 },
+        dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint,
     };
     let ok = unsafe { SetServiceStatus(handle, &status) };
@@ -668,6 +884,67 @@ mod tests {
             r#""C:\Program Files\Sandbox\broker.exe""#
         );
         assert_eq!(quote_windows_argument("simple"), "simple");
+        let command = service_command_line(
+            "Sandbox Test",
+            std::path::Path::new(r"C:\Program Files\Sandbox\broker.exe"),
+            std::path::Path::new(r"C:\Service Data\config.json"),
+        )
+        .unwrap();
+        assert!(command.contains("--service-name \"Sandbox Test\""));
+        for bad in ["", "../x", "a\\b", "a\0b", " x", "x\n", "a\"b"] {
+            assert!(validate_service_name(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_heartbeat_increments_and_joins_before_next_state() {
+        let (sender, receiver) = mpsc::channel();
+        let pump = PendingStatusPump::with_reporter(
+            std::time::Duration::from_millis(5),
+            move |checkpoint| {
+                sender.send(checkpoint).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap(),
+            2
+        );
+        pump.finish().unwrap();
+        while receiver.try_recv().is_ok() {}
+        assert!(matches!(
+            receiver.recv_timeout(std::time::Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn pending_status_failure_is_returned_to_readiness_gate() {
+        let (sender, receiver) = mpsc::channel();
+        let pump = PendingStatusPump::with_reporter(
+            std::time::Duration::from_millis(5),
+            move |checkpoint| {
+                if checkpoint > 1 {
+                    sender.send(()).unwrap();
+                    return Err(service_error("injected status failure").with_win32_error(6));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(pump.finish().unwrap_err().win32_error, Some(6));
     }
 }
 

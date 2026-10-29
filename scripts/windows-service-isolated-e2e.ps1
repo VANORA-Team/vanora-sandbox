@@ -1,0 +1,410 @@
+#requires -RunAsAdministrator
+<#
+.SYNOPSIS
+    Owns a fresh SCM deployment for timing, real provisioning and crash recovery.
+.DESCRIPTION
+    Never resets an existing service/account. Creates a protected ProgramData
+    directory, random services and two temporary standard accounts. Credentials
+    are DPAPI machine-protected, never argv/output. Failed cleanup retains the
+    manifest and resources for diagnosis instead of forgetting recovery state.
+#>
+[CmdletBinding()]
+param([ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',[switch]$CleanupOnly)
+$ErrorActionPreference = 'Stop'
+$taskProjectRoot = Split-Path -Parent $PSScriptRoot
+$taskReportPath = Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'
+
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+public static class SandboxScmNative {
+    [StructLayout(LayoutKind.Sequential)] public class State {
+        public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags;
+        public bool DeletionPending;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct NativeState {
+        public uint type,state,controls,exit,specific,checkpoint,hint,pid,flags;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct FailureActions {
+        public uint reset; public IntPtr reboot,command; public uint count; public IntPtr actions;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Action {public int type;public uint delay;}
+    [StructLayout(LayoutKind.Sequential)] struct ObjectAttributes {
+        public uint length;public IntPtr root,name;public uint attributes;public IntPtr sd,qos;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct LsaString {public ushort length,max;public IntPtr buffer;}
+    [StructLayout(LayoutKind.Sequential)] struct Blob {public uint size;public IntPtr data;}
+    [StructLayout(LayoutKind.Sequential)] struct Display {public IntPtr name,description;}
+    [StructLayout(LayoutKind.Sequential)] struct Provider {public Guid key;public Display display;public uint flags;public Blob data;public IntPtr service;}
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenSCManager(string machine,string database,uint access);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenService(IntPtr manager,string name,uint access);
+    [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr handle);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool QueryServiceStatusEx(IntPtr service,int level,out NativeState state,int size,out int needed);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryServiceConfig2(IntPtr service,uint level,IntPtr buffer,uint size,out uint needed);
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr name,ref ObjectAttributes attributes,uint access,out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy,byte[] sid,ref LsaString rights,uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy,byte[] sid,bool all,ref LsaString rights,uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+    [DllImport("fwpuclnt.dll",CharSet=CharSet.Unicode)] static extern uint FwpmEngineOpen0(string server,uint auth,IntPtr identity,IntPtr session,out IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineClose0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmProviderGetByKey0(IntPtr engine,ref Guid key,out IntPtr provider);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmProviderDeleteByKey0(IntPtr engine,ref Guid key);
+    [DllImport("fwpuclnt.dll")] static extern void FwpmFreeMemory0(ref IntPtr pointer);
+    [DllImport("userenv.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool DeleteProfile(string sid,string path,string computer);
+    public static void DeleteOwnedUserProfile(string sid) {
+        if(!DeleteProfile(sid,null,null) && Marshal.GetLastWin32Error()!=2)throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    static void Check(bool ok) {if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static IntPtr Service(string name,uint rights) {
+        IntPtr manager=OpenSCManager(null,null,1);if(manager==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+        try{return OpenService(manager,name,rights);}finally{CloseServiceHandle(manager);}
+    }
+    public static State Status(string name) {
+        IntPtr service=Service(name,4); if(service==IntPtr.Zero) {
+            int error=Marshal.GetLastWin32Error();if(error==1060)return null;if(error==1072)return new State {DeletionPending=true};throw new Win32Exception(error);
+        }
+        try {NativeState value;int needed;Check(QueryServiceStatusEx(service,0,out value,Marshal.SizeOf(typeof(NativeState)),out needed));
+            return new State {ServiceType=value.type,CurrentState=value.state,ControlsAccepted=value.controls,Win32ExitCode=value.exit,
+                ServiceSpecificExitCode=value.specific,CheckPoint=value.checkpoint,WaitHint=value.hint,ProcessId=value.pid,ServiceFlags=value.flags};
+        } finally {CloseServiceHandle(service);}
+    }
+    static IntPtr Config(IntPtr service,uint level) {
+        uint needed;QueryServiceConfig2(service,level,IntPtr.Zero,0,out needed);
+        if(needed==0)throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr memory=Marshal.AllocHGlobal((int)needed);
+        try{Check(QueryServiceConfig2(service,level,memory,needed,out needed));return memory;}catch{Marshal.FreeHGlobal(memory);throw;}
+    }
+    public static string Recovery(string name) {
+        IntPtr service=Service(name,1);if(service==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr memory=Config(service,2);string result;
+            try {FailureActions data=(FailureActions)Marshal.PtrToStructure(memory,typeof(FailureActions));
+                if(data.count!=3||data.reboot!=IntPtr.Zero||data.command!=IntPtr.Zero)throw new Exception("unexpected recovery action configuration");
+                Action a=(Action)Marshal.PtrToStructure(data.actions,typeof(Action));
+                Action b=(Action)Marshal.PtrToStructure(IntPtr.Add(data.actions,Marshal.SizeOf(typeof(Action))),typeof(Action));
+                Action c=(Action)Marshal.PtrToStructure(IntPtr.Add(data.actions,2*Marshal.SizeOf(typeof(Action))),typeof(Action));
+                result=data.reset+":"+a.type+":"+a.delay+":"+b.type+":"+b.delay+":"+c.type;
+            }finally{Marshal.FreeHGlobal(memory);}
+            memory=Config(service,4);try{return result+":"+Marshal.ReadInt32(memory);}finally{Marshal.FreeHGlobal(memory);}
+        }finally{CloseServiceHandle(service);}
+    }
+    public static void BatchRight(string sid,bool add) {
+        var securityId=new System.Security.Principal.SecurityIdentifier(sid);byte[] bytes=new byte[securityId.BinaryLength];securityId.GetBinaryForm(bytes,0);
+        var attributes=new ObjectAttributes {length=(uint)Marshal.SizeOf(typeof(ObjectAttributes))};IntPtr policy;
+        uint status=LsaOpenPolicy(IntPtr.Zero,ref attributes,0x810,out policy);if(status!=0)throw new Win32Exception((int)LsaNtStatusToWinError(status));
+        IntPtr text=Marshal.StringToHGlobalUni("SeBatchLogonRight");
+        try {var right=new LsaString {buffer=text,length=34,max=36};
+            status=add?LsaAddAccountRights(policy,bytes,ref right,1):LsaRemoveAccountRights(policy,bytes,false,ref right,1);
+            if(status!=0 && !( !add && status==0xc0000034))throw new Win32Exception((int)LsaNtStatusToWinError(status));
+        }finally{Marshal.FreeHGlobal(text);LsaClose(policy);}
+    }
+    public static void DeleteEmptyNetworkNamespace(string group) {
+        const string prefix="AgentSandbox-scm-e2e-";if(!group.StartsWith(prefix))throw new Exception("unowned test namespace");
+        Guid.ParseExact(group.Substring(prefix.Length),"N");
+        byte[] digest;using(var hash=SHA256.Create())digest=hash.ComputeHash(Encoding.UTF8.GetBytes("WindowsAgentSandbox/WFP/v1/"+group));
+        Guid key=Guid.ParseExact(BitConverter.ToString(digest,0,16).Replace("-",""),"N");IntPtr engine;
+        uint code=FwpmEngineOpen0(null,10,IntPtr.Zero,IntPtr.Zero,out engine);if(code!=0)throw new Win32Exception((int)code);
+        try {IntPtr raw;code=FwpmProviderGetByKey0(engine,ref key,out raw);if(code==0x80320005)return;if(code!=0)throw new Win32Exception((int)code);
+            try {Provider value=(Provider)Marshal.PtrToStructure(raw,typeof(Provider));if(Marshal.PtrToStringUni(value.display.name)!="WindowsAgentSandbox-WFP:"+group)throw new Exception("foreign provider");}
+            finally{FwpmFreeMemory0(ref raw);}
+            code=FwpmProviderDeleteByKey0(engine,ref key);if(code!=0)throw new Win32Exception((int)code);
+        }finally{FwpmEngineClose0(engine);}
+    }
+}
+'@
+
+function Write-Json([string]$Path,$Value) { [IO.File]::WriteAllText($Path,($Value | ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false)) }
+function Invoke-Binary([string]$Binary,[string[]]$Arguments) {
+    & $Binary @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "native executable failed (exit $LASTEXITCODE)." }
+}
+function Wait-State([string]$Name,[uint32]$Desired,[int]$Seconds=90) {
+    $deadline=[DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $status=[SandboxScmNative]::Status($Name)
+        if ($Desired -eq 0 -and $null -eq $status) { return }
+        if ($null -ne $status -and $status.CurrentState -eq $Desired) { return $status }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "SCM state timeout: $Name desired=$Desired"
+}
+function Wait-Ready([string]$Name,[string]$Path,[string]$PreviousInstance='') {
+    $deadline=[DateTime]::UtcNow.AddSeconds(90)
+    do {
+        if (Test-Path -LiteralPath $Path) {
+            $state=Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            if ([string]$state.instance_id -ne $PreviousInstance) {
+                if ($state.lifecycle -eq 'degraded') { throw "startup degraded: $($state.error_stage)/$($state.error_api) win32=$($state.error_win32_error)" }
+                $scm=[SandboxScmNative]::Status($Name)
+                if ($state.lifecycle -eq 'ready' -and $null -ne $scm -and $scm.CurrentState -eq 4) { return $state }
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "fresh Ready timeout: $Name"
+}
+function New-TestAccount([string]$Name,[bool]$ProtectCredential) {
+    if (Get-LocalUser -Name $Name -ErrorAction SilentlyContinue) { throw 'refusing existing account' }
+    $secret=[Security.SecureString]::new()
+    $random=[byte[]]::new(36);$password=[byte[]]::new(40)
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($random)
+        [Text.Encoding]::ASCII.GetBytes('Aa9!').CopyTo($password,0)
+        for ($i=0;$i -lt $random.Length;$i++) { $password[$i+4]=65+($random[$i] % 26) }
+        foreach ($byte in $password) { $secret.AppendChar([char]$byte) }
+        $secret.MakeReadOnly()
+        $user=New-LocalUser -Name $Name -Password $secret -Description $taskOwner
+        $record=[pscustomobject]@{name=$Name;sid=$user.SID.Value;owner=$taskOwner}
+        $taskAccounts.Add($record)
+        [SandboxScmNative]::BatchRight($record.sid,$true)
+        if ($ProtectCredential) {
+            [IO.File]::WriteAllBytes($taskPasswordPath,[Security.Cryptography.ProtectedData]::Protect($password,$null,[Security.Cryptography.DataProtectionScope]::LocalMachine))
+        }
+        return $record
+    } finally { [Array]::Clear($password,0,$password.Length);[Array]::Clear($random,0,$random.Length);$secret.Dispose();$rng.Dispose() }
+}
+function Remove-TemporaryProfile($Owned) {
+    # A crash can leave a hive loaded even after all account processes exit.
+    # Preserve the failed manifest; do not force unload or remove profile files.
+    [SandboxScmNative]::DeleteOwnedUserProfile($Owned.sid)
+}
+if ($CleanupOnly) {
+    $saved=Get-Content -LiteralPath $taskReportPath -Raw | ConvertFrom-Json
+    try {
+    $id=[guid]::ParseExact($saved.id,'N').ToString('N')
+    $expected=Join-Path ([IO.Path]::GetFullPath($env:ProgramData)) "sandbox-service-e2e-$id"
+    if ([IO.Path]::GetFullPath($saved.root) -ne $expected -or $saved.owner -ne "AS-SCM-$id") { throw 'invalid cleanup manifest scope' }
+    foreach ($service in $saved.services) {
+        if ($service.name -notin @("AgentSandboxTiming-$id","AgentSandboxProvisioned-$id") -or $null -ne [SandboxScmNative]::Status($service.name)) { throw 'cleanup requires absent owned services' }
+    }
+    $recovery=Join-Path $expected 'state/recovery.json'
+    if ((Test-Path -LiteralPath $recovery) -and @((Get-Content -LiteralPath $recovery -Raw | ConvertFrom-Json).leases).Count -ne 0) { throw 'live recovery records require broker reconciliation' }
+    [SandboxScmNative]::DeleteEmptyNetworkNamespace("AgentSandbox-scm-e2e-$id")
+    foreach ($owned in ($saved.accounts | Sort-Object name -Descending)) {
+        if ($owned.name -notin @(('ASOff'+$id.Substring(0,14)),('ASOn'+$id.Substring(0,14))) -or $owned.owner -ne $saved.owner) { throw 'invalid account cleanup manifest' }
+        $user=Get-LocalUser -Name $owned.name -ErrorAction SilentlyContinue
+        if ($user) {
+            if ($user.SID.Value -ne $owned.sid -or $user.Description -ne $owned.owner) { throw 'account cleanup ownership mismatch' }
+            Remove-TemporaryProfile $owned
+            [SandboxScmNative]::BatchRight($owned.sid,$false)
+            Remove-LocalUser -SID $user.SID
+        }
+    }
+    if (Test-Path -LiteralPath $expected) {
+        if ((Get-Item -LiteralPath $expected).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'cleanup root is a reparse point' }
+        Remove-Item -LiteralPath $expected -Recurse -Force
+    }
+    $saved.cleanup_ok=$true;$saved.cleanup_errors=@()
+    if ($null -eq $saved.failure) {$saved.status='passed'}
+    $saved | Add-Member -NotePropertyName cleanup_completed_utc -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+    Write-Json $taskReportPath $saved
+    return
+    } catch {
+        $saved.status='failed';$saved.cleanup_ok=$false;$saved.cleanup_errors=@($_.Exception.Message)
+        $saved | Add-Member -NotePropertyName cleanup_native_error -NotePropertyValue $_.Exception.InnerException.NativeErrorCode -Force
+        $saved | Add-Member -NotePropertyName cleanup_retried_utc -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+        Write-Json $taskReportPath $saved
+        throw
+    }
+}
+
+# Retain an earlier failed deployment manifest before starting a fresh run.
+# Its protected fixture and account must remain discoverable across retries.
+if (Test-Path -LiteralPath $taskReportPath) {
+    $prior=Get-Content -LiteralPath $taskReportPath -Raw | ConvertFrom-Json
+    if ($prior.cleanup_ok -eq $false) {
+        $priorId=[guid]::ParseExact($prior.id,'N').ToString('N')
+        $retained=Join-Path $taskProjectRoot 'target/windows-service-retained'
+        New-Item -ItemType Directory -Path $retained -Force | Out-Null
+        Copy-Item -LiteralPath $taskReportPath -Destination (Join-Path $retained "$priorId.json")
+    }
+}
+
+$taskId=[guid]::NewGuid().ToString('N')
+$taskOwner="AS-SCM-$taskId"
+$taskEvidenceRoot=Join-Path $taskProjectRoot "target/windows-service-evidence/$taskId"
+$taskRoot=Join-Path $env:ProgramData "sandbox-service-e2e-$taskId"
+$taskServices=[Collections.Generic.List[object]]::new()
+$taskAccounts=[Collections.Generic.List[object]]::new()
+$taskCases=[Collections.Generic.List[object]]::new()
+$taskCleanupErrors=[Collections.Generic.List[string]]::new()
+$taskFailure=$null
+$taskNetworkGroup="AgentSandbox-scm-e2e-$taskId"
+$taskWorkspace=Join-Path $taskRoot 'workspace'
+$taskCanonicalWorkspace=$taskWorkspace.ToUpperInvariant()
+$taskHash=[Security.Cryptography.SHA256]::Create()
+try { $taskWorkspaceDigest=$taskHash.ComputeHash([Text.Encoding]::UTF8.GetBytes("workspace$([char]0)$taskCanonicalWorkspace")) }
+finally { $taskHash.Dispose() }
+$taskWorkspaceGroup='AgentSandbox-workspace-'+[Convert]::ToHexString($taskWorkspaceDigest).ToLowerInvariant()
+if (Get-LocalGroup -Name $taskWorkspaceGroup -ErrorAction SilentlyContinue) { throw 'workspace capability group already exists' }
+New-Item -ItemType Directory -Path $taskRoot | Out-Null
+$taskAcl=[Security.AccessControl.DirectorySecurity]::new()
+$taskAcl.SetAccessRuleProtection($true,$false)
+$taskAdministrators=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$taskAcl.SetOwner($taskAdministrators)
+foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+    $taskAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+}
+Set-Acl -LiteralPath $taskRoot -AclObject $taskAcl
+Write-Json $taskReportPath @{status='starting';scope=$Scope;root=$taskRoot;owner=$taskOwner;id=$taskId}
+try {
+    $taskBin=Join-Path $taskRoot 'bin'
+    $taskState=Join-Path $taskRoot 'state'
+    foreach ($path in @($taskBin,$taskState,$taskWorkspace,(Join-Path $taskRoot 'sandbox-temp'))) { New-Item -ItemType Directory -Path $path | Out-Null }
+    $taskBroker=Join-Path $taskBin 'sandbox-broker.exe'
+    $taskRunner=Join-Path $taskBin 'sandbox-runner.exe'
+    Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-broker.exe') -Destination $taskBroker
+    Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-runner.exe') -Destination $taskRunner
+    if ($Scope -ne 'Provisioned') {
+        $taskFixture=Join-Path $taskBin 'scm-lifecycle-fixture.exe'
+        Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/examples/scm-lifecycle-fixture.exe') -Destination $taskFixture
+        $taskSlowName="AgentSandboxTiming-$taskId"
+        $taskSlowConfig=Join-Path $taskState 'timing.json'
+        $taskSlowState=Join-Path $taskState 'timing-state.json'
+        $taskSlowCleanup=Join-Path $taskState 'timing-cleanup.txt'
+        Write-Json $taskSlowConfig @{state_path=$taskSlowState;cleanup_marker=$taskSlowCleanup;start_delay_ms=35000;stop_delay_ms=2500;fail_start=$false}
+        if ($null -ne [SandboxScmNative]::Status($taskSlowName)) { throw 'timing service exists' }
+        $taskServices.Add(@{name=$taskSlowName;binary=$taskFixture})
+        Invoke-Binary $taskFixture @('--install-service','--service-name',$taskSlowName,'--config',$taskSlowConfig)
+        if ([SandboxScmNative]::Recovery($taskSlowName) -ne '86400:1:5000:1:30000:0:0') { throw 'recovery policy readback mismatch' }
+        & sc.exe start $taskSlowName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'timing service start failed' }
+        $startCheckpoints=[Collections.Generic.HashSet[uint32]]::new()
+        $deadline=[DateTime]::UtcNow.AddSeconds(60)
+        do {
+            $status=[SandboxScmNative]::Status($taskSlowName)
+            if ($status.CurrentState -eq 2) { [void]$startCheckpoints.Add($status.CheckPoint) }
+            if ($status.CurrentState -eq 4) { break }
+            if ($status.CurrentState -eq 1) { throw "timing service stopped: $($status.Win32ExitCode)" }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($status.CurrentState -ne 4 -or $startCheckpoints.Count -lt 3) { throw 'long-start checkpoints not observed' }
+        & sc.exe stop $taskSlowName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'timing service stop failed' }
+        $stopCheckpoints=[Collections.Generic.HashSet[uint32]]::new()
+        $deadline=[DateTime]::UtcNow.AddSeconds(20)
+        do {
+            $status=[SandboxScmNative]::Status($taskSlowName)
+            if ($status.CurrentState -eq 3) { [void]$stopCheckpoints.Add($status.CheckPoint) }
+            if ($status.CurrentState -eq 1) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($status.CurrentState -ne 1 -or $stopCheckpoints.Count -lt 2 -or -not (Test-Path -LiteralPath $taskSlowCleanup)) { throw 'stop checkpoint/cleanup failure' }
+        if ((Get-Content -LiteralPath $taskSlowState -Raw | ConvertFrom-Json).lifecycle -ne 'stopped') { throw 'missing stopped marker' }
+        $taskCases.Add(@{case='long-start-and-stop';status='passed';start_checkpoints=@($startCheckpoints);stop_checkpoints=@($stopCheckpoints)})
+    }
+    if ($Scope -ne 'Timing') {
+        $taskPasswordPath=Join-Path $taskState 'account.dpapi'
+        $taskOffline=New-TestAccount ('ASOff'+$taskId.Substring(0,14)) $true
+        $taskOnline=New-TestAccount ('ASOn'+$taskId.Substring(0,14)) $false
+        $taskName="AgentSandboxProvisioned-$taskId"
+        $taskConfigPath=Join-Path $taskState 'provisioning.json'
+        $taskMarkerPath=Join-Path $taskState 'setup.json'
+        $taskServiceState=Join-Path $taskState 'service-state.json'
+        $taskRecoveryPath=Join-Path $taskState 'recovery.json'
+        $taskCapabilityPath=Join-Path $taskState 'capabilities.json'
+        $taskSetup=[ordered]@{schemaVersion=1;runtimeVersion='0.1.0';offlineAccount=$taskOffline.name;onlineAccount=$taskOnline.name;firewallRuleVersion='wfp-2';proxyPorts=@();allowLocalBinding=$false;installedRunnerHash=('0'*64)}
+        Write-Json $taskMarkerPath $taskSetup
+        Write-Json $taskConfigPath @{schema_version=1;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;control_min_integrity_level=8192;read_isolation_backend='app-container';read_isolation_interval_ms=100}
+        if ($null -ne [SandboxScmNative]::Status($taskName)) { throw 'provisioned service already exists' }
+        $taskServices.Add(@{name=$taskName;binary=$taskBroker})
+        Invoke-Binary $taskBroker @('--install-service','--service-name',$taskName,'--config',$taskConfigPath)
+        if ([SandboxScmNative]::Recovery($taskName) -ne '86400:1:5000:1:30000:0:0') { throw 'broker recovery policy readback mismatch' }
+        & sc.exe start $taskName | Out-Null
+        $failed=Wait-State $taskName 1
+        $failedMarker=Get-Content -LiteralPath $taskServiceState -Raw | ConvertFrom-Json
+        if ($failed.Win32ExitCode -eq 0 -or $failedMarker.lifecycle -ne 'degraded') { throw 'bad runner hash did not fail closed' }
+        Start-Sleep -Seconds 6
+        if (([SandboxScmNative]::Status($taskName)).CurrentState -ne 1) { throw 'configuration failure restarted unexpectedly' }
+        $taskCases.Add(@{case='startup-failure-marker-no-restart';status='passed';api=$failedMarker.error_api;exit_code=$failed.Win32ExitCode})
+        $taskSetup.installedRunnerHash=(Get-FileHash -LiteralPath $taskRunner -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Json $taskMarkerPath $taskSetup
+        & sc.exe start $taskName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'provisioned service start failed' }
+        $ready=Wait-Ready $taskName $taskServiceState $failedMarker.instance_id
+        $sequenceReport=Join-Path $taskState 'sequential-result.json'
+        & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
+        $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})
+        $activeReport=Join-Path $taskState 'active-result.json'
+        & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -Mode LeaveActive -ReportPath $activeReport
+        $active=Get-Content -LiteralPath $activeReport -Raw | ConvertFrom-Json
+        $workload=Get-Process -Id $active.observations[0].workload_pid
+        [void]$workload.Handle
+        $journal=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        if (@($journal.leases).Count -ne 1) { throw 'expected one active recovery lease' }
+        $oldLease=$journal.leases[0]
+        $status=[SandboxScmNative]::Status($taskName)
+        $serviceProcess=Get-Process -Id $status.ProcessId
+        [void]$serviceProcess.Handle
+        if ($serviceProcess.Path -ne $taskBroker) { throw 'service process image mismatch' }
+        $serviceProcess.Kill()
+        if (-not $serviceProcess.WaitForExit(10000)) { throw 'service crash did not complete' }
+        $serviceProcess.Dispose()
+        if (-not $workload.WaitForExit(10000)) { throw 'workload survived service Job closure' }
+        $workload.Dispose()
+        $recovered=Wait-Ready $taskName $taskServiceState $ready.instance_id
+        $after=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        if (@($after.leases).Count -ne 0 -or (Test-Path -LiteralPath $oldLease.temp_path)) { throw 'stale resources survived recovery' }
+        $taskCases.Add(@{case='automatic-crash-recovery-with-workload';status='passed';old_instance=$ready.instance_id;new_instance=$recovered.instance_id;old_session=$active.session_id})
+        & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
+        & sc.exe stop $taskName | Out-Null
+        $stopped=Wait-State $taskName 1
+        $state=Get-Content -LiteralPath $taskServiceState -Raw | ConvertFrom-Json
+        if ($state.lifecycle -ne 'stopped' -or $stopped.Win32ExitCode -ne 0) { throw 'clean broker stop failed' }
+        $taskCases.Add(@{case='post-recovery-workloads-and-clean-stop';status='passed'})
+    }
+} catch { $taskFailure=$_.Exception.Message }
+finally {
+    foreach ($owned in $taskServices) {
+        try {
+            $status=[SandboxScmNative]::Status($owned.name)
+            if ($null -ne $status) {
+                Set-Service -Name $owned.name -StartupType Disabled
+                if ($status.CurrentState -ne 1) { & sc.exe stop $owned.name | Out-Null; Wait-State $owned.name 1 40 | Out-Null }
+                Invoke-Binary $owned.binary @('--uninstall-service','--service-name',$owned.name)
+                Wait-State $owned.name 0 30 | Out-Null
+            }
+        } catch { $taskCleanupErrors.Add("service $($owned.name): $($_.Exception.Message)") }
+    }
+    # Preserve structured diagnostics before deleting fixtures. Never copy the
+    # DPAPI credential or arbitrary files produced by a workload.
+    New-Item -ItemType Directory -Path $taskEvidenceRoot -Force | Out-Null
+    if ($taskState -and (Test-Path -LiteralPath $taskState)) {
+        Get-ChildItem -LiteralPath $taskState -File | Where-Object { $_.Extension -in @('.json','.jsonl') } | Copy-Item -Destination $taskEvidenceRoot
+    }
+    try {
+        if ($taskCleanupErrors.Count -ne 0) { throw 'service cleanup incomplete; retaining owned resources' }
+        if ($taskRecoveryPath -and (Test-Path -LiteralPath $taskRecoveryPath)) {
+            if (@((Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json).leases).Count -ne 0) { throw 'recovery journal is nonempty; retaining owned credentials/resources' }
+        }
+        [SandboxScmNative]::DeleteEmptyNetworkNamespace($taskNetworkGroup)
+        $workspaceGroup=Get-LocalGroup -Name $taskWorkspaceGroup -ErrorAction SilentlyContinue
+        if ($workspaceGroup) {
+            if ($workspaceGroup.Description -ne 'windows-agent-sandbox capability') { throw 'workspace group ownership mismatch' }
+            Remove-LocalGroup -SID $workspaceGroup.SID
+        }
+        foreach ($owned in $taskAccounts) {
+            $user=Get-LocalUser -Name $owned.name -ErrorAction SilentlyContinue
+            if ($user) {
+                if ($user.SID.Value -ne $owned.sid -or $user.Description -ne $owned.owner) { throw 'account ownership mismatch' }
+                Remove-TemporaryProfile $owned
+                [SandboxScmNative]::BatchRight($owned.sid,$false)
+                Remove-LocalUser -SID $user.SID
+                if (Get-LocalUser -Name $owned.name -ErrorAction SilentlyContinue) { throw 'account remains after delete' }
+            }
+        }
+        $resolved=[IO.Path]::GetFullPath($taskRoot)
+        $expected=Join-Path ([IO.Path]::GetFullPath($env:ProgramData)) "sandbox-service-e2e-$taskId"
+        if ($resolved -ne $expected -or (Get-Item -LiteralPath $resolved).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'unsafe fixture cleanup path' }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    } catch { $taskCleanupErrors.Add($_.Exception.Message) }
+    $success=($null -eq $taskFailure -and $taskCleanupErrors.Count -eq 0)
+    Write-Json $taskReportPath @{status=$(if($success){'passed'}else{'failed'});scope=$Scope;id=$taskId;root=$taskRoot;evidence_root=$taskEvidenceRoot;owner=$taskOwner;services=$taskServices.ToArray();accounts=$taskAccounts.ToArray();cases=$taskCases.ToArray();failure=$taskFailure;cleanup_ok=($taskCleanupErrors.Count -eq 0);cleanup_errors=$taskCleanupErrors.ToArray();completed_utc=[DateTime]::UtcNow.ToString('o')}
+}
+if (-not $success) { throw 'SCM E2E or cleanup failed; inspect target/windows-service-isolated-e2e.json.' }
+Write-Host "SCM isolated E2E passed: scope=$Scope cases=$($taskCases.Count)"

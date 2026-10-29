@@ -18,6 +18,10 @@ path = "src/bin/sandbox-broker.rs"
 name = "sandbox-runner"
 path = "src/bin/sandbox-runner.rs"
 
+[[example]]
+name = "scm-lifecycle-fixture"
+path = "tests/fixtures/scm_lifecycle.rs"
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -48,6 +52,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Services",
+    "Win32_UI_Shell",
     "Win32_System_Services",
 ] }
 windows = { version = "0.61", features = [

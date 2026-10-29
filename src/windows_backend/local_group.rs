@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALIAS_EXISTS, ERROR_MEMBER_IN_ALIAS, GetLastError, LocalFree,
+};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_INFO_1, NERR_GroupExists, NetLocalGroupAdd, NetLocalGroupAddMember, NetLocalGroupDel,
+    LOCALGROUP_INFO_1, NERR_GroupExists, NetApiBufferFree, NetLocalGroupAdd,
+    NetLocalGroupAddMember, NetLocalGroupDel, NetLocalGroupGetInfo,
 };
 use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
 
@@ -379,10 +382,46 @@ fn ensure_group(name: &str) -> Result<(String, bool), SandboxError> {
             &mut parameter_error,
         )
     };
-    if status != 0 && status != NERR_GroupExists {
+    if status != 0 && status != NERR_GroupExists && status != ERROR_ALIAS_EXISTS {
         return Err(net_error("NetLocalGroupAdd", status));
     }
-    Ok((lookup_account_sid(name)?, status == 0))
+    let result = (|| {
+        let mut raw = std::ptr::null_mut();
+        let code =
+            unsafe { NetLocalGroupGetInfo(std::ptr::null(), name_wide.as_ptr(), 1, &mut raw) };
+        if code != 0 {
+            return Err(net_error("NetLocalGroupGetInfo(owner)", code));
+        }
+        let info = unsafe { &*raw.cast::<LOCALGROUP_INFO_1>() };
+        let expected = wide("windows-agent-sandbox capability");
+        let owned = if info.lgrpi1_comment.is_null() {
+            false
+        } else {
+            let mut length = 0;
+            while length < 256 && unsafe { *info.lgrpi1_comment.add(length) } != 0 {
+                length += 1;
+            }
+            length < 256
+                && unsafe { std::slice::from_raw_parts(info.lgrpi1_comment, length) }
+                    == &expected[..expected.len() - 1]
+        };
+        unsafe {
+            NetApiBufferFree(raw.cast());
+        }
+        if !owned {
+            return Err(group_error("existing capability group is not broker-owned"));
+        }
+        lookup_account_sid(name)
+    })();
+    match result {
+        Ok(sid) => Ok((sid, status == 0)),
+        Err(error) => {
+            if status == 0 {
+                let _ = delete_group(name);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn rollback_created(groups: &[(String, bool)]) {
@@ -404,7 +443,7 @@ fn add_member(group: &str, sid: windows_sys::Win32::Security::PSID) -> Result<()
     let group_wide = wide(group);
     let status = unsafe { NetLocalGroupAddMember(std::ptr::null(), group_wide.as_ptr(), sid) };
     // NERR_UserInGroup is idempotent success for an already-bound account.
-    if status != 0 && status != member_in_group() {
+    if status != 0 && status != member_in_group() && status != ERROR_MEMBER_IN_ALIAS {
         return Err(net_error("NetLocalGroupAddMember", status));
     }
     Ok(())

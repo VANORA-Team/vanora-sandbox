@@ -21,10 +21,16 @@ pub struct AccountToken {
     handle: OwnedHandle,
     pub account: SandboxAccount,
     sid: String,
+    profile: std::sync::Mutex<Option<usize>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct AccountPassword(Vec<u16>);
+impl std::fmt::Debug for AccountPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountPassword([REDACTED])")
+    }
+}
 
 impl AccountPassword {
     pub fn from_utf8(password: &[u8]) -> Result<Self, SandboxError> {
@@ -52,7 +58,11 @@ impl AccountPassword {
 
 impl Drop for AccountPassword {
     fn drop(&mut self) {
-        self.0.fill(0);
+        for value in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(value, 0);
+            }
+        }
     }
 }
 
@@ -60,7 +70,13 @@ impl SandboxAccount {
     /// Authenticate a broker-provisioned account using a transient password.
     /// The caller owns and must clear the password buffer after this call.
     pub fn logon_batch(&self, password: &[u16]) -> Result<AccountToken, SandboxError> {
-        if self.username.is_empty() || self.username.contains('\0') {
+        if self.username.is_empty()
+            || self.username.contains('\0')
+            || self
+                .domain
+                .as_ref()
+                .is_some_and(|domain| domain.is_empty() || domain.contains('\0'))
+        {
             return Err(SandboxError::new(
                 ErrorStage::TokenCreate,
                 "LogonUserW",
@@ -79,12 +95,17 @@ impl SandboxAccount {
         let domain_ptr = domain
             .as_ref()
             .map_or(std::ptr::null(), |value| value.as_ptr());
+        // The public slice excludes its terminator. Win32 requires a C string;
+        // passing the caller's allocation can read beyond it and authenticate
+        // a different password. Keep the terminated copy in a zeroing owner.
+        let mut native_password = AccountPassword(password.to_vec());
+        native_password.0.push(0);
         let mut raw = empty_handle();
         let ok = unsafe {
             LogonUserW(
                 username.as_ptr(),
                 domain_ptr,
-                password.as_ptr(),
+                native_password.0.as_ptr(),
                 LOGON32_LOGON_BATCH,
                 LOGON32_PROVIDER_DEFAULT,
                 &mut raw,
@@ -99,6 +120,7 @@ impl SandboxAccount {
             handle,
             account: self.clone(),
             sid,
+            profile: std::sync::Mutex::new(None),
         })
     }
 
@@ -111,12 +133,105 @@ impl SandboxAccount {
 }
 
 impl AccountToken {
+    pub fn load_profile(&self) -> Result<(), SandboxError> {
+        use windows_sys::Win32::UI::Shell::{LoadUserProfileW, PROFILEINFOW};
+        let mut profile = self.profile.lock().map_err(|_| {
+            SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "profile owner lock poisoned",
+            )
+        })?;
+        if profile.is_some() {
+            return Ok(());
+        }
+        let mut name = wide(&self.account.username);
+        let mut info = PROFILEINFOW {
+            dwSize: std::mem::size_of::<PROFILEINFOW>() as u32,
+            dwFlags: 1,
+            lpUserName: name.as_mut_ptr(),
+            ..Default::default()
+        };
+        if unsafe { LoadUserProfileW(self.raw(), &mut info) } == 0 {
+            return Err(win32_error(ErrorStage::Setup, "LoadUserProfileW"));
+        }
+        *profile = Some(info.hProfile as usize);
+        Ok(())
+    }
+    pub fn unload_profile(&self) -> Result<(), SandboxError> {
+        let mut profile = self.profile.lock().map_err(|_| {
+            SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "profile owner lock poisoned",
+            )
+        })?;
+        if let Some(handle) = *profile {
+            if unsafe { windows_sys::Win32::UI::Shell::UnloadUserProfile(self.raw(), handle as _) }
+                == 0
+            {
+                return Err(win32_error(ErrorStage::Setup, "UnloadUserProfile"));
+            }
+            *profile = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn profile_token(&self) -> Result<OwnedHandle, SandboxError> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if self
+            .profile
+            .lock()
+            .map_err(|_| {
+                SandboxError::new(
+                    ErrorStage::Setup,
+                    "account profile",
+                    "profile lock poisoned",
+                )
+            })?
+            .is_none()
+        {
+            return Err(SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "load the account profile before creating AppContainer identity",
+            ));
+        }
+        let mut raw = empty_handle();
+        if unsafe {
+            windows_sys::Win32::Foundation::DuplicateHandle(
+                GetCurrentProcess(),
+                self.raw(),
+                GetCurrentProcess(),
+                &mut raw,
+                0,
+                0,
+                windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
+            return Err(win32_error(
+                ErrorStage::TokenCreate,
+                "DuplicateHandle(profile token)",
+            ));
+        }
+        unsafe { OwnedHandle::from_raw(raw, "DuplicateHandle(profile token)") }
+    }
     pub fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
         self.handle.raw()
     }
 
     pub fn sid(&self) -> &str {
         &self.sid
+    }
+}
+impl Drop for AccountToken {
+    fn drop(&mut self) {
+        if let Err(error) = self.unload_profile() {
+            eprintln!(
+                "sandbox-broker profile cleanup: {:?}",
+                crate::service_diagnostics::FailureSummary::from(&error)
+            );
+        }
     }
 }
 
@@ -131,7 +246,7 @@ fn token_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Result<String, Sa
             "GetTokenInformation(TokenUser)",
         ));
     }
-    let mut buffer = vec![0u8; size as usize];
+    let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -187,6 +302,7 @@ mod tests {
     fn password_buffer_is_validated_and_cleared_on_drop() {
         let password = AccountPassword::from_utf8(b"secret").expect("password");
         assert!(!password.as_wide().is_empty());
+        assert_eq!(format!("{password:?}"), "AccountPassword([REDACTED])");
         assert!(AccountPassword::from_utf8(b"").is_err());
         assert!(AccountPassword::from_utf8(b"bad\0password").is_err());
     }

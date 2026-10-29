@@ -32,9 +32,19 @@ pub struct AppContainerProfile {
     name: String,
     sid: String,
     deleted: bool,
+    owner_token: Option<OwnedHandle>,
 }
 
 impl AppContainerProfile {
+    pub(crate) fn create_for_account(
+        session_id: Uuid,
+        account: &super::AccountToken,
+    ) -> Result<Self, SandboxError> {
+        let owner = account.profile_token()?;
+        let mut profile = super::impersonation::run_as(owner.raw(), || Self::create(session_id))?;
+        profile.owner_token = Some(owner);
+        Ok(profile)
+    }
     pub fn create(session_id: Uuid) -> Result<Self, SandboxError> {
         let name = format!("AgentSandbox-AC-{}", session_id.simple());
         let mut raw = null_mut();
@@ -65,6 +75,7 @@ impl AppContainerProfile {
             name,
             sid,
             deleted: false,
+            owner_token: None,
         })
     }
 
@@ -82,7 +93,11 @@ impl AppContainerProfile {
     }
     pub fn delete(&mut self) -> Result<(), SandboxError> {
         if !self.deleted {
-            Self::delete_named(&self.name)?;
+            if let Some(owner) = &self.owner_token {
+                super::impersonation::run_as(owner.raw(), || Self::delete_named(&self.name))?;
+            } else {
+                Self::delete_named(&self.name)?;
+            }
             self.deleted = true;
         }
         Ok(())
