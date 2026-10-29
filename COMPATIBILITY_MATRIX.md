@@ -24,9 +24,10 @@ Run the host prerequisite report with:
 ```
 
 The report marks absent Python or Node installations as `skipped-missing-host-tool`.
-That is a matrix result, not a pass. The actual workload cases must then be run
-through the broker once the external Broker control endpoint is provisioned;
-the preflight script intentionally never starts these tools directly.
+That is a matrix result, not a pass. The actual workload cases must then be
+run through `ProvisionedServiceApplication::create_session` plus its
+broker-owned control methods, or through the eventual authenticated local RPC
+adapter. The preflight script intentionally never starts these tools directly.
 
 The SCM lifecycle test is separate because it requires an administrator and a
 pre-provisioned account/DPAPI setup:
