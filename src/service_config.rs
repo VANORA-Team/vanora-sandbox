@@ -76,7 +76,13 @@ impl ProvisioningConfig {
             ));
         }
         if let Some(pipe) = &self.control_pipe_name {
-            if !pipe.starts_with(r"\\.\pipe\") || pipe.contains('\0') {
+            let leaf = pipe.strip_prefix(r"\\.\pipe\").unwrap_or("");
+            if !pipe.starts_with(r"\\.\pipe\")
+                || leaf.is_empty()
+                || pipe.len() > 240
+                || pipe.contains(['\0', '\r', '\n', '*', '?'])
+                || leaf.ends_with('\\')
+            {
                 return Err(config_error(
                     "controlPipeName must use the Windows named-pipe namespace",
                 ));
@@ -164,6 +170,12 @@ mod tests {
         valid.validate().expect("complete control identity");
 
         valid.control_pipe_name = Some(r"C:\not-a-pipe".into());
+        assert!(valid.validate().is_err());
+
+        valid.control_pipe_name = Some(r"\\.\pipe\bad*name".into());
+        assert!(valid.validate().is_err());
+
+        valid.control_pipe_name = Some(r"\\.\pipe\".into());
         assert!(valid.validate().is_err());
     }
 }
