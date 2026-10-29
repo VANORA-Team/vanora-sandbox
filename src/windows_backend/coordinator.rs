@@ -279,6 +279,10 @@ pub struct StartupReport {
 }
 
 impl CoordinatorBackend for WindowsCoordinatorBackend {
+    fn account_sid(&self) -> Result<String, SandboxError> {
+        Ok(WindowsCoordinatorBackend::account_sid(self).to_owned())
+    }
+
     fn verify_host(&self, setup: &ProvisioningState) -> Result<(), SandboxError> {
         if self.account_token.sid().is_empty() {
             return Err(backend_error(

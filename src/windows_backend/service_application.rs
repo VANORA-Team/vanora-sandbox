@@ -2,8 +2,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::sync::Arc;
 
-use crate::coordinator::{CoordinatorConfig, SessionProvisioner};
+use crate::api::SpawnRequest;
+use crate::coordinator::{CoordinatorConfig, ProvisionedSession, SessionProvisioner};
 use crate::error::{ErrorStage, SandboxError};
+use crate::ipc::IpcFrame;
+use crate::policy::Policy;
 use crate::provisioning::ProvisioningState;
 use crate::service_config::ProvisioningConfig;
 use crate::service_host::ServiceApplication;
@@ -25,6 +28,79 @@ impl ProvisionedServiceApplication {
             config,
             provisioner: None,
         })
+    }
+
+    pub fn create_session(
+        &self,
+        policy: Policy,
+        agent_id: &str,
+    ) -> Result<ProvisionedSession, SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .provision_policy(policy, agent_id)
+    }
+
+    pub fn release_session(&self, session: ProvisionedSession) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .release(session)
+    }
+
+    pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .send_spawn(request)
+    }
+
+    pub fn read_event(&self, session_id: crate::api::SessionId) -> Result<IpcFrame, SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .read_event(session_id)
+    }
+
+    pub fn write_stdin(
+        &self,
+        session_id: crate::api::SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .write_stdin(session_id, bytes)
+    }
+
+    pub fn close_stdin(&self, session_id: crate::api::SessionId) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .close_stdin(session_id)
+    }
+
+    pub fn resize(
+        &self,
+        session_id: crate::api::SessionId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .resize(session_id, rows, cols)
+    }
+
+    pub fn terminate_workload(
+        &self,
+        session_id: crate::api::SessionId,
+        reason: &str,
+    ) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .terminate_workload(session_id, reason)
     }
 }
 

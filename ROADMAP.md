@@ -33,6 +33,7 @@
 | 当前阶段 | 5N | runner session 多次顺序 Spawn、单 active child、Exit 后复用 session |
 | `93a123d` | 5O | broker event validator 跨顺序 workload 状态机：每次 Spawn begin、全局 sequence 保留、单 workload 输出预算和并发 Spawn 拒绝 |
 | `41729e5` | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
+| `pending` | 5P | ProvisionedServiceApplication broker-owned create/release/control adapter，接入外部 RPC 前保持 service readiness 和 SID 边界 |
 | 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
 | 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
 | 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |

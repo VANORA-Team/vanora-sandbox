@@ -13,7 +13,7 @@ use crate::error::ErrorStage;
 use crate::error::SandboxError;
 use crate::firewall::FirewallPlan;
 use crate::ipc::IpcFrame;
-use crate::policy::PolicySnapshot;
+use crate::policy::{Policy, PolicySnapshot};
 use crate::provisioning::ProvisioningState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,13 @@ pub struct ResourceLease {
 
 pub trait CoordinatorBackend: Send + Sync {
     fn verify_host(&self, setup: &ProvisioningState) -> Result<(), SandboxError>;
+    fn account_sid(&self) -> Result<String, SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Setup,
+            "CoordinatorBackend",
+            "backend does not expose a broker account SID",
+        ))
+    }
     fn bind_capabilities(
         &self,
         session_id: SessionId,
@@ -224,6 +231,27 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
                 ))
             }
         }
+    }
+
+    /// Resolve a public policy and provision a session using only the
+    /// broker-owned account identity from the backend. This is the service
+    /// adapter entry point; callers never supply an SID or capability binding.
+    pub fn provision_policy(
+        &self,
+        policy: Policy,
+        agent_id: &str,
+    ) -> Result<ProvisionedSession, SandboxError> {
+        if agent_id.trim().is_empty() {
+            return Err(SandboxError::new(
+                ErrorStage::SessionCreate,
+                "SessionProvisioner",
+                "agent id must not be empty",
+            ));
+        }
+        let snapshot = policy.resolve()?;
+        let capabilities = CapabilitySet::for_workspace(&snapshot.policy.workspace)?;
+        let account_sid = self.backend.account_sid()?;
+        self.provision(SessionId::new_v4(), snapshot, capabilities, &account_sid)
     }
 
     pub fn release(&self, session: ProvisionedSession) -> Result<(), SandboxError> {
