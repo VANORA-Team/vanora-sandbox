@@ -87,7 +87,7 @@ flowchart LR
 | provisioning 状态 | `src/setup.rs`、`src/provisioning.rs`、`src/service_config.rs`、`src/service_state.rs` | 验证安装状态、runner 镜像、服务 readiness 和原子持久化 | 平台中立，Windows 服务调用 |
 | 事务协调器 | `src/coordinator.rs` | 固定资源申请顺序、租约状态和失败清理 | 依赖抽象 `CoordinatorBackend` |
 | Windows coordinator | `src/windows_backend/coordinator.rs` | 将抽象阶段连接到真实 Windows 资源和 runner | 依赖所有 Windows 原语 |
-| Windows 原语 | `src/windows_backend/*.rs` | Token、ACL、Job、进程、Desktop、Pipe、Firewall、组和秘密处理 | 只接受 broker 生成的输入 |
+| Windows 原语 | `src/windows_backend/*.rs` | Token、ACL、Job、进程、Desktop、Pipe、Firewall、组、秘密和 control peer token 认证 | 只接受 broker 生成的输入 |
 | Runner 协议 | `src/ipc.rs`、`src/runner_runtime.rs`、`src/bin/sandbox-runner.rs` | 进程间协议、握手、子进程启动和输出转发 | 依赖 API/error/Windows pipe |
 | 服务宿主 | `src/service_host.rs`、`src/bin/sandbox-broker.rs` | SCM 安装、启动、停止、状态上报和 CLI 入口 | 依赖 service application |
 | 恢复与登记 | `src/recovery.rs`、`src/capability_registry.rs` | 原子资源日志、stale lease/group reconcile | 依赖 capability/ACL/firewall |
@@ -125,7 +125,7 @@ release_session(session_id)
 
 `InMemoryBroker` 是协议和测试实现，负责策略解析、session 记录和 temp 生命周期，但故意不执行 workload。即使 `setup_ready=true`，它的 `spawn` 也返回 `ProcessCreate` 错误，不能回退到当前用户 token。
 
-当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`control.rs` 已固定未来 transport 的 frame 和 peer identity 基础约束；仍需在 `sandbox-broker` 中把它们接到实际完成 OS token 校验的本机 RPC/named-pipe `Broker` endpoint。这是控制面集成的主要缺口。
+当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`control.rs` 已固定未来 transport 的 frame 和 peer identity 基础约束，`ControlPeerAuthenticator` 可根据 named-pipe client PID 读取真实 user SID/integrity token；仍需在 `sandbox-broker` 中把它们接到实际完成 OS token 校验的本机 RPC/named-pipe `Broker` endpoint。这是控制面集成的主要缺口。
 
 ### 4.2 策略解析：`src/policy.rs`
 
