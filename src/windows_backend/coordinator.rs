@@ -277,6 +277,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 "setup runner image is not present",
             ));
         }
+        self.firewall.verify_host_profiles()?;
         self.setup
             .lock()
             .map_err(|_| backend_error(ErrorStage::Setup, "coordinator setup store poisoned"))?

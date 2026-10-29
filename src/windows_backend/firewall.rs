@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRule3, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
-    NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT,
-    NetFwPolicy2, NetFwRule,
+    NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
+    NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT, NetFwPolicy2, NetFwRule,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -31,6 +31,24 @@ impl NetFwBackend {
     fn policy(&self) -> Result<INetFwPolicy2, SandboxError> {
         unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| com_error("CoCreateInstance(NetFwPolicy2)", error))
+    }
+
+    pub fn verify_host_profiles(&self) -> Result<(), SandboxError> {
+        with_com(|| {
+            let policy = self.policy()?;
+            for profile in [
+                NET_FW_PROFILE2_DOMAIN,
+                NET_FW_PROFILE2_PRIVATE,
+                NET_FW_PROFILE2_PUBLIC,
+            ] {
+                let enabled = unsafe { policy.get_FirewallEnabled(profile) }
+                    .map_err(|error| com_error("INetFwPolicy2::FirewallEnabled", error))?;
+                if enabled != VARIANT_TRUE {
+                    return Err(firewall_error("Windows Firewall profile is disabled"));
+                }
+            }
+            Ok(())
+        })
     }
 }
 
