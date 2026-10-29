@@ -37,6 +37,10 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub desktop_descriptor: Option<Vec<u8>>,
     #[serde(default)]
+    pub app_container_name: Option<String>,
+    #[serde(default)]
+    pub app_container_sid: Option<String>,
+    #[serde(default)]
     pub runner_pid: Option<u32>,
     #[serde(default)]
     pub pipe_name: Option<String>,
@@ -227,6 +231,8 @@ mod tests {
             }),
             desktop_name: Some("winsta0\\AgentSandbox-test".into()),
             desktop_descriptor: None,
+            app_container_name: None,
+            app_container_sid: None,
             runner_pid: None,
             pipe_name: None,
             created_unix_ms: 0,

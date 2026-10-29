@@ -16,7 +16,8 @@ use crate::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
 use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 use crate::read_isolation::{
-    ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig, materialize_deny_read,
+    ReadIsolationBackendKind, ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig,
+    materialize_deny_read, materialize_deny_write,
 };
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 use crate::service_state::{ServiceLifecycle, ServiceState};
@@ -29,6 +30,7 @@ use super::firewall::NetFwBackend;
 use super::handles::OwnedHandle;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
+use super::read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 use super::token::{RestrictedToken, RestrictedTokenSpec};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -122,6 +124,8 @@ pub struct WindowsCoordinatorConfig {
     pub recovery_registry: Option<PathBuf>,
     pub service_state: Option<PathBuf>,
     pub runtime_version: String,
+    pub read_isolation_backend: ReadIsolationBackendKind,
+    pub read_isolation_interval_ms: u64,
 }
 
 impl Default for WindowsCoordinatorConfig {
@@ -132,6 +136,8 @@ impl Default for WindowsCoordinatorConfig {
             recovery_registry: None,
             service_state: None,
             runtime_version: "0.1.0".into(),
+            read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
+            read_isolation_interval_ms: 1_000,
         }
     }
 }
@@ -152,7 +158,10 @@ struct WindowsLease {
     next_sequence: AtomicU64,
     event_validator: Option<IpcEventValidator>,
     read_materialization: Option<ReadMaterialization>,
+    deny_write_materialization: Option<ReadMaterialization>,
     read_monitor: Option<ReadIsolationMonitor>,
+    app_container: Option<Arc<Mutex<AppContainerReadIsolation>>>,
+    app_container_monitor: Option<AppContainerReadMonitor>,
     lifecycle: LeaseLifecycle,
 }
 
@@ -318,7 +327,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
                     read_materialization: None,
+                    deny_write_materialization: None,
                     read_monitor: None,
+                    app_container: None,
+                    app_container_monitor: None,
                     lifecycle: LeaseLifecycle::Provisioning,
                 },
             );
@@ -384,20 +396,66 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 Ok(())
             })?;
         }
-        let (read_materialization, read_snapshots) = super::acl::materialize_and_apply_deny_read(
-            policy,
-            &self.config.read_materializer,
-            self.account_token.sid(),
-        )?;
+        match self.config.read_isolation_backend {
+            ReadIsolationBackendKind::SnapshotAcl => {
+                let (read_materialization, read_snapshots) =
+                    super::acl::materialize_and_apply_deny_read(
+                        policy,
+                        &self.config.read_materializer,
+                        self.account_token.sid(),
+                    )?;
+                self.with_lease_mut(session_id, |lease| {
+                    lease.acl_snapshots.extend(read_snapshots);
+                    lease.policy_hash = Some(policy.policy_hash.clone());
+                    lease.read_materialization = Some(read_materialization);
+                    lease.read_monitor = Some(ReadIsolationMonitor::start(
+                        policy.clone(),
+                        self.config.read_materializer.clone(),
+                        Duration::from_millis(self.config.read_isolation_interval_ms),
+                    )?);
+                    Ok(())
+                })?;
+            }
+            ReadIsolationBackendKind::AppContainer => {
+                let (isolation, read_materialization) = AppContainerReadIsolation::new(
+                    session_id,
+                    policy,
+                    &self.config.read_materializer,
+                    self.account_token.sid(),
+                )?;
+                let isolation = Arc::new(Mutex::new(isolation));
+                let monitor = AppContainerReadMonitor::start(
+                    Arc::clone(&isolation),
+                    policy.clone(),
+                    self.config.read_materializer.clone(),
+                    Duration::from_millis(self.config.read_isolation_interval_ms),
+                )?;
+                self.with_lease_mut(session_id, |lease| {
+                    lease.policy_hash = Some(policy.policy_hash.clone());
+                    lease.read_materialization = Some(read_materialization);
+                    lease.app_container = Some(isolation);
+                    lease.app_container_monitor = Some(monitor);
+                    Ok(())
+                })?;
+            }
+            ReadIsolationBackendKind::Mxc => {
+                // MXC has a dedicated backend boundary. Never silently fall
+                // back to snapshot ACL when the host lacks the provider.
+                MxcReadIsolation::new()?;
+            }
+        }
+        // denyWrite is an independent account-scoped boundary. Apply it after
+        // the read backend so a read-backend failure never leaves a write
+        // deny without a corresponding lease and cleanup path.
+        let (deny_write_materialization, deny_write_snapshots) =
+            super::acl::materialize_and_apply_deny_write(
+                policy,
+                &self.config.read_materializer,
+                self.account_token.sid(),
+            )?;
         self.with_lease_mut(session_id, |lease| {
-            lease.acl_snapshots.extend(read_snapshots);
-            lease.policy_hash = Some(policy.policy_hash.clone());
-            lease.read_materialization = Some(read_materialization);
-            lease.read_monitor = Some(ReadIsolationMonitor::start(
-                policy.clone(),
-                self.config.read_materializer.clone(),
-                Duration::from_secs(1),
-            )?);
+            lease.acl_snapshots.extend(deny_write_snapshots);
+            lease.deny_write_materialization = Some(deny_write_materialization);
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
@@ -435,15 +493,39 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         _capabilities: &CapabilitySet,
         bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError> {
-        let spec = RestrictedTokenSpec {
-            restricting_sids: vec![
-                self.account_token.sid().to_owned(),
-                bindings.workspace_sid.clone(),
-                bindings.session_sid.clone(),
-                bindings.temp_sid.clone(),
-                bindings.network_sid.clone(),
-            ],
-        };
+        let app_container_sid = self.with_lease_mut(session_id, |lease| {
+            lease
+                .app_container
+                .as_ref()
+                .map(|isolation| {
+                    isolation
+                        .lock()
+                        .map(|isolation| isolation.app_container_sid().to_owned())
+                        .map_err(|_| {
+                            backend_error(
+                                ErrorStage::TokenCreate,
+                                "AppContainer read-isolation lease is poisoned",
+                            )
+                        })
+                })
+                .transpose()
+        })?;
+        let mut restricting_sids = vec![
+            self.account_token.sid().to_owned(),
+            bindings.workspace_sid.clone(),
+            bindings.session_sid.clone(),
+            bindings.temp_sid.clone(),
+            bindings.network_sid.clone(),
+        ];
+        if let Some(sid) = app_container_sid {
+            // The profile SID is used as a restricting SID. This makes the
+            // read-root Allow ACE participate in the restricted-token second
+            // access check without depending on an undocumented low-box token
+            // constructor. It is still a regular restricted token, so GUI and
+            // command-line compatibility remains closer to the default path.
+            restricting_sids.push(sid);
+        }
+        let spec = RestrictedTokenSpec { restricting_sids };
         let token = RestrictedToken::from_account_token(&self.account_token, &spec)?;
         let desktop_name = format!("{}-{}", self.config.desktop_prefix, session_id);
         let desktop = PrivateDesktop::create(&desktop_name)?;
@@ -590,6 +672,25 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         drop(owned.runner.take());
         drop(owned.pipe.take());
         let mut first_error = None;
+        // Stop the dynamic ACL worker before restoring descriptors and
+        // deleting the session's profile. The worker owns no authority after
+        // this point and cannot race cleanup with a late refresh.
+        drop(owned.app_container_monitor.take());
+        if let Some(isolation) = owned.app_container.take() {
+            match isolation.lock() {
+                Ok(mut isolation) => {
+                    if let Err(error) = isolation.release() {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                Err(_) => {
+                    first_error.get_or_insert(backend_error(
+                        ErrorStage::Acl,
+                        "AppContainer read-isolation lease is poisoned",
+                    ));
+                }
+            }
+        }
         if let Some(plan) = owned.firewall_plan.take() {
             // Firewall rules are account-scoped and may be shared by more
             // than one session. Only remove the rule prefix when no other
@@ -747,6 +848,11 @@ impl WindowsCoordinatorBackend {
                     }
                 }
             }
+            if let Some(profile_name) = &lease.app_container_name {
+                if let Err(error) = AppContainerReadIsolation::delete_profile(profile_name) {
+                    failed.get_or_insert(error);
+                }
+            }
             if !capability_recovered.contains(&lease.session_id) {
                 if let Err(error) = self.capabilities.revoke(&lease.bindings) {
                     failed.get_or_insert(error);
@@ -766,6 +872,23 @@ impl WindowsCoordinatorBackend {
             return Ok(());
         };
         let lease = self.with_lease_mut(session_id, |lease| {
+            let mut acl_snapshots = lease.acl_snapshots.clone();
+            let (app_container_name, app_container_sid) =
+                if let Some(app_container) = &lease.app_container {
+                    let app_container = app_container.lock().map_err(|_| {
+                        backend_error(
+                            ErrorStage::Acl,
+                            "AppContainer read-isolation lease is poisoned",
+                        )
+                    })?;
+                    acl_snapshots.extend(app_container.snapshots());
+                    (
+                        Some(app_container.profile_name().to_owned()),
+                        Some(app_container.app_container_sid().to_owned()),
+                    )
+                } else {
+                    (None, None)
+                };
             Ok(RecoveryLease {
                 session_id,
                 policy_hash: lease.policy_hash.clone().ok_or_else(|| {
@@ -776,7 +899,7 @@ impl WindowsCoordinatorBackend {
                     .temp
                     .as_ref()
                     .map(|temp| temp.path().to_string_lossy().into_owned()),
-                acl_snapshots: lease.acl_snapshots.clone(),
+                acl_snapshots,
                 firewall_plan: lease.firewall_plan.clone(),
                 desktop_name: lease
                     .desktop
@@ -788,6 +911,8 @@ impl WindowsCoordinatorBackend {
                     .map(|desktop| desktop.participant_descriptor())
                     .transpose()?
                     .flatten(),
+                app_container_name,
+                app_container_sid,
                 runner_pid: lease.runner_pid,
                 pipe_name: lease
                     .pipe
@@ -816,12 +941,36 @@ impl WindowsCoordinatorBackend {
     }
 
     pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
-        self.with_lease_mut(request.session_id, |lease| {
+        let mut dynamic_state_changed = false;
+        let result = self.with_lease_mut(session_id, |lease| {
             let policy = lease.policy.as_ref().ok_or_else(|| {
                 backend_error(ErrorStage::ProcessCreate, "session policy is missing")
             })?;
-            if let Some(initial) = &lease.read_materialization {
+            if let Some(app_container) = &lease.app_container {
+                if lease
+                    .app_container_monitor
+                    .as_ref()
+                    .is_some_and(AppContainerReadMonitor::failed)
+                {
+                    return Err(backend_error(
+                        ErrorStage::PolicyResolve,
+                        "dynamic AppContainer read-isolation monitor failed; recreate the session",
+                    ));
+                }
+                let current = app_container
+                    .lock()
+                    .map_err(|_| {
+                        backend_error(ErrorStage::Acl, "AppContainer read-isolation lease is poisoned")
+                    })?
+                    .refresh(policy, &materializer_config)?;
+                dynamic_state_changed = lease
+                    .read_materialization
+                    .as_ref()
+                    .is_some_and(|initial| initial.deny_paths != current.deny_paths);
+                lease.read_materialization = Some(current);
+            } else if let Some(initial) = &lease.read_materialization {
                 if lease.read_monitor.as_ref().is_some_and(ReadIsolationMonitor::changed) {
                     return Err(backend_error(
                         ErrorStage::PolicyResolve,
@@ -836,6 +985,15 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
             }
+            if let Some(initial) = &lease.deny_write_materialization {
+                let current = materialize_deny_write(policy, &materializer_config)?;
+                if current.deny_paths != initial.deny_paths {
+                    return Err(backend_error(
+                        ErrorStage::PolicyResolve,
+                        "deny-write materialization changed; recreate the session",
+                    ));
+                }
+            }
             validate_spawn_request(policy, &request)?;
             let pipe = lease
                 .pipe
@@ -847,7 +1005,14 @@ impl WindowsCoordinatorBackend {
                 request.session_id,
                 IpcMessage::SpawnRequest(request),
             ))
-        })
+        });
+        if dynamic_state_changed {
+            if let Err(error) = self.persist_recovery(session_id) {
+                self.fail_closed_after_pipe_error(session_id);
+                return Err(error);
+            }
+        }
+        result
     }
 
     pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {

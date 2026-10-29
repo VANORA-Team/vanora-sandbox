@@ -32,6 +32,11 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
     | FILE_DELETE_CHILD
     | DELETE;
 
+/// Read-only access inherited by an AppContainer-compatible identity.
+pub const READ_ROOT_PERMISSIONS: u32 = FILE_GENERIC_READ;
+/// Write/delete operations denied to the sandbox account for denyWrite paths.
+pub const DENY_WRITE_PERMISSIONS: u32 = FILE_GENERIC_WRITE | FILE_DELETE_CHILD | DELETE;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclSnapshot {
     pub path: String,
@@ -138,6 +143,68 @@ pub fn apply_materialized_deny_read(
     Ok(snapshots)
 }
 
+/// Apply an account-scoped deny-write ACE to each concrete denyWrite path.
+/// The caller receives original descriptors and must keep them in its lease.
+pub fn apply_materialized_deny_write(
+    materialization: &ReadMaterialization,
+    account_sid: &str,
+) -> Result<Vec<AclSnapshot>, SandboxError> {
+    apply_materialized_deny(
+        materialization,
+        account_sid,
+        DENY_WRITE_PERMISSIONS,
+        "deny-write",
+    )
+}
+
+/// Grant a broker-selected read identity access to one concrete read root.
+///
+/// The caller must capture an [`AclSnapshot`] before invoking this function
+/// when the change needs to survive session cleanup or service restart. The
+/// function itself performs a transactional DACL update and refuses roots
+/// whose ownership boundary cannot be safely restored.
+pub fn apply_read_root(root: &str, read_sid: &str) -> Result<(), SandboxError> {
+    let root = normalize_windows_path(root)?;
+    if is_volume_or_share_root(&root) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "apply_read_root",
+            "refusing to modify a volume or UNC share root",
+        ));
+    }
+    validate_path_components(&root)?;
+    let attributes = unsafe { GetFileAttributesW(wide(&root).as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetFileAttributesW",
+            "refusing to apply read ACL to a reparse-point object",
+        ));
+    }
+    let sid = parse_sid(read_sid)?;
+    let inheritance = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+    } else {
+        NO_INHERITANCE
+    };
+    let transaction = AclTransaction::capture(&[&root])?;
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: READ_ROOT_PERMISSIONS,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: inheritance,
+        Trustee: trustee(sid.as_ptr()),
+    };
+    if let Err(error) = update_dacl(&root, &[entry]).and_then(|_| verify_dacl_present(&root)) {
+        let rollback = transaction.rollback();
+        return Err(merge_acl_error(error, rollback));
+    }
+    transaction.commit();
+    Ok(())
+}
+
 pub fn materialize_and_apply_deny_read(
     policy: &PolicySnapshot,
     config: &ReadMaterializerConfig,
@@ -148,7 +215,46 @@ pub fn materialize_and_apply_deny_read(
     Ok((materialization, snapshots))
 }
 
+pub fn materialize_and_apply_deny_write(
+    policy: &PolicySnapshot,
+    config: &ReadMaterializerConfig,
+    account_sid: &str,
+) -> Result<(ReadMaterialization, Vec<AclSnapshot>), SandboxError> {
+    let materialization = crate::read_isolation::materialize_deny_write(policy, config)?;
+    let snapshots = apply_materialized_deny_write(&materialization, account_sid)?;
+    Ok((materialization, snapshots))
+}
+
+fn apply_materialized_deny(
+    materialization: &ReadMaterialization,
+    account_sid: &str,
+    permissions: u32,
+    label: &'static str,
+) -> Result<Vec<AclSnapshot>, SandboxError> {
+    let mut snapshots: Vec<AclSnapshot> = Vec::new();
+    for path in &materialization.deny_paths {
+        let snapshot = AclSnapshot::capture(path)?;
+        if let Err(error) = apply_deny(path, account_sid, permissions, label) {
+            for previous in snapshots.iter().rev() {
+                let _ = previous.restore();
+            }
+            return Err(error);
+        }
+        snapshots.push(snapshot);
+    }
+    Ok(snapshots)
+}
+
 fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
+    apply_deny(path, account_sid, FILE_GENERIC_READ, "deny-read")
+}
+
+fn apply_deny(
+    path: &str,
+    account_sid: &str,
+    permissions: u32,
+    label: &'static str,
+) -> Result<(), SandboxError> {
     let path = normalize_windows_path(path)?;
     validate_path_components(&path)?;
     let attributes = unsafe { GetFileAttributesW(wide(&path).as_ptr()) };
@@ -175,7 +281,7 @@ fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "GetNamedSecurityInfoW",
-            "failed to read deny-read DACL",
+            format!("failed to read {label} DACL"),
         )
         .with_win32_error(status));
     }
@@ -185,7 +291,7 @@ fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
         NO_INHERITANCE
     };
     let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_GENERIC_READ,
+        grfAccessPermissions: permissions,
         grfAccessMode: DENY_ACCESS,
         grfInheritance: inheritance,
         Trustee: trustee(sid.as_ptr()),
@@ -197,7 +303,7 @@ fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "SetEntriesInAclW",
-            "failed to compose deny-read DACL",
+            format!("failed to compose {label} DACL"),
         )
         .with_win32_error(status));
     }
@@ -218,7 +324,7 @@ fn apply_deny_read(path: &str, account_sid: &str) -> Result<(), SandboxError> {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "SetNamedSecurityInfoW",
-            "failed to apply deny-read DACL",
+            format!("failed to apply {label} DACL"),
         )
         .with_win32_error(status));
     }

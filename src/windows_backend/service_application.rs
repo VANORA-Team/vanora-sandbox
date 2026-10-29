@@ -58,6 +58,8 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 recovery_registry: Some(self.config.recovery_registry.clone()),
                 service_state: Some(self.config.service_state.clone()),
                 runtime_version: self.config.runtime_version.clone(),
+                read_isolation_backend: self.config.read_isolation_backend,
+                read_isolation_interval_ms: self.config.read_isolation_interval_ms,
                 ..WindowsCoordinatorConfig::default()
             },
         );

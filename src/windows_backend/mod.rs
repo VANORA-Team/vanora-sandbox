@@ -16,14 +16,17 @@ mod local_group;
 mod pipe;
 mod process;
 mod pty;
+mod read_isolation;
 mod secret;
 mod service_application;
 mod token;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
-    AclSnapshot, AclTransaction, WORKSPACE_WRITE_PERMISSIONS, apply_materialized_deny_read,
-    apply_writable_root, materialize_and_apply_deny_read, writable_root_acl_paths,
+    AclSnapshot, AclTransaction, DENY_WRITE_PERMISSIONS, READ_ROOT_PERMISSIONS,
+    WORKSPACE_WRITE_PERMISSIONS, apply_materialized_deny_read, apply_materialized_deny_write,
+    apply_read_root, apply_writable_root, materialize_and_apply_deny_read,
+    materialize_and_apply_deny_write, writable_root_acl_paths,
 };
 pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
@@ -37,6 +40,7 @@ pub use local_group::LocalGroupCapabilityProvisioner;
 pub use pipe::{NamedPipeClient, NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess};
 pub use pty::{ConPty, ConPtyStreams};
+pub use read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use service_application::ProvisionedServiceApplication;
 pub use token::{RestrictedToken, RestrictedTokenSpec};

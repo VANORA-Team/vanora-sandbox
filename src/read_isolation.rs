@@ -14,8 +14,37 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy::{PolicySnapshot, normalize_windows_path};
+
+/// Selects the read-isolation implementation used by a Windows session.
+///
+/// `SnapshotAcl` is the compatibility default. `AppContainer` adds a
+/// per-session AppContainer identity and dynamically updates deny-read ACLs;
+/// it is opt-in because the runner must eventually be launched with a
+/// matching AppContainer/low-box token on the target Windows build. `Mxc` is
+/// reserved for a Microsoft isolated-container backend and fails closed until
+/// that backend is installed and verified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadIsolationBackendKind {
+    #[default]
+    SnapshotAcl,
+    AppContainer,
+    Mxc,
+}
+
+impl ReadIsolationBackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SnapshotAcl => "snapshot-acl",
+            Self::AppContainer => "app-container",
+            Self::Mxc => "mxc",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadMaterializerConfig {
@@ -105,12 +134,30 @@ pub fn materialize_deny_read(
     snapshot: &PolicySnapshot,
     config: &ReadMaterializerConfig,
 ) -> Result<ReadMaterialization, SandboxError> {
+    materialize_patterns(snapshot, &snapshot.policy.deny_read, config)
+}
+
+/// Materialize deny-write paths using the same bounded object scan as
+/// deny-read. Keeping one scanner prevents the two policy dimensions from
+/// disagreeing about reparse, hard-link and depth handling.
+pub fn materialize_deny_write(
+    snapshot: &PolicySnapshot,
+    config: &ReadMaterializerConfig,
+) -> Result<ReadMaterialization, SandboxError> {
+    materialize_patterns(snapshot, &snapshot.policy.deny_write, config)
+}
+
+fn materialize_patterns(
+    snapshot: &PolicySnapshot,
+    patterns: &[String],
+    config: &ReadMaterializerConfig,
+) -> Result<ReadMaterialization, SandboxError> {
     if config.max_depth == 0 || config.max_entries == 0 {
         return Err(read_error("read materializer bounds must be non-zero"));
     }
     let scan_roots = snapshot.policy.read_roots.clone();
     let mut materialized = BTreeSet::new();
-    for raw_pattern in &snapshot.policy.deny_read {
+    for raw_pattern in patterns {
         let pattern = normalize_windows_path(raw_pattern)?;
         if pattern.contains('*') || pattern.contains('?') {
             for root in &scan_roots {
@@ -315,5 +362,45 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn backend_names_are_stable_for_service_config_and_logs() {
+        assert_eq!(ReadIsolationBackendKind::default().as_str(), "snapshot-acl");
+        assert_eq!(
+            serde_json::to_string(&ReadIsolationBackendKind::AppContainer).expect("json"),
+            "\"app-container\""
+        );
+        assert_eq!(ReadIsolationBackendKind::Mxc.as_str(), "mxc");
+    }
+
+    #[test]
+    fn deny_write_uses_same_bounded_materializer() {
+        let policy = crate::policy::Policy {
+            workspace: r"C:\Repo".into(),
+            read_roots: vec![r"C:\Repo".into()],
+            write_roots: vec![r"C:\Repo".into()],
+            deny_read: vec![],
+            deny_write: vec![],
+            network: crate::policy::NetworkPolicy {
+                mode: crate::policy::NetworkMode::Offline,
+                proxy_ports: vec![],
+                allow_local_binding: false,
+            },
+            process: crate::policy::ProcessPolicy {
+                tty: false,
+                preserve_descendants: false,
+                max_processes: 1,
+                max_output_bytes: 1024,
+                timeout_ms: 1000,
+            },
+            environment: crate::policy::EnvironmentPolicy { allow: vec![] },
+        }
+        .resolve()
+        .expect("policy");
+        let materialized = materialize_deny_write(&policy, &ReadMaterializerConfig::default())
+            .expect("materialization");
+        assert!(materialized.deny_paths.is_empty());
+        assert_eq!(materialized.policy_hash, policy.policy_hash);
     }
 }

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorStage, SandboxError};
+use crate::read_isolation::ReadIsolationBackendKind;
 
 pub const PROVISIONING_CONFIG_SCHEMA: u32 = 1;
 
@@ -22,6 +23,10 @@ pub struct ProvisioningConfig {
     pub capability_registry: PathBuf,
     pub service_state: PathBuf,
     pub firewall_group: String,
+    #[serde(default)]
+    pub read_isolation_backend: ReadIsolationBackendKind,
+    #[serde(default = "default_read_isolation_interval_ms")]
+    pub read_isolation_interval_ms: u64,
 }
 
 impl ProvisioningConfig {
@@ -49,6 +54,11 @@ impl ProvisioningConfig {
         if self.account_name.contains('\0') || self.firewall_group.contains('\0') {
             return Err(config_error("provisioning config contains NUL"));
         }
+        if self.read_isolation_interval_ms == 0 {
+            return Err(config_error(
+                "readIsolationIntervalMs must be greater than zero",
+            ));
+        }
         for (name, path) in [
             ("markerPath", &self.marker_path),
             ("runnerPath", &self.runner_path),
@@ -64,6 +74,10 @@ impl ProvisioningConfig {
         }
         Ok(())
     }
+}
+
+fn default_read_isolation_interval_ms() -> u64 {
+    1_000
 }
 
 fn config_error(message: impl Into<String>) -> SandboxError {
@@ -88,6 +102,8 @@ mod tests {
             capability_registry: r"C:\ProgramData\Sandbox\capabilities.json".into(),
             service_state: r"C:\ProgramData\Sandbox\service-state.json".into(),
             firewall_group: "WindowsAgentSandbox".into(),
+            read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
+            read_isolation_interval_ms: 1_000,
         }
     }
 
