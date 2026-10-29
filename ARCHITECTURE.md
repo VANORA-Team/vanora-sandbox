@@ -125,7 +125,7 @@ release_session(session_id)
 
 `InMemoryBroker` 是协议和测试实现，负责策略解析、session 记录和 temp 生命周期，但故意不执行 workload。即使 `setup_ready=true`，它的 `spawn` 也返回 `ProcessCreate` 错误，不能回退到当前用户 token。
 
-当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，还没有在 `sandbox-broker` 中实现一个调用该 provisioner 的 `Broker` endpoint。这是控制面集成的主要缺口。
+当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`；`SessionProvisioner` 已暴露 Spawn、事件、stdin、resize、terminate 控制方法，仍需在 `sandbox-broker` 中把它们接到带鉴权的本机 RPC/named-pipe `Broker` endpoint。这是控制面集成的主要缺口。
 
 ### 4.2 策略解析：`src/policy.rs`
 

@@ -235,6 +235,12 @@ impl WindowsCoordinatorBackend {
         self.startup_ready.load(Ordering::Acquire)
     }
 
+    /// Return the broker-verified sandbox account SID for the control-plane
+    /// adapter. Callers cannot supply or override this identity.
+    pub fn account_sid(&self) -> &str {
+        self.account_token.sid()
+    }
+
     pub fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
         Ok(self
             .leases
@@ -750,6 +756,30 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         grace_ms: u64,
     ) -> Result<(), SandboxError> {
         self.terminate_with_grace(session_id, reason, grace_ms)
+    }
+
+    fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        WindowsCoordinatorBackend::send_spawn(self, request)
+    }
+
+    fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
+        WindowsCoordinatorBackend::read_event(self, session_id)
+    }
+
+    fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
+        WindowsCoordinatorBackend::write_stdin(self, session_id, bytes)
+    }
+
+    fn close_stdin(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        WindowsCoordinatorBackend::close_stdin(self, session_id)
+    }
+
+    fn resize(&self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), SandboxError> {
+        WindowsCoordinatorBackend::resize(self, session_id, rows, cols)
+    }
+
+    fn terminate_workload(&self, session_id: SessionId, reason: &str) -> Result<(), SandboxError> {
+        WindowsCoordinatorBackend::terminate(self, session_id, reason)
     }
 }
 

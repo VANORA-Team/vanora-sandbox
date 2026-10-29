@@ -50,6 +50,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - runner runtime 在 spawn 失败前先通过 IPC 发送 `Error`，并二次拒绝相对 executable/cwd、非法环境变量、NUL/换行值，避免只关闭 pipe 造成 broker 无法诊断。
 - 同一 runner session 现在可顺序处理多个 `SpawnRequest`：前一个 workload 必须先发送 Exit，随后才接受下一个；并发 Spawn 会返回 Error，避免 child/stdio 状态串线。
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
+- `SessionProvisioner` 现在通过 `CoordinatorBackend` 暴露同一组 workload 控制操作，未来 RPC adapter 可以复用事务租约而不直接依赖 Windows backend 私有类型。
 - `WindowsCoordinatorBackend::startup` 是 service readiness gate：先验证 host setup，再执行 capability/resource recovery；只有两步都成功才允许 `bind_capabilities`，失败期间 coordinator 保持 fail-closed。
 - startup gate 可写版本化 `ServiceState` marker：`starting`、`ready`、`degraded`、`stopping`、`stopped`；错误只记录 stage/API/message 摘要，便于 service manager 观察 ready/stop 状态而不泄露密码、环境或命令参数。
 - `sandbox-broker --service` 现在进入真实 SCM dispatcher、注册 STOP/SHUTDOWN handler、更新 service status 和 marker；当前内置 application 在 provisioning 未安装时主动进入 degraded/stop，保持拒绝 workload。

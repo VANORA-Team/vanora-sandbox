@@ -7,11 +7,12 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::api::{Backend, Enforcement, Session, SessionId};
+use crate::api::{Backend, Enforcement, Session, SessionId, SpawnRequest};
 use crate::capability::{CapabilityBindings, CapabilitySet};
 use crate::error::ErrorStage;
 use crate::error::SandboxError;
 use crate::firewall::FirewallPlan;
+use crate::ipc::IpcFrame;
 use crate::policy::PolicySnapshot;
 use crate::provisioning::ProvisioningState;
 
@@ -121,6 +122,52 @@ pub trait CoordinatorBackend: Send + Sync {
             "backend does not support session termination",
         ))
     }
+    fn send_spawn(&self, _request: SpawnRequest) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support workload spawn",
+        ))
+    }
+    fn read_event(&self, _session_id: SessionId) -> Result<IpcFrame, SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support workload events",
+        ))
+    }
+    fn write_stdin(&self, _session_id: SessionId, _bytes: Vec<u8>) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support workload stdin",
+        ))
+    }
+    fn close_stdin(&self, _session_id: SessionId) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support workload stdin",
+        ))
+    }
+    fn resize(&self, _session_id: SessionId, _rows: u16, _cols: u16) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Ipc,
+            "CoordinatorBackend",
+            "backend does not support workload resize",
+        ))
+    }
+    fn terminate_workload(
+        &self,
+        _session_id: SessionId,
+        _reason: &str,
+    ) -> Result<(), SandboxError> {
+        Err(SandboxError::new(
+            ErrorStage::Terminate,
+            "CoordinatorBackend",
+            "backend does not support workload termination",
+        ))
+    }
 }
 
 pub struct SessionProvisioner<B> {
@@ -204,6 +251,34 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
         grace_ms: u64,
     ) -> Result<(), SandboxError> {
         self.backend.terminate_session(session_id, reason, grace_ms)
+    }
+
+    pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        self.backend.send_spawn(request)
+    }
+
+    pub fn read_event(&self, session_id: SessionId) -> Result<IpcFrame, SandboxError> {
+        self.backend.read_event(session_id)
+    }
+
+    pub fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
+        self.backend.write_stdin(session_id, bytes)
+    }
+
+    pub fn close_stdin(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        self.backend.close_stdin(session_id)
+    }
+
+    pub fn resize(&self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), SandboxError> {
+        self.backend.resize(session_id, rows, cols)
+    }
+
+    pub fn terminate_workload(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+    ) -> Result<(), SandboxError> {
+        self.backend.terminate_workload(session_id, reason)
     }
 
     fn provision_inner(
