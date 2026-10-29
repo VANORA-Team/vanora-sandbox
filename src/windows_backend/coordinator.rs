@@ -49,6 +49,12 @@ pub trait CapabilityProvisioner: Send + Sync {
         account_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError>;
+    fn reconcile_stale(
+        &self,
+        _active_sessions: &BTreeSet<SessionId>,
+    ) -> Result<BTreeSet<SessionId>, SandboxError> {
+        Ok(BTreeSet::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +100,13 @@ impl CapabilityProvisioner for StaticCapabilityProvisioner {
         _session_sid: &str,
     ) -> Result<(), SandboxError> {
         Ok(())
+    }
+
+    fn reconcile_stale(
+        &self,
+        _active_sessions: &BTreeSet<SessionId>,
+    ) -> Result<BTreeSet<SessionId>, SandboxError> {
+        Ok(BTreeSet::new())
     }
 }
 
@@ -522,6 +535,8 @@ impl WindowsCoordinatorBackend {
         let Some(path) = &self.config.recovery_registry else {
             return Ok(Vec::new());
         };
+        let capability_recovered = self.capabilities.reconcile_stale(active_sessions)?;
+        let capability_recovered = capability_recovered.into_iter().collect::<BTreeSet<_>>();
         let mut registry = RecoveryRegistry::load(path)?;
         let stale = registry.stale(active_sessions);
         let mut recovered = Vec::new();
@@ -552,8 +567,10 @@ impl WindowsCoordinatorBackend {
                     }
                 }
             }
-            if let Err(error) = self.capabilities.revoke(&lease.bindings) {
-                failed.get_or_insert(error);
+            if !capability_recovered.contains(&lease.session_id) {
+                if let Err(error) = self.capabilities.revoke(&lease.bindings) {
+                    failed.get_or_insert(error);
+                }
             }
             if failed.is_none() {
                 registry.remove(lease.session_id);

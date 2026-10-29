@@ -61,6 +61,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `LocalGroupCapabilityProvisioner` 支持 `with_registry(...)` 和 `reconcile(active_sessions)`：绑定成功后持久化 workspace/temporary groups，启动恢复会删除 stale 临时组、更新 registry，workspace standing group 保留。
 - `recovery.rs` 持久化完整 resource journal（policy hash、bindings、ACL snapshots、Firewall plan、temp path、desktop name）；Windows coordinator 在 ACL/Firewall/runtime 阶段 atomic upsert，release 成功才 remove，`reconcile_recovery` 对 stale lease 做清理，失败记录保留重试。
 - recovery lease 还记录 runner PID/pipe name；启动 reconcile 会先打开并终止仍存活的 stale runner（等待确认退出），再处理 Firewall/ACL/temp/capability，避免 crash 后后台 descendant 继续运行。
+- coordinator startup reconcile 先调用 `CapabilityProvisioner::reconcile_stale`；若 local-group provider 已删除 stale 临时组，resource journal 不会再次误调用内存 lease revoke，避免 restart recovery 因“lease 不存在”失败。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。
 - `NamedPipeClient` 和 `sandbox-runner` 入口完成真实 runner 侧 handshake：没有 pipe、session、policy hash 或 image hash 参数时退出码为 78；连接后首帧为 `SpawnReady`，随后等待 broker 关闭 pipe。
 

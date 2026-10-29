@@ -216,10 +216,20 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
     ) -> Result<(), SandboxError> {
         desktop.restore_participants()
     }
+
+    fn reconcile_stale(
+        &self,
+        active_sessions: &std::collections::BTreeSet<SessionId>,
+    ) -> Result<std::collections::BTreeSet<SessionId>, SandboxError> {
+        Ok(self
+            .reconcile_registry(active_sessions)?
+            .into_iter()
+            .collect())
+    }
 }
 
 impl LocalGroupCapabilityProvisioner {
-    pub fn reconcile(
+    pub fn reconcile_registry(
         &self,
         active_sessions: &std::collections::BTreeSet<SessionId>,
     ) -> Result<Vec<SessionId>, SandboxError> {

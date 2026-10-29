@@ -43,6 +43,7 @@
 | 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
 | 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |
 | 当前阶段 | 6G | recovery runner PID tracking、stale process termination 和退出等待 |
+| 当前阶段 | 6H | coordinator 与 capability registry reconcile 合并，避免 restart 后重复 revoke 误失败 |
 
 ## 下一阶段：Windows Service 集成
 
