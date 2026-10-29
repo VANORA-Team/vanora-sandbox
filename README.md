@@ -47,6 +47,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - local-group binding 采用创建事务：任一 group/SID/member 操作失败会删除本次新建的 group，避免留下半绑定 capability；workspace standing group 只有完整 binding 成功后才保留。
 - capability lease 记录各 session/temp/network group 是否由当前 binding 创建，revoke 只删除本次创建的临时组，避免恢复流程误删已存在的 group。
 - `runner_runtime.rs` 让受限 runner 接收首个 `SpawnRequest`，使用当前 restricted token 启动 workload，清理环境并固定 cwd，转发 stdout/stderr/Exit，支持 Stdin、CloseStdin 和 Terminate；没有合法首帧或 TTY 外层资源时返回 Error。
+- runner runtime 在 spawn 失败前先通过 IPC 发送 `Error`，并二次拒绝相对 executable/cwd、非法环境变量、NUL/换行值，避免只关闭 pipe 造成 broker 无法诊断。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。
 - `NamedPipeClient` 和 `sandbox-runner` 入口完成真实 runner 侧 handshake：没有 pipe、session、policy hash 或 image hash 参数时退出码为 78；连接后首帧为 `SpawnReady`，随后等待 broker 关闭 pipe。
 

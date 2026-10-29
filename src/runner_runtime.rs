@@ -52,7 +52,18 @@ pub fn run(client: NamedPipeClient, session_id: Uuid) -> Result<(), SandboxError
             "runner workload TTY must be provisioned through the outer ConPTY",
         );
     }
-    let mut child = spawn_workload(&request.argv, &request.cwd, &request.env)?;
+    let mut child = match spawn_workload(&request.argv, &request.cwd, &request.env) {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = send_frame(
+                &client,
+                &sequence,
+                session_id,
+                IpcMessage::Error(error.clone()),
+            );
+            return Err(error);
+        }
+    };
     let stdin = Arc::new(Mutex::new(Some(child.stdin.take().ok_or_else(|| {
         runtime_error(ErrorStage::StdioCreate, "workload stdin was not created")
     })?)));
@@ -148,11 +159,40 @@ fn spawn_workload(argv: &[String], cwd: &str, env: &Environment) -> Result<Child
     let executable = argv
         .first()
         .ok_or_else(|| runtime_error(ErrorStage::ProcessCreate, "workload argv is empty"))?;
-    if argv.iter().any(|value| value.contains('\0')) || cwd.contains('\0') {
+    let executable = crate::policy::normalize_windows_path(executable).map_err(|_| {
+        runtime_error(
+            ErrorStage::ProcessCreate,
+            "workload executable must be an absolute Windows path",
+        )
+    })?;
+    let cwd = crate::policy::normalize_windows_path(cwd).map_err(|_| {
+        runtime_error(
+            ErrorStage::ProcessCreate,
+            "workload cwd must be an absolute Windows path",
+        )
+    })?;
+    if argv.iter().any(|value| value.contains('\0')) {
         return Err(runtime_error(
             ErrorStage::ProcessCreate,
             "workload contains NUL",
         ));
+    }
+    for (name, value) in &env.values {
+        if name.is_empty()
+            || !name.bytes().enumerate().all(|(index, byte)| {
+                if index == 0 {
+                    byte.is_ascii_alphabetic() || byte == b'_'
+                } else {
+                    byte.is_ascii_alphanumeric() || byte == b'_'
+                }
+            })
+            || value.contains(['\0', '\r', '\n'])
+        {
+            return Err(runtime_error(
+                ErrorStage::ProcessCreate,
+                "workload environment contains an invalid entry",
+            ));
+        }
     }
     let mut command = Command::new(executable);
     command.args(argv.iter().skip(1));
