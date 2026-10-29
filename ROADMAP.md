@@ -41,6 +41,7 @@
 | `7fb93cc` | 5U | service host 可选 control pipe lifecycle、replay/sequence/Hello gating、session map dispatch 和未授权连接继续监听 |
 | `d58c45e` | 5V | control pipe accept timeout/单次坏连接 backoff，避免空闲或未授权连接导致 listener 退出 |
 | `4f8b3a5` | 5W | ControlMessage::ReadEvent 轮询 runner stdout/stderr/Exit/Error，闭合 Spawn 后事件回传路径 |
+| `pending` | 5Z | runner SpawnStarted(process_id) event，control client 可获得真实 workload PID |
 | `pending` | 9B | authenticated PowerShell control-pipe client：Hello/CreateSession、双顺序 cmd workload、ReadEvent/Exit、ReleaseSession |
 | `8b35fad` | 5X | 每个 control connection 的 request-id replay 集合上限 4096，超限后发送错误并关闭连接 |
 | `3c95cef` | 5Y | control endpoint 创建/配置失败时先停止 coordinator，再持久化 degraded marker，避免 ready 资源残留 |

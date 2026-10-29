@@ -110,6 +110,9 @@ pub enum IpcMessage {
         process_id: u32,
         runner: RunnerIdentity,
     },
+    SpawnStarted {
+        process_id: u32,
+    },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     Stdin(Vec<u8>),
@@ -345,6 +348,16 @@ mod tests {
         assert!(validator.accept(&first).is_err());
         let overflow = IpcFrame::new(2, session, IpcMessage::Stderr(vec![3, 4]));
         assert!(validator.accept(&overflow).is_err());
+
+        let mut started = IpcEventValidator::new(session, 8).expect("validator");
+        started.begin_workload().expect("begin");
+        started
+            .accept(&IpcFrame::new(
+                1,
+                session,
+                IpcMessage::SpawnStarted { process_id: 77 },
+            ))
+            .expect("spawn started");
     }
 
     #[test]

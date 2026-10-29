@@ -80,7 +80,17 @@ pub fn run(
                             max_output_bytes,
                             timeout_ms,
                         ) {
-                            Ok(workload) => active = Some(workload),
+                            Ok(workload) => {
+                                send_frame(
+                                    &client,
+                                    &sequence,
+                                    session_id,
+                                    IpcMessage::SpawnStarted {
+                                        process_id: workload.process_id,
+                                    },
+                                )?;
+                                active = Some(workload);
+                            }
                             Err(error) => {
                                 let _ = send_frame(
                                     &client,
@@ -151,6 +161,7 @@ pub fn run(
 
 #[cfg(windows)]
 struct ActiveWorkload {
+    process_id: u32,
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
 }
@@ -166,6 +177,7 @@ fn start_workload(
     timeout_ms: u64,
 ) -> Result<ActiveWorkload, SandboxError> {
     let mut child = spawn_workload(&request.argv, &request.cwd, &request.env)?;
+    let process_id = child.id();
     let stdin = Arc::new(Mutex::new(Some(child.stdin.take().ok_or_else(|| {
         runtime_error(ErrorStage::StdioCreate, "workload stdin was not created")
     })?)));
@@ -224,7 +236,11 @@ fn start_workload(
             .and_then(|mut child| child.wait().ok());
         let _ = events_tx.send(RuntimeEvent::Exited(exit));
     });
-    Ok(ActiveWorkload { child, stdin })
+    Ok(ActiveWorkload {
+        process_id,
+        child,
+        stdin,
+    })
 }
 
 #[cfg(windows)]
