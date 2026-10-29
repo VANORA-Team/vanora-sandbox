@@ -38,6 +38,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `coordinator.rs` 提供 `SessionProvisioner` 事务骨架，固定 `verify_host → temp → ACL → Firewall → runtime → runner handshake` 顺序；失败时调用 cleanup，只有 handshake 成功后才返回 `ProvisionedSession`。
 - Windows ACL backend 提供 `AclSnapshot`/`AclTransaction`：修改 writable root 和父目录前捕获原始 security descriptor，应用或验证失败时按逆序恢复；事务未 commit 时 Drop 也会尝试回滚。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
+- `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 
 ACL 写入会拒绝直接修改盘符根或 UNC share 根。生产 provisioning 应先创建并锁定专用的 sandbox 父目录，再给 workspace/temp 应用 ACL。
 

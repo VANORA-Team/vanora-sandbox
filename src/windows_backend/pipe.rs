@@ -2,14 +2,14 @@ use std::ptr::null_mut;
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, LocalFree, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GetLastError, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::error::{ErrorStage, SandboxError};
+use crate::ipc::{IpcFrame, MAX_FRAME_LEN, RunnerExpectation, validate_spawn_ready};
 
 use super::handles::OwnedHandle;
 use super::token::parse_broker_sid;
@@ -188,6 +189,127 @@ impl NamedPipeServer {
             return Err(win32_error(ErrorStage::Ipc, "DisconnectNamedPipe"));
         }
         Ok(())
+    }
+
+    pub fn runner_handshake(&self, expectation: &RunnerExpectation) -> Result<(), SandboxError> {
+        let frame = self.read_frame()?;
+        validate_spawn_ready(&frame, expectation)
+    }
+
+    pub fn write_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
+        let encoded = frame.encode()?;
+        let written = self.overlapped_write(&encoded)?;
+        if written != encoded.len() as u32 {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "WriteFile",
+                "named pipe frame was only partially written",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
+        let mut bytes = vec![0u8; MAX_FRAME_LEN + 4];
+        let read = self.overlapped_read(&mut bytes)? as usize;
+        bytes.truncate(read);
+        IpcFrame::decode(&bytes)
+    }
+
+    fn overlapped_read(&self, buffer: &mut [u8]) -> Result<u32, SandboxError> {
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+        let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
+        let ok = unsafe {
+            ReadFile(
+                self.handle.raw(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                null_mut(),
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_MORE_DATA {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ReadFile",
+                    "named pipe message exceeds maximum frame size",
+                )
+                .with_win32_error(error));
+            }
+            if error != ERROR_IO_PENDING {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ReadFile",
+                    "named pipe frame read failed",
+                )
+                .with_win32_error(error));
+            }
+        }
+        self.finish_overlapped(&event, &overlapped)
+    }
+
+    fn overlapped_write(&self, buffer: &[u8]) -> Result<u32, SandboxError> {
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+        let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
+        let ok = unsafe {
+            WriteFile(
+                self.handle.raw(),
+                buffer.as_ptr(),
+                buffer.len() as u32,
+                null_mut(),
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_IO_PENDING {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "WriteFile",
+                    "named pipe frame write failed",
+                )
+                .with_win32_error(error));
+            }
+        }
+        self.finish_overlapped(&event, &overlapped)
+    }
+
+    fn finish_overlapped(
+        &self,
+        event: &OwnedHandle,
+        overlapped: &OVERLAPPED,
+    ) -> Result<u32, SandboxError> {
+        let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
+        if wait == WAIT_TIMEOUT {
+            unsafe {
+                let _ = CancelIoEx(self.handle.raw(), overlapped);
+            }
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "overlapped pipe I/O",
+                "named pipe I/O timed out",
+            )
+            .with_win32_error(WAIT_TIMEOUT));
+        }
+        if wait != 0 {
+            return Err(win32_error(ErrorStage::Ipc, "WaitForSingleObject"));
+        }
+        let mut transferred = 0u32;
+        let ok = unsafe { GetOverlappedResult(self.handle.raw(), overlapped, &mut transferred, 0) };
+        if ok == 0 {
+            return Err(win32_error(ErrorStage::Ipc, "GetOverlappedResult"));
+        }
+        Ok(transferred)
     }
 
     pub fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {

@@ -11,6 +11,15 @@ pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 pub struct RunnerIdentity {
     pub pid: u32,
     pub image_hash: String,
+    pub policy_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerExpectation {
+    pub session_id: SessionId,
+    pub process_id: u32,
+    pub policy_hash: String,
+    pub image_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +148,31 @@ fn ipc_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Ipc, "IpcFrame", message)
 }
 
+pub fn validate_spawn_ready(
+    frame: &IpcFrame,
+    expectation: &RunnerExpectation,
+) -> Result<(), SandboxError> {
+    if frame.session_id != expectation.session_id {
+        return Err(ipc_error("runner handshake session id mismatch"));
+    }
+    let IpcMessage::SpawnReady { process_id, runner } = &frame.message else {
+        return Err(ipc_error("runner handshake must start with SpawnReady"));
+    };
+    if *process_id != expectation.process_id || runner.pid != expectation.process_id {
+        return Err(ipc_error("runner handshake PID mismatch"));
+    }
+    if !runner
+        .image_hash
+        .eq_ignore_ascii_case(&expectation.image_hash)
+    {
+        return Err(ipc_error("runner handshake image hash mismatch"));
+    }
+    if runner.policy_hash != expectation.policy_hash {
+        return Err(ipc_error("runner handshake policy hash mismatch"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +207,30 @@ mod tests {
         let mut wrong = frame;
         wrong.version = 99;
         assert!(IpcFrame::decode(&wrong.encode().expect("encode")).is_err());
+    }
+
+    #[test]
+    fn validates_runner_identity_and_policy_hash() {
+        let session = SessionId::new_v4();
+        let expectation = RunnerExpectation {
+            session_id: session,
+            process_id: 42,
+            policy_hash: "policy".into(),
+            image_hash: "a".repeat(64),
+        };
+        let frame = IpcFrame::new(
+            0,
+            session,
+            IpcMessage::SpawnReady {
+                process_id: 42,
+                runner: RunnerIdentity {
+                    pid: 42,
+                    image_hash: "A".repeat(64),
+                    policy_hash: "policy".into(),
+                },
+            },
+        );
+        validate_spawn_ready(&frame, &expectation).expect("valid handshake");
     }
 
     #[test]
