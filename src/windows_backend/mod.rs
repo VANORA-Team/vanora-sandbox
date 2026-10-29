@@ -8,12 +8,14 @@
 mod acl;
 mod handles;
 mod job;
+mod pipe;
 mod process;
 mod token;
 
 pub use acl::{WORKSPACE_WRITE_PERMISSIONS, apply_writable_root};
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
+pub use pipe::{NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess};
 pub use token::{RestrictedToken, RestrictedTokenSpec};
 
