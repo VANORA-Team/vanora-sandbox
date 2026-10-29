@@ -62,7 +62,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `sandbox-broker --print-compatibility-matrix` 输出版本化的 PowerShell、cmd、Python、Node、CNG 和 DLL 初始化 smoke 描述；`scripts/windows-compatibility-preflight.ps1` 只解析宿主依赖，不绕过 broker 执行命令。
 - `scripts/windows-service-e2e.ps1` 是显式管理员验收入口：验证 SCM install/start/ready、clean stop/stopped、强制服务进程重启和 recovery 后重新 ready；它要求预先完成账户、DPAPI、marker、runner、组和 Firewall provisioning。
 - service application 现在从 `SANDBOX_PROVISIONING_CONFIG`（默认 ProgramData provisioning.json）加载无密码配置，读取 DPAPI machine credential blob，创建 `AccountToken`、local-group provider、Firewall backend 和 `WindowsCoordinatorBackend`，成功执行 `startup()` 后才进入 Ready。
-- provisioning config 可选开启 authenticated control pipe：`controlPipeName` 与 `controlUserSid` 必须同时提供；service 启动后才创建固定 namespace pipe，按真实 client PID token 校验 SID/integrity，再 dispatch CreateSession/Spawn/ReadEvent/stdin/resize/terminate/status/release。未配置时不打开控制端点，旧部署保持兼容。
+- provisioning config 可选开启 authenticated control pipe：`control_pipe_name` 与 `control_user_sid` 必须同时提供；service 启动后才创建固定 namespace pipe，按真实 client PID token 校验 SID/integrity，再 dispatch CreateSession/Spawn/ReadEvent/stdin/resize/terminate/status/release。未配置时不打开控制端点，旧部署保持兼容。
 - coordinator startup 会验证 Windows Firewall Domain/Private/Public profiles 都已启用；profile disabled 或 COM 查询失败会写 degraded 并拒绝新 session。
 - service stop 会枚举 coordinator active sessions，先执行 grace terminate（超时 kill Job tree），再 shutdown coordinator；第一个终止/清理错误会返回并写入 degraded 状态。
 - `read_event` 遇到 named-pipe disconnect/ReadFile 错误时，会立即终止仍存活的 runner、关闭失效的 pipe handle、标记 session exited 并持久化 recovery；写控制帧失败走同一 fail-closed 路径，避免 runner 脱离 broker 控制。
