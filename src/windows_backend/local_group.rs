@@ -1,0 +1,265 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::NetworkManagement::NetManagement::{
+    LOCALGROUP_INFO_1, NERR_GroupExists, NetLocalGroupAdd, NetLocalGroupAddMember, NetLocalGroupDel,
+};
+use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+
+use crate::api::SessionId;
+use crate::capability::{CapabilityBindings, CapabilitySet};
+use crate::error::{ErrorStage, SandboxError};
+
+use super::coordinator::CapabilityProvisioner;
+use super::desktop::PrivateDesktop;
+use super::token::parse_broker_sid;
+use super::wide;
+
+#[derive(Debug)]
+struct GroupLease {
+    bindings: CapabilityBindings,
+    session_name: String,
+    temp_name: String,
+    network_name: String,
+}
+
+#[derive(Debug)]
+pub struct LocalGroupCapabilityProvisioner {
+    account_sid: String,
+    leases: Mutex<BTreeMap<SessionId, GroupLease>>,
+}
+
+impl LocalGroupCapabilityProvisioner {
+    pub fn new(
+        account_name: impl Into<String>,
+        account_sid: impl Into<String>,
+    ) -> Result<Self, SandboxError> {
+        let account_name = account_name.into();
+        let account_sid = account_sid.into();
+        if account_name.is_empty() || account_name.contains('\0') {
+            return Err(group_error("account name is invalid"));
+        }
+        if !account_sid.starts_with("S-") || account_sid.contains('\0') {
+            return Err(group_error("account SID is invalid"));
+        }
+        Ok(Self {
+            account_sid,
+            leases: Mutex::new(BTreeMap::new()),
+        })
+    }
+}
+
+impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
+    fn bind(
+        &self,
+        session_id: SessionId,
+        keys: &CapabilitySet,
+    ) -> Result<CapabilityBindings, SandboxError> {
+        let workspace_name = group_name(&keys.workspace_key);
+        let session_name = group_name(&keys.session_key);
+        let temp_name = group_name(&keys.temp_key);
+        let network_name = group_name(&keys.network_key);
+
+        let workspace_sid = ensure_group(&workspace_name)?;
+        let session_sid = ensure_group(&session_name)?;
+        let temp_sid = ensure_group(&temp_name)?;
+        let network_sid = ensure_group(&network_name)?;
+        let bindings = CapabilityBindings::new(workspace_sid, session_sid, temp_sid, network_sid)?;
+        let account_sid = parse_broker_sid(&self.account_sid)?;
+        for name in [&workspace_name, &session_name, &temp_name, &network_name] {
+            add_member(name, account_sid.as_ptr())?;
+        }
+        self.leases
+            .lock()
+            .map_err(|_| group_error("capability lease store poisoned"))?
+            .insert(
+                session_id,
+                GroupLease {
+                    bindings: bindings.clone(),
+                    session_name,
+                    temp_name,
+                    network_name,
+                },
+            );
+        Ok(bindings)
+    }
+
+    fn revoke(&self, bindings: &CapabilityBindings) -> Result<(), SandboxError> {
+        let mut leases = self
+            .leases
+            .lock()
+            .map_err(|_| group_error("capability lease store poisoned"))?;
+        let Some(lease) = leases
+            .iter()
+            .find(|(_, lease)| &lease.bindings == bindings)
+            .map(|(id, _)| *id)
+        else {
+            return Err(group_error(
+                "capability binding is not owned by this provisioner",
+            ));
+        };
+        let lease = leases.remove(&lease).expect("lease exists");
+        for name in [&lease.session_name, &lease.temp_name, &lease.network_name] {
+            delete_group(name)?;
+        }
+        // workspace_name intentionally remains as a standing grant.
+        Ok(())
+    }
+
+    fn grant_desktop(
+        &self,
+        _desktop: &PrivateDesktop,
+        _account_sid: &str,
+        _session_sid: &str,
+    ) -> Result<(), SandboxError> {
+        Err(group_error(
+            "desktop participant ACL requires a desktop security descriptor backend",
+        ))
+    }
+
+    fn revoke_desktop(
+        &self,
+        _desktop: &PrivateDesktop,
+        _account_sid: &str,
+        _session_sid: &str,
+    ) -> Result<(), SandboxError> {
+        Ok(())
+    }
+}
+
+fn group_name(key: &str) -> String {
+    format!("AgentSandbox-{key}")
+}
+
+fn ensure_group(name: &str) -> Result<String, SandboxError> {
+    let name_wide = wide(name);
+    let comment_wide = wide("windows-agent-sandbox capability");
+    let info = LOCALGROUP_INFO_1 {
+        lgrpi1_name: name_wide.as_ptr() as *mut u16,
+        lgrpi1_comment: comment_wide.as_ptr() as *mut u16,
+    };
+    let mut parameter_error = 0u32;
+    let status = unsafe {
+        NetLocalGroupAdd(
+            std::ptr::null(),
+            1,
+            &info as *const _ as *const u8,
+            &mut parameter_error,
+        )
+    };
+    if status != 0 && status != NERR_GroupExists {
+        return Err(net_error("NetLocalGroupAdd", status));
+    }
+    lookup_account_sid(name)
+}
+
+fn add_member(group: &str, sid: windows_sys::Win32::Security::PSID) -> Result<(), SandboxError> {
+    let group_wide = wide(group);
+    let status = unsafe { NetLocalGroupAddMember(std::ptr::null(), group_wide.as_ptr(), sid) };
+    // NERR_UserInGroup is idempotent success for an already-bound account.
+    if status != 0 && status != member_in_group() {
+        return Err(net_error("NetLocalGroupAddMember", status));
+    }
+    Ok(())
+}
+
+fn delete_group(group: &str) -> Result<(), SandboxError> {
+    let group_wide = wide(group);
+    let status = unsafe { NetLocalGroupDel(std::ptr::null(), group_wide.as_ptr()) };
+    if status != 0 && status != 2220 {
+        return Err(net_error("NetLocalGroupDel", status));
+    }
+    Ok(())
+}
+
+fn lookup_account_sid(name: &str) -> Result<String, SandboxError> {
+    let name_wide = wide(name);
+    let mut sid_size = 0u32;
+    let mut domain_size = 0u32;
+    let mut use_type = SID_NAME_USE::default();
+    unsafe {
+        let _ = LookupAccountNameW(
+            std::ptr::null(),
+            name_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut sid_size,
+            std::ptr::null_mut(),
+            &mut domain_size,
+            &mut use_type,
+        );
+    }
+    if sid_size == 0 {
+        return Err(group_error("LookupAccountNameW returned no SID size"));
+    }
+    let mut sid = vec![0u8; sid_size as usize];
+    let mut domain = vec![0u16; domain_size as usize + 1];
+    let ok = unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            name_wide.as_ptr(),
+            sid.as_mut_ptr() as *mut _,
+            &mut sid_size,
+            domain.as_mut_ptr(),
+            &mut domain_size,
+            &mut use_type,
+        )
+    };
+    if ok == 0 {
+        return Err(group_error(format!(
+            "LookupAccountNameW failed: {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let mut output = std::ptr::null_mut();
+    let ok = unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(
+            sid.as_ptr() as *mut _,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.is_null() {
+        return Err(group_error("ConvertSidToStringSidW failed"));
+    }
+    let mut length = 0usize;
+    unsafe {
+        while *output.add(length) != 0 {
+            length += 1;
+        }
+    }
+    let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(output, length) });
+    unsafe {
+        let _ = LocalFree(output as _);
+    }
+    Ok(value)
+}
+
+fn member_in_group() -> u32 {
+    // NERR_UserInGroup from lmerr.h. Keeping it local avoids exposing NetAPI
+    // status constants through the generic capability interface.
+    2236
+}
+
+fn net_error(api: &'static str, status: u32) -> SandboxError {
+    SandboxError::new(ErrorStage::SessionCreate, api, "NetAPI operation failed")
+        .with_win32_error(status)
+}
+
+fn group_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::new(
+        ErrorStage::SessionCreate,
+        "LocalGroupCapabilityProvisioner",
+        message,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_names_are_broker_scoped() {
+        assert!(group_name("workspace-a").starts_with("AgentSandbox-workspace-a"));
+        assert!(!group_name("bad\\name").contains(' '));
+    }
+}

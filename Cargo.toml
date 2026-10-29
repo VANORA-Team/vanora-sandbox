@@ -28,6 +28,8 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -44,6 +46,8 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
