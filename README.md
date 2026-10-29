@@ -51,6 +51,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `WindowsCoordinatorBackend` 暴露 `send_spawn/read_event/write_stdin/close_stdin/resize/terminate`，再次按 session policy 校验 cwd、denyRead、环境变量和 TTY，并维护 broker-to-runner 单调 sequence。
 - `read_event` 现在拒绝错 session、重复 sequence 和回退 sequence；handshake 使用 seq=0，后续 runner event 必须严格递增，pipe 本身保留 frame 上限和背压。
 - `ProcessPolicy.maxOutputBytes`（默认 64 MiB）会随 runner 参数传递；stdout/stderr 共享输出预算，超限时 runner 发送 Error、终止 workload，防止无限输出占满 broker/pipe。
+- `ProcessPolicy.timeoutMs`（默认 30 分钟）会启动 runner watchdog；超时发送 Error、kill workload，并由 wait path 发送 Exit，避免失控进程无限占用 Job/session。
 - `CapabilityBindings` 将 workspace/session/temp/network key 映射为 broker-only SID 集合；coordinator 在 temp、ACL、runtime、handshake 前先完成绑定，SID 不会出现在 Agent 的 `Session` 返回值中。
 - `NamedPipeClient` 和 `sandbox-runner` 入口完成真实 runner 侧 handshake：没有 pipe、session、policy hash 或 image hash 参数时退出码为 78；连接后首帧为 `SpawnReady`，随后等待 broker 关闭 pipe。
 

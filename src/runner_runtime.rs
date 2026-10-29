@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 #[cfg(windows)]
 use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 #[cfg(windows)]
 use uuid::Uuid;
@@ -28,6 +30,7 @@ pub fn run(
     client: NamedPipeClient,
     session_id: Uuid,
     max_output_bytes: u64,
+    timeout_ms: u64,
 ) -> Result<(), SandboxError> {
     let client = Arc::new(client);
     let sequence = Arc::new(AtomicU64::new(1));
@@ -96,6 +99,29 @@ pub fn run(
         session_id,
         false,
     );
+
+    let timeout_client = Arc::clone(&client);
+    let timeout_sequence = Arc::clone(&sequence);
+    let timeout_child = Arc::clone(&child);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(timeout_ms));
+        let still_running = timeout_child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok().map(|status| status.is_none()))
+            .unwrap_or(false);
+        if still_running {
+            if let Ok(mut child) = timeout_child.lock() {
+                let _ = child.kill();
+            }
+            let _ = send_error(
+                &timeout_client,
+                &timeout_sequence,
+                session_id,
+                "workload exceeded policy timeoutMs",
+            );
+        }
+    });
 
     let (events_tx, events_rx) = mpsc::channel();
     let reader_client = Arc::clone(&client);

@@ -373,6 +373,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 setup.runner.sha256.clone(),
                 "--max-output-bytes".into(),
                 policy.policy.process.max_output_bytes.to_string(),
+                "--timeout-ms".into(),
+                policy.policy.process.timeout_ms.to_string(),
             ],
             current_directory: policy.policy.workspace.clone(),
             environment: vec![],

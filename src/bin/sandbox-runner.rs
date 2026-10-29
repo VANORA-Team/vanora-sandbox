@@ -37,6 +37,10 @@ fn main() {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(64 * 1024 * 1024);
+    let timeout_ms = value("--timeout-ms")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(30 * 60 * 1000);
     let client = match NamedPipeClient::connect(&pipe) {
         Ok(client) => client,
         Err(error) => {
@@ -61,7 +65,7 @@ fn main() {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }
-    if let Err(error) = runner_runtime::run(client, session, max_output_bytes) {
+    if let Err(error) = runner_runtime::run(client, session, max_output_bytes, timeout_ms) {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }
