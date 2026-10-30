@@ -27,7 +27,8 @@ use super::JobLimits;
 use super::account::AccountToken;
 use super::acl::{
     AclSnapshot, SharedAclGrant, acquire_shared_writable_root, rehydrate_shared_acl,
-    release_shared_writable_root, shared_acl_snapshot, writable_root_acl_paths,
+    release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
+    writable_root_acl_paths,
 };
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
@@ -1148,7 +1149,7 @@ impl WindowsCoordinatorBackend {
                             "active shared ACL grant has no persisted baseline snapshot",
                         )
                     })?;
-                rehydrate_shared_acl(&grant.path, snapshot, &grant.key)?;
+                rehydrate_shared_acl(&grant.path, snapshot, &grant.expected, &grant.key)?;
             }
         }
         // Enumerate the configured broker group on every service start. This
@@ -1276,11 +1277,20 @@ impl WindowsCoordinatorBackend {
             let mut shared_grants = lease
                 .shared_acl_grants
                 .iter()
-                .map(|grant| SharedAclRecord {
-                    path: grant.path.clone(),
-                    key: grant.key.clone(),
+                .map(|grant| {
+                    let expected = shared_acl_expected(&grant.path).ok_or_else(|| {
+                        backend_error(
+                            ErrorStage::Acl,
+                            "shared ACL expected baseline is missing while journaling",
+                        )
+                    })?;
+                    Ok(SharedAclRecord {
+                        path: grant.path.clone(),
+                        key: grant.key.clone(),
+                        expected,
+                    })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>, SandboxError>>()?;
             for grant in &lease.shared_acl_grants {
                 if shared_paths.insert(grant.path.clone()) {
                     if let Some(snapshot) = shared_acl_snapshot(&grant.path) {
@@ -1297,12 +1307,20 @@ impl WindowsCoordinatorBackend {
                         )
                     })?;
                     shared_paths.extend(app_container.shared_paths());
-                    shared_grants.extend(
-                        app_container
-                            .shared_grants()
-                            .into_iter()
-                            .map(|(path, key)| SharedAclRecord { path, key }),
-                    );
+                    let app_grants = app_container
+                        .shared_grants()
+                        .into_iter()
+                        .map(|(path, key)| {
+                            let expected = shared_acl_expected(&path).ok_or_else(|| {
+                                backend_error(
+                                    ErrorStage::Acl,
+                                    "AppContainer shared ACL expected baseline is missing while journaling",
+                                )
+                            })?;
+                            Ok(SharedAclRecord { path, key, expected })
+                        })
+                        .collect::<Result<Vec<_>, SandboxError>>()?;
+                    shared_grants.extend(app_grants);
                     acl_snapshots.extend(app_container.snapshots());
                     (
                         Some(app_container.profile_name().to_owned()),

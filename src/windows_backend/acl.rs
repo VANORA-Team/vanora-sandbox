@@ -66,6 +66,7 @@ pub(crate) struct SharedAclGrant {
 #[derive(Debug)]
 struct SharedAclEntry {
     snapshot: AclSnapshot,
+    expected: AclSnapshot,
     grants: BTreeMap<String, u32>,
 }
 
@@ -87,22 +88,46 @@ pub(crate) fn acquire_shared_acl(
     let mut ledger = shared_acl_ledger()
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
-    let entry = if let Some(entry) = ledger.get_mut(&path) {
-        entry
-    } else {
+    if !ledger.contains_key(&path) {
         let snapshot = AclSnapshot::capture(&path)?;
-        ledger.entry(path.clone()).or_insert(SharedAclEntry {
-            snapshot,
-            grants: BTreeMap::new(),
-        })
-    };
+        ledger.insert(
+            path.clone(),
+            SharedAclEntry {
+                snapshot: snapshot.clone(),
+                expected: snapshot,
+                grants: BTreeMap::new(),
+            },
+        );
+    }
     if let Err(error) = apply() {
-        if entry.grants.is_empty() {
-            let _ = entry.snapshot.restore();
+        let baseline = ledger
+            .get(&path)
+            .filter(|entry| entry.grants.is_empty())
+            .map(|entry| entry.snapshot.clone());
+        if let Some(baseline) = baseline {
+            let _ = baseline.restore();
             ledger.remove(&path);
         }
         return Err(error);
     }
+    let expected = match AclSnapshot::capture(&path) {
+        Ok(expected) => expected,
+        Err(error) => {
+            let baseline = ledger
+                .get(&path)
+                .filter(|entry| entry.grants.is_empty())
+                .map(|entry| entry.snapshot.clone());
+            if let Some(baseline) = baseline {
+                let _ = baseline.restore();
+                ledger.remove(&path);
+            }
+            return Err(error);
+        }
+    };
+    let entry = ledger
+        .get_mut(&path)
+        .expect("shared ACL entry exists after baseline capture");
+    entry.expected = expected;
     *entry.grants.entry(key.clone()).or_default() += 1;
     Ok(SharedAclGrant { path, key })
 }
@@ -122,6 +147,14 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
         return Ok(());
     }
     if entry.grants.len() == 1 {
+        let current = AclSnapshot::capture(&grant.path)?;
+        if current.descriptor != entry.expected.descriptor {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "SharedAclLedger",
+                "shared ACL drifted while the grant was active",
+            ));
+        }
         entry.snapshot.restore()?;
         ledger.remove(&grant.path);
     } else {
@@ -202,9 +235,18 @@ pub(crate) fn shared_acl_snapshot(path: &str) -> Option<AclSnapshot> {
         .and_then(|ledger| ledger.get(&path).map(|entry| entry.snapshot.clone()))
 }
 
+pub(crate) fn shared_acl_expected(path: &str) -> Option<AclSnapshot> {
+    let path = normalize_windows_path(path).ok()?;
+    shared_acl_ledger()
+        .lock()
+        .ok()
+        .and_then(|ledger| ledger.get(&path).map(|entry| entry.expected.clone()))
+}
+
 pub(crate) fn rehydrate_shared_acl(
     path: &str,
     snapshot: &AclSnapshot,
+    expected: &AclSnapshot,
     key: &str,
 ) -> Result<(), SandboxError> {
     let path = normalize_windows_path(path)?;
@@ -216,11 +258,12 @@ pub(crate) fn rehydrate_shared_acl(
         ));
     }
     snapshot.verify_current_identity()?;
+    expected.verify_current_identity()?;
     let mut ledger = shared_acl_ledger()
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
     if let Some(entry) = ledger.get_mut(&path) {
-        if entry.snapshot != *snapshot {
+        if entry.snapshot != *snapshot || entry.expected != *expected {
             return Err(SandboxError::new(
                 ErrorStage::Acl,
                 "SharedAclLedger",
@@ -235,6 +278,7 @@ pub(crate) fn rehydrate_shared_acl(
             path,
             SharedAclEntry {
                 snapshot: snapshot.clone(),
+                expected: expected.clone(),
                 grants,
             },
         );
@@ -1009,8 +1053,11 @@ mod tests {
         let first = AclSnapshot::capture(&first_path.to_string_lossy()).unwrap();
         let second = AclSnapshot::capture(&second_path.to_string_lossy()).unwrap();
         let key = "rehydrated-owner:S-1-5-21-1:00000001";
-        rehydrate_shared_acl(&first_path.to_string_lossy(), &first, key).expect("rehydrate");
-        assert!(rehydrate_shared_acl(&first_path.to_string_lossy(), &second, key).is_err());
+        rehydrate_shared_acl(&first_path.to_string_lossy(), &first, &first, key)
+            .expect("rehydrate");
+        assert!(
+            rehydrate_shared_acl(&first_path.to_string_lossy(), &second, &second, key).is_err()
+        );
         let grant = SharedAclGrant {
             path: first_path.to_string_lossy().into_owned(),
             key: key.into(),

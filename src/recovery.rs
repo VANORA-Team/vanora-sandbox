@@ -16,6 +16,7 @@ pub const RECOVERY_REGISTRY_SCHEMA: u32 = 1;
 pub struct SharedAclRecord {
     pub path: String,
     pub key: String,
+    pub expected: AclSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +144,10 @@ impl RecoveryRegistry {
                 .iter()
                 .chain(lease.pending_acl_snapshots.iter())
                 .any(|snapshot| !snapshot.has_object_identity())
+                || lease
+                    .shared_acl_grants
+                    .iter()
+                    .any(|grant| !grant.expected.has_object_identity())
         })
     }
 
@@ -256,6 +261,8 @@ fn validate_lease_identity(lease: &RecoveryLease) -> Result<(), SandboxError> {
             || !Path::new(&grant.path).is_absolute()
             || grant.key.is_empty()
             || grant.key.contains('\0')
+            || grant.expected.path != grant.path
+            || !grant.expected.has_object_identity()
     }) {
         return Err(recovery_error("invalid shared ACL grant binding"));
     }
@@ -485,6 +492,12 @@ mod tests {
         valid_lease.shared_acl_grants = vec![SharedAclRecord {
             path: r"C:\Sandbox\workspace".into(),
             key: "owner:S-1-5-21-1:00000001".into(),
+            expected: serde_json::from_value(serde_json::json!({
+                "path": r"C:\Sandbox\workspace",
+                "descriptor": [1, 2, 3],
+                "identity": {"volume_serial_number": 1, "file_index": 2}
+            }))
+            .expect("expected baseline"),
         }];
         let mut registry = RecoveryRegistry::empty();
         registry
