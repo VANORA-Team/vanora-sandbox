@@ -23,6 +23,11 @@
 
 当前默认 `enforcement` 仍是 `partial`。代码已经实现了很多“失败即拒绝”的边界，但严格读取隔离、LPAC/MXC、共享账户互不信任隔离和完整生产环境验证仍然是明确限制。本文按当前源代码和仓库中的验收说明描述实现状态，不把设计目标当成已验证事实。
 
+`--print-security-posture` 将这些限制输出为结构化状态：MXC 在无 provider 时为
+`required-and-unavailable-fail-closed`，LPAC 只有显式 staging roots 才能启用；对象级
+read confinement 仍要求 MXC/过滤器 provider，`LoadUserProfileW` 的 provider 事务不宣称
+跨断电原子性，NIC/GPO/provider 组合仍要求目标主机验收。
+
 ## 2. 总体架构
 
 ```mermaid

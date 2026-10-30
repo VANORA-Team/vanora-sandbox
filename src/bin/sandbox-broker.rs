@@ -109,6 +109,18 @@ fn main() {
             }
         };
         let matrix = agent_sandbox::compatibility::compatibility_matrix();
+        let mxc_status = if config.read_isolation_backend
+            == agent_sandbox::read_isolation::ReadIsolationBackendKind::Mxc
+        {
+            "required-and-unavailable-fail-closed"
+        } else {
+            "not-selected"
+        };
+        let lpac_status = if config.app_container_less_privileged {
+            "enabled-with-explicit-staged-roots"
+        } else {
+            "not-enabled"
+        };
         let posture = serde_json::json!({
             "schema_version": 1,
             "runtime_version": config.runtime_version,
@@ -117,6 +129,11 @@ fn main() {
             "read_isolation_backend": config.read_isolation_backend.as_str(),
             "app_container_less_privileged": config.app_container_less_privileged,
             "lpac_runtime_root_count": config.lpac_runtime_roots.len(),
+            "mxc_provider": mxc_status,
+            "lpac_runtime_staging": lpac_status,
+            "object_level_read_confinement": "requires-mxc-or-filter-provider",
+            "profile_provider_power_loss_atomicity": "not-claimable-with-userenv-provider",
+            "external_nic_gpo_provider_matrix": "target-host-required",
             "enforcement": "partial",
             "control_pipe_configured": config.control_pipe_name.is_some(),
             "policy_catalog_configured": true,

@@ -193,7 +193,10 @@ Windows service startup 和该 audit 命令会通过 trusted-file gate 读取 re
 ```
 
 摘要包含 control/runner protocol version、读取后端、control pipe 是否配置、兼容矩阵
-数量和当前 limitations；`enforcement=partial` 会明确保留。
+数量和当前 limitations；`enforcement=partial` 会明确保留。摘要还把 MXC provider、LPAC
+staged roots、object-level read confinement、profile provider 跨断电原子性和外部
+NIC/GPO/provider 组合输出为结构化边界状态；`provider-required` 与
+`target-host-required` 始终表示 fail-closed/未完成，不表示已通过。
 capabilities.json 的 local-group reconcile 读取也经过同一 trusted-file gate，避免篡改
 的 lease/group ownership 记录驱动错误的 stale group 删除。
 setup marker 的 Windows service 读取也经过 trusted-file gate；普通 setup loader 仅用于
