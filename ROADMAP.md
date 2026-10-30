@@ -54,6 +54,8 @@
 - shared grant record 还保存 mutation 后的 expected DACL；最后一个 owner release 前
   会检测外部 ACL drift，发现管理员/GPO/其他组件改写时保留 grant 和 recovery，不覆盖
   未知外部变更。
+- 新增真实 ACL writer drift 测试：持有 shared grant 时由另一个 ACL writer 改写同一
+  对象，最后 owner release 明确拒绝覆盖外部 DACL。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自

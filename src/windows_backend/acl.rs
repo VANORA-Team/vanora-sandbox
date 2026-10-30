@@ -1065,4 +1065,26 @@ mod tests {
         release_shared_acl(&grant).expect("release rehydrated grant");
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn shared_acl_release_refuses_external_dacl_drift() {
+        let root = std::env::temp_dir().join(format!("sandbox-acl-drift-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("drift.txt");
+        std::fs::write(&path, b"drift").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let owner = Uuid::new_v4();
+        let grant =
+            acquire_shared_acl(&path, owner, "S-1-5-21-1", 1, || Ok(())).expect("shared grant");
+        apply_read_root(&path, "S-1-1-0").expect("external ACL mutation");
+        assert!(release_shared_acl(&grant).is_err());
+        let normalized = normalize_windows_path(&path).unwrap();
+        let baseline = shared_acl_ledger()
+            .lock()
+            .unwrap()
+            .remove(&normalized)
+            .expect("ledger entry");
+        let _ = baseline.snapshot.restore();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
