@@ -1,729 +1,694 @@
 # Windows Agent Sandbox 架构文档
 
-> 文档版本：0.1（基于仓库当前代码）  
-> 生成日期：2026-10-29  
-> 项目版本：`0.1.0`  
+> 文档版本：0.2（按当前 HEAD 重新评估）
+> 评估日期：2026-10-30
+> 当前分支：`master`（提交历史为实现与验收阶段记录）
+> 项目版本：`0.1.0`
 > 适用目录：`C:\Data\codes\Sandbox`
 
-## 1. 文档目的与结论
+## 1. 结论和范围
 
-本项目是一个面向 Windows 的 Agent workload 隔离执行沙箱。它不是普通的命令执行器，而是把一次 workload 执行拆成以下几层约束：
+本项目已经从早期的控制面协议和 Windows 原语骨架，推进为一个可以在 Windows Service 中运行的、带本机认证控制管道的隔离执行系统。当前代码包含：
 
-- 用不可变的 `PolicySnapshot` 表示一次会话的安全边界，并用 SHA-256 `policy_hash` 标识策略身份；
-- 用专用 sandbox 账户、Windows Restricted Token、Capability SID、本地组、ACL、Firewall 规则、Private Desktop 和 Job Object 组成运行时隔离；
-- 用 broker-owned runner 作为受限 token 下的长期子进程，通过随机命名管道接受控制并回传输出；
-- 用一次性资源租约、原始 ACL 快照、Firewall 计划、回收日志和启动 reconcile 实现失败回滚与崩溃恢复；
-- 所有 setup、策略、IPC、Windows API、进程和资源清理失败都返回结构化错误，并在无法证明隔离成立时拒绝 workload。
+- 管理员签署的策略目录和按调用方 SID 授权的策略引用；
+- Windows SCM 服务安装、启动、停止、崩溃恢复和 readiness 状态；
+- 认证的本机 named pipe 控制面，支持 session、spawn、事件、stdin、resize、terminate 和 release；
+- 专用 sandbox 账户、profile guardian、capability local groups、Restricted Token 或 AppContainer token；
+- 持久 WFP ALE 网络过滤器，旧 Defender 规则仅作为迁移/清理兼容层；
+- Snapshot ACL、AppContainer 和预留的 MXC 三种读取隔离后端；
+- writable root、deny-read、deny-write 的 bounded materialization、ACL 快照、共享 ACL 引用计数和崩溃恢复；
+- Private Window Station/Desktop、Job Object、三路 stdio、ConPTY 和受限 runner；
+- runner IPC 与 service control IPC 两套有版本、长度上限、sequence、request-id 和身份校验的协议；
+- recovery journal、capability registry、profile lease、service diagnostics 和 Windows 集成验收脚本。
 
-代码已经形成了完整的 Windows Service 生命周期和 Windows 原语串联骨架，但当前仓库仍有一个很重要的产品边界：`Broker` 是库层面的控制面抽象，当前真正的 Windows Service 进程还没有把它暴露成 Agent 可调用的 RPC/HTTP/named-pipe 控制端点。因此，本文将“已实现的执行与隔离内核”和“尚需接入的外部控制面”分开描述。
+当前默认 `enforcement` 仍是 `partial`。代码已经实现了很多“失败即拒绝”的边界，但严格读取隔离、LPAC/MXC、共享账户互不信任隔离和完整生产环境验证仍然是明确限制。本文按当前源代码和仓库中的验收说明描述实现状态，不把设计目标当成已验证事实。
 
-## 2. 系统范围与边界
-
-### 2.1 系统负责的事情
-
-系统负责在 Windows 主机上完成以下工作：
-
-1. 读取并验证版本化 provisioning 配置、setup marker 和 runner 镜像；
-2. 启动 Windows Service，并在 host 检查和恢复完成后才进入 `Ready`；
-3. 为每个 session 解析策略，分配 capability 身份和独立临时目录；
-4. 对 workspace、temp、deny-read 和 deny-write 对象应用、回读和回滚 ACL；
-5. 为 sandbox 账户创建 account-scoped Firewall 规则；
-6. 从 broker 持有的账户 token 派生 Restricted Token；
-7. 创建 Private Desktop、Job Object、stdio 或 ConPTY 所需的 Windows 进程资源；
-8. 启动固定路径、固定 hash 的 `sandbox-runner.exe`，完成 session/PID/policy/image hash 握手；
-9. 通过 IPC 转发 Spawn、stdin、stdout、stderr、resize、terminate 和 Exit；
-10. 在 service stop、pipe 断开、进程异常或主机重启后回收残留资源。
-
-### 2.2 系统不负责的事情
-
-当前版本不包含：
-
-- Agent 到 Windows Service 的最终 RPC 协议、鉴权和多租户入口；
-- 账户创建、密码轮换、目录预创建和生产环境 ACL provisioning 的安装器；
-- 将 `Broker` trait 的所有操作映射到 service endpoint 的统一实现；
-- 完整低盒对象级读取隔离。deny-read 仍然是有边界的路径快照加 ACL/轮询监控；
-- AppContainer 模式已创建并回读真实低盒 token；普通 AppContainer 平台授权、deny glob 快照及 service 端到端验收仍是边界；MXC provider 尚未实现；
-- provisioned service 身份下的 TTY/ConPTY 兼容性验收。runner workload 已支持独立创建 ConPTY，当前用户 token 下的输入、resize、退出排空和复用测试已通过；
-- `preserve_descendants=true` 的真正 breakaway 语义。默认 Job Object 仍使用 `KILL_ON_JOB_CLOSE`，该请求会在策略中保留但不会绕过默认收敛行为。
-
-## 3. 总体架构
-
-### 3.1 运行时组件
+## 2. 总体架构
 
 ```mermaid
 flowchart LR
-    A[Agent / 上层控制客户端] -->|Broker API 或未来 RPC adapter| B[Broker 控制面]
-    SCM[Windows SCM] --> S[sandbox-broker --service]
-    S --> H[ServiceHost / ServiceApplication]
-    H --> C[SessionProvisioner]
-    B --> C
-    C --> W[WindowsCoordinatorBackend]
+    SCM[Windows SCM] --> H[sandbox-broker.exe / ServiceHost]
+    H --> A[ProvisionedServiceApplication]
+    A --> CAT[AuthorizedPolicyCatalog]
+    A --> CP[Authenticated ControlPipeServer]
+    A --> SP[SessionProvisioner]
+    CP --> SP
+    SP --> C[WindowsCoordinatorBackend]
 
-    W --> T[AccountToken + RestrictedToken]
-    W --> G[LocalGroupCapabilityProvisioner]
-    W --> ACL[ACL / deny-read materializer]
-    W --> FW[WfpBackend / persistent ALE filters]
-    W --> D[Private Desktop]
-    W --> J[JobObject + Process]
-    W --> P[NamedPipeServer]
+    C --> ACCT[AccountToken + Profile Guardian]
+    C --> CAP[LocalGroupCapabilityProvisioner]
+    C --> ACL[ACL + Shared Ledger + Read Isolation]
+    C --> NET[WfpBackend / legacy NetFw cleanup]
+    C --> DESK[Private Window Station/Desktop]
+    C --> PROC[Restricted/AppContainer Process + Job]
+    C --> PIPE[Runner Named Pipe]
 
-    P <-->|IpcFrame JSON| R[sandbox-runner.exe]
-    R --> L[受限 workload child]
-    J --> L
+    PIPE <-->|IpcFrame v1| R[sandbox-runner.exe]
+    R --> W[Workload child]
+    PROC --> W
 
-    W --> RR[(recovery.json)]
-    G --> CR[(capabilities.json)]
-    H --> SS[(service-state.json)]
-    H --> SM[(setup marker + runner hash)]
-    H --> DPAPI[(DPAPI machine credential blob)]
+    A --> CFG[(provisioning.json)]
+    A --> MARK[(setup marker + runner hash)]
+    A --> POL[(policy catalog)]
+    C --> REC[(recovery.json)]
+    CAP --> CREC[(capabilities.json)]
+    H --> STATE[(service-state.json + diagnostics log)]
+    ACCT --> PROF[(profile lease / guardian)]
 ```
 
-### 3.2 分层关系
-
-| 层 | 主要代码 | 作用 | 依赖方向 |
-| --- | --- | --- | --- |
-| 控制面 API | `src/api.rs`、`src/control.rs` | 定义 Broker、Session、SpawnRequest、版本化 control frame 和 peer identity 约束 | 依赖 policy/capability/error |
-| 策略与身份 | `src/policy.rs`、`src/capability.rs` | 规范化输入、计算 hash、生成 capability key 和 temp | 不依赖 Windows backend |
-| provisioning 状态 | `src/setup.rs`、`src/provisioning.rs`、`src/service_config.rs`、`src/service_state.rs` | 验证安装状态、runner 镜像、服务 readiness 和原子持久化 | 平台中立，Windows 服务调用 |
-| 事务协调器 | `src/coordinator.rs` | 固定资源申请顺序、租约状态和失败清理 | 依赖抽象 `CoordinatorBackend` |
-| Windows coordinator | `src/windows_backend/coordinator.rs` | 将抽象阶段连接到真实 Windows 资源和 runner | 依赖所有 Windows 原语 |
-| Windows 原语 | `src/windows_backend/*.rs` | Token、ACL、Job、进程、Desktop、Pipe、Firewall、组、秘密和 control peer token 认证 | 只接受 broker 生成的输入 |
-| Runner 协议 | `src/ipc.rs`、`src/runner_runtime.rs`、`src/bin/sandbox-runner.rs` | 进程间协议、握手、子进程启动和输出转发 | 依赖 API/error/Windows pipe |
-| 服务宿主 | `src/service_host.rs`、`src/bin/sandbox-broker.rs` | SCM 安装、启动、停止、状态上报和 CLI 入口 | 依赖 service application |
-| 恢复与登记 | `src/recovery.rs`、`src/capability_registry.rs` | 原子资源日志、stale lease/group reconcile | 依赖 capability/ACL/firewall |
-
-### 3.3 平台条件
-
-- crate 名称：`windows-agent-sandbox`；库名：`agent_sandbox`；edition：Rust 2024；最低 Rust：1.85；
-- `windows_backend`、`service_host`、`recovery` 在 `cfg(windows)` 下启用；非 Windows 构建可以运行协议和策略测试，但 broker/runner CLI 会以退出码 `78` fail-closed；
-- Windows 依赖 `windows-sys` 和 `windows` 两套绑定：前者主要用于低层 Win32，后者用于 Windows Firewall COM API；
-- 通用依赖包括 `serde`/`serde_json`、`sha2` 和 `uuid`。
-
-## 4. 关键模块说明
-
-### 4.1 控制面 API：`src/api.rs`
-
-`Broker` trait 定义了控制面最小操作集：
+### 2.1 信任边界
 
 ```text
-create_session(policy, agent_id) -> Session
-spawn(SpawnRequest) -> SpawnResponse
-terminate(session_id, reason)
-get_status(session_id) -> Session
-release_session(session_id)
+控制管道客户端
+  └─ 只提供 policy reference、约束和 workload 参数
+     不提供路径、SID、token、ACL mask 或网络规则
+
+Windows Service / Broker
+  └─ 读取管理员 provisioning 和 policy catalog
+  └─ 通过 OS token 读取真实 caller SID/integrity
+  └─ 创建 capability、ACL、WFP、desktop、Job 和 runner
+
+sandbox-runner
+  └─ 在已验证 token、desktop、Job 和 pipe 下运行
+  └─ 只处理一个 active workload，串行复用 session
+
+workload
+  └─ 被 Job、token、ACL、WFP、desktop、stdio/ConPTY 和 timeout 约束
 ```
 
-`Session` 向调用方返回：
+控制管道不信任 JSON 中声明的用户身份。service 通过 named pipe client PID 获取 live process token，读取真实 user SID 和 integrity RID，再进行 allowlist 比较。
 
-- `session_id`：UUID；
-- `policy_hash`：该 session 固化的策略身份；
-- `backend`：当前只有 `windows-elevated`；
-- `enforcement`：`full` 或 `partial`；
-- `limitations`：例如 deny glob 是启动快照、hard link 是路径级限制；
-- `capabilities`：broker 生成的 key 集合，不直接暴露 Windows SID；
-- `temp_path`：可选的 session 私有临时目录。
+## 3. 代码分层
 
-`InMemoryBroker` 是协议和测试实现，负责策略解析、session 记录和 temp 生命周期，但故意不执行 workload。即使 `setup_ready=true`，它的 `spawn` 也返回 `ProcessCreate` 错误，不能回退到当前用户 token。
+| 层 | 主要模块 | 当前职责 |
+| --- | --- | --- |
+| 控制面模型 | `src/control.rs`、`src/api.rs` | control frame、request/reply、Broker API、Session 和 workload 操作 |
+| 策略授权 | `src/policy.rs`、`src/policy_catalog.rs` | canonical policy、hash、管理员 grant、caller SID 授权和只能收紧的约束 |
+| Service 生命周期 | `src/service_host.rs`、`src/service_state.rs`、`src/service_diagnostics.rs` | SCM dispatcher、pending heartbeat、启动事务、健康检查、stop drain、诊断日志 |
+| 事务协调 | `src/coordinator.rs` | 资源申请顺序、`ResourceLease`、rollback、统一 workload 控制接口 |
+| Windows coordinator | `src/windows_backend/coordinator.rs` | 把抽象阶段接入 token、profile、ACL、WFP、AppContainer、desktop、runner 和 recovery |
+| Windows 身份和进程 | `account.rs`、`token.rs`、`profile.rs`、`process.rs`、`job.rs`、`pty.rs` | 专用账户、profile lease、Restricted/AppContainer token、Job、stdio、ConPTY |
+| Windows 资源隔离 | `acl.rs`、`read_isolation.rs`、`app_container.rs`、`desktop.rs`、`local_group.rs` | ACL、读取隔离、package identity、private station/desktop、capability group |
+| 网络隔离 | `firewall.rs`、`wfp.rs`、`windows_backend/firewall.rs` | canonical WFP intent、ALE filters、legacy Defender 清理 |
+| Runner 协议 | `ipc.rs`、`runner_runtime.rs`、`sandbox-runner.rs` | runner handshake、workload event、输出、stdin、timeout、ConPTY |
+| 持久恢复 | `setup.rs`、`provisioning.rs`、`recovery.rs`、`capability_registry.rs` | setup marker、runner hash、资源 journal、共享 ACL 和 stale capability |
+| 验收工具 | `scripts/*.ps1`、`tests/*.rs`、`COMPATIBILITY_MATRIX.md`、`NETWORK_ISOLATION.md`、`SCM_LIFECYCLE.md` | 管理员集成验收、兼容性和证据保存 |
 
-当前生产入口 `ProvisionedServiceApplication` 持有的是 `SessionProvisioner<WindowsCoordinatorBackend>`，并暴露 broker-owned 的 create/release/Spawn、事件、stdin、resize、terminate 包装方法。`ControlPeerAuthenticator`、`ControlPipeServer` 和 service host dispatch 已把它们接到可选的 authenticated named-pipe endpoint；仍需在真实 provisioned host 上验证 client/session/event lifetime 和多客户端并发语义。
+## 4. Service 启动与控制面
 
-### 4.2 策略解析：`src/policy.rs`
+### 4.1 ProvisioningConfig
 
-策略输入由以下字段组成：
+`ProvisioningConfig` schema version 已升级到 `2`。所有持久文件路径必须是绝对路径，并且配置文件本身在 Windows 上通过 trusted-file 检查读取。核心字段如下：
 
-- `workspace`；
-- `readRoots`、`writeRoots`；
-- `denyRead`、`denyWrite`；
-- `network.mode`（`offline` 或 `proxy-only`）、`proxyPorts`、`allowLocalBinding`；
-- `process.tty`、`preserveDescendants`、`maxProcesses`、`maxOutputBytes`、`timeoutMs`；
-- `environment.allow`。
-
-`Policy::resolve()` 会：
-
-1. 将 Windows 路径统一为绝对、规范化、大小写不敏感的 canonical lexical 形式；
-2. 拒绝相对路径、设备路径、`\\?\`、`\\.\`、`GLOBALROOT` 语义、NUL 和越界 `..`；
-3. 排序去重 roots/deny 列表，规范化环境变量名为大写，排序 proxy ports；
-4. 验证 workspace 被 read/write roots 覆盖；
-5. 拒绝 denyRead/denyWrite 删除 workspace 或允许 root 的矛盾配置；
-6. 验证端口非零且唯一，proxy-only 至少有一个 proxy port；
-7. 验证环境变量名格式、`maxProcesses > 0`；
-8. 对规范化后的 JSON 计算 SHA-256，产生不可变 `PolicySnapshot`。
-
-`PolicySnapshot` 是 session 的策略真相源。后续的 `cwd`、环境变量、TTY、deny-read 快照和 runner handshake 都必须与这份快照关联，错误中会携带 `policy_hash`。
-
-### 4.3 provisioning 与 runner 镜像
-
-`SetupMarker` 是“安装已完成”的版本化断言，不是权限本身。它包含：
-
-- schema/runtime 版本；
-- offline/online 账户名；
-- Firewall 规则版本；
-- proxy 端口和本地绑定选项；
-- 已安装 runner 的 SHA-256。
-
-`SetupSnapshot::load` 解析并重新校验 marker；`write_atomic` 会再次 resolve、写入临时文件、`sync_all`，然后使用原子替换。未知 JSON 字段、错误 schema、账户名控制字符、重复端口、非 SHA-256 hash 都会拒绝。
-
-`RunnerImage::verify` 要求 runner 是绝对路径、普通非 symlink 文件，Windows 下还拒绝 reparse point；它会读取完整文件，计算 SHA-256 和字节数，并 canonicalize 路径。`ProvisioningState::load` 将 marker hash 与实际 runner 文件 hash 绑定。
-
-`ProvisioningConfig` 是 service 启动时读取的无密码配置，字段为：
-
-```json
-{
-  "schema_version": 1,
-  "runtime_version": "0.1.0",
-  "marker_path": "C:\\ProgramData\\WindowsAgentSandbox\\setup.json",
-  "runner_path": "C:\\ProgramData\\WindowsAgentSandbox\\sandbox-runner.exe",
-  "protected_password_path": "C:\\ProgramData\\WindowsAgentSandbox\\password.dpapi",
-  "account_name": "SandboxOffline",
-  "account_domain": null,
-  "temp_root": "C:\\ProgramData\\WindowsAgentSandbox\\temp",
-  "recovery_registry": "C:\\ProgramData\\WindowsAgentSandbox\\recovery.json",
-  "capability_registry": "C:\\ProgramData\\WindowsAgentSandbox\\capabilities.json",
-  "service_state": "C:\\ProgramData\\WindowsAgentSandbox\\service-state.json",
-  "firewall_group": "WindowsAgentSandbox",
-  "control_pipe_name": "\\\\.\\pipe\\WindowsAgentSandboxBroker",
-  "control_user_sid": "S-1-5-21-...",
-  "control_min_integrity_level": 8192
-}
+```text
+runtime_version
+marker_path
+runner_path
+protected_password_path
+account_name / account_domain
+temp_root
+recovery_registry
+capability_registry
+service_state
+firewall_group
+policy_catalog_path
+control_pipe_name? / control_user_sid?
+control_min_integrity_level
+read_isolation_backend        # snapshot-acl | app-container | mxc
+read_isolation_interval_ms
 ```
 
-所有路径必须是绝对路径。control pipe name 和 allowlisted client SID 必须成对配置；缺少它们时 service 不监听控制端点。密码通过 DPAPI machine scope 保存，service 读取后进入会清零的 `SecretBytes`/`AccountPassword`，不进入配置文件和 service state。
+控制管道名称和允许的用户 SID 必须同时存在或同时缺失。名称必须位于 `\\.\pipe\` namespace；没有配置控制管道时，service 仍可以启动，但不会打开外部控制端点。
 
-### 4.4 事务协调器：`src/coordinator.rs`
+### 4.2 启动事务
 
-`SessionProvisioner` 是与 Windows API 解耦的事务编排器，固定如下顺序：
+`ProvisionedServiceApplication::start()` 的顺序是：
+
+1. 读取并解析管理员 policy catalog；
+2. 计算 control-plane protected roots，拒绝 policy workspace/read/write roots 覆盖 service 状态、配置、broker/runner image 和 catalog 所在目录；
+3. 读取 trusted setup marker、runner image 和 DPAPI machine credential；
+4. 校验 runner 的 canonical path、普通文件属性、reparse 状态和 SHA-256；
+5. 用 `LogonUserW(LOGON32_LOGON_BATCH)` 获取专用账户 token 并固定真实用户 SID；
+6. 通过 profile guardian 建立受保护的 user profile lease；
+7. 创建 local-group capability provider 和持久 WFP backend；
+8. 构造 `WindowsCoordinatorBackend`，执行 `startup()`；
+9. 启动恢复：终止 stale runner、恢复共享 ACL、清理 stale profile/AppContainer/capability/network 资源；
+10. 创建 `SessionProvisioner` 和 `AuthorizedPolicyCatalog`，准备 control listener；
+11. Service Host 将 pending heartbeat 停止并加入，再发布 `SERVICE_RUNNING` 和 `service_ready`；
+12. 只有 service 已经 Running 后才 activate control listener。
+
+任何一步失败都会执行 application stop，写入 `degraded` 和结构化 failure event，并阻止 service 进入 Running。控制 endpoint 的准备失败同样会回滚已经完成的 application start。
+
+### 4.3 SCM lifecycle
+
+`service_host.rs` 现在包括：
+
+- service name 校验和 `--service-name` 支持；
+- 安装时验证绝对 binary/config path 和 trusted file，并配置有限的 crash recovery：5 秒、30 秒各重启一次，随后停止重试；
+- `START_PENDING`/`STOP_PENDING` 心跳线程，每秒递增 checkpoint；心跳在状态切换前显式 join，避免旧线程覆盖 Running/Stopped；
+- STOP/SHUTDOWN handler；
+- stop 时先停止 listener，再 grace terminate 所有 session，之后回收 coordinator、profile 和 persistent resources；
+- `health_check()` 轮询 profile guardian，且不会让健康检查阻塞已经获准的 control dispatch；
+- 失败时保留启动失败、清理失败、SCM 状态失败等多个诊断事件。
+
+### 4.4 认证控制管道
+
+控制管道由 `ControlPipeServer` 和 `ServiceControlListener` 组成。transport 层负责：
+
+- 固定的 `\\.\pipe\...` 名称；
+- broker-owned SDDL；
+- message mode、overlapped I/O、1 MiB frame 上限、取消和断开处理；
+- 从 named pipe 获取 client PID；
+- 根据 live token 读取 user SID 和 integrity level；
+- 只允许 provisioning 配置的 caller SID 和最低 integrity。
+
+listener 层负责：
+
+- 每条连接先要求 `Hello`；
+- client request sequence 严格递增；
+- `request_id` 不能重复，单连接最多保留 4096 个 request id；
+- 同一连接中 peer SID/integrity 不能变化；
+- dispatch 错误封装为 `ControlReply::Error`，传输错误则断开连接；
+- service stop 时先取消 I/O，再等待 listener thread 退出。
+
+## 5. 控制协议与策略授权
+
+### 5.1 ControlFrame v2
+
+`src/control.rs` 定义了控制面协议版本 `2`：
+
+```text
+4 bytes little-endian payload length
+JSON(ControlFrame)
+```
+
+请求帧字段：
+
+- `version`；
+- `sequence`；
+- `request_id`；
+- `message`。
+
+响应帧字段：
+
+- `version`；
+- `sequence`；
+- `request_id`；
+- `reply`。
+
+消息包括：
+
+| 消息 | 作用 |
+| --- | --- |
+| `Hello` | 建立控制连接，带 non-nil client nonce |
+| `ListPolicies` | 列出当前 caller SID 可见的 policy grant |
+| `CreateSession` | 使用 policy reference 和可选收紧约束创建 session |
+| `Spawn` | 启动 workload |
+| `WriteStdin` / `CloseStdin` | 写入或关闭 workload stdin |
+| `Resize` | 调整 ConPTY 尺寸 |
+| `Terminate` | 终止当前 workload |
+| `GetStatus` | 获取 session 状态 |
+| `ReadEvent` | 非阻塞拉取 runner event |
+| `ReleaseSession` | 释放 session 资源 |
+
+### 5.2 Policy Catalog
+
+`PolicyCatalog` 是管理员维护的 authority 文件。客户端不直接提交完整 `Policy`，只提交：
+
+```text
+PolicyReference { id, hash }
+SessionConstraints { max_processes?, max_output_bytes?, timeout_ms?, offline?, disable_local_binding?, environment_allow? }
+```
+
+每个 grant 包含：
+
+- policy id；
+- 允许调用方 SID 列表；
+- 完整 policy。
+
+catalog resolve 阶段会：
+
+- 限制 catalog 数量、principal 数量和 path 数量；
+- 解析并 hash policy；
+- 拒绝 `preserve_descendants=true`；
+- 拒绝带 glob 的 allow roots；
+- 拒绝 workspace/read/write root 与 control-plane protected paths 重叠；
+- 拒绝重复 ID、重复 principal 和非法 SID。
+
+调用方只能引用自己被允许的 grant，并且 hash 必须匹配。`SessionConstraints` 只能降低 `maxProcesses`、`maxOutputBytes`、`timeoutMs`，收窄 environment，切换到 offline 或关闭 local binding，不能增加权限或扩大路径。
+
+### 5.3 Session ownership
+
+Service session store 保存 `owner_sid` 和 `ProvisionedSession`。所有带 session id 的控制请求都必须由创建该 session 的 caller SID 发起；不同 caller 不能读取状态、发送输入、终止或 release 该 session。
+
+## 6. PolicySnapshot 和 session provisioning
+
+### 6.1 PolicySnapshot
+
+`Policy::resolve()` 负责：
+
+- Windows 路径 canonical lexical normalization；
+- 拒绝相对路径、设备 namespace、`GLOBALROOT`、越界 `..`、保留 DOS device name、尾随点/空格和非法冒号；
+- read/write roots、denyRead、denyWrite 排序去重；
+- workspace 必须被 readRoots 与 writeRoots 覆盖；
+- denyRead/denyWrite 不能删除 workspace 或完整 allow root；
+- proxy port 非零、去重且有上限；
+- `timeoutMs`、`maxOutputBytes`、`maxProcesses` 非零；
+- environment name 格式和重复校验；
+- 规范化 JSON 的 SHA-256 `policy_hash`。
+
+Session 保存完整 `PolicySnapshot`。后续 cwd、环境变量、TTY、deny-read/deny-write materialization、网络计划和 runner handshake 都绑定这份 hash。
+
+### 6.2 Capability
+
+`CapabilitySet` 包含：
+
+- `workspace_key`：由 canonical workspace 稳定计算；
+- `session_key`、`temp_key`、`network_key`：随机生成。
+
+`LocalGroupCapabilityProvisioner` 将这些 key 映射为 `AgentSandbox-*` local group，读取真实 group SID，把专用账户加入组，并把 `CapabilityBindings` 保留在 broker 侧。workspace group 是 standing grant，session/temp/network group 按本次 lease 的 created 状态回收。
+
+创建 group、读取 SID、加入成员和写 registry 是一组事务；部分失败会删除本次新创建的组。`capabilities.json` 用于启动时 stale group reconcile。
+
+### 6.3 固定 provisioning 顺序
+
+`SessionProvisioner` 的提交顺序仍然是：
 
 ```text
 verify_host
   -> bind_capabilities
   -> create_temp
   -> apply_acl
-  -> build/apply/verify FirewallPlan
+  -> apply_firewall
   -> create_runtime
   -> runner_handshake
   -> expose Session
 ```
 
-每一步成功后更新 `ResourceLease`。任何一步失败都会调用 backend cleanup，并把清理失败摘要追加到主错误。只有 runner handshake 成功后才返回 `ProvisionedSession`，因此“资源已创建但 session 已对外可见”不是合法状态。
+具体 Windows 实现中，ACL 阶段还会准备 deny-read/deny-write materialization、shared ACL grants 和 pending write-ahead snapshots；runtime 阶段会选择 Restricted Token 或 AppContainer token、建立 desktop；runner handshake 前 runner 仍保持 suspended。
 
-释放阶段反向回收：runner/pipe → Firewall → ACL snapshots → temp → desktop participant → capability bindings → recovery record。
+只有 runner 已经 Resume、pipe client PID 匹配、首帧 handshake 验证通过后，lease 才进入 `Ready`，session 才返回给 control client。
 
-### 4.5 Windows coordinator：`src/windows_backend/coordinator.rs`
+## 7. 读取/写入隔离
 
-`WindowsCoordinatorBackend` 管理每个 session 的 `WindowsLease`。租约包括：
+### 7.1 三种读取后端
 
-- capability bindings；
-- `SessionTemp`；
-- ACL snapshots；
-- Firewall plan；
-- Restricted Token；
-- Private Desktop；
-- Named Pipe Server；
-- runner `SpawnedProcess`、PID、pipe name；
-- policy/hash、deny-read materialization 和 monitor；
-- `AtomicU64` 控制序列号；
-- `IpcEventValidator`；
-- recovery lifecycle。
+`ProvisioningConfig.read_isolation_backend` 选择：
 
-它在 `startup()` 中先执行 host verify，再执行 capability/recovery reconcile；两者都成功才把 `startup_ready` 置为 true。未 ready 时 `bind_capabilities` 直接拒绝新 session。
+| 后端 | 当前行为 | 主要限制 |
+| --- | --- | --- |
+| `snapshot-acl` | 默认；对 concrete deny paths 写 account SID Deny ACE，并轮询变化 | read roots 本身不是严格 object-level confinement；glob 是 snapshot；hard link/reparse 受限 |
+| `app-container` | 创建 per-session AppContainer profile，配置 package SID ACL，使用低盒 runner，并在 Spawn 前刷新 deny materialization | Windows platform read grants 可能超出 policy；普通 AppContainer 仍是 partial；LPAC 需要显式 staged runtime/read roots，未自动放宽 ambient grants |
+| `mxc` | 保留 provider 接口 | provider 未安装/验证时明确拒绝启动 |
 
-`verify_host()` 当前检查：
+`Session` 的 `limitations` 会根据后端追加：
 
-- account token 已取得真实 SID；
-- setup 中的 runner 文件存在；
-- Windows Firewall Domain/Private/Public profile 均启用；
-- 保存经过验证的 provisioning state。
+- `read-roots-not-confined`；
+- `app-container-platform-read-grants`；
+- `mxc-provider-required`；
+- `strict-token-user32-compatibility-unverified`；
+- `shared-account-is-not-mutual-isolation`。
 
-### 4.6 Capability、账户和本地组
+### 7.2 Bounded materialization
 
-`CapabilitySet` 由四类 key 组成：
+`read_isolation.rs` 的统一 scanner 同时处理 denyRead 和 denyWrite：
 
-- `workspace_key`：由 canonical workspace 稳定计算；
-- `session_key`、`temp_key`、`network_key`：每个 session 随机生成。
+- glob 展开有 `max_depth` 和 `max_entries` 上限；
+- 拒绝 symlink、reparse point 和 hard-linked object；
+- 记录 policy hash、scan roots、扫描时间和 concrete path 集合；
+- deny-read 与 deny-write 都在 Spawn 前重新 materialize，集合变化时拒绝本次执行；
+- Snapshot ACL backend 通过后台 `ReadIsolationMonitor` 每秒重扫，异常或变化会 fail-closed；
+- AppContainer backend 在 foreground refresh 后重新建立 baseline，并能重启动态 monitor，避免一次目录变化后永久停止监控；
+- 动态新增对象的 ACL mutation 先写入 recovery pending intent，成功后才并入正式 lease。
 
-`LocalGroupCapabilityProvisioner` 将 key 映射为 `AgentSandbox-*` 本地组，读取真实 group SID，把 sandbox account 加入这些组，再返回只对 broker 可见的 `CapabilityBindings`。workspace group 是 standing grant；session/temp/network group 可按本次 lease 的 created 状态回收。
+### 7.3 ACL 与共享账本
 
-创建组和加入成员是事务：中途失败会删除本次新建的组，已有组不会被误删。`capabilities.json` 记录 session、keys、bindings、workspace group 和临时组，用于 service 重启后的 stale group reconcile。
+`AclSnapshot` 已绑定：
 
-### 4.7 Token、Job 和进程
+- path；
+- volume serial number；
+- file index；
+- 原始 descriptor。
 
-身份链路如下：
+恢复或 release 前会重新读取对象身份，并拒绝：
+
+- path 被替换成另一个对象；
+- path 变成 reparse point；
+- object identity 不匹配；
+- 需要恢复的 legacy snapshot 没有 identity；
+- external administrator/GPO 修改了期望 DACL。
+
+writable root、parent delete guard、temp、AppContainer read/write grant 使用 shared ACL ledger：
 
 ```text
-DPAPI credential
-  -> LogonUserW(LOGON32_LOGON_BATCH)
-  -> AccountToken + token user SID
-  -> CreateRestrictedToken(
-       DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
-       account/workspace/session/temp/network restricting SIDs
-     )
+(path, capability/SID, permission) -> owner/refcount + original baseline + expected DACL
+```
+
+多个 session 共享同一 root 时，释放一个 session 只减少 owner/refcount；最后一个 owner 才恢复 baseline。恢复时先从 journal rehydrate ledger；active lease 仍引用共享 grant 但 ledger 无法完整重建时，service 不进入 Ready。
+
+如果 ACL restore 失败，相关 temp path、grant、deny 和 recovery lease 会保留，避免删除一个已经被替换为 junction/reparse 的路径。
+
+### 7.4 denyWrite
+
+`denyWrite` 已经接入实际执行：
+
+1. bounded materialize concrete paths；
+2. 捕获 object identity 和原始 DACL；
+3. 写 account SID 的 Deny Write/Delete ACE；
+4. 写入 recovery journal；
+5. 每次 Spawn 检测 concrete path 集合漂移；
+6. release/recovery 时逆序恢复；
+7. external ACL drift 或 object identity 不匹配时 fail-closed。
+
+## 8. Windows 身份、profile 和进程
+
+### 8.1 账户和 profile guardian
+
+service 使用单独 sandbox 账户，不使用 ambient user fallback。账户密码来自 DPAPI machine scope，`AccountPassword` 和 `SecretBytes` 在析构时清零，Debug 输出不打印秘密。
+
+`AccountToken` 记录真实 user SID，并建立由独立 profile guardian 持有的 user profile lease。guardian：
+
+- 使用独立、非 workload 的受保护身份；
+- 持有目标 profile hive handle；
+- 用 lease id、账户 SID、broker/guardian PID 和 creation FILETIME 绑定 ownership；
+- broker 正常 stop 时配对 unload；
+- broker 被强杀时继续完成 unload；
+- 新 broker 启动时等待旧 guardian 退出并核对 lease 终态；
+- guardian 健康丢失、profile lease 不可解释或 DACL drift 时阻止 readiness。
+
+### 8.2 Restricted Token 和 AppContainer Token
+
+Snapshot ACL 模式使用：
+
+```text
+AccountToken
+  -> CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)
+  -> account/workspace/session/temp/network restricting SIDs
+  -> token default DACL
   -> CreateProcessAsUserW
 ```
 
-`RestrictedToken` 还会更新 token default DACL，使 broker 生成的 SID 能访问所需资源。`RestrictedToken::from_account_token` 只接受 broker 持有的 `AccountToken`，不接受 Agent 传来的裸 handle 或任意账户身份。
+AppContainer 模式使用不带 legacy restricting SID 的 privilege-reduced source token，再通过 `SECURITY_CAPABILITIES` 创建 package identity。子进程 Resume 前回读：
 
-`JobObject` 默认设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，可附加 active process、进程内存、Job 内存和 CPU 时间限制。`ProcessSpec` 通过 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 只继承显式的三路 stdio；进程先以 suspended 状态创建，加入 Job 后才 Resume，防止 workload 在未纳入 Job 时运行。
+- source user SID；
+- AppContainer/package SID；
+- TokenIsAppContainer；
+- low-box/less-privileged 属性。
 
-非 TTY 模式使用 stdin/stdout/stderr 三路 pipe；TTY 模式使用 `ConPty` 和 pseudoconsole attribute。失败不会降级为普通 pipe。
+身份不匹配时不 Resume，也不会重试 ambient token、Everyone 或未授权的 legacy SID。
 
-### 4.8 ACL 和读取隔离
+### 8.3 Window Station/Desktop
 
-`apply_writable_root()`：
+每个 service session 创建独立、非交互的 Window Station 和 private Desktop，不修改 WinSta0，不调用 SwitchDesktop。station 和 desktop 都保存原始 DACL，并在 recovery/release 时恢复。
 
-- 拒绝盘符根和 UNC share 根；
-- 拒绝 reparse-point 目录；
-- 捕获 root 与 parent 的原始 DACL；
-- 给 workspace/temp capability SID 授予受限写权限；
-- 在 parent 上拒绝 Everyone 的 `FILE_DELETE_CHILD`；
-- 每一步回读并在失败时逆序恢复原 descriptor。
+Desktop participant ACL 只授予必要的窗口、菜单、消息、clipboard/global atom 权限，不授予 screen-read、desktop switching、DELETE、WRITE_DAC 或 WRITE_OWNER。AppContainer package SID 需要时额外加入 participant ACL。
 
-deny-read 流程为：
+### 8.4 Job、stdio 和 ConPTY
 
-1. `materialize_deny_read()` 对 glob 做有 `max_depth`/`max_entries` 边界的展开；
-2. 拒绝 symlink、reparse point 和 Windows hard-linked object；
-3. 对 concrete path 捕获原始 DACL，给 account SID 写入 Deny Read ACE；
-4. 将 materialization 和 snapshots 写入 session lease/recovery journal；
-5. 每次 Spawn 前重新 materialize 并与初始 concrete path 集合比较；
-6. `ReadIsolationMonitor` 默认每秒扫描，发生对象变化或扫描错误时把 session 标记为 changed，后续 Spawn 拒绝；
-7. release 时逆序恢复 snapshots。
+`SpawnedProcess`：
 
-这是一种 bounded snapshot 方案，不能保证对未来新建对象、复杂 hard link/junction 关系或所有对象级访问提供完整隔离。AppContainer 模式的后台 monitor 只检测变化，下一次 Spawn 在 coordinator 线程中应用新 deny-read ACL 并先更新 recovery journal；journal-before-Spawn 已实现，ACL-before-journal 的 crash window 仍存在，且普通低盒仍保留平台授权，文档中的 limitation 必须随 session 返回给上层。
+- 使用固定 runner image path，不通过 PATH 查找；
+- 创建 suspended；
+- 通过显式 handle list 只继承需要的 stdio/ConPTY endpoint；
+- 加入 Job 后才 Resume；
+- Job 默认 `KILL_ON_JOB_CLOSE`，并支持 max processes、memory 和 CPU 限制；
+- 保存 PID 和 process creation FILETIME，避免 PID reuse 误杀。
 
-### 4.9 Firewall
+`tty=false` 使用三路 pipe；`tty=true` 使用 ConPTY，stderr 与 pseudoconsole 输出合并。ConPTY 创建、resize 或关闭失败不会降级为普通 pipe。
 
-`FirewallPlan::from_policy()` 生成 version 2 canonical WFP intent，hash 包含账户 SID、网络模式、排序去重后的端口和 local binding。旧 Defender 规则只能用于迁移清理，不能重新激活；其 broad block 会压过 loopback allow，混合地址族及 ANY+端口属性也不能表达原计划。
+## 9. 网络隔离
 
-`WfpBackend` 在 ALE AUTH_CONNECT、RECV_ACCEPT、LISTEN 的 v4/v6 层各设置按用户 SID 匹配的 fallback block；同一 sublayer 中更高 filter weight 的 TCP permit 仅匹配指定 loopback 地址和端口。客户端匹配 remote port，监听/接收匹配 local port；绑定权限必须显式开启。所有对象持久化，关闭 engine 或 broker 崩溃不会撤掉 deny。
+### 9.1 Canonical FirewallPlan v2
 
-BFE 分配的高优先级 sublayer weight 与计划绑定后写入 providerData，并在事务提交前及后续 verify 中严格回读；filter verifier 检查完整 owned set、SID descriptor、条件、动作及 behavioral flags，只容许系统自动加入的 INDEXED bit。permit 不清除 action-write right，不能绕过其他 provider 的拒绝。
+`FirewallPlan` version 2 只保存 canonical network intent，不再用重叠 Defender block/allow 规则表达代理例外。prefix hash 覆盖：
 
-网络意图先写 journal，runner 先 suspended 创建、记录 PID/creation time，随后 Resume 和握手。release 在 Job/root 静止后才撤销过滤；失败保留 lease 与网络限制。`reconcile_stale` 仅清理自身 provider/旧 Defender group 的非活动 prefix，保留其他 namespace 和活动计划，失败阻止 readiness。AppContainer 出站 exemption 按唯一 package SID 合并、回读、撤销；inbound authorization 未配置时拒绝 local binding。详见 [NETWORK_ISOLATION.md](NETWORK_ISOLATION.md)。
+```text
+plan version + account SID + network mode + loopback ports + allow_local_binding
+```
 
-### 4.10 Private Desktop
+每个计划生成 IPv4/IPv6、Connect/Receive/Listen 的 ALE filter intent：
 
-`PrivateDesktop` 创建 broker 选定的 `winsta0\\AgentSandbox-<session-id>` desktop，保存 participant DACL 原始 descriptor，并给 account SID 与 session SID 加 Allow ACE。回收或 recovery 时恢复原 DACL，再关闭 desktop handle。
+- 默认 block；
+- ProxyOnly 的 loopback connect 允许指定 remote port；
+- allowLocalBinding 的 loopback receive/listen 允许指定 local port；
+- 没有显式端口时没有隐式全端口或 wildcard allowance；
+- UDP 没有隐式例外；
+- receive/listen 两端限定 loopback；
+- wildcard listen 不被允许。
 
-`ProcessSpec.desktop` 只接受 broker 选择的 `window-station\\desktop` 形式，防止 Agent 注入任意 desktop 名称。
+### 9.2 WfpBackend
 
-### 4.11 Named Pipe 与 IPC
+`WfpBackend` 使用持久 Windows Filtering Platform provider、sublayer 和 filters：
 
-协议位于 `src/ipc.rs`，线格式为：
+- provider namespace 按 configured firewall group 确定；
+- provider、sublayer、filter key 稳定生成；
+- sublayer 由 BFE 分配实际 weight 后，事务内写入 durable providerData；
+- 低于 `0xe000` 的 priority band 会拒绝启动；
+- filter match 绑定 `ALE_USER_ID` 的 account SID security descriptor；
+- 覆盖 AUTH_CONNECT、RECV_ACCEPT、LISTEN 的 IPv4/IPv6 六类 ALE 层；
+- verify 覆盖 provider、layer、sublayer、SID、action、weight、条件和 flags；
+- WFP 使用 non-dynamic engine，broker crash 不会在 Job descendants 退出前自动撤销 deny。
+
+同一账户同一计划可以共享 prefix；同一账户的冲突网络计划并发时拒绝。release 只在最后一个引用消失后删除 prefix。startup 会按 provider namespace 枚举并清理 stale filters/sublayers，保留 active prefix 和其他 provider 的对象。
+
+`NetFwBackend` 保留 profile 检查、旧 Defender group/name 枚举和 legacy cleanup，不再作为新网络 enforcement 的主路径。
+
+### 9.3 网络恢复边界
+
+coordinator 在创建 WFP 对象前写入 network intent journal。release 前要确认 Job active process 已经归零、root 和 descendants 已退出；如果 terminate/quiesce barrier 失败，denies、grants、Job handle 和 journal 会保留，不能提前撤销网络限制。
+
+AppContainer proxy-only 还需要 package SID 的 loopback exemption。该 exemption 有 ownership journal，只撤销本 service 自己添加的 SID；`allow_local_binding=true` 在 AppContainer inbound authorization 未配置时显式拒绝。
+
+## 10. Runner IPC
+
+### 10.1 IpcFrame v1
+
+Runner channel 使用 `src/ipc.rs` 的 protocol version `1`：
 
 ```text
 4 bytes little-endian payload length
 JSON(IpcFrame)
 ```
 
-`IpcFrame` 字段：`version`、`sequence`、`session_id`、`message`。当前协议版本为 `1`，单帧上限为 `1 MiB`。`FrameDecoder` 支持 partial read 和一次输入多个 frame。
+单帧上限为 1 MiB。`IpcFrame` 包含 `version`、`sequence`、`session_id` 和 `message`。
 
-消息类型包括：
+首帧是 `SpawnReady`，必须：
 
-| 消息 | 方向 | 作用 |
-| --- | --- | --- |
-| `SpawnReady` | runner → broker | 首帧握手，包含 PID、image hash、policy hash |
-| `SpawnRequest` | broker → runner | 启动 workload |
-| `Stdout` / `Stderr` | runner → broker | workload 输出 |
-| `Stdin` / `CloseStdin` | broker → runner | 输入控制 |
-| `Resize` | broker → runner | ConPTY 尺寸变化 |
-| `Terminate` | broker → runner | 终止 workload |
-| `Exit` | runner → broker | workload 退出码 |
-| `Error` | 双向 | 结构化失败 |
+- `sequence=0`；
+- session id 匹配；
+- PID 等于刚创建的 runner PID；
+- image hash 等于 setup/runner verification hash；
+- policy hash 等于 session snapshot hash。
 
-Windows named pipe 侧使用随机名、`FILE_FLAG_FIRST_PIPE_INSTANCE`、message mode、overlapped I/O、连接/读写超时和 SDDL allow-list。服务在 accept 后读取 client PID，必须与刚创建的 runner PID 匹配。
+后续 broker→runner control sequence 和 runner→broker event sequence 都必须严格递增。broker 端 `IpcEventValidator` 检查 session、sequence、active workload、终态和输出预算。
 
-握手不使用普通序列：首帧 `sequence=0`，要求 session id、PID、runner image hash 和 policy hash 全部一致。后续 runner event 必须严格递增；broker 端 `IpcEventValidator` 还会检查 session id、每个 workload 的 active/终态、stdout+stderr 预算和重复/重放。跨顺序 workload 保留全局 sequence、重置单 workload 预算；前一个 workload 未发送 Exit/Error 时再次 Spawn 会被拒绝。
+### 10.2 Runner workload loop
 
-### 4.12 Runner runtime
+一个 runner session 可以顺序处理多个 workload：
 
-`sandbox-runner.exe` 不能直接作为普通命令执行：缺少 `--pipe`、`--session`、`--policy-hash` 或 `--image-hash` 时退出码为 `78`。正常启动后：
+1. broker 发 `SpawnRequest`；
+2. runner 做第二次 executable/cwd/argv/environment 校验；
+3. workload 以 `ProcessSpec` 创建，支持 pipe 或 ConPTY；
+4. runner 先发送 `SpawnStarted(process_id)`；
+5. bounded queue 转发 stdout/stderr；
+6. `maxOutputBytes` 是 workload 级共享预算，超限时 kill Job、排空输出，并只发送一个终态 Error；
+7. watchdog 按 `timeoutMs` 终止 workload；
+8. root 退出后主动收敛 Job tree，不允许 detached descendants 继续运行；
+9. 等待 stdin、输出流和 ConPTY 完成后发送 `Exit` 或 `Error`；
+10. workload terminal 后 validator reset workload budget，但 session sequence 保持单调。
 
-1. 连接 broker 创建的 named pipe；
-2. 发送 `SpawnReady`；
-3. 顺序处理多个 `SpawnRequest`，但同一时间只允许一个 active child；
-4. 对 executable、cwd、argv、环境变量做第二次校验；
-5. 使用受限 runner token 启动 workload；
-6. 由独立线程读取 stdout/stderr；
-7. stdout/stderr 经有界队列进入单一事件循环，`SpawnStarted` 先于任何输出；
-8. 超出 `maxOutputBytes` 或 `timeoutMs` 时终止 workload Job，清理期间丢弃后续输出；
-9. 等待进程退出、输出 EOF、ConPTY 关闭和输入线程关闭后，只发送一个终态 `Exit` 或 `Error`，session 可继续接受下一个 Spawn。
+同一 session 中并发 Spawn 会在准备资源前被拒绝。pipe 断开、malformed event、runner 无事件退出或 control write 失败都会终止 runner Job、关闭失效 transport、写回 recovery，并阻止继续使用该 lease。
 
-runner 自身是“受限执行代理”，不是第二个策略引擎。broker coordinator 仍会在发送 Spawn 前重新验证 policy、cwd、deny-read 快照、环境变量和 TTY。
+## 11. Recovery 和持久状态
 
-## 5. 关键时序
+### 11.1 持久文件
 
-### 5.1 Service 启动与 readiness
+| 文件 | 作用 |
+| --- | --- |
+| setup marker | schema/runtime/account/firewall/runner hash 的安装声明 |
+| provisioning config | service 路径、后端选择、control pipe 和 catalog 路径 |
+| policy catalog | 管理员 policy grants 和 caller SID |
+| service-state | starting/ready/degraded/stopping/stopped 和安全错误摘要 |
+| capabilities registry | local-group SID、ownership 和 stale capability |
+| recovery registry | session 资源、ACL、WFP、desktop、profile、runner 和 lifecycle |
+| profile lease | guardian 与账户 profile 的所有权和恢复状态 |
+| diagnostics log | structured service events 和 failure summaries |
 
-```mermaid
-sequenceDiagram
-    participant SCM as Windows SCM
-    participant B as sandbox-broker
-    participant App as ProvisionedServiceApplication
-    participant C as WindowsCoordinatorBackend
-    participant FS as setup/config/registries
-    participant Win as Windows APIs
+这些文件使用 schema validation、unknown-field rejection、临时文件、flush/sync 和 atomic replace。
 
-    SCM->>B: StartService / --service
-    B->>FS: Load ProvisioningConfig
-    B->>App: start()
-    App->>FS: Load SetupSnapshot + runner image
-    App->>FS: Read DPAPI protected credential
-    App->>Win: LogonUserW(LOGON32_LOGON_BATCH)
-    App->>Win: Build local-group capability provider
-    App->>Win: Create NetFwBackend
-    App->>C: startup(setup, active_sessions)
-    C->>Win: Verify account SID, runner file, firewall profiles
-    C->>FS: Reconcile stale capability/resource leases
-    C->>FS: Write service-state=starting/ready
-    C-->>App: startup ready
-    App-->>SCM: SERVICE_RUNNING
-```
+### 11.2 RecoveryLease
 
-若任一阶段失败，service state 写入 `degraded`，SCM 不进入 running，broker 不接受 workload。
+当前 `RecoveryLease` 可记录：
 
-### 5.2 创建 session
+- session id、policy hash、lifecycle；
+- capability bindings；
+- temp path；
+- committed ACL snapshots；
+- pending ACL snapshots（mutation 前的 write-ahead intent）；
+- shared ACL paths、key、baseline 和 expected DACL；
+- canonical/legacy Firewall plan；
+- desktop、window station 名称和原始 descriptor；
+- AppContainer profile 名称、pending profile 名称、package SID；
+- loopback exemption ownership；
+- runner PID、process creation FILETIME、pipe name。
 
-```mermaid
-sequenceDiagram
-    participant A as Agent/API adapter
-    participant P as SessionProvisioner
-    participant C as WindowsCoordinatorBackend
-    participant G as Capability provider
-    participant R as Runner/pipe
+### 11.3 Startup reconcile
 
-    A->>P: create session(policy)
-    P->>P: Policy::resolve -> PolicySnapshot/hash
-    P->>C: verify_host
-    P->>G: bind capabilities
-    P->>C: create private temp + ACL
-    P->>C: apply ACL + deny-read materialization/monitor
-    P->>C: build/apply/verify FirewallPlan
-    P->>C: create RestrictedToken + PrivateDesktop
-    P->>C: create pipe + runner Job/process
-    C->>R: launch with session/policy/image hash
-    R->>C: SpawnReady(seq=0)
-    C->>C: validate PID/session/policy/image hash
-    C-->>P: runner handshake success
-    P-->>A: expose Session
+启动恢复的原则是“先收敛进程和 ownership，再恢复路径和网络”：
 
-    Note over P,C: 任一步失败 -> cleanup(ResourceLease) -> 不暴露 Session
-```
+1. 读取并验证 recovery registry；
+2. 对 stale runner 使用 PID + creation FILETIME 核对，终止后等待退出；
+3. 恢复/重建 shared ACL ledger；
+4. 发现 active lease 的 shared grant 无法 rehydrate 时 fail-closed；
+5. 清理 stale WFP filters、legacy Defender rules 和 loopback exemption；
+6. 恢复 desktop/station descriptor；
+7. 删除 stale AppContainer profile、temp、capability group；
+8. 只有完整清理或明确保留待重试状态后，才允许 service Ready。
 
-### 5.3 Spawn、输出和退出
+恢复失败的 lease 不会被从 journal 删除。`RecoveryProgress` 只移除成功完成的 lease，其余记录和首个失败错误会保留。
 
-```mermaid
-sequenceDiagram
-    participant A as Agent/API adapter
-    participant C as Coordinator
-    participant R as sandbox-runner
-    participant W as workload
+## 12. Service stop、健康和错误模型
 
-    A->>C: SpawnRequest
-    C->>C: check policy/cwd/env/TTY/deny-read
-    C->>R: SpawnRequest(seq=n)
-    R->>R: second validation + env_clear
-    R->>W: Create child
-    W-->>R: stdout/stderr
-    R-->>C: Stdout/Stderr(seq++)
-    C->>C: IpcEventValidator.accept
-    A->>C: Stdin / Resize / Terminate
-    C->>R: control frame
-    R->>W: stdin/kill/resize
-    W-->>R: exit
-    R-->>C: Exit or Error
-    C-->>A: event/status
-```
-
-## 6. 资源生命周期与恢复
-
-### 6.1 Session 资源清单
-
-| 资源 | 创建阶段 | 持有者 | 释放方式 | 崩溃后恢复 |
-| --- | --- | --- | --- | --- |
-| Capability local groups | bind | capability provider | revoke，临时组按 created 标志删除 | `capabilities.json` stale reconcile |
-| Session temp | create_temp | `SessionTemp`/lease | `remove_dir_all` | recovery journal 删除 |
-| Workspace/temp ACL | apply_acl/create_temp | ACL snapshots | 逆序 restore | recovery journal 恢复 descriptor |
-| Firewall rules | apply_firewall | `FirewallPlan` | remove by stable names | recovery journal remove |
-| Restricted Token | create_runtime | Windows lease | handle Drop | 进程/句柄关闭 |
-| Private Desktop | create_runtime | Windows lease | restore DACL + close | descriptor recovery |
-| Named Pipe | handshake | Windows lease | handle Drop/disconnect | runner/pipe stale record |
-| Runner Job/process | handshake | `SpawnedProcess` | graceful terminate，超时 Job kill | recovery runner PID terminate |
-| Read monitor | apply_acl | Windows lease | Drop + join worker | session lease 清理 |
-
-### 6.2 原子持久化
-
-以下状态文件都使用 schema version、`deny_unknown_fields` 或显式 validate、临时文件、flush/sync 和原子 replace：
-
-- `setup.json`：安装 marker；
-- `service-state.json`：`starting`、`ready`、`degraded`、`stopping`、`stopped`；
-- `capabilities.json`：capability group lease；
-- `recovery.json`：完整资源 lease。
-
-`RecoveryLease` 记录 policy hash、bindings、temp path、ACL snapshots、Firewall plan、desktop descriptor、runner PID、pipe name、创建时间和 lifecycle（`provisioning`、`ready`、`terminating`、`exited`）。启动恢复顺序会先终止仍存活的 stale runner，再清理 Firewall、ACL、temp、desktop 和 capability，失败项保留在 journal 中等待重试。
-
-### 6.3 Pipe 断开处理
-
-`read_event()` 读取 pipe 失败时会检查 runner 是否仍在运行；如果仍在运行，立即终止其 Job，标记 lease 为 `exited`，持久化 recovery，再把 IPC 错误返回。这样可以避免 runner 脱离 broker 后继续在后台运行。
-
-## 7. 安全模型与不变量
-
-### 7.1 信任边界
+### 12.1 Stop 顺序
 
 ```text
-Agent / API client        不可信输入，不持有 Windows authority
-        |
-        v
-Broker / Service           受保护的控制面，唯一创建 token、ACL、Firewall、Job 的主体
-        |
-        v
-Restricted Runner          已受限 token 下的协议代理，只能使用 broker 已分配的资源
-        |
-        v
-Workload child             最低权限执行目标，受 Job、ACL、Firewall、Desktop、stdio 约束
+停止接受新控制连接
+  -> cancel/join control listener
+  -> 枚举 active sessions
+  -> 发送 runner Terminate
+  -> 等待 grace period
+  -> 超时终止 Job tree 并等待 handles
+  -> 停止 read monitors / AppContainer
+  -> 释放 loopback/WFP/ACL/temp/desktop/capability
+  -> unload profile guardian
+  -> 写 stopped marker
+  -> SERVICE_STOPPED
 ```
 
-### 7.2 关键不变量
+任一步失败都保留 recovery lease 和诊断，不能因为 service 要停止就删除尚未确认的 deny/grant。
 
-1. **不使用 ambient user fallback**：Windows backend、InMemoryBroker 和 CLI 在 setup/backend 不可用时都拒绝执行；
-2. **策略不可变**：session 保存完整 `PolicySnapshot`，后续操作按 hash 关联；
-3. **SID 来源单一**：account SID 来自 `LogonUserW` token user；capability SID 来自 broker 创建/读取的 local group；Agent 不能直接提交 SID 作为 authority；
-4. **runner 身份绑定**：PID、session id、policy hash、image hash 和 protocol version 必须同时匹配；
-5. **进程先入 Job 后运行**：创建 suspended，加入 Job 后 Resume；
-6. **显式句柄继承**：只传递三路 stdio 或 ConPTY 端点；
-7. **网络默认拒绝**：account-scoped outbound/inbound block 是计划的基础规则，loopback 是显式例外；
-8. **ACL 失败可回滚**：写入前保存 descriptor，验证失败逆序恢复；
-9. **资源未完全准备不暴露 session**：handshake 是 provision 的提交点；
-10. **错误不泄露秘密**：`SandboxError` 不包含密码、完整环境块或命令参数；service state 只写 stage/API/message 摘要；
-11. **持久状态可恢复**：所有跨重启资源都应有 registry/journal 记录，release 成功后才移除记录。
+### 12.2 Structured error
 
-### 7.3 输入验证层次
+`SandboxError` 携带：
 
-同一输入可能经过多层检查：
+- `stage`；
+- `api`；
+- 可选 Win32 code；
+- session id；
+- policy hash；
+- backend；
+- 安全摘要 message。
 
-- policy resolve：绝对路径、root 覆盖、网络、进程和环境策略；
-- coordinator：session policy 下的 cwd、denyRead、环境变量、TTY 和 deny-read snapshot；
-- runner runtime：绝对 executable/cwd、NUL、环境名称和值、单 active child；
-- Windows primitive：SID、desktop、reparse point、ACL root、句柄和 API 返回值；
-- broker event validator：session、sequence、终态和累计输出预算。
+错误不会写入密码、完整环境块、命令参数或秘密。`ServiceDiagnostics` 会将错误转换成不泄露敏感内容的 `FailureSummary`，并将 state marker 与 JSONL diagnostics log 一起更新。
 
-这种重复验证是有意设计：runner 或 IPC 任一层出现实现错误时，broker 仍有第二道边界。
+## 13. 当前实现状态
 
-## 8. 服务部署与运维
+### 13.1 已经落地
 
-### 8.1 构建产物
+- 认证控制 pipe 和 control protocol v2；
+- caller SID/integrity、Hello、request-id replay、session owner 校验；
+- policy catalog、hash reference、只能收紧的 constraints 和 control-plane protection；
+- WFP 持久 filter、完整 verify、stale reconcile 和 shared account plan；
+- AppContainer profile、package SID ACL、低盒 runner 和 loopback ownership；
+- deny-read 与 deny-write materialization；
+- shared ACL refcount、baseline/expected DACL、对象 identity 和 external drift 检测；
+- profile guardian、服务健康检查、两次 crash recovery 配置；
+- ConPTY、workload scoped output/timeout、SpawnStarted、poll event 和 bounded queue；
+- 并行 session、顺序 workload、broker crash recovery、service stop drain 的测试和脚本入口；
+- PowerShell/cmd/Python/Node/CNG/DLL/ConPTY 兼容性矩阵描述和管理员验收脚本。
 
-```text
-sandbox-broker.exe   Windows Service/SCM 入口
-sandbox-runner.exe   受限 runner 入口
-agent_sandbox        库：policy、API、coordinator、IPC、Windows backend
-```
+### 13.2 仍然是明确限制
 
-### 8.2 服务命令
+1. **默认严格读取隔离未完成**：Snapshot ACL 不把所有 read roots 变成 object-level confinement；deny glob 和动态对象仍然是 bounded snapshot 语义。
+2. **AppContainer 仍是 partial**：平台默认 read grants 可能超过 policy；最小 staged LPAC child 已验证，但 `cmd.exe` 等系统依赖必须显式 stage；MXC provider 未安装时只能拒绝。
+3. **同一专用账户不是互不信任隔离**：同账户的多个 session 共享账户身份，capability/ACL/Job 可以隔离资源，但不能把同一账户下的主体当成相互不信任的安全域。
+4. **严格 token GUI 兼容性仍有限**：普通 AppContainer GUI/CNG 路径已有证据，Restricted Token 的完整 session 0 GUI compatibility 仍标记为 unsupported/未验证。
+5. **网络仍受主机策略影响**：企业 GPO、其他 provider 的 hard permit、IPv6 host policy、外部 NIC 和低盒代理流量组合必须在目标主机单独验收。
+6. **provisioning 不是安装器**：账户创建、密码轮换、profile/目录初始 ACL、WFP BFE 环境、catalog 发布和管理员权限仍需要受保护的部署流程。
+7. **跨进程并发和外部修改仍需运行态策略**：control client 断开、长时间未消费 ReadEvent、外部管理员同时修改 ACL/WFP/loopback 列表时，需要监控和告警配套。
+
+## 14. 验证和证据
+
+### 14.1 Rust 回归
 
 ```powershell
-# 安装服务，config 路径必须是绝对路径
-sandbox-broker.exe --install-service --config C:\ProgramData\WindowsAgentSandbox\provisioning.json
-
-# SCM 启动的实际服务入口
-sandbox-broker.exe --service --config C:\ProgramData\WindowsAgentSandbox\provisioning.json
-
-# 删除服务
-sandbox-broker.exe --uninstall-service
-```
-
-安装命令使用当前 executable 的绝对路径和显式 config 参数调用 `CreateServiceW`；安装本身不会绕过 readiness gate。
-
-### 8.3 目录和权限建议
-
-生产 provisioning 应先创建并锁定专用 sandbox 父目录，再配置 workspace/temp ACL。不要直接把盘符根、UNC share 根或含有 reparse chain 的目录交给 ACL 阶段。建议将以下文件放在只有 service 管理员和受保护 service account 可写的目录：
-
-```text
-setup.json
-sandbox-runner.exe
-password.dpapi
-provisioning.json
-capabilities.json
-recovery.json
-service-state.json
-temp\\<session-id>\\
-```
-
-`provisioning.json` 不保存明文密码；DPAPI machine blob 的读取权限必须由安装阶段锁定。
-
-### 8.4 就绪与故障观察
-
-`service-state.json` 是首要 readiness 观测点：
-
-- `starting`：正在验证 setup 或执行恢复；
-- `ready`：host verify 和 recovery reconcile 均成功，可以接受 session；
-- `degraded`：启动或运行中发生不可恢复/待重试错误；
-- `stopping`：正在优雅终止活动 session。
-
-`SandboxError` 统一包含 `stage`、`api`、可选 Win32 code、session id、policy hash、backend 和安全摘要，适合写入结构化日志。
-
-## 9. 当前实现评估
-
-### 9.1 已具备的强项
-
-- 策略规范化和 hash 身份稳定，能避免同义输入产生不同 session 边界；
-- coordinator 的资源顺序和 cleanup 事务清晰，已有故障注入测试；
-- Windows token、Job、stdio、ACL snapshot、Firewall verify、Desktop DACL、named pipe handshake 均有明确的 fail-closed 检查；
-- runner image 有固定路径和 SHA-256 绑定，不依赖 `PATH`；
-- service startup gate、SCM stop drain、pipe disconnect kill 和 recovery registry 已形成闭环；
-- `compatibility::compatibility_matrix()` 固化 PowerShell/cmd/Python/Node/CNG/DLL smoke 描述；管理员脚本只验证真实 SCM 生命周期和宿主依赖，不把 ambient 执行当作沙箱结果；
-- registry 和 marker 采用原子写入，降低半写文件被误判为已完成状态的风险；
-- 代码默认不把 capability SID 直接暴露给 Agent，降低权限身份混用风险。
-
-### 9.2 当前最重要的缺口
-
-1. **外部控制面仍需真实验收**：authenticated named-pipe endpoint、OS token 鉴权、Hello/sequence/replay gating 和 service dispatch 已落地；仍需在真实 host 验证客户端并发、事件订阅、取消幂等和断开恢复。
-2. **读取隔离尚未完整验收**：AppContainer 分支已创建真实普通低盒并回读验证；LPAC 直接进程访问检查通过，LPAC runner child 创建仍报 Access Denied。仍需消除 deny glob 竞态和 ACL/journal crash window，并完成隔离身份兼容矩阵和重启恢复。
-3. **TTY 仍需隔离身份验收**：runner 内部已贯通 ConPTY，当前用户下通过真实输入、resize、关闭、超时及顺序复用测试；仍需验证专用账户、private desktop 和未来低盒 token 下的行为。
-4. **`preserveDescendants` 语义未实现**：当前 Job 默认 kill-on-close，产品应明确是删除该选项、实现安全的受控 breakaway，还是把它固定声明为不支持。
-5. **安装/修复流程仍在 service 外部**：账户创建、密码轮换、local group standing grant、workspace 父目录 ACL 和 firewall drift 修复需要一个受保护 provisioning 工具或安装器。
-6. **端到端 Windows 验证不足**：仓库现在提供管理员 SCM install/start/stop/crash-restart 脚本和兼容性矩阵预检；仍需要在真实 provisioned host 运行它，并记录真实 Firewall profile、非英文用户名、Unicode argv、PowerShell/cmd/Python/Node、长路径、GUI 初始化和多 workload 结果。
-7. **并发策略需要显式化**：当前 `WindowsLease` 以 mutex 保护，runner 同一 session 只允许一个 active child；未来 RPC 层必须定义 session 级操作串行化、event backpressure、客户端断开和取消幂等。
-
-## 10. 推荐的后续演进顺序
-
-### P0：闭合产品控制面
-
-- 新增 service 内部的 `Broker` 实现或 adapter；
-- 选择受保护的客户端传输（建议继续使用 broker-owned named pipe 或本机 RPC，而不是开放监听端口）；
-- 为 CreateSession/Spawn/Terminate/Release 加请求 id、调用方身份、超时、取消和事件流；
-- 将 `SpawnResponse` 与现有 `send_spawn/read_event` 事件模型统一，避免库 API 和 Windows backend 两套语义。
-
-### P1：完成策略执行一致性
-
-- 为 denyWrite 的 concrete materialization、Deny ACE、snapshot、revalidate 增加真实管理员端到端矩阵；
-- 在 provisioned service 下复验已贯通的 TTY/ConPTY、resize、stderr 合并和客户端事件语义；
-- 为 `preserveDescendants` 给出明确的支持/拒绝结果；
-- 将 policy limitations 从静态字符串升级为结构化 capability/limitation 枚举。
-
-### P2：生产运维与验证
-
-- 提供 provisioning/repair CLI：账户、DPAPI credential、目录、组、Firewall 和 service config 的幂等管理；
-- 增加真实 Windows 集成测试和故障注入：SCM stop、断电、进程 kill、ACL 写入中断、Firewall COM 失败、pipe 超时、runner 替换；
-- 增加权限审计和启动 drift 报告，特别是 account SID、local groups、service directory DACL、Firewall group 和 runner file identity；
-- 为 recovery journal 增加保留时间、失败告警和人工修复工具。
-
-## 11. 验证记录
-
-在当前工作区执行：
-
-```powershell
-cargo test
+cargo test --locked
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-结果：
+这些命令覆盖 policy、catalog、control frame、runner IPC、ACL identity、shared ledger、WFP intent、recovery、service transaction 和 Windows 原语输入校验。
 
-- `cargo test --locked`：75 个单元测试及 33 个真实 Windows 集成测试通过（2026-10-30）；
-- `cargo clippy --all-targets --all-features -- -D warnings`：通过；
-- 测试覆盖策略解析、路径边界、IPC frame、runner hash、setup marker、ACL 辅助逻辑、capability registry、recovery registry、Windows 原语输入校验和 coordinator rollback；
-- 上述测试不证明 SCM、Firewall、专用账户 ACL、Private Desktop、隔离身份下 ConPTY 或跨重启恢复在目标生产主机上可用，后者需要 Windows 集成测试和受控 provisioning 环境。
+### 14.2 Windows 管理员验收入口
 
-## 12. 代码索引
+```powershell
+# SCM、专用账户、profile guardian、认证 control pipe、并行 session、crash recovery
+.\scripts\windows-service-isolated-e2e.ps1
+
+# SCM lifecycle 和状态 marker
+.\scripts\windows-service-e2e.ps1
+
+# WFP metadata、stale reconcile 和 traffic matrix
+.\scripts\windows-wfp-e2e.ps1
+
+# PowerShell/cmd/Python/Node/CNG/DLL/ConPTY compatibility
+.\scripts\windows-compatibility-e2e.ps1
+```
+
+脚本要求预先完成账户、DPAPI、setup marker、runner hash、local group、WFP/Firewall 和 policy catalog provisioning。真实管理员证据保存在 `target/` 下的 JSON/JSONL 文件，不应把这些报告等同于所有生产主机都已达到 full isolation。
+
+### 14.3 证据解读
+
+仓库当前文档记录了：
+
+- 真实 SYSTEM service/session 0 的启动、停止、强杀和恢复；
+- 认证 control pipe 下的并行 session 和顺序 workload；
+- WFP metadata/traffic 观察和宿主 IPv6 policy skip；
+- AppContainer、ConPTY、PowerShell、cmd、Python、Node、CNG、DLL 初始化 smoke；
+- shared ACL/recovery drift 的单元和 Windows 集成测试。
+
+这些证据仍需结合目标 Windows 版本、企业 GPO、实际用户 profile、外部网络 provider 和部署目录权限重新验收。
+
+## 15. 后续演进优先级
+
+### P0：部署闭环
+
+- 提供幂等 provisioning/repair 工具，管理账户、profile、DPAPI、catalog、目录 ACL、capability groups 和 WFP namespace；
+- 将 control pipe client SDK、请求超时、取消、事件背压和幂等语义固化；
+- 对 `service-state`、diagnostics、recovery failure 和 guardian health 增加告警出口。
+
+### P1：隔离强度
+
+- 完成 LPAC child runner 或明确废弃该后端；
+- 评估 MXC provider 并在目标 Windows 版本上完成 capability/性能/恢复验收；
+- 明确同账户多 session 的信任模型，必要时为不互信主体分配独立账户；
+- 对 read roots、deny glob、hard link/junction、future object creation 做 object-level 或更强 sandbox backend。
+
+### P2：生产兼容性
+
+- 完善 session 0 GUI、Unicode/长路径、PowerShell profile、Python/Node native module、CNG/DLL、IPv6/GPO/外部 NIC 和代理流量组合测试；
+- 为 WFP、ACL、loopback exemption、profile lease 和 shared ledger 增加 drift health check；
+- 增加 recovery journal 的人工审计、迁移和安全删除工具。
+
+## 16. 代码和文档索引
 
 | 主题 | 文件 |
 | --- | --- |
-| 公共 API、session、InMemory broker | [`src/api.rs`](src/api.rs) |
-| 策略解析、路径和 hash | [`src/policy.rs`](src/policy.rs) |
+| 公共 Broker/session API | [`src/api.rs`](src/api.rs) |
+| 策略解析和 hash | [`src/policy.rs`](src/policy.rs) |
+| 管理员策略目录 | [`src/policy_catalog.rs`](src/policy_catalog.rs) |
+| 控制面协议 v2 | [`src/control.rs`](src/control.rs) |
+| Service Host/SCM | [`src/service_host.rs`](src/service_host.rs) |
+| Service diagnostics/state | [`src/service_diagnostics.rs`](src/service_diagnostics.rs)、[`src/service_state.rs`](src/service_state.rs) |
 | 事务协调器 | [`src/coordinator.rs`](src/coordinator.rs) |
-| IPC frame、握手、事件验证 | [`src/ipc.rs`](src/ipc.rs) |
-| runner image 验证 | [`src/runner.rs`](src/runner.rs) |
-| runner workload loop | [`src/runner_runtime.rs`](src/runner_runtime.rs) |
-| provisioning marker/config/state | [`src/setup.rs`](src/setup.rs)、[`src/provisioning.rs`](src/provisioning.rs)、[`src/service_config.rs`](src/service_config.rs)、[`src/service_state.rs`](src/service_state.rs) |
 | Windows coordinator | [`src/windows_backend/coordinator.rs`](src/windows_backend/coordinator.rs) |
-| token/account/secret | [`src/windows_backend/account.rs`](src/windows_backend/account.rs)、[`src/windows_backend/token.rs`](src/windows_backend/token.rs)、[`src/windows_backend/secret.rs`](src/windows_backend/secret.rs) |
-| ACL/读取隔离 | [`src/windows_backend/acl.rs`](src/windows_backend/acl.rs)、[`src/read_isolation.rs`](src/read_isolation.rs) |
-| Firewall | [`src/firewall.rs`](src/firewall.rs)、[`src/windows_backend/wfp.rs`](src/windows_backend/wfp.rs)、[`src/windows_backend/firewall.rs`](src/windows_backend/firewall.rs) |
-| Capability/local groups | [`src/capability.rs`](src/capability.rs)、[`src/windows_backend/local_group.rs`](src/windows_backend/local_group.rs) |
-| Job/process/ConPTY | [`src/windows_backend/job.rs`](src/windows_backend/job.rs)、[`src/windows_backend/process.rs`](src/windows_backend/process.rs)、[`src/windows_backend/pty.rs`](src/windows_backend/pty.rs) |
-| Desktop/named pipe | [`src/windows_backend/desktop.rs`](src/windows_backend/desktop.rs)、[`src/windows_backend/pipe.rs`](src/windows_backend/pipe.rs) |
-| Recovery | [`src/recovery.rs`](src/recovery.rs)、[`src/capability_registry.rs`](src/capability_registry.rs) |
-| Windows Service/CLI | [`src/service_host.rs`](src/service_host.rs)、[`src/windows_backend/service_application.rs`](src/windows_backend/service_application.rs)、[`src/bin/sandbox-broker.rs`](src/bin/sandbox-broker.rs)、[`src/bin/sandbox-runner.rs`](src/bin/sandbox-runner.rs) |
-
-
-### 控制事件轮询语义
-
-service `ReadEvent` 调用 `poll_event`，使用 PeekNamedPipe 只读取已到达的完整消息。
-无事件返回 `no_event`，不触发 timeout，也不持锁等待下一条事件；客户端负责延迟重试。
-断连、runner 已退出或非法事件会终止 runtime 并持久化 recovery。
-库的阻塞 `read_event` 保留原来的超时语义，不用于 service 控制请求。
-
-### Service 持久诊断与单一状态发布
-
-`service_diagnostics.rs` 提供 JSONL 生命周期事件，写入后 fsync，4 MiB 轮转并保留一份
-备份。bootstrap 在加载配置前记录到 config 父目录，成功解析后由 configured service_state
-指定运行期位置。只保存结构化失败元数据，不保存完整错误消息和敏感输入。
-同一 broker 进程的 marker/log instance ID 保持一致。
-
-Service host 负责 Starting/Ready/Stopping/Stopped/Degraded marker；宿主内 coordinator
-关闭自己的 marker writer，避免提前覆盖 Ready 或创建不同 instance ID。启动事务在
-application.start、endpoint prepare、日志及 marker 持久化完成后才允许 SCM Running。
-任一步失败都会调用 stop 并记录失败，Ready 写入失败不再留下未清理 application。
-standalone coordinator 的 startup_ready 也移到 ready marker 成功之后。
-
-当前真实启动测试只覆盖配置读取失败与非 SCM 进程的 dispatcher 1063；完整 SCM 和
-服务 session 0 行为仍需管理员验收。listener shutdown/join、长 startup checkpoint 和
-Event Log 仍是待办。
-
-### Control listener ownership
-
-ServiceControlListener 在启动事务内创建暂停线程；SCM Running 后才激活，ready 失败时
-Drop 可直接取消并 join 暂停线程。正常停止先 request_stop 阻止新请求并取消内核 I/O，
-之后 join 再清理 application。NamedPipeServer 不会在取消后重新入队 I/O；每个调用者
-负责等待自己的 OVERLAPPED completion，owner 保持句柄直到线程退出。
-
-已经准入的同步业务 callback 仍需完成后才能 join；本阶段消除了管道 30 秒等待，尚未
-为整个 provisioning 引入可取消上下文。7 项真实 Windows listener/pipe 测试通过，管理员
-SCM、长启动 checkpoint 和跨重启资源恢复仍需各自验收。
-
-### Reconcile 的进程身份与网络边界
-
-startup 先从 recovery journal 读取 stale lease，再核对 PID + creation FILETIME 并等待
-记录的 runner 退出，随后才回收 capability/Firewall/ACL。打开/查询/等待失败均拒绝
-继续 cleanup。PID 复用表示旧实例已不存在，不终止新实例；旧记录缺创建时间而 PID
-仍存活时拒绝自动处理。该策略依赖 provisioning 对 recovery journal 的保护。
-
-Firewall Automation 集合使用 IEnumVARIANT，支持对象 VARIANT、及时 VariantClear，
-检查 HRESULT 后再处理 fetched 数量。只读 inventory 已在当前宿主枚举 574 条规则；
-这证明枚举路径可用，不证明管理员 rule apply/remove 和网络策略已正确生效。
-
-RecoveryProgress 在批次结束时保存成功清理的删除结果与失败 lease，再将首个失败返回
-startup，避免“已保存重试状态”被当成恢复成功。跨启动 capability 的撤销确认使用
-LookupAccountSidW 的 ERROR_NONE_MAPPED，仍可解析或查询失败都会拒绝完成清理。
-
-### Per-session station ownership
-
-PrivateDesktop owns a noninteractive station plus desktop; setup uses a protected
-owner/System DACL and applies participant grants only to these session objects.
-Station selection and all library process creation share a process-context mutex;
-the previous station and thread desktop are restored, and failed restoration
-poisons future launches. This assumes a dedicated service process without external
-threads independently changing its UI context. Saved station descriptors join the
-recovery journal; only owned named-station bindings may be restored.
-
-AppContainer launches use a privilege-filtered AppContainerToken source with no
-legacy restricting SID list. Its API requires a package identity; source user and
-lowbox identity are verified before Resume. Traditional strict launches retain
-their original SID restriction policy. Current native GUI characterization marks
-strict as unsupported and AppContainer as supported; neither supplies administrator
-SCM/session-0 evidence. Detailed results and limitations are in DESKTOP_SCOPE.md.
-
-### SCM 与账户 profile 的实测进展
-
-服务名称现从 install command line 传递到 dispatcher；安装配置受限的 crash restart，
-非 crash 的启动失败 Stopped 不重启。Pending reporter 每秒更新 checkpoint，进入
-Running/Stopped 前先停止并 join。管理员已观察到 35 秒启动的 checkpoints 1..35。
-
-账户凭据使用独立 NUL-terminated 副本传给 LogonUserW，并遮蔽 secret Debug。账户
-user profile 在 service 中加载；AppContainer profile 与 native process creation 在
-对应账户 context 操作，再还原 broker 身份并验证真实低盒 token。runner canonical
-path 从已哈希 file handle 获取，仅对内核返回的合法 prefix 转换，保持 Agent 输入限制。
-
-专用账户/session 0 的顺序 cmd、带活动 workload 强杀后的自动 restart/reconcile、
-恢复后继续执行及正常停止已有原生证据。profile 引用现由独立 guardian 持有，加载前
-持久绑定进程实例，正常 release 或 broker process 退出后配对 unload；独占锁覆盖
-broker/guardian 生命周期，未确认卸载时拒绝新 load。两轮强杀及全部测试资源清理通过。
-详见 SCM_LIFECYCLE.md，完整工具矩阵、GUI、网络和 guardian 被强杀的恢复仍有独立边界。
+| 账户/token/profile | [`src/windows_backend/account.rs`](src/windows_backend/account.rs)、[`src/windows_backend/token.rs`](src/windows_backend/token.rs)、[`src/windows_backend/profile.rs`](src/windows_backend/profile.rs) |
+| AppContainer/读取隔离 | [`src/windows_backend/app_container.rs`](src/windows_backend/app_container.rs)、[`src/windows_backend/read_isolation.rs`](src/windows_backend/read_isolation.rs)、[`src/read_isolation.rs`](src/read_isolation.rs) |
+| ACL/shared ledger | [`src/windows_backend/acl.rs`](src/windows_backend/acl.rs) |
+| WFP/network | [`src/firewall.rs`](src/firewall.rs)、[`src/windows_backend/wfp.rs`](src/windows_backend/wfp.rs)、[`NETWORK_ISOLATION.md`](NETWORK_ISOLATION.md) |
+| Desktop/Job/process/ConPTY | [`src/windows_backend/desktop.rs`](src/windows_backend/desktop.rs)、[`src/windows_backend/job.rs`](src/windows_backend/job.rs)、[`src/windows_backend/process.rs`](src/windows_backend/process.rs)、[`src/windows_backend/pty.rs`](src/windows_backend/pty.rs) |
+| Runner IPC/runtime | [`src/ipc.rs`](src/ipc.rs)、[`src/runner_runtime.rs`](src/runner_runtime.rs)、[`src/bin/sandbox-runner.rs`](src/bin/sandbox-runner.rs) |
+| Recovery/capability registry | [`src/recovery.rs`](src/recovery.rs)、[`src/capability_registry.rs`](src/capability_registry.rs) |
+| Service application | [`src/windows_backend/service_application.rs`](src/windows_backend/service_application.rs) |
+| Compatibility matrix | [`src/compatibility.rs`](src/compatibility.rs)、[`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) |
+| Deployment/lifecycle notes | [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md)、[`APP_CONTAINER.md`](APP_CONTAINER.md)、[`DESKTOP_SCOPE.md`](DESKTOP_SCOPE.md)、[`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) |
+| Windows acceptance scripts | [`scripts/windows-service-isolated-e2e.ps1`](scripts/windows-service-isolated-e2e.ps1)、[`scripts/windows-wfp-e2e.ps1`](scripts/windows-wfp-e2e.ps1)、[`scripts/windows-compatibility-e2e.ps1`](scripts/windows-compatibility-e2e.ps1) |
