@@ -145,6 +145,7 @@ impl AclSnapshot {
 
     pub fn capture(path: &str) -> Result<Self, SandboxError> {
         let path = normalize_windows_path(path)?;
+        validate_path_components(&path)?;
         let identity = capture_acl_identity(&path)?;
         let wide_path = wide(&path);
         let mut descriptor = null_mut();
@@ -186,6 +187,7 @@ impl AclSnapshot {
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
+        validate_path_components(&self.path)?;
         if let Some(expected) = &self.identity {
             let current = capture_acl_identity(&self.path)?;
             if &current != expected {
