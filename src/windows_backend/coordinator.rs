@@ -1127,7 +1127,7 @@ impl WindowsCoordinatorBackend {
             .config
             .recovery_registry
             .as_ref()
-            .map(RecoveryRegistry::load)
+            .map(RecoveryRegistry::load_trusted)
             .transpose()?
             .unwrap_or_else(RecoveryRegistry::empty);
         if registry.has_legacy_acl_snapshots() {

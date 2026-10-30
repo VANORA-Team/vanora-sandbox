@@ -81,14 +81,15 @@ fn main() {
                 std::process::exit(78);
             }
         };
-        let registry =
-            match agent_sandbox::recovery::RecoveryRegistry::load(&config.recovery_registry) {
-                Ok(registry) => registry,
-                Err(error) => {
-                    eprintln!("sandbox-broker recovery audit: {error}");
-                    std::process::exit(78);
-                }
-            };
+        let registry = match agent_sandbox::recovery::RecoveryRegistry::load_trusted(
+            &config.recovery_registry,
+        ) {
+            Ok(registry) => registry,
+            Err(error) => {
+                eprintln!("sandbox-broker recovery audit: {error}");
+                std::process::exit(78);
+            }
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&registry.audit_summary()).expect("serialize audit")

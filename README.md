@@ -181,6 +181,9 @@ Control listener 的原生测试还会核对 dispatch 收到的 peer SID、PID �
 
 输出包含 lease/lifecycle、runner identity、pending ACL/profile、shared grant 和 legacy
 snapshot 数量，适合 startup failure 或人工 migration 前留存证据。
+Windows service startup 和该 audit 命令会通过 trusted-file gate 读取 recovery registry，
+检查受信 owner/DACL、reparse、hard-link 和大小；普通 registry loader 只用于平台中立
+测试与迁移工具。
 
 ### Service 启动诊断
 

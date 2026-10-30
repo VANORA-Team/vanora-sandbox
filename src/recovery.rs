@@ -128,6 +128,24 @@ impl RecoveryRegistry {
         Ok(registry)
     }
 
+    /// Load a registry through the Windows authority-file gate. The ordinary
+    /// `load` method remains available for platform-neutral migration/tests;
+    /// service startup and administrative audit must use this variant.
+    pub fn load_trusted(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        if !path.as_ref().exists() {
+            return Ok(Self::empty());
+        }
+        #[cfg(windows)]
+        let bytes = crate::windows_backend::read_trusted_file(path.as_ref(), 16 * 1024 * 1024)?;
+        #[cfg(not(windows))]
+        let bytes = fs::read(path.as_ref())
+            .map_err(|error| recovery_io("read recovery registry", error))?;
+        let registry: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| recovery_error(format!("invalid recovery registry: {error}")))?;
+        registry.validate()?;
+        Ok(registry)
+    }
+
     pub fn upsert(&mut self, lease: RecoveryLease) -> Result<(), SandboxError> {
         self.validate()?;
         validate_lease_identity(&lease)?;
