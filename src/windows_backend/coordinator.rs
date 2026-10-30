@@ -24,7 +24,10 @@ use crate::service_state::{ServiceLifecycle, ServiceState};
 
 use super::JobLimits;
 use super::account::AccountToken;
-use super::acl::{AclSnapshot, apply_writable_root, writable_root_acl_paths};
+use super::acl::{
+    AclSnapshot, SharedAclGrant, acquire_shared_writable_root, release_shared_writable_root,
+    shared_acl_snapshot, writable_root_acl_paths,
+};
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
@@ -157,6 +160,7 @@ struct WindowsLease {
     temp: Option<SessionTemp>,
     acl_snapshots: Vec<AclSnapshot>,
     pending_acl_snapshots: Vec<AclSnapshot>,
+    shared_acl_grants: Vec<SharedAclGrant>,
     firewall_plan: Option<FirewallPlan>,
     token: Option<SessionToken>,
     desktop: Option<PrivateDesktop>,
@@ -371,6 +375,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     temp: None,
                     acl_snapshots: Vec::new(),
                     pending_acl_snapshots: Vec::new(),
+                    shared_acl_grants: Vec::new(),
                     firewall_plan: None,
                     token: None,
                     desktop: None,
@@ -453,14 +458,19 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|temp| temp.path().to_string_lossy().into_owned())
                 .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
         })?;
-        if let Err(error) = apply_writable_root(&path, &_bindings.temp_sid) {
-            for snapshot in snapshots.iter().rev() {
-                let _ = snapshot.restore();
+        let grants = match acquire_shared_writable_root(&path, session_id, &_bindings.temp_sid) {
+            Ok(grants) => grants,
+            Err(error) => {
+                let _ = self.persist_recovery(session_id);
+                return Err(error);
             }
-            let _ = self.persist_recovery(session_id);
-            return Err(error);
-        }
-        self.commit_acl_snapshots(session_id, snapshots)?;
+        };
+        self.with_lease_mut(session_id, |lease| {
+            lease.shared_acl_grants.extend(grants);
+            lease.pending_acl_snapshots.clear();
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)?;
         Ok(Some(path))
     }
 
@@ -478,14 +488,20 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|path| AclSnapshot::capture(path))
                 .collect::<Result<Vec<_>, _>>()?;
             self.journal_pending_acl(session_id, &snapshots)?;
-            if let Err(error) = apply_writable_root(root, &bindings.workspace_sid) {
-                for snapshot in snapshots.iter().rev() {
-                    let _ = snapshot.restore();
-                }
-                let _ = self.persist_recovery(session_id);
-                return Err(error);
-            }
-            self.commit_acl_snapshots(session_id, snapshots)?;
+            let grants =
+                match acquire_shared_writable_root(root, session_id, &bindings.workspace_sid) {
+                    Ok(grants) => grants,
+                    Err(error) => {
+                        let _ = self.persist_recovery(session_id);
+                        return Err(error);
+                    }
+                };
+            self.with_lease_mut(session_id, |lease| {
+                lease.shared_acl_grants.extend(grants);
+                lease.pending_acl_snapshots.clear();
+                Ok(())
+            })?;
+            self.persist_recovery(session_id)?;
         }
         match self.config.read_isolation_backend {
             ReadIsolationBackendKind::SnapshotAcl => {
@@ -950,6 +966,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 }
             }
         }
+        if let Err(error) = release_shared_writable_root(&owned.shared_acl_grants) {
+            first_error.get_or_insert(error);
+        }
+        owned.shared_acl_grants.clear();
         for snapshot in owned.pending_acl_snapshots.iter().rev() {
             if let Err(error) = snapshot.restore() {
                 first_error.get_or_insert(error);
@@ -1213,6 +1233,14 @@ impl WindowsCoordinatorBackend {
         };
         let lease = self.with_lease_mut(session_id, |lease| {
             let mut acl_snapshots = lease.acl_snapshots.clone();
+            let mut shared_paths = BTreeSet::new();
+            for grant in &lease.shared_acl_grants {
+                if shared_paths.insert(grant.path.clone()) {
+                    if let Some(snapshot) = shared_acl_snapshot(&grant.path) {
+                        acl_snapshots.push(snapshot);
+                    }
+                }
+            }
             let (app_container_name, app_container_sid) =
                 if let Some(app_container) = &lease.app_container {
                     let app_container = app_container.lock().map_err(|_| {

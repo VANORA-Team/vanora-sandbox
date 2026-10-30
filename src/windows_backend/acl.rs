@@ -130,6 +130,70 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
     Ok(())
 }
 
+pub(crate) fn acquire_shared_writable_root(
+    root: &str,
+    owner: Uuid,
+    sid: &str,
+) -> Result<Vec<SharedAclGrant>, SandboxError> {
+    let root = normalize_windows_path(root)?;
+    let paths = writable_root_acl_paths(&root)?;
+    let root_grant =
+        acquire_shared_acl(&paths[0], owner, sid, WORKSPACE_WRITE_PERMISSIONS, || {
+            apply_writable_root_component(&paths[0], sid, false)
+        })?;
+    let parent_grant =
+        match acquire_shared_acl(&paths[1], owner, "S-1-1-0", FILE_DELETE_CHILD, || {
+            apply_writable_root_component(&paths[1], "S-1-1-0", true)
+        }) {
+            Ok(grant) => grant,
+            Err(error) => {
+                let _ = release_shared_acl(&root_grant);
+                return Err(error);
+            }
+        };
+    Ok(vec![root_grant, parent_grant])
+}
+
+pub(crate) fn release_shared_writable_root(grants: &[SharedAclGrant]) -> Result<(), SandboxError> {
+    let mut first_error = None;
+    for grant in grants.iter().rev() {
+        if let Err(error) = release_shared_acl(grant) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn apply_writable_root_component(path: &str, sid: &str, deny: bool) -> Result<(), SandboxError> {
+    let path = normalize_windows_path(path)?;
+    validate_path_components(&path)?;
+    let attributes = unsafe { GetFileAttributesW(wide(&path).as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+    }
+    if !deny && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "apply_writable_root",
+            "writable root is not a directory",
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "apply_writable_root",
+            "refusing to apply ACL to a reparse-point object",
+        ));
+    }
+    let sid = parse_sid(sid)?;
+    let entry = if deny {
+        deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)
+    } else {
+        grant_entry(sid.as_ptr(), WORKSPACE_WRITE_PERMISSIONS)
+    };
+    update_dacl(&path, &[entry]).and_then(|_| verify_dacl_present(&path))
+}
+
 pub(crate) fn shared_acl_snapshot(path: &str) -> Option<AclSnapshot> {
     let path = normalize_windows_path(path).ok()?;
     shared_acl_ledger()
@@ -866,6 +930,21 @@ mod tests {
         assert!(shared_acl_snapshot(&path).is_some());
         release_shared_acl(&second).expect("last release");
         assert!(shared_acl_snapshot(&path).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_writable_root_keeps_parent_delete_guard_until_last_owner() {
+        let root = std::env::temp_dir().join(format!("sandbox-writable-ledger-{}", Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.to_string_lossy().into_owned();
+        let first = acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-1")
+            .expect("first writable owner");
+        let second = acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-2")
+            .expect("second writable owner");
+        release_shared_writable_root(&first).expect("first release");
+        release_shared_writable_root(&second).expect("last release");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -45,6 +45,9 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - AppContainer root grants 使用 shared ACL ledger 按 owner/SID/permission refcount；多个
   session 共享同一 workspace/read root 时，释放一个 session 不会移除其他 session 的
   package grant，最后一个 owner 才恢复原始 DACL。
+- 普通 SnapshotAcl writable root、父目录 delete guard 和 session temp 也使用同一 refcount
+  ledger，并把 shared baseline 纳入 recovery journal；多 session release 不会互相撤销
+  workspace/temp ACL。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

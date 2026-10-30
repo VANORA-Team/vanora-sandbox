@@ -37,6 +37,10 @@
   SID 和 permission 计数；同一路径的一个 session release 不会恢复掉另一个 session
   的 package grant，只有最后一个 owner 释放时才恢复 baseline。deny object 继续使用
   pending snapshot/recovery 路径。
+- SnapshotAcl/普通 writable root 也复用 shared ACL ledger：workspace root、父目录
+  `FILE_DELETE_CHILD` guard 和每 session temp root 按 owner/SID/permission 计数；Recovery
+  journal 保存 shared baseline，正常 release 只释放本 session grant，避免第二个 session
+  仍在使用时被恢复掉 ACL。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
   创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
   完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有
