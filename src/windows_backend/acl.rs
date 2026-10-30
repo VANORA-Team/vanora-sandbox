@@ -215,6 +215,7 @@ pub(crate) fn rehydrate_shared_acl(
             "cannot rehydrate an unbound shared ACL grant",
         ));
     }
+    snapshot.verify_current_identity()?;
     let mut ledger = shared_acl_ledger()
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
@@ -244,6 +245,26 @@ pub(crate) fn rehydrate_shared_acl(
 impl AclSnapshot {
     pub(crate) fn has_object_identity(&self) -> bool {
         self.identity.is_some()
+    }
+
+    pub(crate) fn verify_current_identity(&self) -> Result<(), SandboxError> {
+        validate_path_components(&self.path)?;
+        let Some(expected) = &self.identity else {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::verify_current_identity",
+                "ACL snapshot lacks object identity",
+            ));
+        };
+        let current = capture_acl_identity(&self.path)?;
+        if &current != expected {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::verify_current_identity",
+                "ACL target object identity changed",
+            ));
+        }
+        Ok(())
     }
 
     pub fn capture(path: &str) -> Result<Self, SandboxError> {
@@ -290,17 +311,7 @@ impl AclSnapshot {
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
-        validate_path_components(&self.path)?;
-        if let Some(expected) = &self.identity {
-            let current = capture_acl_identity(&self.path)?;
-            if &current != expected {
-                return Err(SandboxError::new(
-                    ErrorStage::Acl,
-                    "AclSnapshot::restore",
-                    "ACL target object identity changed",
-                ));
-            }
-        }
+        self.verify_current_identity()?;
         let wide_path = wide(&self.path);
         let ok = unsafe {
             SetFileSecurityW(

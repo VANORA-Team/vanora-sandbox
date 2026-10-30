@@ -49,6 +49,8 @@
 - Recovery lease 现在还保存每个 shared grant 的 path/key；startup 会用 persisted baseline
   snapshot 校验并 rehydrate 进程内 ledger，随后才允许 active shared lease 继续。baseline
   不存在、identity 不同或 grant key 不合法时仍 fail-closed。
+- shared ledger rehydration 会立即重新打开当前对象并检查 identity/reparse chain，不等到
+  active lease release 才发现路径已被替换；对象变化时 startup 直接保持 fail-closed。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
