@@ -1125,6 +1125,12 @@ impl WindowsCoordinatorBackend {
             .filter_map(|lease| lease.firewall_plan.as_ref())
             .map(|plan| plan.rule_prefix.clone())
             .collect::<BTreeSet<_>>();
+        let active_shared_paths = registry
+            .leases
+            .iter()
+            .filter(|lease| active_sessions.contains(&lease.session_id))
+            .flat_map(|lease| lease.shared_acl_paths.iter().cloned())
+            .collect::<BTreeSet<_>>();
         // Enumerate the configured broker group on every service start. This
         // handles crashes that happened before a recovery lease was journaled
         // and removes old rules whose session record is gone.
@@ -1146,11 +1152,17 @@ impl WindowsCoordinatorBackend {
             // before a dynamic mutation. Restore it even when the broker died
             // before the new descriptor set was folded into the lease.
             for snapshot in lease.pending_acl_snapshots.iter().rev() {
+                if active_shared_paths.contains(&snapshot.path) {
+                    continue;
+                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
             }
             for snapshot in lease.acl_snapshots.iter().rev() {
+                if active_shared_paths.contains(&snapshot.path) {
+                    continue;
+                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
@@ -1256,6 +1268,7 @@ impl WindowsCoordinatorBackend {
                             "AppContainer read-isolation lease is poisoned",
                         )
                     })?;
+                    shared_paths.extend(app_container.shared_paths());
                     acl_snapshots.extend(app_container.snapshots());
                     (
                         Some(app_container.profile_name().to_owned()),
@@ -1276,6 +1289,7 @@ impl WindowsCoordinatorBackend {
                     .map(|temp| temp.path().to_string_lossy().into_owned()),
                 acl_snapshots,
                 pending_acl_snapshots: lease.pending_acl_snapshots.clone(),
+                shared_acl_paths: shared_paths.into_iter().collect(),
                 firewall_plan: lease.firewall_plan.clone(),
                 desktop_name: lease
                     .desktop

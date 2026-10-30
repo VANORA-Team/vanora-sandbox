@@ -203,6 +203,17 @@ impl AppContainerReadIsolation {
         snapshots
     }
 
+    pub(crate) fn shared_paths(&self) -> Vec<String> {
+        let mut paths = self
+            .root_grants
+            .iter()
+            .map(|grant| grant.path.clone())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
     /// Restore all ACLs and remove the profile. This operation is idempotent.
     pub fn release(&mut self) -> Result<(), SandboxError> {
         if self.released {
