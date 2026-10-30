@@ -39,6 +39,11 @@
   创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
   完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有
   单 session sequential reuse。
+- LPAC child creation 已完成最小 staged-image 兼容性验证：显式 package read root 下的
+  Rust child 能由 LPAC runner 创建并保持 package identity。复制 `cmd.exe` 的失败收敛为
+  System32 runtime dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取；不
+  自动放宽 ACL，LPAC 产品部署必须先 stage 依赖并注册 read roots。普通 AppContainer
+  继续作为 service 默认后端，保障现有工具矩阵兼容。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |

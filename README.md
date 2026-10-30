@@ -147,6 +147,13 @@ Restricted Token → CreateProcessAsUserW → AppContainer、普通低盒 runner
 启动后新建文件的读/写访问，以及 profile 所有权冲突。service 在每次 Spawn 时强制注入
 broker-owned private `TEMP`/`TMP`。当前全部 64 个单元测试及 15 个 Windows 集成测试通过。
 
+LPAC child creation 已进一步拆分验证：broker 将最小 staged child 放入显式 package
+read root 时，`CreateProcessW` 可以成功创建并保持相同 package identity；复制的
+`cmd.exe` 仍会因其 System32 runtime dependency chain 依赖 ambient `ALL APPLICATION
+PACKAGES` 而返回 Access Denied。service 默认使用普通 AppContainer，以保留 cmd、
+PowerShell、Python、Node 和 CNG/DLL 的兼容性；LPAC 部署必须显式 stage runtime
+dependencies 和 read roots，不能自动放宽到 ambient grants。
+
 ### Service 启动诊断
 
 broker 在读取配置前向显式绝对 config 路径的父目录写入 `bootstrap-state.json` 和

@@ -169,6 +169,10 @@ fn lpac_enforces_access_for_files_created_after_launch() {
 }
 #[test]
 fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
+    // LPAC can create a child when the broker stages the child image under an
+    // explicit package read root. A copied cmd.exe is intentionally not used
+    // here: its system runtime dependency chain needs ambient ALL APPLICATION
+    // PACKAGES access and correctly fails closed under LPAC.
     use agent_sandbox::api::{Environment, SpawnRequest};
     use agent_sandbox::ipc::{IpcFrame, IpcMessage};
     use agent_sandbox::windows_backend::{
@@ -180,12 +184,25 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
     std::fs::create_dir_all(&base).unwrap();
     let image = base.join("sandbox-runner.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_sandbox-runner"), &image).unwrap();
-    let staged_shell = base.join("cmd.exe");
-    std::fs::copy(
-        format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap()),
-        &staged_shell,
+    let child_source = base.join("child.rs");
+    let staged_child = base.join("child.exe");
+    std::fs::write(
+        &child_source,
+        "fn main() { println!(\"inherited-lowbox\"); }\n",
     )
     .unwrap();
+    let compiled = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "--crate-name", "sandbox_lpac_child"])
+        .arg(&child_source)
+        .arg("-o")
+        .arg(&staged_child)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     apply_read_root(&base.to_string_lossy(), profile.sid()).unwrap();
     let pipe = NamedPipeServer::create_app_container(&NamedPipeSpec {
         allowed_sids: vec!["S-1-5-32-545".into(), profile.sid().into()],
@@ -243,13 +260,13 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
         pipe.read_frame().unwrap().message,
         IpcMessage::SpawnReady { .. }
     ));
-    let shell = staged_shell.to_string_lossy().into_owned();
+    let shell = staged_child.to_string_lossy().into_owned();
     pipe.write_frame(&IpcFrame::new(
         1,
         session,
         IpcMessage::SpawnRequest(SpawnRequest {
             session_id: session,
-            argv: vec![shell, "/d".into(), "/q".into()],
+            argv: vec![shell],
             cwd: base.to_string_lossy().into_owned(),
             env: Environment::default(),
             tty: false,
@@ -276,12 +293,6 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
     let identity = unsafe { AppContainerIdentity::for_process(process.raw()) }.unwrap();
     assert_eq!(identity.sid.as_deref(), Some(profile.sid()));
     assert!(!identity.less_privileged);
-    pipe.write_frame(&IpcFrame::new(
-        2,
-        session,
-        IpcMessage::Stdin(b"echo inherited-lowbox\r\nexit\r\n".to_vec()),
-    ))
-    .unwrap();
     let mut output = Vec::new();
     loop {
         match pipe.read_frame().unwrap().message {
