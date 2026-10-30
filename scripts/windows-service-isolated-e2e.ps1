@@ -392,6 +392,49 @@ try {
         $parallelResults=@($parallelReports | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
         if (@($parallelResults | Where-Object { $_.status -ne 'passed' }).Count -ne 0) { throw 'parallel session report failed' }
         $taskCases.Add(@{case='provisioned-parallel-sessions';status='passed';results=$parallelResults})
+        $profileRecordPath=Join-Path $taskState 'service-state.profile-lease.json'
+        $parallelActiveReports=@(1,2 | ForEach-Object { Join-Path $taskState "parallel-active-$_.json" })
+        $parallelActiveClients=[Collections.Generic.List[object]]::new()
+        for ($parallelIndex=0; $parallelIndex -lt $parallelActiveReports.Count; $parallelIndex++) {
+            $parallelActiveClients.Add((Start-Process -FilePath (Get-Command pwsh.exe).Source -ArgumentList @(
+                '-NoLogo','-NoProfile','-NonInteractive','-File',
+                (Join-Path $PSScriptRoot 'windows-control-e2e.ps1'),
+                '-ConfigPath',$taskConfigPath,'-Workspace',$taskWorkspace,
+                '-Mode','LeaveActive','-ReportPath',$parallelActiveReports[$parallelIndex]
+            ) -WindowStyle Hidden -PassThru))
+        }
+        foreach ($client in $parallelActiveClients) {
+            if (-not $client.WaitForExit(120000) -or $client.ExitCode -ne 0) { throw 'parallel active client failed' }
+            $client.Dispose()
+        }
+        $parallelActiveResults=@($parallelActiveReports | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
+        $parallelActiveWorkloads=@($parallelActiveResults | ForEach-Object { Get-Process -Id $_.observations[0].workload_pid })
+        $parallelJournal=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        if (@($parallelJournal.leases).Count -ne 2) { throw 'expected two active recovery leases' }
+        foreach ($parallelWorkload in $parallelActiveWorkloads) { [void]$parallelWorkload.Handle }
+        $parallelProfile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        $parallelGuardian=Get-Process -Id $parallelProfile.guardian_pid
+        [void]$parallelGuardian.Handle
+        $parallelStatus=[SandboxScmNative]::Status($taskName)
+        $parallelService=Get-Process -Id $parallelStatus.ProcessId
+        [void]$parallelService.Handle
+        $parallelService.Kill()
+        if (-not $parallelService.WaitForExit(10000)) { throw 'parallel-session service crash did not complete' }
+        $parallelService.Dispose()
+        foreach ($parallelWorkload in $parallelActiveWorkloads) {
+            if (-not $parallelWorkload.WaitForExit(10000)) { throw 'parallel workload survived service Job closure' }
+            $parallelWorkload.Dispose()
+        }
+        if (-not $parallelGuardian.WaitForExit(30000) -or $parallelGuardian.ExitCode -ne 0) { throw 'parallel profile guardian did not unload' }
+        $parallelGuardian.Dispose()
+        $parallelRecovered=Wait-Ready $taskName $taskServiceState $ready.instance_id
+        $parallelAfter=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        if (@($parallelAfter.leases).Count -ne 0) { throw 'parallel stale leases survived recovery' }
+        foreach ($parallelLease in $parallelJournal.leases) {
+            if (Test-Path -LiteralPath $parallelLease.temp_path) { throw 'parallel stale temp survived recovery' }
+        }
+        $taskCases.Add(@{case='parallel-session-crash-recovery';status='passed';old_instance=$ready.instance_id;new_instance=$parallelRecovered.instance_id;session_ids=@($parallelActiveResults.session_id);guardian_pid=$parallelProfile.guardian_pid;guardian_unload_exit=0})
+        $ready=$parallelRecovered
         $compatibilityReport=Join-Path $taskState 'compatibility-result.json'
         $savedPath=$env:PATH
         try {
@@ -400,8 +443,10 @@ try {
         } finally { $env:PATH=$savedPath }
         $taskCases.Add(@{case='provisioned-compatibility-matrix';status='passed';result=(Get-Content -LiteralPath $compatibilityReport -Raw | ConvertFrom-Json)})
         $activeReport=Join-Path $taskState 'active-result.json'
-        $profileRecordPath=Join-Path $taskState 'service-state.profile-lease.json'
-        foreach ($crashIteration in @(1,2)) {
+        # The SCM recovery policy permits two automatic restarts. The first
+        # restart was consumed by parallel-session-crash-recovery above, so
+        # this loop contributes the second and final consecutive crash.
+        foreach ($crashIteration in @(2)) {
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -Mode LeaveActive -ReportPath $activeReport
         $active=Get-Content -LiteralPath $activeReport -Raw | ConvertFrom-Json
         $workload=Get-Process -Id $active.observations[0].workload_pid

@@ -39,6 +39,9 @@
   创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
   完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有
   单 session sequential reuse。
+- 并行 active session crash recovery 也已加入：两个 lease/workload 同时强杀后共同恢复，
+  再执行第二次单 session crash；夹具总重启次数保持在 SCM 两次自动 recovery 上限内，
+  避免把第三次预期外重启误报为 coordinator failure。
 - LPAC child creation 已完成最小 staged-image 兼容性验证：显式 package read root 下的
   Rust child 能由 LPAC runner 创建并保持 package identity。复制 `cmd.exe` 的失败收敛为
   System32 runtime dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取；不

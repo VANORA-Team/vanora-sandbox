@@ -58,6 +58,7 @@ broker/runner，创建两个临时普通账户和 batch logon right，密码以 
 | runner hash 错误 | SCM 非零 Stopped、degraded marker，6 秒后仍未重启 |
 | 真实服务多 workload | 同一低盒 session 顺序 cmd 两次，stdout 与 exit 0 |
 | 真实服务并行 session | 两个独立 authenticated control clients 同时创建 session、各自执行两次 cmd workload 并 release；两套 session 的 policy hash/exit/stdout 均通过 |
+| 并行 session crash recovery | 两个 active session 同时保留 workload 后强杀 broker；两条 recovery lease、两个 Job workload、共享账户 profile guardian 和各自 temp 均收敛，随后第二次单 session crash 仍在 SCM 两次自动 recovery 上限内通过 |
 | 真实服务兼容矩阵 | 同一认证 control pipe 下 cmd、PowerShell、Python、Node、CNG `bcrypt.dll`、kernel32 DLL 在 pipe 和 ConPTY 两种模式全部 exit 0；Python/Node 从受控 tooling read root 执行 |
 | 服务连续两次被强杀 | 活动 workload 随 Job 退出；两次 guardian 均配对卸载后 exit 0；SCM 自动重启，新 instance Ready、旧 temp 删除、recovery journal 清空 |
 | 恢复后继续执行与停止 | 两次 cmd 再次通过，干净 Stopped marker、SCM exit 0；服务删除成功 |
