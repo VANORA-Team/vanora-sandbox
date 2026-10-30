@@ -184,6 +184,8 @@ snapshot 数量，适合 startup failure 或人工 migration 前留存证据。
 Windows service startup 和该 audit 命令会通过 trusted-file gate 读取 recovery registry，
 检查受信 owner/DACL、reparse、hard-link 和大小；普通 registry loader 只用于平台中立
 测试与迁移工具。
+capabilities.json 的 local-group reconcile 读取也经过同一 trusted-file gate，避免篡改
+的 lease/group ownership 记录驱动错误的 stale group 删除。
 
 ### Service 启动诊断
 

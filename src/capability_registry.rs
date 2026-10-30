@@ -49,6 +49,26 @@ impl CapabilityRegistry {
         Ok(registry)
     }
 
+    /// Load the registry through the authority-file gate used by the Windows
+    /// service. The ordinary loader remains available to platform-neutral
+    /// tests and migration tooling.
+    pub fn load_trusted(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::empty());
+        }
+        #[cfg(windows)]
+        let bytes = crate::windows_backend::read_trusted_file(path, 4 * 1024 * 1024)?;
+        #[cfg(not(windows))]
+        let bytes =
+            fs::read(path).map_err(|error| registry_io("read capability registry", error))?;
+        let registry: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            registry_error(format!("capability registry is invalid JSON: {error}"))
+        })?;
+        registry.validate()?;
+        Ok(registry)
+    }
+
     pub fn upsert(&mut self, mut record: CapabilityLeaseRecord) -> Result<(), SandboxError> {
         self.validate()?;
         record.temporary_groups.sort_unstable();

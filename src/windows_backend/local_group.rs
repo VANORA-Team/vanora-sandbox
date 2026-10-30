@@ -281,7 +281,7 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(Vec::new());
         };
-        let mut registry = CapabilityRegistry::load(path)?;
+        let mut registry = CapabilityRegistry::load_trusted(path)?;
         let stale = registry.stale(active_sessions);
         let stale_ids = stale
             .iter()
@@ -318,7 +318,7 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(());
         };
-        let mut registry = CapabilityRegistry::load(path)?;
+        let mut registry = CapabilityRegistry::load_trusted(path)?;
         let bindings = self
             .leases
             .lock()
@@ -348,7 +348,7 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(());
         };
-        let mut registry = CapabilityRegistry::load(path)?;
+        let mut registry = CapabilityRegistry::load_trusted(path)?;
         if let Some(record) = registry
             .leases
             .iter()
