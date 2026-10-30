@@ -49,18 +49,22 @@ broker/runner，创建两个临时普通账户和 batch logon right，密码以 
 不重置既有账户/服务。Timing 使用同一 Service Host 的可信 fixture；实际 workload
 使用真实 broker、专用离线账户、普通 AppContainer、WFP 和认证 control pipe。
 
-当前宿主六项功能观察通过（表中强杀项连续执行两次），整组 cleanup_ok=true：
+当前宿主管理员 `Scope=All` 观察通过（表中强杀项连续执行两次），整组
+`cleanup_ok=true`：
 
 | 用例 | 证据 |
 | --- | --- |
 | 35 秒启动、2.5 秒停止 | SCM startup checkpoints 1..35、stop checkpoints 1..3，Stopped marker 与 cleanup marker |
 | runner hash 错误 | SCM 非零 Stopped、degraded marker，6 秒后仍未重启 |
 | 真实服务多 workload | 同一低盒 session 顺序 cmd 两次，stdout 与 exit 0 |
+| 真实服务兼容矩阵 | 同一认证 control pipe 下 cmd、PowerShell、Python、Node、CNG `bcrypt.dll`、kernel32 DLL 全部 exit 0；Python/Node 从受控 tooling read root 执行 |
 | 服务连续两次被强杀 | 活动 workload 随 Job 退出；两次 guardian 均配对卸载后 exit 0；SCM 自动重启，新 instance Ready、旧 temp 删除、recovery journal 清空 |
 | 恢复后继续执行与停止 | 两次 cmd 再次通过，干净 Stopped marker、SCM exit 0；服务删除成功 |
 
-PowerShell 在此仅作为活动进程 crash fixture，尚不足以证明完整 PowerShell 兼容性。
-Python/Node/CNG/DLL 全矩阵、ConPTY 和低盒代理流量仍需专门验收。
+活动进程 crash fixture 仍使用 PowerShell；完整兼容矩阵另由
+`scripts/windows-compatibility-e2e.ps1` 通过同一 service pipe 执行，并写入
+`scope=provisioned-service-control-pipe`、`isolation_verified=true` 的结果。
+ConPTY 和低盒代理流量仍需分别解释其专门边界。
 
 报告为 `target/windows-service-isolated-e2e.json`，结构化诊断保存在其 evidence_root。
 脚本只复制 JSON/JSONL 诊断，不复制 DPAPI credential。失败部署的 manifest 在后续
@@ -105,7 +109,8 @@ Loaded true→false，随后账户、profile、目录全部删除；记录保存
 和 `target/legacy-profile-reclaim.json`。此补偿依据是该账户全部引用均由测试持有；
 生产共享账户使用 guardian 的原始句柄来配对卸载。
 
-当前全量回归为 88 单元 + 39 Windows 集成测试，clippy/fmt 通过。真实 SCM 的长启动、
-失败日志、两轮自动恢复、多 workload、profile 及测试资源回收已有证据。完整六类
-低盒工具/ConPTY/代理矩阵、ACL WAL/refcount、动态 deny、策略授权边界和 MXC 仍
-继续保留，整体 enforcement 仍为 partial。
+当前 Rust 全量回归为 93 个通过、1 个显式 ignored，Windows 集成测试与 clippy/fmt
+通过。真实 SCM 的长启动、失败日志、两轮自动恢复、多 workload、profile、策略
+catalog、六项 service-pipe 兼容矩阵及资源回收已有证据。动态 AppContainer deny
+刷新已加入 ACL write-ahead intent；初始 provisioning ACL 的完整 WAL/refcount、LPAC
+runner 兼容性和 MXC provider 仍保留，整体 enforcement 仍为 partial。

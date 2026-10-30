@@ -75,7 +75,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `read_isolation.rs` 提供 bounded deny-read materialization：glob 展开受 maxDepth/maxEntries 限制，拒绝 symlink/reparse object，并记录 policy hash、scan roots、时间和 concrete deny paths；它明确保持 snapshot/hard-link 限制。
 - `WindowsCoordinatorBackend.apply_acl` 现在把 materialized deny-read paths 接入 account-SID Deny Read ACE，并把原始 DACL 加入同一 lease；任一路径失败会回滚已应用对象，release 恢复 ACL。
 - `Policy.denyWrite` 现在也会 bounded materialize concrete paths，应用 account-SID Deny Write/Delete ACE、保存 DACL snapshot，并在每次 Spawn 前检测路径集合漂移；失败或 session release 会逆序恢复原始 DACL。
-- `read_isolation_backend` 明确选择 `snapshot-acl`、`app-container` 或 `mxc`。AppContainer 分支现在创建真实 profile，通过 SECURITY_CAPABILITIES 创建低盒 runner，并在恢复线程前回读 TokenIsAppContainer、package SID 和有效访问属性；子进程保持相同身份。read roots、write roots、runner image、private temp、desktop 和 pipe 都绑定 package SID。动态 deny-read 在 Spawn 前刷新并保存 journal；ACL 修改与 journal 持久化之间的 crash window 仍待消除。普通 AppContainer 的平台读取授权与 deny glob 快照仍使 enforcement 保持 partial。MXC 未安装时明确拒绝启动。详见 [APP_CONTAINER.md](APP_CONTAINER.md)。
+- `read_isolation_backend` 明确选择 `snapshot-acl`、`app-container` 或 `mxc`。AppContainer 分支现在创建真实 profile，通过 SECURITY_CAPABILITIES 创建低盒 runner，并在恢复线程前回读 TokenIsAppContainer、package SID 和有效访问属性；子进程保持相同身份。read roots、write roots、runner image、private temp、desktop 和 pipe 都绑定 package SID。动态 deny-read 在 Spawn 前刷新；新增对象的 DACL 会先写入 recovery pending intent，成功后才并入正式 journal。普通 AppContainer 的平台读取授权与 deny glob 快照仍使 enforcement 保持 partial。MXC provider 未安装时明确拒绝启动。详见 [APP_CONTAINER.md](APP_CONTAINER.md)。
 - Windows materialization 还读取 `BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`，遇到 hard-linked object 直接拒绝进入 deny-read snapshot，避免把 path-based deny 误报成 object-level read confinement。
 - 每次 `send_spawn` 前会重新运行 bounded deny-read materialization，并和 session 初始 concrete path 集合比较；deny snapshot 变化时拒绝执行并要求重建 session，给动态目录变化提供启动 watcher 前的 fail-closed 检查。
 - Windows session ACL 阶段会启动 `ReadIsolationMonitor` 每秒重跑 bounded materialization；扫描异常或 concrete deny 集合变化会标记 session，后续 Spawn 立即拒绝，monitor 在 lease release 时停止。
@@ -200,8 +200,10 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 
 管理员运行 `scripts/windows-wfp-e2e.ps1`：验证持久对象回读、多策略共存、stale reconcile
 和 namespace 保留，再用一个临时普通账户执行真实 IPv4/IPv6 TCP、UDP 和监听测试。
-当前宿主 28 项观察通过，账户、进程、filters、sublayers 和测试目录清理成功；宿主用户
-对照连接正常。UDP 同时检查接收端，避免把 WSASend 的异步成功误判为放行。
+当前宿主 IPv4 观察通过，账户、进程、filters、sublayers 和测试目录清理成功；宿主用户
+对照连接正常。该主机的临时普通账户 IPv6 loopback 基线受主机策略拒绝，测试明确记录
+`skipped-host-policy`，不将 IPv6 当作通过；IPv4 enforcement 仍由真实连接、接收端和
+监听结果验证。UDP 同时检查接收端，避免把 WSASend 的异步成功误判为放行。
 
 网络意图先写 recovery journal，runner 在记录 PID/creation time 后才 Resume；释放
 网络限制前必须确认 Job 已静止。AppContainer outbound loopback exemption 的原生
@@ -214,7 +216,9 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 并修复真实部署发现的密码终止符、runner 内核路径、message-mode frame 写入和本地组
 复用问题。专用账户 profile 与 AppContainer profile/launch context 现绑定到正确身份。
 
-管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、连续两轮带 workload
-强杀后的自动恢复及正常停止。独立 profile guardian 持有并配对卸载引用，整组及 profile/
-账户/目录清理通过，上阶段遗留也已回收。完整低盒工具与网络矩阵仍需继续验证。详见
+管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、cmd/PowerShell/Python/Node/
+CNG/DLL service-pipe 兼容矩阵、连续两轮带 workload 强杀后的自动恢复及正常停止。独立
+profile guardian 持有并配对卸载引用，整组及 profile/账户/目录清理通过，上阶段遗留也已
+回收。ConPTY 仍由独立 runner 集成测试覆盖；MXC provider、LPAC runner 和完整对象级
+读取隔离仍需继续实现。详见
 [SCM_LIFECYCLE.md](SCM_LIFECYCLE.md)。
