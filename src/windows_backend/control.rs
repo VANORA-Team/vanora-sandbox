@@ -247,4 +247,34 @@ mod tests {
         assert!(ControlPeerAuthenticator::new("Users", 8192).is_err());
         assert!(ControlPeerAuthenticator::new("S-1-5-21-1", 0).is_err());
     }
+
+    #[test]
+    fn authenticator_uses_supplied_token_sid_and_integrity() {
+        use super::super::handles::OwnedHandle;
+        use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut raw = std::ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw)
+            },
+            0
+        );
+        let token =
+            unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(control test)").unwrap() };
+        let sid = token_user_sid(token.raw()).unwrap();
+        let integrity = token_integrity_level(token.raw()).unwrap();
+        let accepted = ControlPeerAuthenticator::new(sid.clone(), integrity)
+            .unwrap()
+            .authenticate_token(std::process::id(), token.raw())
+            .unwrap();
+        assert_eq!(accepted.user_sid, sid);
+        assert_eq!(accepted.integrity_level, integrity);
+        let rejected = ControlPeerAuthenticator::new(sid, integrity.saturating_add(1)).unwrap();
+        assert!(
+            rejected
+                .authenticate_token(std::process::id(), token.raw())
+                .is_err()
+        );
+    }
 }

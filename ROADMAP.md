@@ -47,6 +47,9 @@
 - Control listener 增加原生回调证据：dispatch 收到的 peer SID/integrity 来自每条 pipe
   message 的有效 impersonation token，listener 测试核对 SID、PID 和 integrity；服务不
   以 PID primary token 替代有效 pipe 身份。
+- `ControlPeerAuthenticator` 还增加了真实 Windows token 单元校验：接受传入 token 的
+  SID/integrity，拒绝高于该 token 的 minimum integrity，避免测试只覆盖字符串校验而
+  漏掉 OS token 查询边界。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
