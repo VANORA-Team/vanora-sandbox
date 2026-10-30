@@ -351,7 +351,7 @@ try {
             denyRead=@()
             denyWrite=@()
             network=@{mode='offline';proxyPorts=@();allowLocalBinding=$false}
-            process=@{tty=$false;preserveDescendants=$false;maxProcesses=8;maxOutputBytes=1048576;timeoutMs=60000}
+            process=@{tty=$true;preserveDescendants=$false;maxProcesses=8;maxOutputBytes=1048576;timeoutMs=60000}
             environment=@{allow=@()}
         }
         Write-Json $taskPolicyCatalogPath @{schema_version=1;policies=@(@{id='workspace';allowed_user_sids=@($taskControllerSid);policy=$taskPolicy})}
@@ -379,7 +379,7 @@ try {
         $savedPath=$env:PATH
         try {
             $env:PATH=(@($taskPythonRoot,$taskNodeRoot,$savedPath) -join ';')
-            & (Join-Path $PSScriptRoot 'windows-compatibility-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -BrokerBinary $taskBroker -ReportPath $compatibilityReport
+            & (Join-Path $PSScriptRoot 'windows-compatibility-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -BrokerBinary $taskBroker -IncludeConPty -ReportPath $compatibilityReport
         } finally { $env:PATH=$savedPath }
         $taskCases.Add(@{case='provisioned-compatibility-matrix';status='passed';result=(Get-Content -LiteralPath $compatibilityReport -Raw | ConvertFrom-Json)})
         $activeReport=Join-Path $taskState 'active-result.json'

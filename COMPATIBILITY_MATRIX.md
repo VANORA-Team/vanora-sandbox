@@ -58,9 +58,11 @@ authenticated service pipe:
 The isolated SCM harness stages Python and Node under administrator-owned
 tooling roots and includes those roots in the catalog read grant. The latest
 administrator run passed all six cases through the provisioned AppContainer
-workload: cmd, Windows PowerShell, Python, Node, CNG `bcrypt.dll`, and the
-kernel32 DLL loader. Results are recorded as
-`scope=provisioned-service-control-pipe` with `isolation_verified=true`; a
+workload in both pipe and ConPTY modes: cmd, Windows PowerShell, Python, Node,
+CNG `bcrypt.dll`, and the kernel32 DLL loader. Results are recorded as
+`scope=provisioned-service-control-pipe` with `isolation_verified=true`; each
+case includes a `tty` flag, and ConPTY output may contain terminal escape
+sequences. A
 missing host tool or an installed tool that cannot be staged is recorded as an
 explicit skip rather than a compatibility pass.
 

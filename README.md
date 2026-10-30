@@ -220,7 +220,7 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 复用问题。专用账户 profile 与 AppContainer profile/launch context 现绑定到正确身份。
 
 管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、cmd/PowerShell/Python/Node/
-CNG/DLL service-pipe 兼容矩阵、连续两轮带 workload 强杀后的自动恢复及正常停止。独立
+CNG/DLL service-pipe 与 ConPTY 双模式兼容矩阵、连续两轮带 workload 强杀后的自动恢复及正常停止。独立
 profile guardian 持有并配对卸载引用，整组及 profile/账户/目录清理通过，上阶段遗留也已
 回收。ConPTY 仍由独立 runner 集成测试覆盖；MXC provider、LPAC runner 和完整对象级
 读取隔离仍需继续实现。详见

@@ -15,6 +15,7 @@ param(
     [Parameter(Mandatory = $true)] [string]$Workspace,
     [Parameter(Mandatory = $true)] [string]$BrokerBinary,
     [int]$TimeoutSeconds = 120,
+    [switch]$IncludeConPty,
     [string]$ReportPath
 )
 
@@ -113,6 +114,8 @@ try {
     if ([string]$session.type -ne 'session') { throw 'broker did not return a session.' }
     $sessionId = [string]$session.payload.session_id
 
+    $ttyModes = @($false)
+    if ($IncludeConPty) { $ttyModes += $true }
     foreach ($case in $matrix) {
         $executable = $null
         $script:FoundHostTool = $false
@@ -125,33 +128,35 @@ try {
             $results.Add(@{case=$case.id;family=$case.family;status=$status})
             continue
         }
-        $label = [string]$case.id
-        $argv = @($executable) + @($case.args | ForEach-Object {[string]$_})
-        $spawn = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
-            type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=@{};tty=$false}
-        })
-        if ([string]$spawn.type -ne 'accepted') { throw "Spawn was not accepted for $label." }
-        $sawStart = $false; $sawExit = $false; $workloadPid = 0; $output = [IO.MemoryStream]::new()
-        $exitCode = $null; $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        while (-not $sawExit -and [DateTime]::UtcNow -lt $deadline) {
-            $eventReply = Invoke-Control $stream ([ref]$sequence) ([ordered]@{type='read_event';payload=@{session_id=$sessionId}})
-            if ([string]$eventReply.type -eq 'no_event') { Start-Sleep -Milliseconds 25; continue }
-            if ([string]$eventReply.type -ne 'event') { throw "Expected event for $label." }
-            $event = $eventReply.payload
-            switch ([string]$event.message.type) {
-                'spawn_started' { $sawStart = $true; $workloadPid = [uint32]$event.message.payload.process_id }
-                'stdout' { $bytes = [byte[]]$event.message.payload; $output.Write($bytes,0,$bytes.Length) }
-                'stderr' { }
-                'error' { throw "runner error for $label - $($event.message.payload.message)" }
-                'exit' { $sawExit = $true; if ($null -ne $event.message.payload.code) {$exitCode=[int]$event.message.payload.code} }
+        foreach ($tty in $ttyModes) {
+            $label = "{0}/tty={1}" -f [string]$case.id, [bool]$tty
+            $argv = @($executable) + @($case.args | ForEach-Object {[string]$_})
+            $spawn = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
+                type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=@{};tty=[bool]$tty}
+            })
+            if ([string]$spawn.type -ne 'accepted') { throw "Spawn was not accepted for $label." }
+            $sawStart = $false; $sawExit = $false; $workloadPid = 0; $output = [IO.MemoryStream]::new()
+            $exitCode = $null; $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+            while (-not $sawExit -and [DateTime]::UtcNow -lt $deadline) {
+                $eventReply = Invoke-Control $stream ([ref]$sequence) ([ordered]@{type='read_event';payload=@{session_id=$sessionId}})
+                if ([string]$eventReply.type -eq 'no_event') { Start-Sleep -Milliseconds 25; continue }
+                if ([string]$eventReply.type -ne 'event') { throw "Expected event for $label." }
+                $event = $eventReply.payload
+                switch ([string]$event.message.type) {
+                    'spawn_started' { $sawStart = $true; $workloadPid = [uint32]$event.message.payload.process_id }
+                    'stdout' { $bytes = [byte[]]$event.message.payload; $output.Write($bytes,0,$bytes.Length) }
+                    'stderr' { }
+                    'error' { throw "runner error for $label - $($event.message.payload.message)" }
+                    'exit' { $sawExit = $true; if ($null -ne $event.message.payload.code) {$exitCode=[int]$event.message.payload.code} }
+                }
             }
+            $text = [Text.Encoding]::UTF8.GetString($output.ToArray())
+            $passed = $sawStart -and $sawExit -and $exitCode -eq 0 -and $text.Contains([string]$case.expected_stdout)
+            $record = @{case=[string]$case.id;tty=[bool]$tty;family=$case.family;status=$(if($passed){'passed'}else{'failed'});executable=$executable;workload_pid=$workloadPid;exit_code=$exitCode;stdout_bytes=$output.Length;stdout=$text}
+            $results.Add($record)
+            if (-not $passed) { $failures.Add("$label - exit=$exitCode stdout=$text") }
+            $output.Dispose()
         }
-        $text = [Text.Encoding]::UTF8.GetString($output.ToArray())
-        $passed = $sawStart -and $sawExit -and $exitCode -eq 0 -and $text.Contains([string]$case.expected_stdout)
-        $record = @{case=$label;family=$case.family;status=$(if($passed){'passed'}else{'failed'});executable=$executable;workload_pid=$workloadPid;exit_code=$exitCode;stdout_bytes=$output.Length;stdout=$text}
-        $results.Add($record)
-        if (-not $passed) { $failures.Add("$label - exit=$exitCode stdout=$text") }
-        $output.Dispose()
     }
     $release = Invoke-Control $stream ([ref]$sequence) ([ordered]@{type='release_session';payload=@{session_id=$sessionId}})
     if ([string]$release.type -ne 'accepted') { throw 'ReleaseSession was not accepted.' }
