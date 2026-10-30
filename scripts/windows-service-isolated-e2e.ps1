@@ -383,6 +383,17 @@ try {
             throw 'fresh Ready recovery audit was not empty'
         }
         $taskCases.Add(@{case='read-only-recovery-audit';status='passed';summary=$audit})
+        $postureJson=& $taskBroker '--print-security-posture' '--config' $taskConfigPath
+        if ($LASTEXITCODE -ne 0) { throw 'security posture command failed' }
+        $postureText=$postureJson -join [Environment]::NewLine
+        if ($postureText -match 'marker_path|runner_path|account_name|user_sid|password|policy_catalog_path') {
+            throw 'security posture exposed a sensitive field'
+        }
+        $posture=$postureText | ConvertFrom-Json
+        if ([string]$posture.enforcement -ne 'partial' -or [string]$posture.read_isolation_backend -ne 'app-container' -or [int]$posture.compatibility_case_count -lt 6) {
+            throw 'security posture summary was incomplete'
+        }
+        $taskCases.Add(@{case='redacted-security-posture';status='passed';summary=$posture})
         $sequenceReport=Join-Path $taskState 'sequential-result.json'
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
         $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})

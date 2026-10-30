@@ -60,6 +60,7 @@ broker/runner，创建两个临时普通账户和 batch logon right，密码以 
 | recovery audit 敏感字段 | 管理员 service-pipe 夹具断言摘要不含 `temp_path`、shared path、password 或 command line 字段 |
 | capability registry trusted read | 受保护 `capabilities.json` 经过 trusted-file gate 后，capability bind/reconcile、并行 session 和 crash recovery 全部通过 |
 | setup marker trusted read | 受保护 `setup.json` 经过 trusted-file gate 后，startup failure、audit、并行 session、crash recovery、兼容矩阵和 cleanup 全部通过 |
+| redacted security posture | `--print-security-posture` 返回 partial/backend/protocol/matrix 摘要且不包含路径、SID、密码或 policy 字段，随后完整 Provisioned flow 通过 |
 | 真实服务多 workload | 同一低盒 session 顺序 cmd 两次，stdout 与 exit 0 |
 | 真实服务并行 session | 两个独立 authenticated control clients 同时创建 session、各自执行两次 cmd workload 并 release；两套 session 的 policy hash/exit/stdout 均通过 |
 | 并行 session crash recovery | 两个 active session 同时保留 workload 后强杀 broker；两条 recovery lease、两个 Job workload、共享账户 profile guardian 和各自 temp 均收敛，随后第二次单 session crash 仍在 SCM 两次自动 recovery 上限内通过 |
