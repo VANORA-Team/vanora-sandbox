@@ -981,8 +981,13 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             }
         }
         if let Some(temp) = owned.temp.take() {
-            if let Err(error) = temp.cleanup() {
-                first_error.get_or_insert(error);
+            // Never delete a temp path after an ACL identity/reparse restore
+            // failure. The path may have been replaced by a different object
+            // or junction; retain it with the recovery record for inspection.
+            if first_error.is_none() {
+                if let Err(error) = temp.cleanup() {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         if let Some(desktop) = owned.desktop.take() {
@@ -1151,12 +1156,14 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if let Some(temp_path) = &lease.temp_path {
-                if let Err(error) = std::fs::remove_dir_all(temp_path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        failed.get_or_insert(backend_error(
-                            ErrorStage::SessionCreate,
-                            format!("stale temp cleanup failed: {error}"),
-                        ));
+                if failed.is_none() {
+                    if let Err(error) = std::fs::remove_dir_all(temp_path) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            failed.get_or_insert(backend_error(
+                                ErrorStage::SessionCreate,
+                                format!("stale temp cleanup failed: {error}"),
+                            ));
+                        }
                     }
                 }
             }

@@ -27,6 +27,8 @@
   删除并替换同一路径时 snapshot restore fail-closed。
 - ACL snapshot capture/restore 现在同时检查完整 ancestor chain，任何父目录 junction/
   reparse 都会拒绝，避免对象 identity 正确但路径解析边界已被替换。
+- cleanup/reconcile 在 ACL restore、identity 或 reparse 检查失败时不再删除 temp path；
+  temp 和 recovery lease 会保留，避免把被替换的目录/junction 当作 session temp 清理。
 - recovery registry 仍可解析旧 snapshot JSON 以便诊断，但 Windows coordinator startup
   会发现缺少 object identity 的 legacy ACL snapshot 后 fail-closed，要求管理员完成
   受控 reconcile/migration；不会把当前同路径对象误认为旧对象。
