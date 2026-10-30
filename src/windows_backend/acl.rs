@@ -263,8 +263,17 @@ pub(crate) fn rehydrate_shared_acl(
             "cannot rehydrate an unbound shared ACL grant",
         ));
     }
+    if normalize_windows_path(&snapshot.path)? != path
+        || normalize_windows_path(&expected.path)? != path
+    {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SharedAclLedger",
+            "shared ACL snapshot path does not match its grant path",
+        ));
+    }
     snapshot.verify_current_identity()?;
-    expected.verify_current_identity()?;
+    expected.verify_current_descriptor()?;
     let mut ledger = shared_acl_ledger()
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
@@ -365,6 +374,19 @@ impl AclSnapshot {
         self.verify_current_identity()?;
         let current = Self::capture(&self.path)?;
         self.expected_descriptor = Some(current.descriptor);
+        Ok(())
+    }
+
+    pub(crate) fn verify_current_descriptor(&self) -> Result<(), SandboxError> {
+        self.verify_current_identity()?;
+        let current = Self::capture(&self.path)?;
+        if current.descriptor != self.descriptor {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::verify_current_descriptor",
+                "ACL target DACL differs from the persisted expected descriptor",
+            ));
+        }
         Ok(())
     }
 
@@ -1086,14 +1108,21 @@ mod tests {
         let key = "rehydrated-owner:S-1-5-21-1:00000001";
         rehydrate_shared_acl(&first_path.to_string_lossy(), &first, &first, key)
             .expect("rehydrate");
+        let normalized = normalize_windows_path(&first_path.to_string_lossy()).unwrap();
+        let entry = shared_acl_ledger()
+            .lock()
+            .unwrap()
+            .remove(&normalized)
+            .expect("rehydrated entry");
+        apply_read_root(&first_path.to_string_lossy(), "S-1-1-0").expect("drift");
+        assert!(
+            rehydrate_shared_acl(&first_path.to_string_lossy(), &first, &entry.expected, key)
+                .is_err()
+        );
+        let _ = entry.snapshot.restore();
         assert!(
             rehydrate_shared_acl(&first_path.to_string_lossy(), &second, &second, key).is_err()
         );
-        let grant = SharedAclGrant {
-            path: first_path.to_string_lossy().into_owned(),
-            key: key.into(),
-        };
-        release_shared_acl(&grant).expect("release rehydrated grant");
         std::fs::remove_dir_all(root).unwrap();
     }
 

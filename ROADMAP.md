@@ -51,6 +51,8 @@
   不存在、identity 不同或 grant key 不合法时仍 fail-closed。
 - shared ledger rehydration 会立即重新打开当前对象并检查 identity/reparse chain，不等到
   active lease release 才发现路径已被替换；对象变化时 startup 直接保持 fail-closed。
+- rehydrate 还要求 snapshot/expected snapshot 的 normalized path 与 grant path 完全一致，
+  避免 recovery record 把别的对象 baseline 绑定到当前 grant。
 - shared grant record 还保存 mutation 后的 expected DACL；最后一个 owner release 前
   会检测外部 ACL drift，发现管理员/GPO/其他组件改写时保留 grant 和 recovery，不覆盖
   未知外部变更。
