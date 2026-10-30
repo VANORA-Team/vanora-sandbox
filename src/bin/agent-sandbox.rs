@@ -9,6 +9,13 @@ fn main() {
             "backend_selection": "external",
             "supported_backends": ["windows", "linux", "macos", "other"],
             "capability_protocol_version": BackendCapabilities::PROTOCOL_VERSION,
+            "service_protocol": {
+                "api_version": "v1",
+                "http": ["GET /v1/capabilities", "POST /v1/sessions", "POST /v1/sessions/{id}/workloads", "GET /v1/sessions/{id}/events", "POST /v1/sessions/{id}/stdin", "POST /v1/sessions/{id}/terminate", "DELETE /v1/sessions/{id}"],
+                "websocket": "GET /v1/stream",
+                "grpc": "agent.sandbox.v1.AgentSandbox",
+                "authentication": "bearer-required"
+            },
             "default": BackendCapabilities::unavailable(
                 BackendKind::Other,
                 "no platform backend was selected",

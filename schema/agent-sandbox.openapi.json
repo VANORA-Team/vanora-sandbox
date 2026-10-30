@@ -1,0 +1,38 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agent Sandbox External API",
+    "version": "1.0.0",
+    "description": "Versioned HTTP and WebSocket contract shared by every platform backend. Native security authority is never sent over this API."
+  },
+  "servers": [{ "url": "http://127.0.0.1:8790" }],
+  "security": [{ "bearerAuth": [] }],
+  "paths": {
+    "/v1/capabilities": { "get": { "operationId": "getCapabilities", "responses": { "200": { "description": "Backend capabilities and security model", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BackendCapabilities" } } } } } } },
+    "/v1/sessions": { "post": { "operationId": "createSession", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateSessionRequest" } } } }, "responses": { "200": { "description": "Created session", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } } } } } },
+    "/v1/sessions/{session_id}/workloads": { "post": { "operationId": "spawn", "parameters": [{ "$ref": "#/components/parameters/SessionId" }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpawnRequest" } } } }, "responses": { "200": { "description": "Accepted workload", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Workload" } } } } } } },
+    "/v1/sessions/{session_id}/events": { "get": { "operationId": "pollEvent", "parameters": [{ "$ref": "#/components/parameters/SessionId" }], "responses": { "200": { "description": "One event or no_event", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SandboxEvent" } } } } } } },
+    "/v1/sessions/{session_id}/stdin": { "post": { "operationId": "writeStdin", "parameters": [{ "$ref": "#/components/parameters/SessionId" }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["bytes"], "properties": { "bytes": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } } } } } } }, "responses": { "204": { "description": "Accepted" } } } },
+    "/v1/sessions/{session_id}/terminate": { "post": { "operationId": "terminate", "parameters": [{ "$ref": "#/components/parameters/SessionId" }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["reason"], "properties": { "reason": { "type": "string" } } } } } }, "responses": { "204": { "description": "Accepted" } } } },
+    "/v1/sessions/{session_id}": { "delete": { "operationId": "releaseSession", "parameters": [{ "$ref": "#/components/parameters/SessionId" }], "responses": { "204": { "description": "Released" } } } }
+  },
+  "components": {
+    "securitySchemes": { "bearerAuth": { "type": "http", "scheme": "bearer" } },
+    "parameters": { "SessionId": { "name": "session_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } } },
+    "schemas": {
+      "PolicySource": { "oneOf": [{ "$ref": "#/components/schemas/InlinePolicy" }, { "$ref": "#/components/schemas/RegisteredPolicy" }] },
+      "InlinePolicy": { "type": "object", "required": ["kind", "workspace", "read_roots", "write_roots", "deny_read", "deny_write", "network", "process", "environment_allow"], "properties": { "kind": { "const": "inline" }, "workspace": { "type": "string" }, "read_roots": { "type": "array", "items": { "type": "string" } }, "write_roots": { "type": "array", "items": { "type": "string" } }, "deny_read": { "type": "array", "items": { "type": "string" } }, "deny_write": { "type": "array", "items": { "type": "string" } }, "network": { "$ref": "#/components/schemas/NetworkPolicy" }, "process": { "$ref": "#/components/schemas/ProcessLimits" }, "environment_allow": { "type": "array", "items": { "type": "string" } } } },
+      "RegisteredPolicy": { "type": "object", "required": ["kind", "id", "hash"], "properties": { "kind": { "const": "registered" }, "id": { "type": "string" }, "hash": { "type": "string", "minLength": 64, "maxLength": 64 } } },
+      "CreateSessionRequest": { "type": "object", "required": ["agent_id", "policy"], "properties": { "agent_id": { "type": "string" }, "policy": { "$ref": "#/components/schemas/PolicySource" } } },
+      "NetworkPolicy": { "type": "object", "required": ["mode", "proxy_ports", "allow_local_binding"], "properties": { "mode": { "enum": ["offline", "proxy-only", "unrestricted"] }, "proxy_ports": { "type": "array", "items": { "type": "integer" } }, "allow_local_binding": { "type": "boolean" } } },
+      "ProcessLimits": { "type": "object", "required": ["max_processes", "max_output_bytes", "timeout_ms", "tty"], "properties": { "max_processes": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "timeout_ms": { "type": "integer" }, "tty": { "type": "boolean" } } },
+      "SpawnRequest": { "type": "object", "required": ["argv", "cwd", "environment", "tty"], "properties": { "session_id": { "type": "string", "format": "uuid" }, "argv": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string" }, "environment": { "type": "object", "additionalProperties": { "type": "string" } }, "tty": { "type": "boolean" } } },
+      "Session": { "type": "object", "required": ["session_id", "policy_hash", "backend", "enforcement", "limitations", "metadata", "security"], "properties": { "session_id": { "type": "string", "format": "uuid" }, "policy_hash": { "type": "string" }, "backend": { "enum": ["windows", "linux", "macos", "other"] }, "enforcement": { "enum": ["partial", "strong", "unavailable"] }, "limitations": { "type": "array", "items": { "type": "string" } }, "metadata": { "type": "object", "additionalProperties": { "type": "string" } }, "security": { "$ref": "#/components/schemas/SecurityModel" } } },
+      "Workload": { "type": "object", "required": ["workload_id", "process_id"], "properties": { "workload_id": { "type": "string", "format": "uuid" }, "process_id": { "type": ["integer", "null"] } } },
+      "SandboxEvent": { "type": "object", "required": ["type", "payload"], "properties": { "type": { "enum": ["started", "stdout", "stderr", "exited", "failed", "no-event"] }, "payload": { "type": "object" } } },
+      "BackendCapabilities": { "type": "object", "required": ["backend", "enforcement", "capabilities", "limitations", "protocol_version", "security"], "properties": { "backend": { "type": "string" }, "enforcement": { "type": "string" }, "capabilities": { "type": "array", "items": { "type": "string" } }, "limitations": { "type": "array", "items": { "type": "string" } }, "protocol_version": { "type": "integer" }, "security": { "$ref": "#/components/schemas/SecurityModel" } } },
+      "SecurityModel": { "type": "object", "required": ["model_version", "guarantees", "fail_closed_boundaries"], "properties": { "model_version": { "type": "integer" }, "guarantees": { "type": "array", "items": { "$ref": "#/components/schemas/SecurityGuarantee" } }, "fail_closed_boundaries": { "type": "array", "items": { "type": "string" } } } },
+      "SecurityGuarantee": { "type": "object", "required": ["domain", "assurance", "mechanism", "limitations"], "properties": { "domain": { "type": "string" }, "assurance": { "enum": ["strong", "partial", "unavailable", "fail-closed"] }, "mechanism": { "type": "string" }, "limitations": { "type": "array", "items": { "type": "string" } } } }
+    }
+  }
+}

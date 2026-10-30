@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 use agent_sandbox_frontend::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, PolicySource,
-    SandboxBackend as FrontendBackend, SandboxError as FrontendError, SandboxEvent, Session,
-    SessionId, SpawnRequest as FrontendSpawnRequest, Workload, WorkloadId,
+    SandboxBackend as FrontendBackend, SandboxError as FrontendError, SandboxEvent,
+    SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, Session, SessionId,
+    SpawnRequest as FrontendSpawnRequest, Workload, WorkloadId,
 };
 
 use crate::api::{Environment, Session as WindowsSession, SpawnRequest};
@@ -145,6 +146,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
                 "profile-provider-power-loss-atomicity-not-claimed".into(),
             ],
             protocol_version: BackendCapabilities::PROTOCOL_VERSION,
+            security: windows_security_model(),
         }
     }
 
@@ -306,6 +308,88 @@ fn map_session(session: WindowsSession) -> Session {
         },
         limitations: session.limitations,
         metadata: BTreeMap::new(),
+        security: windows_security_model(),
+    }
+}
+
+fn windows_security_model() -> SecurityModel {
+    SecurityModel {
+        model_version: SecurityModel::MODEL_VERSION,
+        guarantees: vec![
+            SecurityGuarantee {
+                domain: SecurityDomain::Identity,
+                assurance: SecurityAssurance::Strong,
+                mechanism: "service-owned policy reference and dedicated token path".into(),
+                limitations: vec![
+                    "restricted-token CreateProcess compatibility remains host-dependent".into(),
+                ],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::FilesystemWrite,
+                assurance: SecurityAssurance::Strong,
+                mechanism: "private session workspace and ACL/AppContainer grants".into(),
+                limitations: vec![],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::FilesystemRead,
+                assurance: SecurityAssurance::Partial,
+                mechanism: "AppContainer/package read isolation and bounded ACL checks".into(),
+                limitations: vec![
+                    "object-level confinement requires MXC or a filter provider".into(),
+                ],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::Network,
+                assurance: SecurityAssurance::Partial,
+                mechanism: "WFP and firewall profile/group reconciliation".into(),
+                limitations: vec![
+                    "external NIC/GPO/provider combinations require target-host validation".into(),
+                ],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::ProcessTree,
+                assurance: SecurityAssurance::Strong,
+                mechanism: "job object and runner crash recovery".into(),
+                limitations: vec![],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::InteractiveDesktop,
+                assurance: SecurityAssurance::Partial,
+                mechanism: "private desktop and authenticated pipe".into(),
+                limitations: vec![
+                    "desktop isolation depends on host interactive-session policy".into(),
+                ],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::ControlTransport,
+                assurance: SecurityAssurance::Strong,
+                mechanism: "authenticated bounded named-pipe frames".into(),
+                limitations: vec![],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::CrashRecovery,
+                assurance: SecurityAssurance::Strong,
+                mechanism: "guardian markers and stale-resource reconciliation".into(),
+                limitations: vec![
+                    "profile provider physical power-loss atomicity is not claimed".into(),
+                ],
+            },
+            SecurityGuarantee {
+                domain: SecurityDomain::RuntimeDependencies,
+                assurance: SecurityAssurance::Partial,
+                mechanism: "staged runtime roots and manifest-driven dependency closure".into(),
+                limitations: vec![
+                    "LPAC dependency closure requires deployment-provided roots".into(),
+                ],
+            },
+        ],
+        fail_closed_boundaries: vec![
+            "mxc-provider".into(),
+            "lpac-runtime-dependency-closure".into(),
+            "profile-provider-power-loss-atomicity".into(),
+            "object-level-read-confinement".into(),
+            "external-nic-gpo-provider-combinations".into(),
+        ],
     }
 }
 

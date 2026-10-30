@@ -8,6 +8,13 @@ session/workload contract. `frontend_adapter.rs` provides the typed mapping and
 the native Windows service remains the authority for policy, token, ACL and
 process creation.
 
+The `sandbox-frontend-server` binary is the external facade for this backend.
+It authenticates to the native service through the trusted control pipe and
+then serves the root frontend contract on HTTP/JSON, WebSocket and gRPC
+listeners. The bearer token is read only from `AGENT_SANDBOX_BEARER_TOKEN`;
+command-line credentials are rejected. See the workspace [SDK and protocol
+artifacts](../../sdk/README.md).
+
 The administrator SCM fixture now runs `windows_frontend_adapter.rs` for the
 AppContainer backend. The evidence is kept at the workspace target as
 `windows-frontend-adapter-e2e.json`. A separate `snapshot-acl` run records the

@@ -18,6 +18,10 @@ path = "src/bin/sandbox-broker.rs"
 name = "sandbox-runner"
 path = "src/bin/sandbox-runner.rs"
 
+[[bin]]
+name = "sandbox-frontend-server"
+path = "src/bin/sandbox-frontend-server.rs"
+
 [[example]]
 name = "scm-lifecycle-fixture"
 path = "tests/fixtures/scm_lifecycle.rs"
@@ -27,6 +31,7 @@ agent-sandbox-frontend = { package = "agent-sandbox", path = "../.." }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sync"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 
 [target.'cfg(windows)'.dependencies]

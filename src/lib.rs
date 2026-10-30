@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
 
+pub mod service;
+
 pub type SessionId = Uuid;
 pub type WorkloadId = Uuid;
 
@@ -44,6 +46,79 @@ pub enum Capability {
     CrashRecovery,
 }
 
+/// Portable security domains. A backend reports these as an explicit model so
+/// callers can make the same fail-closed decision on Windows, Linux and macOS
+/// without inspecting native token, ACL, provider or handle details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecurityDomain {
+    Identity,
+    FilesystemWrite,
+    FilesystemRead,
+    Network,
+    ProcessTree,
+    InteractiveDesktop,
+    ControlTransport,
+    CrashRecovery,
+    RuntimeDependencies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecurityAssurance {
+    Strong,
+    Partial,
+    Unavailable,
+    FailClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityGuarantee {
+    pub domain: SecurityDomain,
+    pub assurance: SecurityAssurance,
+    pub mechanism: String,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityModel {
+    pub model_version: u32,
+    pub guarantees: Vec<SecurityGuarantee>,
+    pub fail_closed_boundaries: Vec<String>,
+}
+
+impl SecurityModel {
+    pub const MODEL_VERSION: u32 = 1;
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        let domains = [
+            SecurityDomain::Identity,
+            SecurityDomain::FilesystemWrite,
+            SecurityDomain::FilesystemRead,
+            SecurityDomain::Network,
+            SecurityDomain::ProcessTree,
+            SecurityDomain::InteractiveDesktop,
+            SecurityDomain::ControlTransport,
+            SecurityDomain::CrashRecovery,
+            SecurityDomain::RuntimeDependencies,
+        ];
+        Self {
+            model_version: Self::MODEL_VERSION,
+            guarantees: domains
+                .into_iter()
+                .map(|domain| SecurityGuarantee {
+                    domain,
+                    assurance: SecurityAssurance::Unavailable,
+                    mechanism: "no platform backend selected".into(),
+                    limitations: vec![reason.clone()],
+                })
+                .collect(),
+            fail_closed_boundaries: vec![reason],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendCapabilities {
     pub backend: BackendKind,
@@ -51,18 +126,21 @@ pub struct BackendCapabilities {
     pub capabilities: Vec<Capability>,
     pub limitations: Vec<String>,
     pub protocol_version: u32,
+    pub security: SecurityModel,
 }
 
 impl BackendCapabilities {
     pub const PROTOCOL_VERSION: u32 = 1;
 
     pub fn unavailable(backend: BackendKind, limitation: impl Into<String>) -> Self {
+        let limitation = limitation.into();
         Self {
             backend,
             enforcement: Enforcement::Unavailable,
             capabilities: Vec::new(),
-            limitations: vec![limitation.into()],
+            limitations: vec![limitation.clone()],
             protocol_version: Self::PROTOCOL_VERSION,
+            security: SecurityModel::unavailable(limitation),
         }
     }
 }
@@ -134,6 +212,9 @@ pub struct Session {
     /// Backend-owned diagnostics are intentionally returned as names and
     /// statuses only. SIDs, handles, ACL masks and credentials stay private.
     pub metadata: BTreeMap<String, String>,
+    /// Effective security model for this session. This is the portable view
+    /// of backend restrictions; native identities and handles remain private.
+    pub security: SecurityModel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

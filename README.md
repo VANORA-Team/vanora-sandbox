@@ -6,14 +6,39 @@
 
 根 frontend 的统一契约位于 [src/lib.rs](src/lib.rs)。backend 实现 `SandboxBackend`，frontend 通过 `AgentSandbox<B>` 管理 session ownership 和跨平台 workload 生命周期。frontend 不接收或暴露 SID、ACL mask、native handle、平台凭据或 provider 私有对象。Windows backend 已提供 `WindowsFrontendBackend` 和受信配置驱动的 `WindowsControlPipeTransport`，把注册 policy reference、spawn、event、stdin、terminate 和 release 映射到 authenticated service control pipe。
 
+## 对外服务
+
+根 crate 提供同一份 v1 contract 的 HTTP、WebSocket 和 gRPC 服务：
+
+- HTTP/JSON：`GET /v1/capabilities` 以及 session、workload、event、stdin、terminate、release 路径；
+- WebSocket：`GET /v1/stream`，消息使用带 `op` 的 JSON envelope；
+- gRPC：`proto/agent_sandbox.proto` 中的 `agent.sandbox.v1.AgentSandbox` service。
+
+所有入口都强制 `Authorization: Bearer <token>`，并共享同一个 `AgentSandbox<B>`；没有匿名模式，也没有把 native authority 暴露给网络调用方。Windows 对外启动器是 `sandbox-frontend-server`，它先通过受信 named pipe 连接 Windows Service，再提供两个监听地址：
+
+```powershell
+cargo run -p windows-agent-sandbox --bin sandbox-frontend-server -- \
+  --pipe \\\.\pipe\agent-sandbox-control \
+  --http 127.0.0.1:8790 --grpc 127.0.0.1:8791
+```
+
+在启动前通过受保护的进程环境注入 `AGENT_SANDBOX_BEARER_TOKEN`；启动器拒绝命令行 token，避免凭据出现在 Windows process command line 中。
+
+跨语言 contract 和 client 位于 [sdk](sdk)，机器可读 HTTP 定义位于 [schema/agent-sandbox.openapi.json](schema/agent-sandbox.openapi.json)。`BackendCapabilities.security` 是跨平台 security model：每个 identity、filesystem、network、process、desktop、transport、recovery 和 runtime-dependency domain 都必须报告 assurance、mechanism 和 limitations。调用方必须把 `unavailable` 或 `fail-closed` 当作不可绕过的能力边界。
+
 ## 目录
 
 ```text
 .
 ├── src/                 # 跨平台 frontend/API contract
+├── proto/               # 版本化 gRPC contract
+├── schema/              # 版本化 HTTP/OpenAPI contract
+├── sdk/                 # Python/TypeScript/Go clients
 ├── backends/windows/    # Windows backend implementation and native tests
+├── backends/linux/      # fail-closed placeholder
+├── backends/macos/      # fail-closed placeholder
 ├── SANDBOX_AVAILABILITY_REPORT.md
-└── 通用 Windows Agent 沙箱设计指南.md  # moved under backends/windows
+└── backends/windows/通用 Windows Agent 沙箱设计指南.md
 ```
 
 查看 frontend contract：
