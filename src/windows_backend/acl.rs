@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ptr::null_mut;
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -52,6 +55,87 @@ pub struct AclSnapshot {
 struct AclObjectIdentity {
     volume_serial_number: u32,
     file_index: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SharedAclGrant {
+    pub(crate) path: String,
+    pub(crate) key: String,
+}
+
+#[derive(Debug)]
+struct SharedAclEntry {
+    snapshot: AclSnapshot,
+    grants: BTreeMap<String, u32>,
+}
+
+static SHARED_ACL_LEDGER: OnceLock<Mutex<BTreeMap<String, SharedAclEntry>>> = OnceLock::new();
+
+fn shared_acl_ledger() -> &'static Mutex<BTreeMap<String, SharedAclEntry>> {
+    SHARED_ACL_LEDGER.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn acquire_shared_acl(
+    path: &str,
+    owner: Uuid,
+    sid: &str,
+    permissions: u32,
+    apply: impl FnOnce() -> Result<(), SandboxError>,
+) -> Result<SharedAclGrant, SandboxError> {
+    let path = normalize_windows_path(path)?;
+    let key = format!("{owner}:{sid}:{permissions:08x}");
+    let mut ledger = shared_acl_ledger()
+        .lock()
+        .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
+    let entry = if let Some(entry) = ledger.get_mut(&path) {
+        entry
+    } else {
+        let snapshot = AclSnapshot::capture(&path)?;
+        ledger.entry(path.clone()).or_insert(SharedAclEntry {
+            snapshot,
+            grants: BTreeMap::new(),
+        })
+    };
+    if let Err(error) = apply() {
+        if entry.grants.is_empty() {
+            let _ = entry.snapshot.restore();
+            ledger.remove(&path);
+        }
+        return Err(error);
+    }
+    *entry.grants.entry(key.clone()).or_default() += 1;
+    Ok(SharedAclGrant { path, key })
+}
+
+pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxError> {
+    let mut ledger = shared_acl_ledger()
+        .lock()
+        .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
+    let Some(entry) = ledger.get_mut(&grant.path) else {
+        return Ok(());
+    };
+    let Some(count) = entry.grants.get_mut(&grant.key) else {
+        return Ok(());
+    };
+    if *count > 1 {
+        *count -= 1;
+        return Ok(());
+    }
+    if entry.grants.len() == 1 {
+        entry.snapshot.restore()?;
+        ledger.remove(&grant.path);
+    } else {
+        entry.grants.remove(&grant.key);
+    }
+    Ok(())
+}
+
+pub(crate) fn shared_acl_snapshot(path: &str) -> Option<AclSnapshot> {
+    let path = normalize_windows_path(path).ok()?;
+    shared_acl_ledger()
+        .lock()
+        .ok()
+        .and_then(|ledger| ledger.get(&path).map(|entry| entry.snapshot.clone()))
 }
 
 impl AclSnapshot {
@@ -762,5 +846,24 @@ mod tests {
         );
         assert_eq!(parent_path(r"C:\WORK").as_deref(), Some(r"C:\"));
         assert_eq!(parent_path(r"C:\").as_deref(), None);
+    }
+
+    #[test]
+    fn shared_acl_ledger_restores_only_after_last_owner() {
+        let root = std::env::temp_dir().join(format!("sandbox-acl-ledger-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("target.txt");
+        std::fs::write(&path, b"ledger").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let first = acquire_shared_acl(&path, Uuid::new_v4(), "S-1-5-21-1", 1, || Ok(()))
+            .expect("first owner");
+        let second = acquire_shared_acl(&path, Uuid::new_v4(), "S-1-5-21-2", 1, || Ok(()))
+            .expect("second owner");
+        assert!(shared_acl_snapshot(&path).is_some());
+        release_shared_acl(&first).expect("first release");
+        assert!(shared_acl_snapshot(&path).is_some());
+        release_shared_acl(&second).expect("last release");
+        assert!(shared_acl_snapshot(&path).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use super::AppContainerProfile;
 use super::acl::{
-    AclSnapshot, apply_app_container_write_root, apply_materialized_deny_read, apply_read_root,
+    AclSnapshot, SharedAclGrant, acquire_shared_acl, apply_app_container_write_root,
+    apply_materialized_deny_read, apply_read_root, release_shared_acl, shared_acl_snapshot,
 };
 use super::token::parse_broker_sid;
 
@@ -24,8 +25,9 @@ use super::token::parse_broker_sid;
 #[derive(Debug)]
 pub struct AppContainerReadIsolation {
     profile: AppContainerProfile,
+    owner: Uuid,
     enforcement_sid: String,
-    root_snapshots: Vec<AclSnapshot>,
+    root_grants: Vec<SharedAclGrant>,
     deny_snapshots: BTreeMap<String, Vec<AclSnapshot>>,
     materialization: ReadMaterialization,
     released: bool,
@@ -42,7 +44,7 @@ impl AppContainerReadIsolation {
         // or ACL changes.
         parse_broker_sid(enforcement_sid)?;
         let profile = AppContainerProfile::create(session_id)?;
-        Self::with_profile(profile, snapshot, config, enforcement_sid)
+        Self::with_profile(profile, session_id, snapshot, config, enforcement_sid)
     }
     pub(crate) fn for_account(
         session_id: Uuid,
@@ -51,18 +53,20 @@ impl AppContainerReadIsolation {
         account: &super::AccountToken,
     ) -> Result<(Self, ReadMaterialization), SandboxError> {
         let profile = AppContainerProfile::create_for_account(session_id, account)?;
-        Self::with_profile(profile, snapshot, config, account.sid())
+        Self::with_profile(profile, session_id, snapshot, config, account.sid())
     }
     fn with_profile(
         profile: AppContainerProfile,
+        owner: Uuid,
         snapshot: &PolicySnapshot,
         config: &ReadMaterializerConfig,
         enforcement_sid: &str,
     ) -> Result<(Self, ReadMaterialization), SandboxError> {
         let mut isolation = Self {
             profile,
+            owner,
             enforcement_sid: enforcement_sid.to_owned(),
-            root_snapshots: Vec::new(),
+            root_grants: Vec::new(),
             deny_snapshots: BTreeMap::new(),
             materialization: ReadMaterialization {
                 policy_hash: snapshot.policy_hash.clone(),
@@ -115,22 +119,33 @@ impl AppContainerReadIsolation {
     }
 
     pub fn grant_runtime_path(&mut self, path: &str, writable: bool) -> Result<(), SandboxError> {
-        let snapshot = AclSnapshot::capture(path)?;
-        self.root_snapshots.push(snapshot);
-        let grant = |sid: &str| {
+        let permissions = if writable {
+            crate::windows_backend::acl::WORKSPACE_WRITE_PERMISSIONS
+        } else {
+            crate::windows_backend::acl::READ_ROOT_PERMISSIONS
+        };
+        let apply = |sid: &str| {
             if writable {
                 apply_app_container_write_root(path, sid)
             } else {
                 apply_read_root(path, sid)
             }
         };
-        let result = grant(&self.enforcement_sid).and_then(|_| grant(self.profile.sid()));
-        if let Err(error) = result {
-            if self.root_snapshots.last().unwrap().restore().is_ok() {
-                self.root_snapshots.pop();
-            }
-            return Err(error);
-        }
+        let first =
+            acquire_shared_acl(path, self.owner, &self.enforcement_sid, permissions, || {
+                apply(&self.enforcement_sid)
+            })?;
+        let second =
+            match acquire_shared_acl(path, self.owner, self.profile.sid(), permissions, || {
+                apply(self.profile.sid())
+            }) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    let _ = release_shared_acl(&first);
+                    return Err(error);
+                }
+            };
+        self.root_grants.extend([first, second]);
         Ok(())
     }
 
@@ -173,7 +188,15 @@ impl AppContainerReadIsolation {
     }
 
     pub fn snapshots(&self) -> Vec<AclSnapshot> {
-        let mut snapshots = self.root_snapshots.clone();
+        let mut snapshots = Vec::new();
+        let mut paths = std::collections::BTreeSet::new();
+        for grant in &self.root_grants {
+            if paths.insert(grant.path.clone()) {
+                if let Some(snapshot) = shared_acl_snapshot(&grant.path) {
+                    snapshots.push(snapshot);
+                }
+            }
+        }
         for values in self.deny_snapshots.values() {
             snapshots.extend(values.iter().cloned());
         }
@@ -186,6 +209,12 @@ impl AppContainerReadIsolation {
             return Ok(());
         }
         let mut first_error = None;
+        for grant in self.root_grants.iter().rev() {
+            if let Err(error) = release_shared_acl(grant) {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.root_grants.clear();
         let mut snapshots = self.snapshots();
         snapshots.reverse();
         for snapshot in snapshots {

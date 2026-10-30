@@ -31,6 +31,10 @@
 - AppContainer 动态 deny monitor 在 foreground refresh 成功后会停止旧 worker、以当前
   concrete set 建立新 baseline 并重新轮询；首次变化不会让后续 Spawn 永久失去后台
   检测。新增测试覆盖“新增 deny object → changed → refresh/restart → 新 baseline”。
+- AppContainer read/write/runtime root grant 使用进程内 shared ACL ledger，按 path、owner、
+  SID 和 permission 计数；同一路径的一个 session release 不会恢复掉另一个 session
+  的 package grant，只有最后一个 owner 释放时才恢复 baseline。deny object 继续使用
+  pending snapshot/recovery 路径。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
