@@ -75,7 +75,9 @@ AppContainer inbound loopback authorization 未配置，local binding 请求显�
 
 ## 专用账户 / service session 0
 
-service 现加载专用账户 user profile，在该账户 context 创建/删除 AppContainer profile，
+service 现加载专用账户 user profile，在该账户 context 创建/删除 AppContainer profile；
+`LogonUserW` 返回的专用账户句柄在启动时和每个 token 派生入口都必须是
+`TokenPrimary`，否则 fail-closed。
 并仅在低盒 CreateProcessAsUserW 调用期间选择同一账户 context。线程原身份在后续
 broker 操作前恢复；子进程 User/package SID 仍在 Resume 前严格验证。
 

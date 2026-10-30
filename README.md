@@ -62,7 +62,7 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
   运行期被发现，而不是等到下一个 Spawn。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
-- `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。
+- `RestrictedToken::from_account_token` 只能从 broker 持有的、启动时验证为 `TokenPrimary` 的 `AccountToken` 派生 primary restricted token；派生入口再次检查 token 类型，隔离了裸 HANDLE 和 Agent 请求。AppContainer source 复用同一 primary-token gate。
 - `AccountToken` 在 `LogonUserW` 成功后读取并固定 token user SID；`AccountPassword` 只保留临时 UTF-16 buffer 并在析构时清零，后续 named pipe SDDL/Firewall/Restricted Token 使用同一身份来源。
 - Windows backend 新增 `WindowsCoordinatorBackend`：按 coordinator 顺序管理 account token、capability binding、temp/ACL snapshots、Firewall、Restricted Token、Private Desktop、runner process 和 pipe handshake；pipe/runtime 失败会撤销 desktop participant，release 会逆序清理资源。
 - `LocalGroupCapabilityProvisioner` 使用 NetAPI 创建/复用 `AgentSandbox-*` 本地组，读取真实 group SID，把 account 加入组，并在 session revoke 时删除 session/temp/network 组；workspace group 作为 standing grant 保留。Desktop participant ACL 未配置时 provider 会 fail-closed。

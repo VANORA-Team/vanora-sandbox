@@ -60,6 +60,7 @@ impl RestrictedToken {
         base: &AccountToken,
         spec: &RestrictedTokenSpec,
     ) -> Result<Self, SandboxError> {
+        base.ensure_primary()?;
         Self::from_raw_base(base.raw(), spec)
     }
 
@@ -320,6 +321,7 @@ impl AppContainerToken {
         Self::from_raw(base.raw())
     }
     pub fn from_account_token(base: &AccountToken) -> Result<Self, SandboxError> {
+        base.ensure_primary()?;
         let mut source = Self::from_raw(base.raw())?;
         source.profile_context = Some(base.profile_token()?);
         Ok(source)

@@ -2,7 +2,7 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW, TOKEN_USER,
-    TokenUser,
+    TokenType, TokenUser,
 };
 
 use crate::error::{ErrorStage, SandboxError};
@@ -116,6 +116,12 @@ impl SandboxAccount {
             return Err(win32_error(ErrorStage::TokenCreate, "LogonUserW"));
         }
         let handle = unsafe { OwnedHandle::from_raw(raw, "LogonUserW")? };
+        // LOGON32_LOGON_BATCH is documented to return a primary token, but
+        // keep that property explicit at the broker boundary. Every later
+        // CreateRestrictedToken/CreateProcessAsUserW operation depends on
+        // this being a primary token; accepting an impersonation token here
+        // would turn an API regression into a weaker launch path.
+        ensure_primary_token(handle.raw())?;
         let sid = token_sid(handle.raw())?;
         Ok(AccountToken {
             handle,
@@ -135,6 +141,12 @@ impl SandboxAccount {
 }
 
 impl AccountToken {
+    /// Verify that this broker-owned account handle is a primary token before
+    /// it is used as the source for a session token.
+    pub(crate) fn ensure_primary(&self) -> Result<(), SandboxError> {
+        ensure_primary_token(self.raw())
+    }
+
     pub(crate) fn defer_profile_until_owner_exit(&self) {
         self.defer_profile_drop
             .store(true, std::sync::atomic::Ordering::Release);
@@ -305,9 +317,52 @@ fn token_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Result<String, Sa
     Ok(value)
 }
 
+fn ensure_primary_token(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(), SandboxError> {
+    let mut token_type = 0u32;
+    let mut returned = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenType,
+            (&mut token_type as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(win32_error(
+            ErrorStage::TokenCreate,
+            "GetTokenInformation(TokenType)",
+        ));
+    }
+    // TOKEN_TYPE uses the stable Win32 values TokenPrimary=1 and
+    // TokenImpersonation=2. Reject every value other than primary so a future
+    // token kind cannot silently pass this gate.
+    if token_type != 1 {
+        return Err(SandboxError::new(
+            ErrorStage::TokenCreate,
+            "LogonUserW",
+            "sandbox account token is not a primary token",
+        )
+        .with_win32_error(token_type));
+    }
+    if returned < std::mem::size_of::<u32>() as u32 {
+        return Err(SandboxError::new(
+            ErrorStage::TokenCreate,
+            "GetTokenInformation(TokenType)",
+            "token type query returned a truncated value",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     #[test]
     fn rejects_invalid_credentials_before_logon() {
@@ -326,5 +381,17 @@ mod tests {
         assert_eq!(format!("{password:?}"), "AccountPassword([REDACTED])");
         assert!(AccountPassword::from_utf8(b"").is_err());
         assert!(AccountPassword::from_utf8(b"bad\0password").is_err());
+    }
+
+    #[test]
+    fn primary_token_guard_accepts_a_process_primary_token() {
+        let mut raw = empty_handle();
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(test)") }
+            .expect("owned process token");
+        ensure_primary_token(token.raw()).expect("current process token is primary");
     }
 }

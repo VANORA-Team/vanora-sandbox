@@ -388,6 +388,11 @@ AccountToken
   -> CreateProcessAsUserW
 ```
 
+专用账户通过 `LogonUserW(LOGON32_LOGON_BATCH)` 得到的句柄在进入 session
+provisioning 前读取 `TokenType` 并必须等于 `TokenPrimary`。Restricted Token 和
+AppContainer source 的派生入口都会再次执行这个检查；检查失败时 session 不会进入
+runtime，也不会回退到当前服务身份。
+
 AppContainer 模式使用不带 legacy restricting SID 的 privilege-reduced source token，再通过 `SECURITY_CAPABILITIES` 创建 package identity。子进程 Resume 前回读：
 
 - source user SID；
