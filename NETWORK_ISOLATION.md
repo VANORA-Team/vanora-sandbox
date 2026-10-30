@@ -62,10 +62,16 @@ fixture 通过 CreateProcessWithLogonW 启动，不加载用户 profile；先 su
 实际进程 SID、挂接 kill-on-close Job，再恢复。进程退出后才清理规则，账户删除还必须
 回读为不存在。所有 packets 在 loopback 或主机自身地址内；route lookup 不发送 datagram。
 
-当前宿主 28 项观察通过：正向 baseline、IPv4/IPv6 TCP 指定端口允许/其他端口拒绝、
-主机自身非 loopback 地址拒绝、UDP 实际投递拒绝、默认禁止监听、offline、撤销后恢复、
-显式 loopback 监听/accept、wildcard 监听拒绝，以及宿主用户对照。UDP WSASend 可能在
-ALE 完成前返回成功，因此测试同时检查真实接收端，不能把 send 成功当作送达。
+当前宿主的 IPv4 观察通过：正向 baseline、指定端口允许/其他端口拒绝、主机自身非
+loopback 地址拒绝、UDP 实际投递拒绝、默认禁止监听、offline、撤销后恢复、显式
+loopback 监听/accept、wildcard 监听拒绝，以及宿主用户对照。测试会先探测临时普通账户
+的 IPv6 loopback 能力；本机基线 IPv6 连接返回 10013（主机策略），因此 IPv6 观察被
+记录为 `skipped-host-policy`，不会伪报成 enforcement 通过。UDP WSASend 可能在 ALE
+完成前返回成功，因此测试同时检查真实接收端，不能把 send 成功当作送达。
+
+最近一次提权报告 `target/windows-wfp-traffic.json` 为
+`status=traffic-verified`、`traffic_enforcement_verified=true`、`cleanup_ok=true`；
+同时记录了 IPv6 能力探测和该主机策略限制。
 
 原生报告为 `target/windows-wfp-{schema,metadata,traffic}.json` 和
 `target/windows-loopback-exemption.json`。脚本全部成功后复制到
