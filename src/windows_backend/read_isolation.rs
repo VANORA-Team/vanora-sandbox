@@ -147,6 +147,16 @@ impl AppContainerReadIsolation {
         config: &ReadMaterializerConfig,
     ) -> Result<ReadMaterialization, SandboxError> {
         let current = materialize_deny_read(snapshot, config)?;
+        self.refresh_materialization(current)
+    }
+
+    /// Apply a previously materialized deny set. The coordinator uses this
+    /// form after journaling snapshots for newly touched objects, so the ACL
+    /// mutation has a durable write-ahead recovery point.
+    pub(crate) fn refresh_materialization(
+        &mut self,
+        current: ReadMaterialization,
+    ) -> Result<ReadMaterialization, SandboxError> {
         let current_paths = current.deny_paths.iter().cloned().collect::<BTreeSet<_>>();
         let old_paths = self.deny_snapshots.keys().cloned().collect::<BTreeSet<_>>();
         for path in old_paths.difference(&current_paths) {

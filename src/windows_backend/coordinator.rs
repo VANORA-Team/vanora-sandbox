@@ -156,6 +156,7 @@ struct WindowsLease {
     bindings: CapabilityBindings,
     temp: Option<SessionTemp>,
     acl_snapshots: Vec<AclSnapshot>,
+    pending_acl_snapshots: Vec<AclSnapshot>,
     firewall_plan: Option<FirewallPlan>,
     token: Option<SessionToken>,
     desktop: Option<PrivateDesktop>,
@@ -184,6 +185,7 @@ pub struct WindowsCoordinatorBackend {
     config: WindowsCoordinatorConfig,
     setup: Mutex<Option<ProvisioningState>>,
     leases: Mutex<BTreeMap<SessionId, WindowsLease>>,
+    acl_mutation: Mutex<()>,
     startup_ready: AtomicBool,
 }
 
@@ -230,6 +232,7 @@ impl WindowsCoordinatorBackend {
             config,
             setup: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
+            acl_mutation: Mutex::new(()),
             startup_ready: AtomicBool::new(false),
         }
     }
@@ -366,6 +369,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     bindings: bindings.clone(),
                     temp: None,
                     acl_snapshots: Vec::new(),
+                    pending_acl_snapshots: Vec::new(),
                     firewall_plan: None,
                     token: None,
                     desktop: None,
@@ -1022,6 +1026,14 @@ impl WindowsCoordinatorBackend {
                     }
                 }
             }
+            // A pending write-ahead intent describes ACLs captured immediately
+            // before a dynamic mutation. Restore it even when the broker died
+            // before the new descriptor set was folded into the lease.
+            for snapshot in lease.pending_acl_snapshots.iter().rev() {
+                if let Err(error) = snapshot.restore() {
+                    failed.get_or_insert(error);
+                }
+            }
             for snapshot in lease.acl_snapshots.iter().rev() {
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
@@ -1130,6 +1142,7 @@ impl WindowsCoordinatorBackend {
                     .as_ref()
                     .map(|temp| temp.path().to_string_lossy().into_owned()),
                 acl_snapshots,
+                pending_acl_snapshots: lease.pending_acl_snapshots.clone(),
                 firewall_plan: lease.firewall_plan.clone(),
                 desktop_name: lease
                     .desktop
@@ -1186,8 +1199,17 @@ impl WindowsCoordinatorBackend {
         self.account_token.profile_health()?;
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
+        // Serialize dynamic ACL refreshes. Besides preventing concurrent
+        // DACL writers, this keeps the write-ahead intent and the subsequent
+        // refresh as one coordinator-owned critical section.
+        let _acl_guard = self
+            .acl_mutation
+            .lock()
+            .map_err(|_| backend_error(ErrorStage::Acl, "ACL mutation lock poisoned"))?;
         let mut dynamic_state_changed = false;
         let mut refresh_attempted = false;
+        let mut dynamic_current = None;
+        let mut dynamic_new_paths = Vec::new();
         let result = self.with_lease_mut(session_id, |lease| {
             lease.event_validator.as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
@@ -1203,7 +1225,7 @@ impl WindowsCoordinatorBackend {
             if let Some(plan) = &lease.firewall_plan {
                 self.firewall.verify(plan)?;
             }
-            if let Some(app_container) = &lease.app_container {
+            if lease.app_container.is_some() {
                 if lease
                     .app_container_monitor
                     .as_ref()
@@ -1215,17 +1237,29 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
                 refresh_attempted = true;
-                let current = app_container
-                    .lock()
-                    .map_err(|_| {
-                        backend_error(ErrorStage::Acl, "AppContainer read-isolation lease is poisoned")
-                    })?
-                    .refresh(policy, &materializer_config)?;
+                let current = materialize_deny_read(policy, &materializer_config)?;
+                let old_paths = lease
+                    .read_materialization
+                    .as_ref()
+                    .map(|materialization| {
+                        materialization
+                            .deny_paths
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                dynamic_new_paths = current
+                    .deny_paths
+                    .iter()
+                    .filter(|path| !old_paths.contains(*path))
+                    .cloned()
+                    .collect();
                 dynamic_state_changed = lease
                     .read_materialization
                     .as_ref()
                     .is_some_and(|initial| initial.deny_paths != current.deny_paths);
-                lease.read_materialization = Some(current);
+                dynamic_current = Some(current);
             } else if let Some(initial) = &lease.read_materialization {
                 if lease.read_monitor.as_ref().is_some_and(ReadIsolationMonitor::changed) {
                     return Err(backend_error(
@@ -1250,11 +1284,6 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
             }
-            lease
-                .event_validator
-                .as_mut()
-                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
-                .begin_workload()?;
             Ok(())
         });
         if let Err(error) = result {
@@ -1264,11 +1293,64 @@ impl WindowsCoordinatorBackend {
             }
             return Err(error);
         }
+        if let Some(current) = dynamic_current.take() {
+            let pending = dynamic_new_paths
+                .iter()
+                .map(|path| AclSnapshot::capture(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !pending.is_empty() {
+                self.with_lease_mut(session_id, |lease| {
+                    lease.pending_acl_snapshots = pending;
+                    Ok(())
+                })?;
+                if let Err(error) = self.persist_recovery(session_id) {
+                    self.fail_closed_after_pipe_error(session_id);
+                    return Err(error);
+                }
+            }
+            let refresh_result = self.with_lease_mut(session_id, |lease| {
+                let app_container = lease.app_container.as_ref().ok_or_else(|| {
+                    backend_error(
+                        ErrorStage::Acl,
+                        "AppContainer read-isolation lease is missing",
+                    )
+                })?;
+                let refreshed = app_container
+                    .lock()
+                    .map_err(|_| {
+                        backend_error(
+                            ErrorStage::Acl,
+                            "AppContainer read-isolation lease is poisoned",
+                        )
+                    })?
+                    .refresh_materialization(current)?;
+                lease.read_materialization = Some(refreshed);
+                lease.pending_acl_snapshots.clear();
+                Ok(())
+            });
+            if let Err(error) = refresh_result {
+                self.fail_closed_after_pipe_error(session_id);
+                let _ = self.persist_recovery(session_id);
+                return Err(error);
+            }
+        }
         if dynamic_state_changed {
             if let Err(error) = self.persist_recovery(session_id) {
                 self.fail_closed_after_pipe_error(session_id);
                 return Err(error);
             }
+        }
+        let result = self.with_lease_mut(session_id, |lease| {
+            lease
+                .event_validator
+                .as_mut()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
+                .begin_workload()
+        });
+        if let Err(error) = result {
+            self.fail_closed_after_pipe_error(session_id);
+            let _ = self.persist_recovery(session_id);
+            return Err(error);
         }
         let result = self.with_lease_mut(session_id, |lease| {
             let pipe = lease

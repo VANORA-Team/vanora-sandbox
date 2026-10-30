@@ -4,6 +4,17 @@
 
 ## 已提交阶段
 
+### 2026-10-30 动态 ACL 写前日志阶段（工作区当前阶段）
+
+- AppContainer deny-read 动态刷新在新增 concrete object 前先捕获原始 DACL，写入
+  `pending_acl_snapshots` recovery intent，并在 intent 持久化成功后才执行 ACL mutation。
+- 刷新成功后才清除 intent；broker 在此窗口崩溃时，启动恢复先回滚 pending snapshots，
+  再恢复正式 lease snapshots，避免新增 deny 对象或继承 ACE 残留。
+- `RecoveryRegistry` 兼容旧记录，pending intent 也被视为有效资源状态；新增 round-trip
+  测试覆盖 schema 默认值和仅有 pending ACL 状态的 lease。
+- 动态 ACL mutation 在 coordinator 内串行化，避免两个 Spawn 同时改变同一 session 的
+  DACL。该阶段仍不把普通 AppContainer 宣称为完整 object-level read confinement。
+
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
 | `4742410` | 1A | Policy schema、规范化、policy hash、session API、IPC frame、structured error、fail-closed in-memory broker |

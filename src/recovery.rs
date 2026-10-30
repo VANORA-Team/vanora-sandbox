@@ -32,6 +32,11 @@ pub struct RecoveryLease {
     pub bindings: CapabilityBindings,
     pub temp_path: Option<String>,
     pub acl_snapshots: Vec<AclSnapshot>,
+    /// Write-ahead ACL snapshots captured immediately before a dynamic
+    /// mutation. They remain recoverable if the broker dies before the
+    /// mutation can be folded into `acl_snapshots`.
+    #[serde(default)]
+    pub pending_acl_snapshots: Vec<AclSnapshot>,
     pub firewall_plan: Option<FirewallPlan>,
     pub desktop_name: Option<String>,
     #[serde(default)]
@@ -88,7 +93,9 @@ impl RecoveryRegistry {
         self.validate()?;
         validate_lease_identity(&lease)?;
         if lease.policy_hash.is_empty()
-            || lease.acl_snapshots.is_empty() && lease.firewall_plan.is_none()
+            || lease.acl_snapshots.is_empty()
+                && lease.pending_acl_snapshots.is_empty()
+                && lease.firewall_plan.is_none()
         {
             return Err(recovery_error("recovery lease lacks policy/resource state"));
         }
@@ -291,6 +298,7 @@ mod tests {
             .expect("bindings"),
             temp_path: Some(r"C:\Temp\session".into()),
             acl_snapshots: vec![],
+            pending_acl_snapshots: vec![],
             firewall_plan: Some(crate::firewall::FirewallPlan {
                 schema_version: 1,
                 loopback_ports: vec![],
@@ -370,6 +378,32 @@ mod tests {
         old.runner_creation_time_100ns = Some(123);
         old.runner_pid = None;
         assert!(RecoveryRegistry::empty().upsert(old).is_err());
+    }
+
+    #[test]
+    fn pending_acl_intent_round_trips_and_counts_as_recovery_state() {
+        let id = Uuid::new_v4();
+        let mut lease = lease(id);
+        lease.firewall_plan = None;
+        lease.acl_snapshots.clear();
+        lease.pending_acl_snapshots = vec![
+            serde_json::from_value(serde_json::json!({
+                "path": r"C:\Temp\new-secret.txt",
+                "descriptor": [1, 2, 3]
+            }))
+            .expect("acl intent"),
+        ];
+        let mut registry = RecoveryRegistry::empty();
+        registry
+            .upsert(lease)
+            .expect("pending intent is durable state");
+        assert_eq!(registry.leases[0].pending_acl_snapshots.len(), 1);
+        let bytes = serde_json::to_vec(&registry).expect("serialize");
+        let restored: RecoveryRegistry = serde_json::from_slice(&bytes).expect("deserialize");
+        assert_eq!(
+            restored.leases[0].pending_acl_snapshots[0].path,
+            r"C:\Temp\new-secret.txt"
+        );
     }
 
     #[test]
