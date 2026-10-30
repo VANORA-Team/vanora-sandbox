@@ -957,6 +957,25 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn provider_loaded_record_without_a_live_guardian_stays_fail_closed() {
+        let fixture = Fixture::new();
+        let path = fixture.record();
+        let mut record = record();
+        record.owner_pid = unsafe { GetCurrentProcessId() };
+        record.owner_creation_time_100ns =
+            process_creation_time(unsafe { GetCurrentProcess() }).unwrap() + 1;
+        record.guardian_pid = Some(unsafe { GetCurrentProcessId() });
+        record.guardian_creation_time_100ns =
+            Some(process_creation_time(unsafe { GetCurrentProcess() }).unwrap() + 1);
+        record.phase = Phase::Loaded;
+        record.write(&path).unwrap();
+        // A broker crash or power loss can leave the provider phase durable
+        // while the guardian is gone. We cannot prove UnloadUserProfile ran,
+        // so startup must refuse to adopt or create a second lease.
+        assert!(ProfileLease::reconcile(&path).is_err());
+    }
     #[test]
     fn inherited_lock_reference_prevents_a_second_owner_after_parent_close() {
         use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
