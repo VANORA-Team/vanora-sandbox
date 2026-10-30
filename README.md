@@ -54,6 +54,8 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
   identity 校验后重建进程内 ledger，只有 rehydration 完整时才继续 active lease recovery。
 - shared ledger 还保存 mutation 后的 expected DACL；最后一个 owner release 前发现外部
   ACL drift 时会 fail-closed 并保留 recovery，不覆盖未知管理员/GPO 变更。
+- deny-read/deny-write snapshot 也绑定 mutation 后的 expected DACL；普通非 shared ACL
+  restore 检测外部 drift 后同样拒绝覆盖。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

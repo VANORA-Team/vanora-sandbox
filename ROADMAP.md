@@ -56,6 +56,8 @@
   未知外部变更。
 - 新增真实 ACL writer drift 测试：持有 shared grant 时由另一个 ACL writer 改写同一
   对象，最后 owner release 明确拒绝覆盖外部 DACL。
+- deny-read/deny-write snapshot 现在也记录 mutation 后的 expected DACL；非 shared
+  restore 在外部 ACL drift 时拒绝覆盖，并保留 recovery intent。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自

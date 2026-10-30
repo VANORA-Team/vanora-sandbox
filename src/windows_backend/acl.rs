@@ -49,6 +49,8 @@ pub struct AclSnapshot {
     descriptor: Vec<u8>,
     #[serde(default)]
     identity: Option<AclObjectIdentity>,
+    #[serde(default)]
+    expected_descriptor: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,11 +353,29 @@ impl AclSnapshot {
             path,
             descriptor: bytes,
             identity: Some(identity),
+            expected_descriptor: None,
         })
+    }
+
+    pub(crate) fn record_expected_current(&mut self) -> Result<(), SandboxError> {
+        self.verify_current_identity()?;
+        let current = Self::capture(&self.path)?;
+        self.expected_descriptor = Some(current.descriptor);
+        Ok(())
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
         self.verify_current_identity()?;
+        if let Some(expected) = &self.expected_descriptor {
+            let current = Self::capture(&self.path)?;
+            if &current.descriptor != expected {
+                return Err(SandboxError::new(
+                    ErrorStage::Acl,
+                    "AclSnapshot::restore",
+                    "ACL target DACL drifted while the mutation was active",
+                ));
+            }
+        }
         let wide_path = wide(&self.path);
         let ok = unsafe {
             SetFileSecurityW(
@@ -560,8 +580,15 @@ fn apply_materialized_deny(
 ) -> Result<Vec<AclSnapshot>, SandboxError> {
     let mut snapshots: Vec<AclSnapshot> = Vec::new();
     for path in &materialization.deny_paths {
-        let snapshot = AclSnapshot::capture(path)?;
+        let mut snapshot = AclSnapshot::capture(path)?;
         if let Err(error) = apply_deny(path, account_sid, permissions, label) {
+            for previous in snapshots.iter().rev() {
+                let _ = previous.restore();
+            }
+            return Err(error);
+        }
+        if let Err(error) = snapshot.record_expected_current() {
+            let _ = snapshot.restore();
             for previous in snapshots.iter().rev() {
                 let _ = previous.restore();
             }
@@ -1085,6 +1112,23 @@ mod tests {
             .remove(&normalized)
             .expect("ledger entry");
         let _ = baseline.snapshot.restore();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nonshared_snapshot_restore_refuses_expected_dacl_drift() {
+        let root = std::env::temp_dir().join(format!("sandbox-acl-expected-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("expected.txt");
+        std::fs::write(&path, b"expected").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mut snapshot = AclSnapshot::capture(&path).unwrap();
+        apply_read_root(&path, "S-1-1-0").expect("first ACL mutation");
+        snapshot.record_expected_current().expect("expected DACL");
+        apply_read_root(&path, "S-1-5-32-545").expect("external ACL mutation");
+        assert!(snapshot.restore().is_err());
+        snapshot.expected_descriptor = None;
+        snapshot.restore().expect("test cleanup restore");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
