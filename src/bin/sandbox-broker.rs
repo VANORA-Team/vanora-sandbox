@@ -115,6 +115,8 @@ fn main() {
             "control_protocol_version": agent_sandbox::control::CONTROL_PROTOCOL_VERSION,
             "runner_protocol_version": agent_sandbox::ipc::PROTOCOL_VERSION,
             "read_isolation_backend": config.read_isolation_backend.as_str(),
+            "app_container_less_privileged": config.app_container_less_privileged,
+            "lpac_runtime_root_count": config.lpac_runtime_roots.len(),
             "enforcement": "partial",
             "control_pipe_configured": config.control_pipe_name.is_some(),
             "policy_catalog_configured": true,

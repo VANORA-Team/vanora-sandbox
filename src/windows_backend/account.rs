@@ -317,9 +317,7 @@ fn token_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Result<String, Sa
     Ok(value)
 }
 
-fn ensure_primary_token(
-    token: windows_sys::Win32::Foundation::HANDLE,
-) -> Result<(), SandboxError> {
+fn ensure_primary_token(token: windows_sys::Win32::Foundation::HANDLE) -> Result<(), SandboxError> {
     let mut token_type = 0u32;
     let mut returned = 0u32;
     if unsafe {

@@ -96,6 +96,10 @@
   System32 runtime dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取；不
   自动放宽 ACL，LPAC 产品部署必须先 stage 依赖并注册 read roots。普通 AppContainer
   继续作为 service 默认后端，保障现有工具矩阵兼容。
+- LPAC runtime staging 已增加产品化配置边界：`app_container_less_privileged` 只能和
+  AppContainer backend 一起启用，并强制要求受保护的 `lpac_runtime_roots`；管理员脚本
+  按显式 manifest 原子复制文件、校验 SHA-256 并生成 staging manifest。真实系统 DLL/
+  工具依赖闭包仍需目标部署者列入 manifest，未列出的依赖会保持 Access Denied。
 - Control listener 增加原生回调证据：dispatch 收到的 peer SID/integrity 来自每条 pipe
   message 的有效 impersonation token，listener 测试核对 SID、PID 和 integrity；服务不
   以 PID primary token 替代有效 pipe 身份。

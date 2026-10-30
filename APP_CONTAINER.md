@@ -24,8 +24,12 @@ AccessCheck 结果；测试证明普通 AC 可通过的平台 AAP grant 在 LPAC
 LPAC 直接进程已通过动态文件访问测试。显式 package read root 下的最小 staged child
 也能由 LPAC runner 创建并保持 package identity；复制 `cmd.exe` 仍因 System32 runtime
 dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取而返回 Win32 5。服务
-backend 显式选择普通 AC，LPAC 部署必须先 stage runtime dependencies/read roots，不会
-自动放宽到普通 AC 或普通用户 token。
+backend 默认显式选择普通 AC。现在 LPAC 部署可以在 provisioning config 中设置
+`app_container_less_privileged=true`，但必须同时提供非空、绝对、受保护的
+`lpac_runtime_roots`；服务会把这些 root 作为 package read grants，缺失或未配置时在
+session provisioning 前 fail-closed，不会自动放宽到普通 AC 或普通用户 token。管理员可用
+[`scripts/stage-lpac-runtime.ps1`](scripts/stage-lpac-runtime.ps1) 按显式文件 manifest 原子
+复制并记录 SHA-256；脚本不搜索 PATH，也不复制整个 System32。
 
 运行：
 

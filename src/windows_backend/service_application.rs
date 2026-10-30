@@ -76,6 +76,9 @@ impl ProvisionedServiceApplication {
                     service_error("protected state file has no parent")
                 })?)?);
         }
+        for root in &self.config.lpac_runtime_roots {
+            read_protected.push(canonical(root)?);
+        }
         read_protected.push(canonical(&self.config.temp_root)?);
         let image =
             std::env::current_exe().map_err(|_| service_error("cannot locate broker image"))?;
@@ -380,6 +383,8 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 runtime_version: self.config.runtime_version.clone(),
                 read_isolation_backend: self.config.read_isolation_backend,
                 read_isolation_interval_ms: self.config.read_isolation_interval_ms,
+                lpac_runtime_roots: self.config.lpac_runtime_roots.clone(),
+                app_container_less_privileged: self.config.app_container_less_privileged,
                 ..WindowsCoordinatorConfig::default()
             },
         );

@@ -131,6 +131,11 @@ impl CapabilityProvisioner for StaticCapabilityProvisioner {
 pub struct WindowsCoordinatorConfig {
     pub desktop_prefix: String,
     pub read_materializer: ReadMaterializerConfig,
+    /// Explicit administrator-owned directories/files needed by an LPAC
+    /// runner's dependency closure. They are never inferred from PATH or
+    /// ambient System32 grants.
+    pub lpac_runtime_roots: Vec<PathBuf>,
+    pub app_container_less_privileged: bool,
     pub recovery_registry: Option<PathBuf>,
     pub service_state: Option<PathBuf>,
     pub runtime_version: String,
@@ -143,6 +148,8 @@ impl Default for WindowsCoordinatorConfig {
         Self {
             desktop_prefix: "AgentSandbox".into(),
             read_materializer: ReadMaterializerConfig::default(),
+            lpac_runtime_roots: Vec::new(),
+            app_container_less_privileged: false,
             recovery_registry: None,
             service_state: None,
             runtime_version: "0.1.0".into(),
@@ -566,6 +573,17 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     &self.config.read_materializer,
                     &self.account_token,
                 )?;
+                if self.config.app_container_less_privileged
+                    && self.config.lpac_runtime_roots.is_empty()
+                {
+                    return Err(backend_error(
+                        ErrorStage::Acl,
+                        "LPAC runtime dependency roots are not configured",
+                    ));
+                }
+                for root in &self.config.lpac_runtime_roots {
+                    isolation.grant_runtime_path(&root.to_string_lossy(), false)?;
+                }
                 isolation.grant_runtime_path(&setup.runner.path.to_string_lossy(), false)?;
                 self.with_lease_mut(session_id, |lease| {
                     if let Some(temp) = &lease.temp {
@@ -774,7 +792,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|isolation| {
                     isolation
                         .lock()
-                        .map(|isolation| isolation.process_spec())
+                        .map(|isolation| {
+                            let mut spec = isolation.process_spec();
+                            spec.less_privileged = self.config.app_container_less_privileged;
+                            spec
+                        })
                         .map_err(|_| {
                             backend_error(ErrorStage::TokenCreate, "AppContainer lease poisoned")
                         })

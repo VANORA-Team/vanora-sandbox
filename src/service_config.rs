@@ -35,6 +35,13 @@ pub struct ProvisioningConfig {
     pub read_isolation_backend: ReadIsolationBackendKind,
     #[serde(default = "default_read_isolation_interval_ms")]
     pub read_isolation_interval_ms: u64,
+    /// Explicit administrator-owned roots containing staged LPAC runtime
+    /// binaries and their DLL dependency closure. Ordinary AppContainer mode
+    /// does not require this field; enabling LPAC without it is rejected.
+    #[serde(default)]
+    pub lpac_runtime_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub app_container_less_privileged: bool,
     /// Exact authority file loaded by the broker; omitted from JSON.
     #[serde(skip)]
     pub(crate) source_path: Option<PathBuf>,
@@ -74,6 +81,18 @@ impl ProvisioningConfig {
         if self.read_isolation_interval_ms == 0 {
             return Err(config_error(
                 "readIsolationIntervalMs must be greater than zero",
+            ));
+        }
+        if self.app_container_less_privileged
+            && self.read_isolation_backend != ReadIsolationBackendKind::AppContainer
+        {
+            return Err(config_error(
+                "LPAC mode requires the app-container read-isolation backend",
+            ));
+        }
+        if self.app_container_less_privileged && self.lpac_runtime_roots.is_empty() {
+            return Err(config_error(
+                "LPAC requires at least one explicit staged runtime read root",
             ));
         }
         if self.control_min_integrity_level == 0 {
@@ -120,6 +139,13 @@ impl ProvisioningConfig {
                 return Err(config_error(format!("{name} must be absolute")));
             }
         }
+        for root in &self.lpac_runtime_roots {
+            if !root.is_absolute() {
+                return Err(config_error(
+                    "lpacRuntimeRoots entries must be absolute paths",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -157,6 +183,8 @@ mod tests {
             policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
+            lpac_runtime_roots: vec![],
+            app_container_less_privileged: false,
             control_pipe_name: None,
             control_user_sid: None,
             control_min_integrity_level: 8_192,
@@ -191,5 +219,21 @@ mod tests {
 
         valid.control_pipe_name = Some(r"\\.\pipe\".into());
         assert!(valid.validate().is_err());
+    }
+
+    #[test]
+    fn lpac_requires_explicit_staged_runtime_roots() {
+        let mut invalid = config();
+        invalid.read_isolation_backend = ReadIsolationBackendKind::AppContainer;
+        invalid.app_container_less_privileged = true;
+        assert!(invalid.validate().is_err());
+
+        invalid
+            .lpac_runtime_roots
+            .push(r"C:\ProgramData\Sandbox\lpac".into());
+        invalid.validate().expect("absolute staged root is valid");
+
+        invalid.lpac_runtime_roots[0] = "lpac".into();
+        assert!(invalid.validate().is_err());
     }
 }
