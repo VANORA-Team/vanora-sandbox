@@ -375,6 +375,23 @@ try {
         $sequenceReport=Join-Path $taskState 'sequential-result.json'
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
         $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})
+        $parallelReports=@(1,2 | ForEach-Object { Join-Path $taskState "parallel-$_.json" })
+        $parallelClients=[Collections.Generic.List[object]]::new()
+        for ($parallelIndex=0; $parallelIndex -lt $parallelReports.Count; $parallelIndex++) {
+            $parallelClients.Add((Start-Process -FilePath (Get-Command pwsh.exe).Source -ArgumentList @(
+                '-NoLogo','-NoProfile','-NonInteractive','-File',
+                (Join-Path $PSScriptRoot 'windows-control-e2e.ps1'),
+                '-ConfigPath',$taskConfigPath,'-Workspace',$taskWorkspace,
+                '-ReportPath',$parallelReports[$parallelIndex]
+            ) -WindowStyle Hidden -PassThru))
+        }
+        foreach ($client in $parallelClients) {
+            if (-not $client.WaitForExit(120000) -or $client.ExitCode -ne 0) { throw 'parallel session client failed' }
+            $client.Dispose()
+        }
+        $parallelResults=@($parallelReports | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
+        if (@($parallelResults | Where-Object { $_.status -ne 'passed' }).Count -ne 0) { throw 'parallel session report failed' }
+        $taskCases.Add(@{case='provisioned-parallel-sessions';status='passed';results=$parallelResults})
         $compatibilityReport=Join-Path $taskState 'compatibility-result.json'
         $savedPath=$env:PATH
         try {

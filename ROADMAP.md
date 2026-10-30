@@ -35,6 +35,10 @@
   SID 和 permission 计数；同一路径的一个 session release 不会恢复掉另一个 session
   的 package grant，只有最后一个 owner 释放时才恢复 baseline。deny object 继续使用
   pending snapshot/recovery 路径。
+- 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
+  创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
+  完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有
+  单 session sequential reuse。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |

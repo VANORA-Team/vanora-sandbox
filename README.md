@@ -230,3 +230,6 @@ profile guardian 持有并配对卸载引用，整组及 profile/账户/目录�
 回收。ConPTY 仍由独立 runner 集成测试覆盖；MXC provider、LPAC runner 和完整对象级
 读取隔离仍需继续实现。详见
 [SCM_LIFECYCLE.md](SCM_LIFECYCLE.md)。
+
+SCM 夹具还会并行启动两个独立 control clients，验证两个 session 可同时拥有各自的
+capability/temp/desktop/pipe，并在各自 release 后继续完成后续 recovery 与兼容性矩阵。
