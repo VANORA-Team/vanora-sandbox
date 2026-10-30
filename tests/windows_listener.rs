@@ -107,7 +107,7 @@ fn listener() -> (String, ServiceControlListener, Arc<AtomicUsize>) {
     let listener = ServiceControlListener::prepare(server, move |_, _| {
         dispatched.fetch_add(1, Ordering::SeqCst);
         Ok(ControlReply::HelloAccepted {
-            protocol_version: 1,
+            protocol_version: 2,
         })
     })
     .unwrap();
@@ -156,6 +156,39 @@ fn listener_can_stop_while_paused_or_accepting_and_reuse_its_name() {
             drop(ControlPipeServer::create(&name, own_sid(), 1).unwrap());
         }
     }
+}
+
+#[test]
+fn pipe_disconnect_is_recovered_by_the_same_listener() {
+    let (name, mut listener, calls) = listener();
+    listener.activate().unwrap();
+    let mut first = connect(&name);
+    hello(&mut first);
+    assert!(matches!(
+        reply(&mut first).reply,
+        ControlReply::HelloAccepted { .. }
+    ));
+    drop(first);
+
+    // The worker must disconnect the old instance and return to accept before
+    // the next client is allowed through the same named-pipe handle.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut second = loop {
+        match OpenOptions::new().read(true).write(true).open(&name) {
+            Ok(client) => break client,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("listener did not recover pipe: {error}"),
+        }
+    };
+    hello(&mut second);
+    assert!(matches!(
+        reply(&mut second).reply,
+        ControlReply::HelloAccepted { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    stop_bounded(listener);
 }
 #[test]
 fn server_cancellation_covers_pending_accept_and_future_io() {

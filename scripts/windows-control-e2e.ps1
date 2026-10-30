@@ -35,7 +35,7 @@ function New-RequestId { [Guid]::NewGuid().ToString() }
 
 function Send-Frame($stream, [uint64]$Sequence, [string]$RequestId, $Message) {
     $frame = [ordered]@{
-        version = 1
+        version = 2
         sequence = $Sequence
         request_id = $RequestId
         message = $Message
@@ -97,19 +97,19 @@ try {
     })
     if ([string]$hello.type -ne 'hello_accepted') { throw 'broker did not accept Hello.' }
 
-    $policy = [ordered]@{
-        workspace = $workspacePath
-        readRoots = @($workspacePath)
-        writeRoots = @($workspacePath)
-        denyRead = @()
-        denyWrite = @()
-        network = @{ mode = 'offline'; proxyPorts = @(); allowLocalBinding = $false }
-        process = @{ tty = $false; preserveDescendants = $false; maxProcesses = 8; maxOutputBytes = 1048576; timeoutMs = 60000 }
-        environment = @{ allow = @() }
+    $policies = Invoke-Control $stream ([ref]$sequence) ([ordered]@{ type = 'list_policies' })
+    if ([string]$policies.type -ne 'policies') { throw 'broker did not return policy descriptors.' }
+    $descriptor = @($policies.payload | Where-Object { [string]$_.id -eq 'workspace' }) | Select-Object -First 1
+    if ($null -eq $descriptor -or [string]::IsNullOrWhiteSpace([string]$descriptor.hash)) {
+        throw 'authorized workspace policy was not listed for this caller.'
     }
     $sessionReply = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
         type = 'create_session'
-        payload = @{ agent_id = 'powershell-control-e2e'; policy = $policy }
+        payload = @{
+            agent_id = 'powershell-control-e2e'
+            policy_ref = @{ id = [string]$descriptor.id; hash = [string]$descriptor.hash }
+            constraints = @{}
+        }
     })
     if ([string]$sessionReply.type -ne 'session') { throw 'broker did not return a session.' }
     $sessionId = [string]$sessionReply.payload.session_id

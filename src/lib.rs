@@ -18,6 +18,7 @@ pub mod error;
 pub mod firewall;
 pub mod ipc;
 pub mod policy;
+pub mod policy_catalog;
 pub mod provisioning;
 pub mod read_isolation;
 #[cfg(windows)]

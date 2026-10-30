@@ -13,7 +13,7 @@ pub enum NetworkMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkPolicy {
     pub mode: NetworkMode,
     #[serde(default)]
@@ -23,7 +23,7 @@ pub struct NetworkPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProcessPolicy {
     #[serde(default = "default_true")]
     pub tty: bool,
@@ -38,12 +38,14 @@ pub struct ProcessPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvironmentPolicy {
     #[serde(default)]
     pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub workspace: String,
     #[serde(rename = "readRoots")]
@@ -139,6 +141,11 @@ impl Policy {
                 "process.maxProcesses must be greater than zero",
             ));
         }
+        if policy.process.timeout_ms == 0 || policy.process.max_output_bytes == 0 {
+            return Err(policy_error(
+                "timeoutMs and maxOutputBytes must be non-zero",
+            ));
+        }
         if policy.process.preserve_descendants {
             // Preserve descendants is a supported request, but it must remain
             // visible to callers because the default Job policy is kill-on-close.
@@ -227,6 +234,22 @@ pub fn normalize_windows_path(input: &str) -> Result<String, SandboxError> {
             }
             components.pop();
             continue;
+        }
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if component.ends_with(['.', ' ']) || component.contains(':') || device {
+            return Err(policy_error(
+                "ambiguous DOS path components and streams are not allowed",
+            ));
         }
         components.push(component.to_owned());
     }

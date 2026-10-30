@@ -756,7 +756,7 @@ impl Drop for LoadedProfile {
     }
 }
 
-fn protect_record_directory(path: &Path) -> Result<OwnedHandle, SandboxError> {
+pub(crate) fn protect_record_directory(path: &Path) -> Result<OwnedHandle, SandboxError> {
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Storage::FileSystem::*;
     if !path.is_absolute() || path.file_name().is_none() {

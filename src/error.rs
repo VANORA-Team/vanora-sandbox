@@ -9,6 +9,7 @@ use crate::api::SessionId;
 pub enum ErrorStage {
     Setup,
     PolicyResolve,
+    PolicyAuthorize,
     SessionCreate,
     Ipc,
     RunnerVerify,
@@ -95,6 +96,7 @@ impl fmt::Display for ErrorStage {
         f.write_str(match self {
             Self::Setup => "setup",
             Self::PolicyResolve => "policy_resolve",
+            Self::PolicyAuthorize => "policy_authorize",
             Self::SessionCreate => "session_create",
             Self::Ipc => "ipc",
             Self::RunnerVerify => "runner_verify",

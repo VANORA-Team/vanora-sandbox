@@ -76,7 +76,7 @@ impl RunnerImage {
     }
 }
 
-fn canonical_runner_path(file: &File, path: &Path) -> Result<PathBuf, SandboxError> {
+pub(crate) fn canonical_runner_path(file: &File, path: &Path) -> Result<PathBuf, SandboxError> {
     #[cfg(windows)]
     {
         use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};

@@ -10,12 +10,13 @@ use uuid::Uuid;
 use crate::api::{Session, SessionId, SpawnRequest, SpawnResponse};
 use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::{IpcFrame, MAX_FRAME_LEN};
-use crate::policy::Policy;
+use crate::policy_catalog::{PolicyDescriptor, PolicyReference, SessionConstraints};
 
-pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlFrame {
     pub version: u16,
     pub sequence: u64,
@@ -32,14 +33,22 @@ pub struct ControlReplyFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ControlMessage {
     Hello {
         client_nonce: Uuid,
     },
+    ListPolicies,
     CreateSession {
         agent_id: String,
-        policy: Policy,
+        policy_ref: PolicyReference,
+        #[serde(default)]
+        constraints: SessionConstraints,
     },
     Spawn(SpawnRequest),
     WriteStdin {
@@ -73,6 +82,7 @@ pub enum ControlMessage {
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ControlReply {
     HelloAccepted { protocol_version: u16 },
+    Policies(Vec<PolicyDescriptor>),
     Session(Session),
     Spawn(SpawnResponse),
     Event(IpcFrame),
@@ -80,6 +90,21 @@ pub enum ControlReply {
     Status(Session),
     Accepted,
     Error(SandboxError),
+}
+impl ControlMessage {
+    pub fn session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::Spawn(request) => Some(request.session_id),
+            Self::WriteStdin { session_id, .. }
+            | Self::CloseStdin { session_id }
+            | Self::Resize { session_id, .. }
+            | Self::Terminate { session_id, .. }
+            | Self::GetStatus { session_id }
+            | Self::ReadEvent { session_id }
+            | Self::ReleaseSession { session_id } => Some(*session_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +284,7 @@ fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
         ControlMessage::CreateSession { agent_id, .. } if agent_id.trim().is_empty() => {
             Err(control_error("control agent id must not be empty"))
         }
+        ControlMessage::CreateSession { policy_ref, .. } => policy_ref.validate(),
         ControlMessage::Spawn(request) if request.session_id.is_nil() => {
             Err(control_error("spawn session id must be non-nil"))
         }
@@ -295,8 +321,8 @@ mod tests {
     use super::*;
     use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, ProcessPolicy};
 
-    fn policy() -> Policy {
-        Policy {
+    fn policy() -> crate::policy::Policy {
+        crate::policy::Policy {
             workspace: r"C:\Repo".into(),
             read_roots: vec![r"C:\Repo".into()],
             write_roots: vec![r"C:\Repo".into()],
@@ -326,7 +352,11 @@ mod tests {
             request_id,
             ControlMessage::CreateSession {
                 agent_id: "agent".into(),
-                policy: policy(),
+                policy_ref: PolicyReference {
+                    id: "test".into(),
+                    hash: policy().resolve().unwrap().policy_hash,
+                },
+                constraints: SessionConstraints::default(),
             },
         )
         .encode()
@@ -369,6 +399,30 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn legacy_raw_policy_payload_is_rejected_by_v2_decoder() {
+        let payload = serde_json::json!({
+            "version": CONTROL_PROTOCOL_VERSION,
+            "sequence": 1,
+            "request_id": Uuid::new_v4(),
+            "message": {
+                "type": "create_session",
+                "payload": {
+                    "agent_id": "legacy",
+                    "policy": {
+                        "workspace": r"C:\Repo",
+                        "readRoots": [r"C:\Repo"],
+                        "writeRoots": [r"C:\Repo"]
+                    }
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut encoded = (bytes.len() as u32).to_le_bytes().to_vec();
+        encoded.extend_from_slice(&bytes);
+        assert!(ControlFrame::decode(&encoded).is_err());
     }
 
     #[test]

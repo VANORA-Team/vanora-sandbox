@@ -322,9 +322,22 @@ try {
         $taskServiceState=Join-Path $taskState 'service-state.json'
         $taskRecoveryPath=Join-Path $taskState 'recovery.json'
         $taskCapabilityPath=Join-Path $taskState 'capabilities.json'
+        $taskPolicyCatalogPath=Join-Path $taskState 'policies.json'
+        $taskControllerSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $taskSetup=[ordered]@{schemaVersion=1;runtimeVersion='0.1.0';offlineAccount=$taskOffline.name;onlineAccount=$taskOnline.name;firewallRuleVersion='wfp-2';proxyPorts=@();allowLocalBinding=$false;installedRunnerHash=('0'*64)}
         Write-Json $taskMarkerPath $taskSetup
-        Write-Json $taskConfigPath @{schema_version=1;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;control_min_integrity_level=8192;read_isolation_backend='app-container';read_isolation_interval_ms=100}
+        $taskPolicy=[ordered]@{
+            workspace=$taskWorkspace
+            readRoots=@($taskWorkspace)
+            writeRoots=@($taskWorkspace)
+            denyRead=@()
+            denyWrite=@()
+            network=@{mode='offline';proxyPorts=@();allowLocalBinding=$false}
+            process=@{tty=$false;preserveDescendants=$false;maxProcesses=8;maxOutputBytes=1048576;timeoutMs=60000}
+            environment=@{allow=@()}
+        }
+        Write-Json $taskPolicyCatalogPath @{schema_version=1;policies=@(@{id='workspace';allowed_user_sids=@($taskControllerSid);policy=$taskPolicy})}
+        Write-Json $taskConfigPath @{schema_version=2;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;policy_catalog_path=$taskPolicyCatalogPath;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=$taskControllerSid;control_min_integrity_level=8192;read_isolation_backend='app-container';read_isolation_interval_ms=100}
         if ($null -ne [SandboxScmNative]::Status($taskName)) { throw 'provisioned service already exists' }
         $taskServices.Add(@{name=$taskName;binary=$taskBroker})
         Invoke-Binary $taskBroker @('--install-service','--service-name',$taskName,'--config',$taskConfigPath)

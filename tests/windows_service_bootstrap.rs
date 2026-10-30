@@ -94,19 +94,24 @@ fn dispatcher_connection_failure_is_persisted_at_configured_location() {
     let dir = Directory::new();
     let config_path = dir.0.join("provisioning.json");
     let config: ProvisioningConfig = serde_json::from_value(serde_json::json!({
-        "schema_version": 1, "runtime_version": "0.1.0", "marker_path": dir.0.join("setup.json"),
+        "schema_version": 2, "runtime_version": "0.1.0", "marker_path": dir.0.join("setup.json"),
         "runner_path": env!("CARGO_BIN_EXE_sandbox-runner"), "protected_password_path": dir.0.join("password.dpapi"),
         "account_name": "unprovisioned-test-account", "temp_root": dir.0.join("temp"),
         "recovery_registry": dir.0.join("recovery.json"), "capability_registry": dir.0.join("capability.json"),
-        "service_state": dir.0.join("state.json"), "firewall_group": "not-used-by-bootstrap-test"
+        "service_state": dir.0.join("state.json"), "firewall_group": "not-used-by-bootstrap-test",
+        "policy_catalog_path": dir.0.join("policies.json")
     })).unwrap();
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     run(&config_path);
-    let marker = ServiceState::load(&config.service_state).unwrap();
+    // The configuration is intentionally in a user-owned temp directory. The
+    // trusted-file gate rejects it before SCM dispatcher connection, so only
+    // the bootstrap marker may be published and no configured state is used.
+    let marker = ServiceState::load(dir.0.join("bootstrap-state.json")).unwrap();
     assert_eq!(marker.lifecycle, ServiceLifecycle::Degraded);
-    assert_eq!(marker.error_win32_error, Some(1063));
-    let events = records(&config.service_state.with_extension("events.jsonl"));
-    assert_eq!(events.last().unwrap().event, ServiceEvent::DispatcherFailed);
+    assert_ne!(marker.error_win32_error, Some(1063));
+    let events = records(&dir.0.join("bootstrap-state.events.jsonl"));
+    assert_eq!(events.last().unwrap().event, ServiceEvent::BootstrapFailed);
     assert_eq!(events.last().unwrap().instance_id, marker.instance_id);
+    assert!(!config.service_state.exists());
     assert!(!dir.0.join("recovery.json").exists());
 }

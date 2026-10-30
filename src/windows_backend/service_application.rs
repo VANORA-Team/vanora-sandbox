@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::sync::{Arc, Mutex};
 
 use crate::api::SpawnRequest;
@@ -8,7 +7,11 @@ use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlR
 use crate::coordinator::{CoordinatorConfig, ProvisionedSession, SessionProvisioner};
 use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::IpcFrame;
-use crate::policy::Policy;
+use crate::policy::normalize_windows_path;
+use crate::policy_catalog::{
+    AuthorizedPolicyCatalog, ControlPlaneProtection, PolicyCatalog, PolicyReference,
+    SessionConstraints,
+};
 use crate::provisioning::ProvisioningState;
 use crate::service_config::ProvisioningConfig;
 use crate::service_host::ServiceApplication;
@@ -21,37 +24,142 @@ use crate::windows_backend::{
 pub struct ProvisionedServiceApplication {
     config: ProvisioningConfig,
     provisioner: Option<SessionProvisioner<WindowsCoordinatorBackend>>,
-    sessions: Mutex<BTreeMap<SessionId, ProvisionedSession>>,
+    catalog: Option<AuthorizedPolicyCatalog>,
+    sessions: Mutex<BTreeMap<SessionId, OwnedSession>>,
+}
+struct OwnedSession {
+    owner_sid: String,
+    lease: ProvisionedSession,
 }
 
 impl ProvisionedServiceApplication {
+    fn load_catalog(&self) -> Result<AuthorizedPolicyCatalog, SandboxError> {
+        let bytes = super::read_trusted_file(&self.config.policy_catalog_path, 1024 * 1024)?;
+        let catalog: PolicyCatalog = serde_json::from_slice(&bytes).map_err(|_| {
+            SandboxError::new(
+                ErrorStage::PolicyAuthorize,
+                "PolicyCatalog",
+                "invalid administrator policy catalog",
+            )
+        })?;
+        let canonical = |path: &std::path::Path| -> Result<String, SandboxError> {
+            let directory = super::canonical_directory(path)?;
+            normalize_windows_path(
+                directory
+                    .to_str()
+                    .ok_or_else(|| service_error("protected path is not Unicode"))?,
+            )
+        };
+        let mut read_protected = Vec::new();
+        let source_path = self.config.source_path.as_ref().ok_or_else(|| {
+            SandboxError::new(
+                ErrorStage::PolicyAuthorize,
+                "PolicyCatalog",
+                "provisioning config source path is unavailable",
+            )
+        })?;
+        read_protected.push(canonical(
+            source_path
+                .parent()
+                .ok_or_else(|| service_error("provisioning config has no parent"))?,
+        )?);
+        for file in [
+            &self.config.marker_path,
+            &self.config.protected_password_path,
+            &self.config.recovery_registry,
+            &self.config.capability_registry,
+            &self.config.service_state,
+            &self.config.policy_catalog_path,
+        ] {
+            read_protected
+                .push(canonical(file.parent().ok_or_else(|| {
+                    service_error("protected state file has no parent")
+                })?)?);
+        }
+        read_protected.push(canonical(&self.config.temp_root)?);
+        let image =
+            std::env::current_exe().map_err(|_| service_error("cannot locate broker image"))?;
+        let write_protected = vec![
+            canonical(
+                image
+                    .parent()
+                    .ok_or_else(|| service_error("broker image has no parent"))?,
+            )?,
+            canonical(
+                self.config
+                    .runner_path
+                    .parent()
+                    .ok_or_else(|| service_error("runner image has no parent"))?,
+            )?,
+        ];
+        let catalog = catalog.resolve(&ControlPlaneProtection::new(
+            read_protected,
+            write_protected,
+        )?)?;
+        for snapshot in catalog.snapshots() {
+            for root in std::iter::once(&snapshot.policy.workspace)
+                .chain(&snapshot.policy.read_roots)
+                .chain(&snapshot.policy.write_roots)
+            {
+                if canonical(std::path::Path::new(root))? != *root {
+                    return Err(SandboxError::new(
+                        ErrorStage::PolicyAuthorize,
+                        "PolicyCatalog",
+                        "registered allow roots must use existing canonical directories",
+                    ));
+                }
+            }
+        }
+        Ok(catalog)
+    }
     pub fn from_config(config: ProvisioningConfig) -> Result<Self, SandboxError> {
         config.validate()?;
         Ok(Self {
             config,
             provisioner: None,
             sessions: Mutex::new(BTreeMap::new()),
+            catalog: None,
         })
     }
 
     fn create_session_lease(
         &self,
-        policy: Policy,
+        reference: &PolicyReference,
+        constraints: &SessionConstraints,
+        peer: &ControlPeerIdentity,
         agent_id: &str,
     ) -> Result<ProvisionedSession, SandboxError> {
+        let snapshot = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| service_error("policy catalog is unavailable"))?
+            .authorize(reference, &peer.user_sid, constraints)?;
         self.provisioner
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
-            .provision_policy(policy, agent_id)
+            .provision_policy(snapshot.policy, agent_id)
     }
 
-    pub fn create_session(&self, policy: Policy, agent_id: &str) -> Result<Session, SandboxError> {
-        let lease = self.create_session_lease(policy, agent_id)?;
+    pub fn create_session(
+        &self,
+        reference: &PolicyReference,
+        constraints: &SessionConstraints,
+        peer: &ControlPeerIdentity,
+        agent_id: &str,
+    ) -> Result<Session, SandboxError> {
+        peer.validate()?;
+        let lease = self.create_session_lease(reference, constraints, peer, agent_id)?;
         let session = lease.session.clone();
         self.sessions
             .lock()
             .map_err(|_| service_error("service session store is poisoned"))?
-            .insert(session.session_id, lease);
+            .insert(
+                session.session_id,
+                OwnedSession {
+                    owner_sid: peer.user_sid.clone(),
+                    lease,
+                },
+            );
         Ok(session)
     }
 
@@ -65,7 +173,7 @@ impl ProvisionedServiceApplication {
         self.provisioner
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
-            .release(lease)
+            .release(lease.lease)
     }
 
     pub fn get_status(&self, session_id: SessionId) -> Result<Session, SandboxError> {
@@ -73,7 +181,7 @@ impl ProvisionedServiceApplication {
             .lock()
             .map_err(|_| service_error("service session store is poisoned"))?
             .get(&session_id)
-            .map(|lease| lease.session.clone())
+            .map(|owned| owned.lease.session.clone())
             .ok_or_else(|| service_error("unknown service session"))
     }
 
@@ -149,15 +257,42 @@ impl ProvisionedServiceApplication {
 
     pub fn handle_control_message(
         &self,
-        _peer: &ControlPeerIdentity,
+        peer: &ControlPeerIdentity,
         message: ControlMessage,
     ) -> Result<ControlReply, SandboxError> {
+        peer.validate()?;
+        if let Some(id) = message.session_id() {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| service_error("session store is poisoned"))?;
+            if !sessions
+                .get(&id)
+                .is_some_and(|owned| owned.owner_sid == peer.user_sid)
+            {
+                return Err(SandboxError::new(
+                    ErrorStage::PolicyAuthorize,
+                    "SessionOwner",
+                    "session is not owned by this caller",
+                ));
+            }
+        }
         match message {
             ControlMessage::Hello { .. } => Ok(ControlReply::HelloAccepted {
                 protocol_version: crate::control::CONTROL_PROTOCOL_VERSION,
             }),
-            ControlMessage::CreateSession { agent_id, policy } => self
-                .create_session(policy, &agent_id)
+            ControlMessage::ListPolicies => Ok(ControlReply::Policies(
+                self.catalog
+                    .as_ref()
+                    .ok_or_else(|| service_error("policy catalog is unavailable"))?
+                    .list(&peer.user_sid),
+            )),
+            ControlMessage::CreateSession {
+                agent_id,
+                policy_ref,
+                constraints,
+            } => self
+                .create_session(&policy_ref, &constraints, peer, &agent_id)
                 .map(ControlReply::Session),
             ControlMessage::Spawn(request) => {
                 self.send_spawn(request)?;
@@ -208,10 +343,13 @@ impl ServiceApplication for ProvisionedServiceApplication {
         if self.provisioner.is_some() {
             return Err(service_error("service application is already started"));
         }
+        let catalog = self.load_catalog()?;
+        // All authority validation precedes account/profile or per-session state.
+        super::read_trusted_file(&self.config.marker_path, 65536)?;
+        let _runner_guard = super::open_trusted_file(&self.config.runner_path)?;
         let setup = ProvisioningState::load(&self.config.marker_path, &self.config.runner_path)?;
-        let protected = fs::read(&self.config.protected_password_path).map_err(|error| {
-            service_error(format!("read protected account credential: {error}"))
-        })?;
+        let protected =
+            super::read_trusted_file(&self.config.protected_password_path, 1024 * 1024)?;
         let password = unprotect_machine(&protected, &[])?;
         let password = AccountPassword::from_utf8(password.as_slice())?;
         let account = SandboxAccount {
@@ -274,10 +412,12 @@ impl ServiceApplication for ProvisionedServiceApplication {
             coordinator,
         );
         self.provisioner = Some(provisioner);
+        self.catalog = Some(catalog);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), SandboxError> {
+        self.catalog.take();
         let Some(provisioner) = self.provisioner.take() else {
             return Ok(());
         };

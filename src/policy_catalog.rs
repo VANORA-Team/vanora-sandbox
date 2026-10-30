@@ -1,0 +1,410 @@
+//! Admin-authored grants are immutable authority. A client references a grant
+//! and may lower scalar budgets; it never supplies paths, SIDs or ACL policy.
+use crate::error::{ErrorStage, SandboxError};
+use crate::policy::{
+    NetworkMode, Policy, PolicySnapshot, is_same_or_child, normalize_windows_path,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+pub const POLICY_CATALOG_VERSION: u32 = 1;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyReference {
+    pub id: String,
+    pub hash: String,
+}
+impl PolicyReference {
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        if !valid_id(&self.id)
+            || self.hash.len() != 64
+            || !self.hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(denied("invalid policy reference"));
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConstraints {
+    pub max_processes: Option<u32>,
+    pub max_output_bytes: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub disable_local_binding: bool,
+    pub environment_allow: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyGrant {
+    pub id: String,
+    pub allowed_user_sids: Vec<String>,
+    pub policy: Policy,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCatalog {
+    pub schema_version: u32,
+    pub policies: Vec<PolicyGrant>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyDescriptor {
+    pub id: String,
+    pub hash: String,
+}
+#[derive(Debug, Clone, Default)]
+pub struct ControlPlaneProtection {
+    read_forbidden: Vec<String>,
+    write_forbidden: Vec<String>,
+}
+impl ControlPlaneProtection {
+    pub fn new(
+        read_forbidden: Vec<String>,
+        write_forbidden: Vec<String>,
+    ) -> Result<Self, SandboxError> {
+        let normalize = |paths: Vec<String>| {
+            paths
+                .into_iter()
+                .map(|path| normalize_windows_path(&path))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            read_forbidden: normalize(read_forbidden)?,
+            write_forbidden: normalize(write_forbidden)?,
+        })
+    }
+    fn verify(&self, snapshot: &PolicySnapshot) -> Result<(), SandboxError> {
+        let overlaps = |root: &str, blocked: &[String]| {
+            blocked
+                .iter()
+                .any(|path| is_same_or_child(root, path) || is_same_or_child(path, root))
+        };
+        for root in &snapshot.policy.read_roots {
+            if overlaps(root, &self.read_forbidden) {
+                return Err(denied("catalog read grant overlaps protected broker state"));
+            }
+        }
+        for root in &snapshot.policy.write_roots {
+            if overlaps(root, &self.read_forbidden) || overlaps(root, &self.write_forbidden) {
+                return Err(denied("catalog write grant overlaps the control plane"));
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone)]
+struct ResolvedGrant {
+    snapshot: PolicySnapshot,
+    allowed_user_sids: BTreeSet<String>,
+}
+#[derive(Debug, Clone)]
+pub struct AuthorizedPolicyCatalog {
+    grants: BTreeMap<String, ResolvedGrant>,
+}
+impl PolicyCatalog {
+    pub fn resolve(
+        self,
+        protection: &ControlPlaneProtection,
+    ) -> Result<AuthorizedPolicyCatalog, SandboxError> {
+        if self.schema_version != POLICY_CATALOG_VERSION || self.policies.len() > 128 {
+            return Err(denied("unsupported or oversized policy catalog"));
+        }
+        let mut grants = BTreeMap::new();
+        for grant in self.policies {
+            if !valid_id(&grant.id)
+                || grant.allowed_user_sids.is_empty()
+                || grant.allowed_user_sids.len() > 64
+            {
+                return Err(denied("invalid catalog grant identity"));
+            }
+            let mut callers = BTreeSet::new();
+            for sid in grant.allowed_user_sids {
+                crate::firewall::validate_sid(&sid)?;
+                if !callers.insert(sid) {
+                    return Err(denied("duplicate catalog principal"));
+                }
+            }
+            if grant.policy.read_roots.len() > 64
+                || grant.policy.write_roots.len() > 64
+                || grant.policy.deny_read.len() > 256
+                || grant.policy.deny_write.len() > 256
+            {
+                return Err(denied("catalog grant has excessive paths"));
+            }
+            let snapshot = grant.policy.resolve()?;
+            if snapshot.policy.process.preserve_descendants {
+                return Err(denied(
+                    "detached descendants are not supported by this service",
+                ));
+            }
+            for root in std::iter::once(&snapshot.policy.workspace)
+                .chain(&snapshot.policy.read_roots)
+                .chain(&snapshot.policy.write_roots)
+            {
+                if root.contains(['*', '?']) {
+                    return Err(denied("allow roots must be concrete paths"));
+                }
+            }
+            protection.verify(&snapshot)?;
+            if grants
+                .insert(
+                    grant.id,
+                    ResolvedGrant {
+                        snapshot,
+                        allowed_user_sids: callers,
+                    },
+                )
+                .is_some()
+            {
+                return Err(denied("duplicate catalog policy ID"));
+            }
+        }
+        Ok(AuthorizedPolicyCatalog { grants })
+    }
+}
+impl AuthorizedPolicyCatalog {
+    pub fn list(&self, user_sid: &str) -> Vec<PolicyDescriptor> {
+        self.grants
+            .iter()
+            .filter(|(_, grant)| grant.allowed_user_sids.contains(user_sid))
+            .map(|(id, grant)| PolicyDescriptor {
+                id: id.clone(),
+                hash: grant.snapshot.policy_hash.clone(),
+            })
+            .collect()
+    }
+    pub fn authorize(
+        &self,
+        reference: &PolicyReference,
+        user_sid: &str,
+        constraints: &SessionConstraints,
+    ) -> Result<PolicySnapshot, SandboxError> {
+        reference.validate()?;
+        let grant = self
+            .grants
+            .get(&reference.id)
+            .filter(|grant| grant.allowed_user_sids.contains(user_sid))
+            .ok_or_else(|| denied("policy is not authorized for this caller"))?;
+        if !grant
+            .snapshot
+            .policy_hash
+            .eq_ignore_ascii_case(&reference.hash)
+        {
+            return Err(denied("policy reference hash is stale or mismatched"));
+        }
+        let mut policy = grant.snapshot.policy.clone();
+        if let Some(value) = constraints.max_processes {
+            if value == 0 || value > policy.process.max_processes {
+                return Err(denied("max_processes may only be lowered"));
+            }
+            policy.process.max_processes = value;
+        }
+        if let Some(value) = constraints.max_output_bytes {
+            if value == 0 || value > policy.process.max_output_bytes {
+                return Err(denied("max_output_bytes may only be lowered"));
+            }
+            policy.process.max_output_bytes = value;
+        }
+        if let Some(value) = constraints.timeout_ms {
+            if value == 0 || value > policy.process.timeout_ms {
+                return Err(denied("timeout_ms may only be lowered"));
+            }
+            policy.process.timeout_ms = value;
+        }
+        if constraints.offline {
+            policy.network.mode = NetworkMode::Offline;
+            policy.network.proxy_ports.clear();
+            policy.network.allow_local_binding = false;
+        }
+        if constraints.disable_local_binding {
+            policy.network.allow_local_binding = false;
+        }
+        if let Some(names) = &constraints.environment_allow {
+            if names.iter().any(|name| {
+                !policy
+                    .environment
+                    .allow
+                    .iter()
+                    .any(|approved| approved.eq_ignore_ascii_case(name))
+            }) {
+                return Err(denied("environment access may only be narrowed"));
+            }
+            policy.environment.allow = names.clone();
+        }
+        policy.resolve()
+    }
+    pub fn snapshots(&self) -> impl Iterator<Item = &PolicySnapshot> {
+        self.grants.values().map(|grant| &grant.snapshot)
+    }
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+fn denied(message: &str) -> SandboxError {
+    SandboxError::new(ErrorStage::PolicyAuthorize, "PolicyCatalog", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{EnvironmentPolicy, NetworkPolicy, ProcessPolicy};
+    fn input() -> PolicyCatalog {
+        PolicyCatalog {
+            schema_version: 1,
+            policies: vec![PolicyGrant {
+                id: "repo".into(),
+                allowed_user_sids: vec!["S-1-5-21-1-2-3-1001".into()],
+                policy: Policy {
+                    workspace: r"C:\Repo".into(),
+                    read_roots: vec![r"C:\Repo".into()],
+                    write_roots: vec![r"C:\Repo".into()],
+                    deny_read: vec![],
+                    deny_write: vec![],
+                    network: NetworkPolicy {
+                        mode: NetworkMode::ProxyOnly,
+                        proxy_ports: vec![18080],
+                        allow_local_binding: true,
+                    },
+                    process: ProcessPolicy {
+                        tty: false,
+                        preserve_descendants: false,
+                        max_processes: 8,
+                        max_output_bytes: 4096,
+                        timeout_ms: 60000,
+                    },
+                    environment: EnvironmentPolicy {
+                        allow: vec!["PATH".into(), "TEMP".into()],
+                    },
+                },
+            }],
+        }
+    }
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+    #[test]
+    fn principal_reference_and_hash_are_required() {
+        let catalog = input().resolve(&ControlPlaneProtection::default()).unwrap();
+        let listed = catalog.list(SID);
+        assert_eq!(listed.len(), 1);
+        assert!(catalog.list("S-1-5-21-9").is_empty());
+        let reference = PolicyReference {
+            id: listed[0].id.clone(),
+            hash: listed[0].hash.clone(),
+        };
+        assert!(
+            catalog
+                .authorize(&reference, "S-1-5-21-9", &SessionConstraints::default())
+                .is_err()
+        );
+        let mut wrong = reference.clone();
+        wrong.hash = "0".repeat(64);
+        assert!(
+            catalog
+                .authorize(&wrong, SID, &SessionConstraints::default())
+                .is_err()
+        );
+        wrong.id = "unregistered".into();
+        assert!(
+            catalog
+                .authorize(&wrong, SID, &SessionConstraints::default())
+                .is_err()
+        );
+        assert_eq!(
+            catalog
+                .authorize(&reference, SID, &SessionConstraints::default())
+                .unwrap()
+                .policy_hash,
+            reference.hash
+        );
+    }
+    #[test]
+    fn constraints_reduce_permissions_and_change_effective_hash() {
+        let catalog = input().resolve(&ControlPlaneProtection::default()).unwrap();
+        let descriptor = catalog.list(SID).remove(0);
+        let reference = PolicyReference {
+            id: descriptor.id,
+            hash: descriptor.hash,
+        };
+        let narrowed = catalog
+            .authorize(
+                &reference,
+                SID,
+                &SessionConstraints {
+                    max_processes: Some(2),
+                    timeout_ms: Some(1000),
+                    max_output_bytes: Some(512),
+                    offline: true,
+                    disable_local_binding: true,
+                    environment_allow: Some(vec!["TEMP".into()]),
+                },
+            )
+            .unwrap();
+        assert_ne!(narrowed.policy_hash, reference.hash);
+        assert_eq!(narrowed.policy.workspace, r"C:\REPO");
+        assert_eq!(narrowed.policy.process.max_processes, 2);
+        assert!(narrowed.policy.network.proxy_ports.is_empty());
+        assert!(!narrowed.policy.network.allow_local_binding);
+        assert_eq!(narrowed.policy.environment.allow, ["TEMP"]);
+        for constraints in [
+            SessionConstraints {
+                max_processes: Some(9),
+                ..Default::default()
+            },
+            SessionConstraints {
+                timeout_ms: Some(60001),
+                ..Default::default()
+            },
+            SessionConstraints {
+                max_output_bytes: Some(4097),
+                ..Default::default()
+            },
+            SessionConstraints {
+                max_processes: Some(0),
+                ..Default::default()
+            },
+            SessionConstraints {
+                environment_allow: Some(vec!["SECRET".into()]),
+                ..Default::default()
+            },
+        ] {
+            assert!(catalog.authorize(&reference, SID, &constraints).is_err());
+        }
+    }
+    #[test]
+    fn control_plane_cannot_be_registered_as_workspace_or_read_grant() {
+        let protection = ControlPlaneProtection::new(
+            vec![r"C:\Service\state".into()],
+            vec![r"C:\Service\bin".into()],
+        )
+        .unwrap();
+        for path in [
+            r"C:\Service",
+            r"C:\Service\state",
+            r"C:\Service\state\child",
+            r"C:\Service\bin",
+        ] {
+            let mut catalog = input();
+            catalog.policies[0].policy.workspace = path.into();
+            catalog.policies[0].policy.read_roots = vec![path.into()];
+            catalog.policies[0].policy.write_roots = vec![path.into()];
+            assert!(catalog.resolve(&protection).is_err());
+        }
+        let mut catalog = input();
+        catalog.policies[0]
+            .policy
+            .read_roots
+            .push(r"C:\Service\state".into());
+        assert!(catalog.resolve(&protection).is_err());
+        let mut catalog = input();
+        catalog.policies[0].policy.workspace = r"C:\Service\state-sibling".into();
+        catalog.policies[0].policy.read_roots = vec![r"C:\Service\state-sibling".into()];
+        catalog.policies[0].policy.write_roots = catalog.policies[0].policy.read_roots.clone();
+        assert!(catalog.resolve(&protection).is_ok());
+    }
+}

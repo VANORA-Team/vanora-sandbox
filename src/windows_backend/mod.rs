@@ -25,6 +25,7 @@ mod read_isolation;
 mod secret;
 mod service_application;
 mod token;
+mod trusted_file;
 mod wfp;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
@@ -53,6 +54,7 @@ pub use read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, Mxc
 pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use service_application::ProvisionedServiceApplication;
 pub use token::{AppContainerToken, RestrictedToken, RestrictedTokenSpec};
+pub(crate) use trusted_file::{canonical_directory, open_trusted_file, read_trusted_file};
 pub use wfp::{WfpBackend, WfpLayerFacts};
 
 use crate::error::{ErrorStage, SandboxError};

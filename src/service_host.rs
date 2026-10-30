@@ -142,6 +142,8 @@ pub fn install_service(
     config_path: &std::path::Path,
 ) -> Result<(), SandboxError> {
     let command_line = service_command_line(service_name, binary_path, config_path)?;
+    let _binary = crate::windows_backend::open_trusted_file(binary_path)?;
+    let _configuration = crate::windows_backend::read_trusted_file(config_path, 1024 * 1024)?;
     if display_name.trim().is_empty() || display_name.contains('\0') {
         return Err(service_error("service names must be non-empty"));
     }
@@ -720,7 +722,7 @@ fn run_control_server(
     mut dispatch: impl FnMut(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>,
 ) -> Result<(), SandboxError> {
     while !server.is_cancelled() {
-        let peer = match server.accept_peer() {
+        let client_pid = match server.accept_peer_pid() {
             Ok(Some(peer)) => peer,
             Ok(None) => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -733,11 +735,24 @@ fn run_control_server(
         let mut reply_sequence = 1u64;
         let mut hello_seen = false;
         let mut request_ids = std::collections::BTreeSet::new();
+        let mut first_identity: Option<ControlPeerIdentity> = None;
         while !server.is_cancelled() {
             let frame = match server.read_frame() {
                 Ok(frame) => frame,
                 Err(_) => break,
             };
+            let peer = match server.authenticate_read_peer(client_pid) {
+                Ok(peer) => peer,
+                Err(_) => break,
+            };
+            if let Some(first) = &first_identity {
+                if first.user_sid != peer.user_sid || first.integrity_level != peer.integrity_level
+                {
+                    break;
+                }
+            } else {
+                first_identity = Some(peer.clone());
+            }
             if server.is_cancelled() {
                 break;
             }

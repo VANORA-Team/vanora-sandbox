@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorStage, SandboxError};
 use crate::read_isolation::ReadIsolationBackendKind;
 
-pub const PROVISIONING_CONFIG_SCHEMA: u32 = 1;
+pub const PROVISIONING_CONFIG_SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,7 @@ pub struct ProvisioningConfig {
     pub capability_registry: PathBuf,
     pub service_state: PathBuf,
     pub firewall_group: String,
+    pub policy_catalog_path: PathBuf,
     #[serde(default)]
     pub control_pipe_name: Option<String>,
     #[serde(default)]
@@ -33,17 +35,24 @@ pub struct ProvisioningConfig {
     pub read_isolation_backend: ReadIsolationBackendKind,
     #[serde(default = "default_read_isolation_interval_ms")]
     pub read_isolation_interval_ms: u64,
+    /// Exact authority file loaded by the broker; omitted from JSON.
+    #[serde(skip)]
+    pub(crate) source_path: Option<PathBuf>,
 }
 
 impl ProvisioningConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        #[cfg(windows)]
+        let bytes = crate::windows_backend::read_trusted_file(path.as_ref(), 65536)?;
+        #[cfg(not(windows))]
         let bytes = fs::read(path.as_ref()).map_err(|error| {
             config_error("read provisioning config failed")
                 .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
         })?;
-        let config: Self = serde_json::from_slice(&bytes)
+        let mut config: Self = serde_json::from_slice(&bytes)
             .map_err(|error| config_error(format!("invalid provisioning config: {error}")))?;
         config.validate()?;
+        config.source_path = Some(path.as_ref().to_path_buf());
         Ok(config)
     }
 
@@ -105,6 +114,7 @@ impl ProvisioningConfig {
             ("recoveryRegistry", &self.recovery_registry),
             ("capabilityRegistry", &self.capability_registry),
             ("serviceState", &self.service_state),
+            ("policyCatalogPath", &self.policy_catalog_path),
         ] {
             if !path.is_absolute() {
                 return Err(config_error(format!("{name} must be absolute")));
@@ -144,11 +154,13 @@ mod tests {
             capability_registry: r"C:\ProgramData\Sandbox\capabilities.json".into(),
             service_state: r"C:\ProgramData\Sandbox\service-state.json".into(),
             firewall_group: "WindowsAgentSandbox".into(),
+            policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
             control_pipe_name: None,
             control_user_sid: None,
             control_min_integrity_level: 8_192,
+            source_path: None,
         }
     }
 

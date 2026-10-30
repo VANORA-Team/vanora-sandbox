@@ -45,6 +45,22 @@ pub(crate) fn run_as<T>(
     token: HANDLE,
     action: impl FnOnce() -> Result<T, SandboxError>,
 ) -> Result<T, SandboxError> {
+    let previous = previous_context()?;
+    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        return Err(win32_error(
+            ErrorStage::TokenCreate,
+            "ImpersonateLoggedOnUser(profile)",
+        ));
+    }
+    let mut restore = Restore {
+        previous,
+        active: true,
+    };
+    let result = action();
+    restore_or_abort(&mut restore);
+    result
+}
+fn previous_context() -> Result<Option<OwnedHandle>, SandboxError> {
     let mut raw = std::ptr::null_mut();
     let previous = if unsafe {
         OpenThreadToken(
@@ -64,17 +80,9 @@ pub(crate) fn run_as<T>(
             "OpenThreadToken(profile context)",
         ));
     };
-    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
-        return Err(win32_error(
-            ErrorStage::TokenCreate,
-            "ImpersonateLoggedOnUser(profile)",
-        ));
-    }
-    let mut restore = Restore {
-        previous,
-        active: true,
-    };
-    let result = action();
+    Ok(previous)
+}
+fn restore_or_abort(restore: &mut Restore) {
     if let Err(error) = restore.restore() {
         eprintln!(
             "sandbox-broker thread-token restoration: {:?}",
@@ -82,6 +90,26 @@ pub(crate) fn run_as<T>(
         );
         std::process::abort();
     }
+}
+pub(crate) fn capture_pipe_client(pipe: HANDLE) -> Result<OwnedHandle, SandboxError> {
+    let previous = previous_context()?;
+    if unsafe { windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient(pipe) } == 0 {
+        return Err(win32_error(ErrorStage::Ipc, "ImpersonateNamedPipeClient"));
+    }
+    let mut restore = Restore {
+        previous,
+        active: true,
+    };
+    let mut raw = std::ptr::null_mut();
+    let result = if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut raw) } != 0 {
+        unsafe { OwnedHandle::from_raw(raw, "OpenThreadToken(control peer)") }
+    } else {
+        Err(win32_error(
+            ErrorStage::Ipc,
+            "OpenThreadToken(control peer)",
+        ))
+    };
+    restore_or_abort(&mut restore);
     result
 }
 

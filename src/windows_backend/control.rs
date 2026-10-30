@@ -3,18 +3,14 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ACCESS_MASK,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
-};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
 
 use crate::control::ControlPeerIdentity;
 use crate::control::{ControlFrame, ControlReply, ControlReplyFrame};
 use crate::error::{ErrorStage, SandboxError};
 
-use super::handles::OwnedHandle;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::win32_error;
 
@@ -71,7 +67,7 @@ impl ControlPipeServer {
         self.pipe.is_cancelled()
     }
 
-    pub fn accept_peer(&self) -> Result<Option<ControlPeerIdentity>, SandboxError> {
+    pub fn accept_peer_pid(&self) -> Result<Option<u32>, SandboxError> {
         let connection = match self.pipe.accept(None) {
             Ok(connection) => connection,
             Err(error) => {
@@ -88,17 +84,13 @@ impl ControlPipeServer {
                 return Err(error);
             }
         };
-        match self.authenticator.authenticate_pid(connection.client_pid) {
-            Ok(identity) => Ok(Some(identity)),
-            Err(_error) => {
-                self.pipe.disconnect()?;
-                // Authentication failures are isolated to this connection;
-                // the listener remains available for the next legitimate
-                // client. The detailed error is intentionally not sent to an
-                // unauthenticated peer.
-                Ok(None)
-            }
-        }
+        Ok(Some(connection.client_pid))
+    }
+    pub fn authenticate_read_peer(&self, pid: u32) -> Result<ControlPeerIdentity, SandboxError> {
+        // Capture the effective security context attached to the last message,
+        // then restore broker identity before authorization or dispatch.
+        let token = super::impersonation::capture_pipe_client(self.pipe.raw())?;
+        self.authenticator.authenticate_token(pid, token.raw())
     }
 
     pub fn read_frame(&self) -> Result<ControlFrame, SandboxError> {
@@ -144,29 +136,16 @@ impl ControlPeerAuthenticator {
         })
     }
 
-    pub fn authenticate_pid(&self, pid: u32) -> Result<ControlPeerIdentity, SandboxError> {
+    fn authenticate_token(
+        &self,
+        pid: u32,
+        token: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<ControlPeerIdentity, SandboxError> {
         if pid == 0 {
             return Err(control_auth_error("control peer PID must be non-zero"));
         }
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        let process = unsafe { OwnedHandle::from_raw(process, "OpenProcess(control peer)")? };
-        let mut token_raw = null_mut();
-        if unsafe {
-            OpenProcessToken(
-                process.raw(),
-                TOKEN_QUERY as TOKEN_ACCESS_MASK,
-                &mut token_raw,
-            )
-        } == 0
-        {
-            return Err(win32_error(
-                ErrorStage::Ipc,
-                "OpenProcessToken(control peer)",
-            ));
-        }
-        let token = unsafe { OwnedHandle::from_raw(token_raw, "OpenProcessToken(control peer)")? };
-        let user_sid = token_user_sid(token.raw())?;
-        let integrity_level = token_integrity_level(token.raw())?;
+        let user_sid = token_user_sid(token)?;
+        let integrity_level = token_integrity_level(token)?;
         let identity = ControlPeerIdentity {
             pid,
             user_sid,

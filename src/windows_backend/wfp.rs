@@ -833,12 +833,22 @@ impl FirewallBackend for WfpBackend {
             .map_err(|_| error("WFP policy lock poisoned"))?;
         let engine = Engine::open()?;
         let inventory = self.inventory(&engine)?;
-        let stale = inventory
+        let mut stale = inventory
             .sublayers
             .into_iter()
             .map(|(name, _)| name)
             .filter(|name| !active_prefixes.contains(name))
             .collect::<BTreeSet<_>>();
+        // A crash can leave a provider-owned filter after its persistent
+        // sublayer was deleted. Derive the exact broker prefix from the
+        // bounded filter name so that orphan filters are reconciled too.
+        for (name, _, _) in inventory.filters {
+            if let Some(prefix) = filter_prefix(&name) {
+                if !active_prefixes.contains(&prefix) {
+                    stale.insert(prefix);
+                }
+            }
+        }
         let mut removed = Vec::new();
         transaction(&engine, || {
             for prefix in stale {
@@ -857,6 +867,18 @@ impl FirewallBackend for WfpBackend {
             preserved_rule_prefixes: active_prefixes.iter().cloned().collect(),
         })
     }
+}
+
+fn filter_prefix(name: &str) -> Option<String> {
+    const PREFIX: &str = "AgentSandbox-wfp-";
+    let suffix = name.strip_prefix(PREFIX)?;
+    let digest = suffix.get(..16)?;
+    if !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || suffix.as_bytes().get(16) != Some(&b'-')
+    {
+        return None;
+    }
+    Some(format!("{PREFIX}{digest}"))
 }
 
 #[cfg(test)]
