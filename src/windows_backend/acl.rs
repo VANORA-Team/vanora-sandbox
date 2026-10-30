@@ -112,9 +112,13 @@ pub(crate) fn acquire_shared_acl(
         }
         return Err(error);
     }
+    let prior_expected = ledger.get(&path).map(|entry| entry.expected.clone());
     let expected = match AclSnapshot::capture(&path) {
         Ok(expected) => expected,
         Err(error) => {
+            if let Some(prior_expected) = prior_expected {
+                let _ = prior_expected.restore();
+            }
             let baseline = ledger
                 .get(&path)
                 .filter(|entry| entry.grants.is_empty())

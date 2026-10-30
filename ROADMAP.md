@@ -54,6 +54,8 @@
 - shared grant record 还保存 mutation 后的 expected DACL；最后一个 owner release 前
   会检测外部 ACL drift，发现管理员/GPO/其他组件改写时保留 grant 和 recovery，不覆盖
   未知外部变更。
+- shared grant apply 在 expected DACL 捕获失败时会回滚到 mutation 前的 expected
+  descriptor，避免 ledger 已持有其他 owner 时留下未验证的新 grant。
 - 新增真实 ACL writer drift 测试：持有 shared grant 时由另一个 ACL writer 改写同一
   对象，最后 owner release 明确拒绝覆盖外部 DACL。
 - deny-read/deny-write snapshot 现在也记录 mutation 后的 expected DACL；非 shared
