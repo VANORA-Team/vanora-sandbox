@@ -154,7 +154,7 @@ runner 或改变 workload 状态；传输错误、runner 意外退出和非法�
 AppContainer/LPAC 实测位于 `tests/windows_appcontainer.rs`：区分两种真实 token、
 Restricted Token → CreateProcessAsUserW → AppContainer、普通低盒 runner 与 child 身份、
 启动后新建文件的读/写访问，以及 profile 所有权冲突。service 在每次 Spawn 时强制注入
-broker-owned private `TEMP`/`TMP`。当前全部 64 个单元测试及 15 个 Windows 集成测试通过。
+broker-owned private `TEMP`/`TMP`。当前 Rust/Windows 全量回归为 100 passed、1 ignored。
 
 LPAC child creation 已进一步拆分验证：broker 将最小 staged child 放入显式 package
 read root 时，`CreateProcessW` 可以成功创建并保持相同 package identity；复制的
@@ -247,8 +247,8 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、cmd/PowerShell/Python/Node/
 CNG/DLL service-pipe 与 ConPTY 双模式兼容矩阵、连续两轮带 workload 强杀后的自动恢复及正常停止。独立
 profile guardian 持有并配对卸载引用，整组及 profile/账户/目录清理通过，上阶段遗留也已
-回收。ConPTY 仍由独立 runner 集成测试覆盖；MXC provider、LPAC runner 和完整对象级
-读取隔离仍需继续实现。详见
+回收。ConPTY 已由 service-pipe 双模式矩阵覆盖；MXC provider、LPAC runtime dependency
+staging 和完整对象级读取隔离仍需继续实现。详见
 [SCM_LIFECYCLE.md](SCM_LIFECYCLE.md)。
 
 SCM 夹具还会并行启动两个独立 control clients，验证两个 session 可同时拥有各自的

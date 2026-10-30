@@ -13,15 +13,19 @@ runner image 的 read/execute、private desktop participant 和低完整性 name
 
 普通 AppContainer 保留 Windows 平台的隐式授权，因此它不表示“只能访问 readRoots”。
 默认 enforcement 为 partial，service session 明确返回 app-container-platform-read-grants。
-deny glob 仍是有限扫描与 ACL 快照：运行中在允许目录新增匹配对象仍存在竞态。
-前台 refresh 的 journal 已移到 Spawn 发送之前，但 ACL 修改发生在 journal 更新之前，
-该 crash window 仍需 intent log/rollback 设计。
+deny glob 仍是有限扫描与 ACL 快照：运行中在允许目录新增匹配对象由 monitor 标记，
+foreground refresh 在 Spawn 发送前执行；新增 object 的原始 DACL 会先写入 pending
+intent，成功后才并入正式 recovery lease。对象 identity、ancestor reparse 和外部 DACL
+drift 会 fail-closed。
 
 LPAC 创建原语支持 ALL_APPLICATION_PACKAGES_OPT_OUT。GetTokenInformation 的保留
 TokenIsLessPrivilegedAppContainer 查询在当前宿主返回 Win32 87，代码改为检查真实
 AccessCheck 结果；测试证明普通 AC 可通过的平台 AAP grant 在 LPAC 下被拒绝。
-LPAC 直接进程已通过动态文件访问测试；LPAC runner 创建 child 仍报 Win32 5。
-服务 backend 显式选择普通 AC，LPAC 请求失败时不会改用普通 AC 或普通用户 token。
+LPAC 直接进程已通过动态文件访问测试。显式 package read root 下的最小 staged child
+也能由 LPAC runner 创建并保持 package identity；复制 `cmd.exe` 仍因 System32 runtime
+dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取而返回 Win32 5。服务
+backend 显式选择普通 AC，LPAC 部署必须先 stage runtime dependencies/read roots，不会
+自动放宽到普通 AC 或普通用户 token。
 
 运行：
 
@@ -37,11 +41,13 @@ cargo test --locked --test windows_appcontainer
 | Restricted primary token → AC | CreateProcessAsUserW 成功，回读低盒 SID 后执行 cmd |
 | 动态文件访问 | 授权目录中的新旧文件可读；目录外新旧文件均 Access Denied；只读 grant 不能写；显式 write grant 后可写 |
 | 普通 AC runner → child | 真实 named-pipe handshake；child 保留 package SID 与普通低盒属性 |
+| LPAC staged child | 显式 package read root 下的最小 staged child 保持 package SID 并成功退出 |
 | profile ownership | 拒绝接管已存在 profile；owner 删除后可重新创建 |
 
-测试使用当前登录用户以及由其派生的 Restricted Token；未验证管理员 SCM、专用账户的
-profile/userenv、服务 session 0 private desktop、Firewall、跨重启 recovery、低盒下 ConPTY
-或完整 PowerShell/Python/Node/CNG/DLL 矩阵。MXC provider 仍未实现。
+测试使用当前登录用户以及由其派生的 Restricted Token；管理员 SCM、专用账户 profile/
+userenv、service session 0 private desktop、Firewall、跨重启 recovery、低盒 ConPTY 和
+PowerShell/Python/Node/CNG/DLL 完整矩阵已由独立 SCM/兼容性报告覆盖。MXC provider
+仍未实现。
 
 ## Private station 与 UI 初始化阶段
 
@@ -73,7 +79,8 @@ service 现加载专用账户 user profile，在该账户 context 创建/删除 
 并仅在低盒 CreateProcessAsUserW 调用期间选择同一账户 context。线程原身份在后续
 broker 操作前恢复；子进程 User/package SID 仍在 Resume 前严格验证。
 
-真实 SYSTEM service/session 0 中的 AppContainer runner 和顺序 cmd 已通过，服务被
-连续两次强杀后的 workload 终止、自动重启和恢复后 cmd 也通过。profile 引用由受保护
-guardian 配对卸载，完整 SCM 测试资源清理通过，历史遗留也已回收。完整六类工具/
-ConPTY/代理矩阵仍未验证，详细证据及 guardian 自身失败的边界见 SCM_LIFECYCLE.md。
+真实 SYSTEM service/session 0 中的 AppContainer runner、顺序/并行 session、ConPTY
+六类兼容矩阵、连续强杀后的 workload 终止、自动重启和恢复后 workload 都已通过。
+profile 引用由受保护 guardian 配对卸载，完整 SCM 测试资源清理通过，历史遗留也已
+回收。MXC、LPAC runtime staging、外部 NIC/GPO 组合和完整对象级读取隔离仍保留，
+详细证据及 guardian 自身失败的边界见 SCM_LIFECYCLE.md。

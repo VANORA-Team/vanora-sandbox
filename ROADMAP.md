@@ -180,7 +180,10 @@
 
 ## 当前声明
 
-当前仓库已经把主要原语组成 Windows Service coordinator，并提供真实 SCM dispatcher/install 命令。仍需在管理员 Windows 主机完成安装、启动、停止、崩溃恢复和多 workload 验收；AppContainer/MXC 读取后端也必须在真实 token 下验证后才能把默认 enforcement 提升为 full。
+当前仓库已经把主要原语组成 Windows Service coordinator，并提供真实 SCM dispatcher/install 命令。
+管理员 Windows 主机上的安装、启动、停止、崩溃恢复、多 session、ConPTY 和兼容矩阵已有
+报告；AppContainer/MXC 读取后端仍保持 partial，MXC provider 和 LPAC runtime staging
+尚未作为默认后端启用。
 
 ## Runner 生命周期阶段（2026-10-30）
 
@@ -227,11 +230,14 @@
 - 默认 coordinator enforcement 调整为 partial，并返回 backend 读取限制。
 - 5 项真实新测试通过，合计 64 个单元测试 + 15 个 Windows 集成测试；包含动态新增
   文件的原生访问拒绝、显式写授权、Restricted Token 的低盒启动和 child 身份保持。
-- LPAC direct process 已验证；LPAC runner child 创建报 Win32 5，原因仍待定位，未做
-  自动降级。服务 backend 明确选择普通 AppContainer，不能把它的结果归为 LPAC。
+- LPAC direct process 已验证；显式 package read root 下的最小 staged child 可由 LPAC
+  runner 创建并保持 package identity。复制 `cmd.exe` 的失败来自 System32 runtime
+  dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取，不自动降级或放宽。
+  服务 backend 明确选择普通 AppContainer，LPAC 部署必须先 stage 依赖和 read roots。
 
-下一阶段仍要完成管理员 SCM/Firewall/recovery、journal intent/rollback、LPAC runner
-兼容性、低盒六类 workload 矩阵、动态 deny confinement 和 MXC provider。
+管理员 SCM/Firewall/recovery、ACL journal/rollback、普通 AC 低盒六类 workload 矩阵和
+动态 deny 主要路径已完成；后续仍需 LPAC runtime dependency staging、跨断电 profile
+provider 原子性和 MXC provider。
 
 ## Service 失败诊断阶段（2026-10-30）
 
