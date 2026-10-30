@@ -74,6 +74,8 @@
 - service startup 与 recovery audit 均通过 trusted-file reader 读取 `recovery.json`，
   同时检查 owner/DACL、reparse、hard-link 和 size；普通 `RecoveryRegistry::load` 仅供
   平台中立测试/迁移使用。
+- coordinator 的 recovery upsert/remove 写事务也使用 `load_trusted`，避免 startup 读取
+  受保护但运行期 journal 更新绕过同一 authority gate。
 - capability registry 的 startup/reconcile 读取也复用 trusted-file gate，避免篡改的
   local-group lease 记录驱动 stale group 删除或 ownership 判断。
 - setup marker 的 Windows service 读取现在也走 trusted-file gate；普通平台中立 loader

@@ -1420,7 +1420,7 @@ impl WindowsCoordinatorBackend {
                 lifecycle: lease.lifecycle,
             })
         })?;
-        let mut registry = RecoveryRegistry::load(path)?;
+        let mut registry = RecoveryRegistry::load_trusted(path)?;
         registry.upsert(lease)?;
         registry.write_atomic(path)
     }
@@ -1454,7 +1454,7 @@ impl WindowsCoordinatorBackend {
         let Some(path) = &self.config.recovery_registry else {
             return Ok(());
         };
-        let mut registry = RecoveryRegistry::load(path)?;
+        let mut registry = RecoveryRegistry::load_trusted(path)?;
         registry.remove(session_id);
         registry.write_atomic(path)
     }
