@@ -78,6 +78,8 @@
   local-group lease 记录驱动 stale group 删除或 ownership 判断。
 - setup marker 的 Windows service 读取现在也走 trusted-file gate；普通平台中立 loader
   保留给测试，service authority 不再只依赖 JSON/schema/hash。
+- profile guardian lease record 的生产读取也经过 trusted-file gate；unit tests 保留
+  platform-neutral loader，guardian/lock/reconcile/release 不接受可篡改的 lease 状态文件。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自

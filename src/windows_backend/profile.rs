@@ -6,7 +6,9 @@ use super::{AccountToken, OwnedHandle, wide, win32_error};
 use crate::error::{ErrorStage, SandboxError};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::Write;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -53,6 +55,7 @@ fn io_error(api: &str, e: std::io::Error) -> SandboxError {
         .with_win32_error(e.raw_os_error().unwrap_or(0) as u32)
 }
 impl LeaseRecord {
+    #[cfg(test)]
     fn read(path: &Path) -> Result<Self, SandboxError> {
         let mut bytes = Vec::new();
         fs::File::open(path)
@@ -61,8 +64,18 @@ impl LeaseRecord {
         if bytes.len() > 8192 {
             return Err(error("profile lease is too large"));
         }
+        Self::parse(&bytes)
+    }
+
+    #[cfg(not(test))]
+    fn read_trusted(path: &Path) -> Result<Self, SandboxError> {
+        let bytes = super::read_trusted_file(path, 8192)?;
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, SandboxError> {
         let record: Self =
-            serde_json::from_slice(&bytes).map_err(|_| error("invalid profile lease"))?;
+            serde_json::from_slice(bytes).map_err(|_| error("invalid profile lease"))?;
         if record.schema_version != VERSION
             || record.lease_id.is_nil()
             || record.owner_pid == 0
@@ -113,6 +126,17 @@ impl LeaseRecord {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+fn read_authority(path: &Path) -> Result<LeaseRecord, SandboxError> {
+    #[cfg(test)]
+    {
+        LeaseRecord::read(path)
+    }
+    #[cfg(not(test))]
+    {
+        LeaseRecord::read_trusted(path)
     }
 }
 fn current_token(access: u32) -> Result<OwnedHandle, SandboxError> {
@@ -334,7 +358,7 @@ fn lock_record(path: &Path) -> Result<OwnedHandle, SandboxError> {
         if code != ERROR_SHARING_VIOLATION {
             return Err(error("cannot acquire profile lease lock").with_win32_error(code));
         }
-        if let Ok(record) = LeaseRecord::read(path) {
+        if let Ok(record) = read_authority(path) {
             if recorded_process(record.owner_pid, record.owner_creation_time_100ns)?.is_some() {
                 return Err(error("another broker owns the profile lease namespace"));
             }
@@ -501,7 +525,7 @@ impl ProfileLease {
                 ),
             );
         }
-        let confirmed = LeaseRecord::read(path)?;
+        let confirmed = read_authority(path)?;
         if confirmed.lease_id != lease.lease_id
             || confirmed.account_sid != record.account_sid
             || confirmed.owner_pid != record.owner_pid
@@ -537,7 +561,7 @@ impl ProfileLease {
                 ));
             }
         }
-        let record = LeaseRecord::read(&self.path)?;
+        let record = read_authority(&self.path)?;
         if record.lease_id != self.lease_id || record.phase != Phase::Unloaded {
             return Err(error("profile guardian exited without confirming unload"));
         }
@@ -547,7 +571,7 @@ impl ProfileLease {
         if !path.exists() {
             return Ok(());
         }
-        let record = LeaseRecord::read(path)?;
+        let record = read_authority(path)?;
         if let Some(owner) = recorded_process(record.owner_pid, record.owner_creation_time_100ns)? {
             if !matches!(record.phase, Phase::Unloaded | Phase::Failed)
                 || unsafe { WaitForSingleObject(owner.raw(), GUARD_WAIT_MS) } != 0
@@ -563,10 +587,7 @@ impl ProfileLease {
                     return Err(error("prior profile guardian has not completed unload"));
                 }
             }
-            if !matches!(
-                LeaseRecord::read(path)?.phase,
-                Phase::Unloaded | Phase::Failed
-            ) {
+            if !matches!(read_authority(path)?.phase, Phase::Unloaded | Phase::Failed) {
                 return Err(error(
                     "prior profile guardian did not confirm unload; refusing another load",
                 ));
@@ -634,7 +655,7 @@ pub fn run_profile_guardian(args: &[String]) -> Result<(), SandboxError> {
     let ready = handles[3].raw();
     let release = handles[4].raw();
     let sid = super::control::token_user_sid(token)?;
-    let mut record = LeaseRecord::read(&path)?;
+    let mut record = read_authority(&path)?;
     if record.lease_id != lease_id
         || record.account_sid != sid
         || record.owner_pid != unsafe { GetProcessId(owner) }
@@ -645,7 +666,7 @@ pub fn run_profile_guardian(args: &[String]) -> Result<(), SandboxError> {
     let wait_handles = [owner, release, authorize];
     let wait = unsafe { WaitForMultipleObjects(3, wait_handles.as_ptr(), 0, INFINITE) };
     if wait != WAIT_OBJECT_0 + 2 {
-        record = LeaseRecord::read(&path)?;
+        record = read_authority(&path)?;
         record.guardian_pid = Some(unsafe { GetCurrentProcessId() });
         record.guardian_creation_time_100ns =
             Some(process_creation_time(unsafe { GetCurrentProcess() })?);
@@ -653,7 +674,7 @@ pub fn run_profile_guardian(args: &[String]) -> Result<(), SandboxError> {
         record.write(&path)?;
         return Ok(());
     }
-    record = LeaseRecord::read(&path)?;
+    record = read_authority(&path)?;
     if record.guardian_pid != Some(unsafe { GetCurrentProcessId() })
         || record.guardian_creation_time_100ns
             != Some(process_creation_time(unsafe { GetCurrentProcess() })?)
