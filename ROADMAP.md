@@ -254,3 +254,21 @@
   受保护状态保留，需可靠 profile lease owner/guardian；未强制卸载共享系统状态。
 - 82 单元 + 38 Windows 集成测试、clippy/fmt 通过。完整低盒矩阵、网络组合、ACL
   WAL/refcount、动态 deny、MXC 仍继续推进。证据边界见 SCM_LIFECYCLE.md。
+
+## Profile guardian 与完整 SCM 清理阶段（2026-10-30）
+
+- profile 加载引用由受保护独立进程持有，明确 HANDLE_LIST 传递账户 token、真实
+  broker process 和私有 events；不继承 workload Job。加载前持久绑定 lease ID/SID/
+  PID+creation time，Loaded commit 后才 ready，broker 异常退出后继续配对 unload。
+- 独占 file lock 同时由 broker/guardian 持有；拒绝可写/可替换的目录 namespace，
+  限制 record 读取和未知字段，拒绝复用 PID 与未绑定授权。未确认 unload 阻止新 load。
+- 正常 release 有 bounded join，guardian 不放弃尚未卸载的引用。运行期 health 和每次
+  Spawn 检查 guardian，health 不阻塞 admitted dispatch。错误继续保留在结构化记录中。
+- 管理员整组六项观察通过：35s heartbeat、失败 marker、低盒 cmd、多轮活动 workload
+  强杀/自动恢复、正常停止，以及全部 profile/账户/WFP/目录清理。两次 guardian exit 0。
+- 上阶段一次性遗留 profile 经严格 owner/SID/无服务/无进程核对，正常 SDK 补偿卸载
+  后完成回收；生产路径继续使用 guardian 原始句柄，补偿不作为共享账户自动恢复。
+- 未确认进程树退出的 teardown 保留 grants/journal，profile lease 不在 Drop 时提前
+  release，guardian 持有引用直到 broker owner 退出；正常路径继续显式配对卸载。
+- 全量 88 单元 + 39 Windows 集成测试及 clippy/fmt 通过。继续完整低盒矩阵、代理流量、
+  策略授权边界、ACL WAL/refcount、动态 deny 和 MXC；整体目标尚未完成。

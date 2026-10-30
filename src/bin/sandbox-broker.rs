@@ -4,6 +4,20 @@
 
 #[cfg(windows)]
 fn main() {
+    let role_args = std::env::args().collect::<Vec<_>>();
+    if role_args
+        .get(1)
+        .is_some_and(|role| role == "--profile-guardian")
+    {
+        if let Err(error) = agent_sandbox::windows_backend::run_profile_guardian(&role_args[2..]) {
+            eprintln!(
+                "sandbox-broker profile guardian: {:?}",
+                agent_sandbox::service_diagnostics::FailureSummary::from(&error)
+            );
+            std::process::exit(78);
+        }
+        return;
+    }
     if std::env::args().any(|argument| argument == "--print-compatibility-matrix") {
         let matrix = agent_sandbox::compatibility::compatibility_matrix();
         agent_sandbox::compatibility::validate_matrix(&matrix)

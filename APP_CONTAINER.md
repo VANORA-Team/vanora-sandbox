@@ -74,6 +74,6 @@ service 现加载专用账户 user profile，在该账户 context 创建/删除 
 broker 操作前恢复；子进程 User/package SID 仍在 Resume 前严格验证。
 
 真实 SYSTEM service/session 0 中的 AppContainer runner 和顺序 cmd 已通过，服务被
-强杀后的 workload 终止、自动重启和恢复后 cmd 也通过。完整六类工具/ConPTY/代理
-矩阵仍未验证。强杀会留下 loaded user hive 的问题尚未解决，整组 SCM cleanup 仍失败，
-详细证据和后续 profile lease gate 见 SCM_LIFECYCLE.md。
+连续两次强杀后的 workload 终止、自动重启和恢复后 cmd 也通过。profile 引用由受保护
+guardian 配对卸载，完整 SCM 测试资源清理通过，历史遗留也已回收。完整六类工具/
+ConPTY/代理矩阵仍未验证，详细证据及 guardian 自身失败的边界见 SCM_LIFECYCLE.md。

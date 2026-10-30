@@ -198,6 +198,12 @@ impl ProvisionedServiceApplication {
 }
 
 impl ServiceApplication for ProvisionedServiceApplication {
+    fn health_check(&self) -> Result<(), SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .health_check()
+    }
     fn start(&mut self) -> Result<(), SandboxError> {
         if self.provisioner.is_some() {
             return Err(service_error("service application is already started"));
@@ -213,7 +219,12 @@ impl ServiceApplication for ProvisionedServiceApplication {
             domain: self.config.account_domain.clone(),
         };
         let account_token = account.logon_batch_secret(&password)?;
-        account_token.load_profile()?;
+        account_token.load_profile(
+            &self
+                .config
+                .service_state
+                .with_extension("profile-lease.json"),
+        )?;
         let capability = LocalGroupCapabilityProvisioner::with_registry(
             self.config.account_name.clone(),
             account_token.sid().to_owned(),

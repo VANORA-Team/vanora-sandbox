@@ -440,7 +440,7 @@ impl SpawnedProcess {
     }
 }
 
-fn process_creation_time(process: HANDLE) -> Result<u64, SandboxError> {
+pub(crate) fn process_creation_time(process: HANDLE) -> Result<u64, SandboxError> {
     use windows_sys::Win32::Foundation::FILETIME;
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
@@ -731,7 +731,7 @@ fn build_command_line(application: &str, argv: &[String]) -> Vec<u16> {
     wide(&command_line)
 }
 
-fn quote_windows_arg(value: &str) -> String {
+pub(crate) fn quote_windows_arg(value: &str) -> String {
     if !value.is_empty() && !value.chars().any(|ch| ch.is_whitespace() || ch == '"') {
         return value.to_owned();
     }
@@ -755,13 +755,13 @@ fn quote_windows_arg(value: &str) -> String {
     result
 }
 
-struct ProcThreadAttributeList {
+pub(crate) struct ProcThreadAttributeList {
     storage: Vec<usize>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 
 impl ProcThreadAttributeList {
-    fn new(count: usize) -> Result<Self, SandboxError> {
+    pub(crate) fn new(count: usize) -> Result<Self, SandboxError> {
         let mut size = 0usize;
         unsafe {
             let _ = InitializeProcThreadAttributeList(null_mut(), count as u32, 0, &mut size);
@@ -785,11 +785,11 @@ impl ProcThreadAttributeList {
         Ok(Self { storage, list })
     }
 
-    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(crate) fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.list
     }
 
-    fn set_handle_list(&mut self, handles: &[HANDLE]) -> Result<(), SandboxError> {
+    pub(crate) fn set_handle_list(&mut self, handles: &[HANDLE]) -> Result<(), SandboxError> {
         let ok = unsafe {
             UpdateProcThreadAttribute(
                 self.list,

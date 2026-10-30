@@ -187,6 +187,35 @@ pub struct WindowsCoordinatorBackend {
     startup_ready: AtomicBool,
 }
 
+impl Drop for WindowsCoordinatorBackend {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown_all() {
+            eprintln!(
+                "sandbox-broker coordinator teardown: {:?}",
+                crate::service_diagnostics::FailureSummary::from(&error)
+            );
+        }
+        let remaining = std::mem::take(
+            self.leases
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !remaining.is_empty() {
+            // No profile release or ACL/temp Drop may precede an unconfirmed
+            // process-tree join. Close the Job/transport first, retain the
+            // durable grants and journal, and let guardian wait for owner exit.
+            self.account_token.defer_profile_until_owner_exit();
+            for (_, mut lease) in remaining {
+                drop(lease.runner.take());
+                drop(lease.pipe.take());
+                drop(lease.read_monitor.take());
+                drop(lease.app_container_monitor.take());
+                std::mem::forget(lease);
+            }
+        }
+    }
+}
+
 impl WindowsCoordinatorBackend {
     pub fn new(
         account_token: AccountToken,
@@ -868,6 +897,9 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
     fn shutdown(&self) -> Result<(), SandboxError> {
         self.shutdown_all()
     }
+    fn health_check(&self) -> Result<(), SandboxError> {
+        self.account_token.profile_health()
+    }
 
     fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
         WindowsCoordinatorBackend::active_session_ids(self)
@@ -1151,6 +1183,7 @@ impl WindowsCoordinatorBackend {
     }
 
     pub fn send_spawn(&self, mut request: SpawnRequest) -> Result<(), SandboxError> {
+        self.account_token.profile_health()?;
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
         let mut dynamic_state_changed = false;

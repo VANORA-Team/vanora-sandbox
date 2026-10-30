@@ -9,10 +9,11 @@
     manifest and resources for diagnosis instead of forgetting recovery state.
 #>
 [CmdletBinding()]
-param([ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',[switch]$CleanupOnly)
+param([ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',[switch]$CleanupOnly,[string]$ManifestPath)
 $ErrorActionPreference = 'Stop'
 $taskProjectRoot = Split-Path -Parent $PSScriptRoot
-$taskReportPath = Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'
+$taskReportPath = if ($ManifestPath) {[IO.Path]::GetFullPath($ManifestPath)} else {Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'}
+if ($ManifestPath -and -not $CleanupOnly) {throw 'ManifestPath is only supported for owned cleanup.'}
 
 Add-Type -TypeDefinition @'
 using System;
@@ -179,12 +180,25 @@ if ($CleanupOnly) {
     $id=[guid]::ParseExact($saved.id,'N').ToString('N')
     $expected=Join-Path ([IO.Path]::GetFullPath($env:ProgramData)) "sandbox-service-e2e-$id"
     if ([IO.Path]::GetFullPath($saved.root) -ne $expected -or $saved.owner -ne "AS-SCM-$id") { throw 'invalid cleanup manifest scope' }
+    # Derive both names independently; an omitted/tampered manifest list must
+    # never permit deleting a still-installed SYSTEM service's image path.
+    foreach ($name in @("AgentSandboxTiming-$id","AgentSandboxProvisioned-$id")) {
+        if ($null -ne [SandboxScmNative]::Status($name)) {throw 'owned service still exists'}
+    }
     foreach ($service in $saved.services) {
         if ($service.name -notin @("AgentSandboxTiming-$id","AgentSandboxProvisioned-$id") -or $null -ne [SandboxScmNative]::Status($service.name)) { throw 'cleanup requires absent owned services' }
     }
     $recovery=Join-Path $expected 'state/recovery.json'
     if ((Test-Path -LiteralPath $recovery) -and @((Get-Content -LiteralPath $recovery -Raw | ConvertFrom-Json).leases).Count -ne 0) { throw 'live recovery records require broker reconciliation' }
     [SandboxScmNative]::DeleteEmptyNetworkNamespace("AgentSandbox-scm-e2e-$id")
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try {$workspaceDigest=$hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("workspace$([char]0)$((Join-Path $expected 'workspace').ToUpperInvariant())"))}finally{$hash.Dispose()}
+    $workspaceName='AgentSandbox-workspace-'+[Convert]::ToHexString($workspaceDigest).ToLowerInvariant()
+    $workspaceGroup=Get-LocalGroup -Name $workspaceName -ErrorAction SilentlyContinue
+    if ($workspaceGroup) {
+        if ($workspaceGroup.Description -ne 'windows-agent-sandbox capability') {throw 'workspace group ownership mismatch'}
+        Remove-LocalGroup -SID $workspaceGroup.SID
+    }
     foreach ($owned in ($saved.accounts | Sort-Object name -Descending)) {
         if ($owned.name -notin @(('ASOff'+$id.Substring(0,14)),('ASOn'+$id.Substring(0,14))) -or $owned.owner -ne $saved.owner) { throw 'invalid account cleanup manifest' }
         $user=Get-LocalUser -Name $owned.name -ErrorAction SilentlyContinue
@@ -331,6 +345,8 @@ try {
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
         $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})
         $activeReport=Join-Path $taskState 'active-result.json'
+        $profileRecordPath=Join-Path $taskState 'service-state.profile-lease.json'
+        foreach ($crashIteration in @(1,2)) {
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -Mode LeaveActive -ReportPath $activeReport
         $active=Get-Content -LiteralPath $activeReport -Raw | ConvertFrom-Json
         $workload=Get-Process -Id $active.observations[0].workload_pid
@@ -338,6 +354,12 @@ try {
         $journal=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
         if (@($journal.leases).Count -ne 1) { throw 'expected one active recovery lease' }
         $oldLease=$journal.leases[0]
+        $profile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        if ($profile.phase -ne 'loaded' -or $profile.account_sid -ne $taskOffline.sid) {throw 'profile guardian was not loaded for the expected account'}
+        $guardian=Get-Process -Id $profile.guardian_pid
+        [void]$guardian.Handle
+        if ($guardian.Path -ne $taskBroker) {throw 'guardian image mismatch'}
+        if ([uint64]$guardian.StartTime.ToFileTimeUtc() -ne [uint64]$profile.guardian_creation_time_100ns) {throw 'guardian process-instance mismatch'}
         $status=[SandboxScmNative]::Status($taskName)
         $serviceProcess=Get-Process -Id $status.ProcessId
         [void]$serviceProcess.Handle
@@ -347,15 +369,26 @@ try {
         $serviceProcess.Dispose()
         if (-not $workload.WaitForExit(10000)) { throw 'workload survived service Job closure' }
         $workload.Dispose()
+        if (-not $guardian.WaitForExit(30000) -or $guardian.ExitCode -ne 0) {throw 'guardian did not pair its profile unload after owner death'}
+        $guardian.Dispose()
         $recovered=Wait-Ready $taskName $taskServiceState $ready.instance_id
         $after=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
         if (@($after.leases).Count -ne 0 -or (Test-Path -LiteralPath $oldLease.temp_path)) { throw 'stale resources survived recovery' }
-        $taskCases.Add(@{case='automatic-crash-recovery-with-workload';status='passed';old_instance=$ready.instance_id;new_instance=$recovered.instance_id;old_session=$active.session_id})
+        $taskCases.Add(@{case='automatic-crash-recovery-with-workload';iteration=$crashIteration;status='passed';old_instance=$ready.instance_id;new_instance=$recovered.instance_id;old_session=$active.session_id;profile_lease_id=$profile.lease_id;guardian_pid=$profile.guardian_pid;guardian_unload_exit=0})
+        $ready=$recovered
+        }
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
+        $status=[SandboxScmNative]::Status($taskName)
+        $finalProcess=Get-Process -Id $status.ProcessId
+        [void]$finalProcess.Handle
         & sc.exe stop $taskName | Out-Null
         $stopped=Wait-State $taskName 1
         $state=Get-Content -LiteralPath $taskServiceState -Raw | ConvertFrom-Json
         if ($state.lifecycle -ne 'stopped' -or $stopped.Win32ExitCode -ne 0) { throw 'clean broker stop failed' }
+        if (-not $finalProcess.WaitForExit(10000)) {throw 'clean stop process did not exit'}
+        $finalProcess.Dispose()
+        $profile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        if ($profile.phase -ne 'unloaded') {throw 'normal stop did not confirm profile unload'}
         $taskCases.Add(@{case='post-recovery-workloads-and-clean-stop';status='passed'})
     }
 } catch { $taskFailure=$_.Exception.Message }
@@ -405,6 +438,7 @@ finally {
     } catch { $taskCleanupErrors.Add($_.Exception.Message) }
     $success=($null -eq $taskFailure -and $taskCleanupErrors.Count -eq 0)
     Write-Json $taskReportPath @{status=$(if($success){'passed'}else{'failed'});scope=$Scope;id=$taskId;root=$taskRoot;evidence_root=$taskEvidenceRoot;owner=$taskOwner;services=$taskServices.ToArray();accounts=$taskAccounts.ToArray();cases=$taskCases.ToArray();failure=$taskFailure;cleanup_ok=($taskCleanupErrors.Count -eq 0);cleanup_errors=$taskCleanupErrors.ToArray();completed_utc=[DateTime]::UtcNow.ToString('o')}
+    Copy-Item -LiteralPath $taskReportPath -Destination (Join-Path $taskEvidenceRoot 'run.json')
 }
 if (-not $success) { throw 'SCM E2E or cleanup failed; inspect target/windows-service-isolated-e2e.json.' }
 Write-Host "SCM isolated E2E passed: scope=$Scope cases=$($taskCases.Count)"

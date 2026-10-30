@@ -114,6 +114,9 @@ pub trait CoordinatorBackend: Send + Sync {
     fn shutdown(&self) -> Result<(), SandboxError> {
         Ok(())
     }
+    fn health_check(&self) -> Result<(), SandboxError> {
+        Ok(())
+    }
     fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
         Ok(BTreeSet::new())
     }
@@ -273,6 +276,9 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
 
     pub fn shutdown(&self) -> Result<(), SandboxError> {
         self.backend.shutdown()
+    }
+    pub fn health_check(&self) -> Result<(), SandboxError> {
+        self.backend.health_check()
     }
 
     pub fn backend_active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {

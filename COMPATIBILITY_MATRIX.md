@@ -102,5 +102,6 @@ AppContainer/service compatibility. Scope and reports: NETWORK_ISOLATION.md.
 The isolated administrator service harness now runs real AppContainer cmd
 workloads under a dedicated account before and after an automatic crash restart.
 Expected stdout and exit 0 are checked. PowerShell is only a live crash fixture;
-it is not a full compatibility pass. The overall harness remains failed because
-a killed broker can leave a loaded user-profile hive. See SCM_LIFECYCLE.md.
+it is not a full compatibility pass. Profile guardians now pair unload after
+two consecutive broker crashes; the full SCM harness and resource cleanup pass.
+The earlier retained test profile/account has also been reclaimed. See SCM_LIFECYCLE.md.

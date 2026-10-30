@@ -214,7 +214,7 @@ strict token GUI 在本机仍为 unsupported（0xC0000142），不会自动加�
 并修复真实部署发现的密码终止符、runner 内核路径、message-mode frame 写入和本地组
 复用问题。专用账户 profile 与 AppContainer profile/launch context 现绑定到正确身份。
 
-管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、带 workload 强杀后的
-自动恢复及恢复后继续执行。整组仍因强杀后的 loaded user hive 清理失败而标记 failed；
-一个 owned 临时账户和受保护状态目录尚待回收，不能宣称完整 SCM 验收完成。详见
+管理员实测已覆盖长启动、失败 marker、低盒 cmd 多 workload、连续两轮带 workload
+强杀后的自动恢复及正常停止。独立 profile guardian 持有并配对卸载引用，整组及 profile/
+账户/目录清理通过，上阶段遗留也已回收。完整低盒工具与网络矩阵仍需继续验证。详见
 [SCM_LIFECYCLE.md](SCM_LIFECYCLE.md)。

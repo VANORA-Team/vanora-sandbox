@@ -38,6 +38,21 @@ fn records(path: &std::path::Path) -> Vec<ServiceDiagnosticRecord> {
         .collect()
 }
 #[test]
+fn guardian_role_without_kernel_authority_never_enters_service_bootstrap() {
+    let directory = Directory::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+        .arg("--profile-guardian")
+        .env(
+            "SANDBOX_PROVISIONING_CONFIG",
+            directory.0.join("must-not-load.json"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ProfileLease"));
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+}
+#[test]
 fn malformed_config_is_logged_before_scm_without_exposing_serde_values() {
     let dir = Directory::new();
     let config = dir.0.join("malformed.json");

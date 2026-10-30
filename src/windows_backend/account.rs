@@ -21,7 +21,8 @@ pub struct AccountToken {
     handle: OwnedHandle,
     pub account: SandboxAccount,
     sid: String,
-    profile: std::sync::Mutex<Option<usize>>,
+    profile: std::sync::Mutex<Option<super::profile::ProfileLease>>,
+    defer_profile_drop: std::sync::atomic::AtomicBool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -121,6 +122,7 @@ impl SandboxAccount {
             account: self.clone(),
             sid,
             profile: std::sync::Mutex::new(None),
+            defer_profile_drop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -133,8 +135,28 @@ impl SandboxAccount {
 }
 
 impl AccountToken {
-    pub fn load_profile(&self) -> Result<(), SandboxError> {
-        use windows_sys::Win32::UI::Shell::{LoadUserProfileW, PROFILEINFOW};
+    pub(crate) fn defer_profile_until_owner_exit(&self) {
+        self.defer_profile_drop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn profile_health(&self) -> Result<(), SandboxError> {
+        let profile = self.profile.lock().map_err(|_| {
+            SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "profile owner lock poisoned",
+            )
+        })?;
+        match profile.as_ref() {
+            Some(lease) if lease.alive()? => Ok(()),
+            _ => Err(SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "profile guardian is unavailable",
+            )),
+        }
+    }
+    pub fn load_profile(&self, record_path: &std::path::Path) -> Result<(), SandboxError> {
         let mut profile = self.profile.lock().map_err(|_| {
             SandboxError::new(
                 ErrorStage::Setup,
@@ -142,20 +164,17 @@ impl AccountToken {
                 "profile owner lock poisoned",
             )
         })?;
-        if profile.is_some() {
+        if let Some(lease) = profile.as_ref() {
+            if !lease.alive()? {
+                return Err(SandboxError::new(
+                    ErrorStage::Setup,
+                    "account profile",
+                    "profile guardian exited unexpectedly",
+                ));
+            }
             return Ok(());
         }
-        let mut name = wide(&self.account.username);
-        let mut info = PROFILEINFOW {
-            dwSize: std::mem::size_of::<PROFILEINFOW>() as u32,
-            dwFlags: 1,
-            lpUserName: name.as_mut_ptr(),
-            ..Default::default()
-        };
-        if unsafe { LoadUserProfileW(self.raw(), &mut info) } == 0 {
-            return Err(win32_error(ErrorStage::Setup, "LoadUserProfileW"));
-        }
-        *profile = Some(info.hProfile as usize);
+        *profile = Some(super::profile::ProfileLease::start(self, record_path)?);
         Ok(())
     }
     pub fn unload_profile(&self) -> Result<(), SandboxError> {
@@ -166,30 +185,26 @@ impl AccountToken {
                 "profile owner lock poisoned",
             )
         })?;
-        if let Some(handle) = *profile {
-            if unsafe { windows_sys::Win32::UI::Shell::UnloadUserProfile(self.raw(), handle as _) }
-                == 0
-            {
-                return Err(win32_error(ErrorStage::Setup, "UnloadUserProfile"));
-            }
+        if let Some(lease) = profile.as_ref() {
+            lease.release()?;
             *profile = None;
         }
         Ok(())
     }
     pub(crate) fn profile_token(&self) -> Result<OwnedHandle, SandboxError> {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        if self
-            .profile
-            .lock()
-            .map_err(|_| {
-                SandboxError::new(
-                    ErrorStage::Setup,
-                    "account profile",
-                    "profile lock poisoned",
-                )
-            })?
-            .is_none()
-        {
+        let profile = self.profile.lock().map_err(|_| {
+            SandboxError::new(
+                ErrorStage::Setup,
+                "account profile",
+                "profile lock poisoned",
+            )
+        })?;
+        let alive = match profile.as_ref() {
+            Some(lease) => lease.alive()?,
+            None => false,
+        };
+        if !alive {
             return Err(SandboxError::new(
                 ErrorStage::Setup,
                 "account profile",
@@ -226,6 +241,12 @@ impl AccountToken {
 }
 impl Drop for AccountToken {
     fn drop(&mut self) {
+        if self
+            .defer_profile_drop
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if let Err(error) = self.unload_profile() {
             eprintln!(
                 "sandbox-broker profile cleanup: {:?}",

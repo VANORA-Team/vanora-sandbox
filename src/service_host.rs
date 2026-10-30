@@ -39,6 +39,9 @@ pub struct ServiceHostConfig {
 pub trait ServiceApplication: Send {
     fn start(&mut self) -> Result<(), SandboxError>;
     fn stop(&mut self) -> Result<(), SandboxError>;
+    fn health_check(&self) -> Result<(), SandboxError> {
+        Ok(())
+    }
     fn handle_control(
         &mut self,
         _peer: &ControlPeerIdentity,
@@ -547,7 +550,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             {
                 break Err(service_error("control listener exited unexpectedly"));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(application) = APPLICATION.get() {
+                    if let Err(error) = poll_application_health(application) {
+                        break Err(error);
+                    }
+                }
+            }
         }
     };
     if let Some(listener) = &mut listener {
@@ -611,6 +620,21 @@ fn dispatch_control_frame(
                 .map(|application| application.handle_control(peer, frame))
         })
         .unwrap_or_else(|| Err(service_error("service application missing")))
+}
+
+fn poll_application_health(
+    application: &Mutex<Option<Box<dyn ServiceApplication>>>,
+) -> Result<(), SandboxError> {
+    match application.try_lock() {
+        Ok(application) => application
+            .as_ref()
+            .ok_or_else(|| service_error("service application is missing"))?
+            .health_check(),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(()), // An admitted dispatch owns the adapter; never stall STOP polling.
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            Err(service_error("service application health lock poisoned"))
+        }
+    }
 }
 
 /// Owns the listener thread and its handle through shutdown. Prepared listeners
@@ -945,6 +969,42 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         assert_eq!(pump.finish().unwrap_err().win32_error, Some(6));
+    }
+    #[test]
+    fn health_failure_is_observed_without_waiting_on_an_active_dispatch() {
+        struct BrokenProfile;
+        impl ServiceApplication for BrokenProfile {
+            fn start(&mut self) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            fn health_check(&self) -> Result<(), SandboxError> {
+                Err(service_error("profile guardian lost").with_win32_error(6))
+            }
+        }
+        let application: Arc<Mutex<Option<Box<dyn ServiceApplication>>>> =
+            Arc::new(Mutex::new(Some(Box::new(BrokenProfile))));
+        let dispatch = application.lock().unwrap();
+        let copy = Arc::clone(&application);
+        let (sender, receiver) = mpsc::channel();
+        let worker =
+            std::thread::spawn(move || sender.send(poll_application_health(&copy)).unwrap());
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .is_ok()
+        );
+        drop(dispatch);
+        worker.join().unwrap();
+        assert_eq!(
+            poll_application_health(&application)
+                .unwrap_err()
+                .win32_error,
+            Some(6)
+        );
     }
 }
 
