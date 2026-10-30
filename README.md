@@ -186,6 +186,8 @@ Windows service startup 和该 audit 命令会通过 trusted-file gate 读取 re
 测试与迁移工具。
 capabilities.json 的 local-group reconcile 读取也经过同一 trusted-file gate，避免篡改
 的 lease/group ownership 记录驱动错误的 stale group 删除。
+setup marker 的 Windows service 读取也经过 trusted-file gate；普通 setup loader 仅用于
+平台中立测试，service authority 同时依赖 trusted object、schema 和 runner hash。
 
 ### Service 启动诊断
 

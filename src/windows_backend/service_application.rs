@@ -347,7 +347,8 @@ impl ServiceApplication for ProvisionedServiceApplication {
         // All authority validation precedes account/profile or per-session state.
         super::read_trusted_file(&self.config.marker_path, 65536)?;
         let _runner_guard = super::open_trusted_file(&self.config.runner_path)?;
-        let setup = ProvisioningState::load(&self.config.marker_path, &self.config.runner_path)?;
+        let setup =
+            ProvisioningState::load_trusted(&self.config.marker_path, &self.config.runner_path)?;
         let protected =
             super::read_trusted_file(&self.config.protected_password_path, 1024 * 1024)?;
         let password = unprotect_machine(&protected, &[])?;

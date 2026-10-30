@@ -83,6 +83,17 @@ impl SetupSnapshot {
         marker.resolve()
     }
 
+    pub fn load_trusted(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        #[cfg(windows)]
+        let bytes = crate::windows_backend::read_trusted_file(path.as_ref(), 64 * 1024)?;
+        #[cfg(not(windows))]
+        let bytes = fs::read(path.as_ref())
+            .map_err(|error| io_error(ErrorStage::Setup, "read setup marker", error))?;
+        let marker: SetupMarker = serde_json::from_slice(&bytes)
+            .map_err(|error| setup_error(format!("setup marker is not valid JSON: {error}")))?;
+        marker.resolve()
+    }
+
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), SandboxError> {
         // Re-resolve before writing so a caller cannot persist a snapshot that
         // was manually mutated after loading.

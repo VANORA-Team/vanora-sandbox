@@ -29,6 +29,22 @@ impl ProvisioningState {
         let runner = RunnerImage::verify_against_setup(runner_path, &setup)?;
         Ok(Self { setup, runner })
     }
+
+    pub fn load_trusted(
+        marker_path: impl AsRef<Path>,
+        runner_path: impl AsRef<Path>,
+    ) -> Result<Self, SandboxError> {
+        let setup = SetupSnapshot::load_trusted(marker_path)?;
+        if setup.marker.schema_version != SETUP_SCHEMA_VERSION {
+            return Err(SandboxError::new(
+                ErrorStage::Setup,
+                "ProvisioningState::load_trusted",
+                "setup marker schema version is not supported",
+            ));
+        }
+        let runner = RunnerImage::verify_against_setup(runner_path, &setup)?;
+        Ok(Self { setup, runner })
+    }
 }
 
 #[cfg(test)]
