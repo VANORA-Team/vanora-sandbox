@@ -62,6 +62,8 @@
   对象，最后 owner release 明确拒绝覆盖外部 DACL。
 - deny-read/deny-write snapshot 现在也记录 mutation 后的 expected DACL；非 shared
   restore 在外部 ACL drift 时拒绝覆盖，并保留 recovery intent。
+- coordinator health check 现在主动遍历 shared ledger expected DACL；运行期间发现
+  外部 ACL drift 会让 service 健康检查失败并保持 fail-closed，而不是等到 session release。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自

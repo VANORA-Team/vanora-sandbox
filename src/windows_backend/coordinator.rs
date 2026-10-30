@@ -28,7 +28,7 @@ use super::account::AccountToken;
 use super::acl::{
     AclSnapshot, SharedAclGrant, acquire_shared_writable_root, rehydrate_shared_acl,
     release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
-    writable_root_acl_paths,
+    verify_shared_acl_drift, writable_root_acl_paths,
 };
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
@@ -1014,7 +1014,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         self.shutdown_all()
     }
     fn health_check(&self) -> Result<(), SandboxError> {
-        self.account_token.profile_health()
+        self.account_token.profile_health()?;
+        verify_shared_acl_drift()
     }
 
     fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {

@@ -249,6 +249,16 @@ pub(crate) fn shared_acl_expected(path: &str) -> Option<AclSnapshot> {
         .and_then(|ledger| ledger.get(&path).map(|entry| entry.expected.clone()))
 }
 
+pub(crate) fn verify_shared_acl_drift() -> Result<(), SandboxError> {
+    let ledger = shared_acl_ledger()
+        .lock()
+        .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
+    for entry in ledger.values() {
+        entry.expected.verify_current_descriptor()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn rehydrate_shared_acl(
     path: &str,
     snapshot: &AclSnapshot,
@@ -1137,6 +1147,7 @@ mod tests {
         let grant =
             acquire_shared_acl(&path, owner, "S-1-5-21-1", 1, || Ok(())).expect("shared grant");
         apply_read_root(&path, "S-1-1-0").expect("external ACL mutation");
+        assert!(verify_shared_acl_drift().is_err());
         assert!(release_shared_acl(&grant).is_err());
         let normalized = normalize_windows_path(&path).unwrap();
         let baseline = shared_acl_ledger()
