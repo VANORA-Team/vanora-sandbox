@@ -15,6 +15,13 @@ listeners. The bearer token is read only from `AGENT_SANDBOX_BEARER_TOKEN`;
 command-line credentials are rejected. See the workspace [SDK and protocol
 artifacts](../../sdk/README.md).
 
+The reproducible administrator fixture is
+`scripts/windows-frontend-facade-e2e.ps1`. It builds the binaries, creates
+owned temporary accounts and policy state, installs the SCM service, runs the
+HTTP/gRPC/WebSocket long flow, then runs the existing recovery and compatibility
+matrix before cleaning every owned resource. A failed cleanup retains the
+manifest for `windows-service-isolated-e2e.ps1 -CleanupOnly`.
+
 The administrator SCM fixture now runs `windows_frontend_adapter.rs` for the
 AppContainer backend. The evidence is kept at the workspace target as
 `windows-frontend-adapter-e2e.json`. A separate `snapshot-acl` run records the

@@ -54,3 +54,12 @@ cargo test --workspace --locked --all-targets
 ```
 
 Windows 专用管理员验收和实现文档见 [backends/windows/scripts](backends/windows/scripts)。MXC、完整对象级 read confinement、LPAC 全依赖闭包、跨断电 provider 原子性和外部 NIC/GPO/provider 组合仍由 Windows backend 的 fail-closed 边界明确标记。
+
+要一键创建临时账户、注册 workspace policy、安装并启动 SCM service，随后对真实 authenticated named pipe 运行 HTTP/gRPC/WebSocket 长流程，可以在管理员 PowerShell 中执行：
+
+```powershell
+sudo.exe --inline -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
+  C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1
+```
+
+该夹具会生成 `target/windows-service-isolated-e2e.json` 和带时间/任务 ID 的 evidence 目录；成功时会清理服务、账户、profile、Firewall/WFP namespace、workspace ACL 和临时目录。清理失败会保留 manifest，之后可以用原脚本的 `-CleanupOnly -ManifestPath ...` 重试，不会遗忘资源。
