@@ -58,7 +58,7 @@ Windows 专用管理员验收和实现文档见 [backends/windows/scripts](backe
 要一键创建临时账户、注册 workspace policy、安装并启动 SCM service，随后对真实 authenticated named pipe 运行 HTTP/gRPC/WebSocket 长流程，可以在管理员 PowerShell 中执行：
 
 ```powershell
-sudo.exe --inline -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
+sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
   C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1
 ```
 
