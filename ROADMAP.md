@@ -25,6 +25,9 @@
 - `AclSnapshot` 现在同时记录 volume serial/file index；restore 前重新打开对象并核对
   identity，发现路径替换、reparse 或普通文件 hard-link 后拒绝恢复。新增原生测试验证
   删除并替换同一路径时 snapshot restore fail-closed。
+- recovery registry 仍可解析旧 snapshot JSON 以便诊断，但 Windows coordinator startup
+  会发现缺少 object identity 的 legacy ACL snapshot 后 fail-closed，要求管理员完成
+  受控 reconcile/migration；不会把当前同路径对象误认为旧对象。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |

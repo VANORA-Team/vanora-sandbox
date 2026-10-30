@@ -37,6 +37,9 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - `InMemoryBroker` 创建 session 时分配 capability set，并可按配置创建独立 temp 目录；`ReleaseSession` 会回收 temp，创建失败不会留下 session 记录。
 - `coordinator.rs` 提供 `SessionProvisioner` 事务骨架，固定 `verify_host → temp → ACL → Firewall → runtime → runner handshake` 顺序；失败时调用 cleanup，只有 handshake 成功后才返回 `ProvisionedSession`。
 - Windows ACL backend 提供 `AclSnapshot`/`AclTransaction`：修改 writable root 和父目录前捕获原始 security descriptor，应用或验证失败时按逆序恢复；事务未 commit 时 Drop 也会尝试回滚。
+- 新 ACL snapshot 绑定 volume serial/file index，恢复前核对对象 identity；旧 recovery snapshot
+  仍可读取用于诊断，但 service startup 遇到没有 object identity 的 legacy ACL lease 会
+  fail-closed，必须先由管理员完成受控 reconcile/migration。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

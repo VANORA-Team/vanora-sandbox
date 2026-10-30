@@ -1071,6 +1071,12 @@ impl WindowsCoordinatorBackend {
             .map(RecoveryRegistry::load)
             .transpose()?
             .unwrap_or_else(RecoveryRegistry::empty);
+        if registry.has_legacy_acl_snapshots() {
+            return Err(backend_error(
+                ErrorStage::Acl,
+                "recovery registry contains legacy ACL snapshots without object identity; manual reconciliation is required",
+            ));
+        }
         let stale = registry.stale(active_sessions);
         // Never remove a network block, ACL or capability while a stale
         // runner could still execute. Ambiguous/failed process queries abort

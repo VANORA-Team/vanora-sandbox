@@ -123,6 +123,16 @@ impl RecoveryRegistry {
             .collect()
     }
 
+    pub fn has_legacy_acl_snapshots(&self) -> bool {
+        self.leases.iter().any(|lease| {
+            lease
+                .acl_snapshots
+                .iter()
+                .chain(lease.pending_acl_snapshots.iter())
+                .any(|snapshot| !snapshot.has_object_identity())
+        })
+    }
+
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), SandboxError> {
         self.validate()?;
         let path = path.as_ref();
@@ -415,6 +425,7 @@ mod tests {
         registry
             .upsert(lease)
             .expect("pending intent is durable state");
+        assert!(registry.has_legacy_acl_snapshots());
         assert_eq!(registry.leases[0].pending_acl_snapshots.len(), 1);
         let bytes = serde_json::to_vec(&registry).expect("serialize");
         let restored: RecoveryRegistry = serde_json::from_slice(&bytes).expect("deserialize");

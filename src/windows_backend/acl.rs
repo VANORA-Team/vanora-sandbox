@@ -55,6 +55,10 @@ struct AclObjectIdentity {
 }
 
 impl AclSnapshot {
+    pub(crate) fn has_object_identity(&self) -> bool {
+        self.identity.is_some()
+    }
+
     pub fn capture(path: &str) -> Result<Self, SandboxError> {
         let path = normalize_windows_path(path)?;
         let identity = capture_acl_identity(&path)?;
