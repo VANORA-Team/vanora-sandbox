@@ -96,6 +96,43 @@ fn main() {
         );
         return;
     }
+    if args
+        .iter()
+        .any(|argument| argument == "--print-security-posture")
+    {
+        let config_path = argument("--config").unwrap_or_else(default_config);
+        let config = match ProvisioningConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("sandbox-broker security posture: {error}");
+                std::process::exit(78);
+            }
+        };
+        let matrix = agent_sandbox::compatibility::compatibility_matrix();
+        let posture = serde_json::json!({
+            "schema_version": 1,
+            "runtime_version": config.runtime_version,
+            "control_protocol_version": agent_sandbox::control::CONTROL_PROTOCOL_VERSION,
+            "runner_protocol_version": agent_sandbox::ipc::PROTOCOL_VERSION,
+            "read_isolation_backend": config.read_isolation_backend.as_str(),
+            "enforcement": "partial",
+            "control_pipe_configured": config.control_pipe_name.is_some(),
+            "policy_catalog_configured": true,
+            "compatibility_case_count": matrix.len(),
+            "limitations": [
+                "ordinary-appcontainer-platform-read-grants",
+                "deny-glob-bounded-materialization",
+                "object-level-read-confinement-requires-mxc-or-stronger-provider",
+                "mxc-provider-required",
+                "lpac-runtime-dependencies-must-be-staged"
+            ]
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&posture).expect("serialize posture")
+        );
+        return;
+    }
     if args.iter().any(|argument| argument == "--install-service") {
         let config_path = argument("--config").unwrap_or_else(default_config);
         let binary = std::env::current_exe().map_err(|error| error.to_string());

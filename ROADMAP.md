@@ -69,6 +69,8 @@
 - 新增只读 `sandbox-broker --audit-recovery --config` 运维入口，输出 lease/lifecycle、
   pending ACL/profile、shared grant、runner identity 和 legacy snapshot 摘要，不执行
   清理、不打印路径/密码/命令，供 startup failure 与人工 migration 审计。
+- 新增 `--print-security-posture --config` 只读摘要，报告 protocol/backend/control pipe/
+  compatibility 数量和 partial limitations，不输出路径、SID、密码或 policy 内容。
 - service startup 与 recovery audit 均通过 trusted-file reader 读取 `recovery.json`，
   同时检查 owner/DACL、reparse、hard-link 和 size；普通 `RecoveryRegistry::load` 仅供
   平台中立测试/迁移使用。
