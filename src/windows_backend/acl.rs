@@ -986,4 +986,25 @@ mod tests {
         release_shared_writable_root(&second).expect("last release");
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn shared_acl_rehydration_requires_matching_baseline_identity() {
+        let root = std::env::temp_dir().join(format!("sandbox-acl-rehydrate-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let first_path = root.join("first.txt");
+        let second_path = root.join("second.txt");
+        std::fs::write(&first_path, b"first").unwrap();
+        std::fs::write(&second_path, b"second").unwrap();
+        let first = AclSnapshot::capture(&first_path.to_string_lossy()).unwrap();
+        let second = AclSnapshot::capture(&second_path.to_string_lossy()).unwrap();
+        let key = "rehydrated-owner:S-1-5-21-1:00000001";
+        rehydrate_shared_acl(&first_path.to_string_lossy(), &first, key).expect("rehydrate");
+        assert!(rehydrate_shared_acl(&first_path.to_string_lossy(), &second, key).is_err());
+        let grant = SharedAclGrant {
+            path: first_path.to_string_lossy().into_owned(),
+            key: key.into(),
+        };
+        release_shared_acl(&grant).expect("release rehydrated grant");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
