@@ -270,6 +270,24 @@ try {
     $taskBin=Join-Path $taskRoot 'bin'
     $taskState=Join-Path $taskRoot 'state'
     foreach ($path in @($taskBin,$taskState,$taskWorkspace,(Join-Path $taskRoot 'sandbox-temp'))) { New-Item -ItemType Directory -Path $path | Out-Null }
+    $taskToolRoot=Join-Path $taskRoot 'tooling'
+    $taskPythonRoot=Join-Path $taskToolRoot 'python'
+    $taskNodeRoot=Join-Path $taskToolRoot 'node'
+    $taskReadRoots=[Collections.Generic.List[string]]::new()
+    $taskReadRoots.Add($taskWorkspace)
+    $pythonHost=Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $pythonHost -and (Test-Path -LiteralPath $pythonHost.Source -PathType Leaf)) {
+        New-Item -ItemType Directory -Path $taskPythonRoot -Force | Out-Null
+        Get-ChildItem -LiteralPath (Split-Path $pythonHost.Source -Parent) -Force |
+            Copy-Item -Destination $taskPythonRoot -Recurse -Force
+        $taskReadRoots.Add($taskPythonRoot)
+    }
+    $nodeHost=Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $nodeHost -and (Test-Path -LiteralPath $nodeHost.Source -PathType Leaf)) {
+        New-Item -ItemType Directory -Path $taskNodeRoot -Force | Out-Null
+        Copy-Item -LiteralPath $nodeHost.Source -Destination (Join-Path $taskNodeRoot 'node.exe') -Force
+        $taskReadRoots.Add($taskNodeRoot)
+    }
     $taskBroker=Join-Path $taskBin 'sandbox-broker.exe'
     $taskRunner=Join-Path $taskBin 'sandbox-runner.exe'
     Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-broker.exe') -Destination $taskBroker
@@ -328,7 +346,7 @@ try {
         Write-Json $taskMarkerPath $taskSetup
         $taskPolicy=[ordered]@{
             workspace=$taskWorkspace
-            readRoots=@($taskWorkspace)
+            readRoots=$taskReadRoots.ToArray()
             writeRoots=@($taskWorkspace)
             denyRead=@()
             denyWrite=@()
@@ -357,6 +375,13 @@ try {
         $sequenceReport=Join-Path $taskState 'sequential-result.json'
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
         $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})
+        $compatibilityReport=Join-Path $taskState 'compatibility-result.json'
+        $savedPath=$env:PATH
+        try {
+            $env:PATH=(@($taskPythonRoot,$taskNodeRoot,$savedPath) -join ';')
+            & (Join-Path $PSScriptRoot 'windows-compatibility-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -BrokerBinary $taskBroker -ReportPath $compatibilityReport
+        } finally { $env:PATH=$savedPath }
+        $taskCases.Add(@{case='provisioned-compatibility-matrix';status='passed';result=(Get-Content -LiteralPath $compatibilityReport -Raw | ConvertFrom-Json)})
         $activeReport=Join-Path $taskState 'active-result.json'
         $profileRecordPath=Join-Path $taskState 'service-state.profile-lease.json'
         foreach ($crashIteration in @(1,2)) {

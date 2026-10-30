@@ -44,6 +44,26 @@ forced service-process restart that must reconcile stale state before returning
 to `ready`. It does not create accounts, passwords, Firewall policy, or DPAPI
 secrets; those remain an explicit provisioning step.
 
+The provisioned compatibility gate runs the complete matrix through the
+authenticated service pipe:
+
+```powershell
+.\scripts\windows-compatibility-e2e.ps1 `
+  -ConfigPath C:\ProgramData\WindowsAgentSandbox\provisioning.json `
+  -Workspace C:\path\to\provisioned\workspace `
+  -BrokerBinary C:\ProgramData\WindowsAgentSandbox\sandbox-broker.exe `
+  -ReportPath .\target\windows-compatibility-service.json
+```
+
+The isolated SCM harness stages Python and Node under administrator-owned
+tooling roots and includes those roots in the catalog read grant. The latest
+administrator run passed all six cases through the provisioned AppContainer
+workload: cmd, Windows PowerShell, Python, Node, CNG `bcrypt.dll`, and the
+kernel32 DLL loader. Results are recorded as
+`scope=provisioned-service-control-pipe` with `isolation_verified=true`; a
+missing host tool or an installed tool that cannot be staged is recorded as an
+explicit skip rather than a compatibility pass.
+
 After the service is running with `control_pipe_name` and `control_user_sid`,
 the authenticated multi-workload client can be run with:
 
