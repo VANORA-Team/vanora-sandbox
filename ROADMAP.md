@@ -43,9 +43,9 @@
   `FILE_DELETE_CHILD` guard 和每 session temp root 按 owner/SID/permission 计数；Recovery
   journal 保存 shared baseline，正常 release 只释放本 session grant，避免第二个 session
   仍在使用时被恢复掉 ACL。
-- Recovery lease 记录 shared ACL paths；startup 在存在 active lease 时跳过这些路径的
-  stale baseline restore，避免跨进程/重启恢复顺序撤销仍被 active lease 使用的 shared
-  grant。路径绑定要求绝对、无 NUL，并保留原有 object identity 检查。
+- Recovery lease 记录 shared ACL paths；如果 startup 发现 active lease 仍引用 shared
+  grant，但当前进程尚未完成 ledger rehydration，则直接 fail-closed，不尝试 Ready 或
+  静默跳过 restore。路径绑定要求绝对、无 NUL，并保留原有 object identity 检查。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
   创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
   完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有

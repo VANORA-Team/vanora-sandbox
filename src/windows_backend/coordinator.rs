@@ -1131,6 +1131,12 @@ impl WindowsCoordinatorBackend {
             .filter(|lease| active_sessions.contains(&lease.session_id))
             .flat_map(|lease| lease.shared_acl_paths.iter().cloned())
             .collect::<BTreeSet<_>>();
+        if !active_shared_paths.is_empty() {
+            return Err(backend_error(
+                ErrorStage::Acl,
+                "active shared ACL leases require ledger rehydration before recovery can continue",
+            ));
+        }
         // Enumerate the configured broker group on every service start. This
         // handles crashes that happened before a recovery lease was journaled
         // and removes old rules whose session record is gone.
@@ -1152,17 +1158,11 @@ impl WindowsCoordinatorBackend {
             // before a dynamic mutation. Restore it even when the broker died
             // before the new descriptor set was folded into the lease.
             for snapshot in lease.pending_acl_snapshots.iter().rev() {
-                if active_shared_paths.contains(&snapshot.path) {
-                    continue;
-                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
             }
             for snapshot in lease.acl_snapshots.iter().rev() {
-                if active_shared_paths.contains(&snapshot.path) {
-                    continue;
-                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
