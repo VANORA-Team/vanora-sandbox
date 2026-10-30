@@ -1334,6 +1334,8 @@ impl WindowsCoordinatorBackend {
         let mut refresh_attempted = false;
         let mut dynamic_current = None;
         let mut dynamic_new_paths = Vec::new();
+        let mut dynamic_policy = None;
+        let mut restart_read_monitor = false;
         let result = self.with_lease_mut(session_id, |lease| {
             lease.event_validator.as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
@@ -1361,6 +1363,11 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
                 refresh_attempted = true;
+                dynamic_policy = Some(policy.clone());
+                restart_read_monitor = lease
+                    .app_container_monitor
+                    .as_ref()
+                    .is_some_and(AppContainerReadMonitor::changed);
                 let current = materialize_deny_read(policy, &materializer_config)?;
                 let old_paths = lease
                     .read_materialization
@@ -1456,6 +1463,35 @@ impl WindowsCoordinatorBackend {
                 self.fail_closed_after_pipe_error(session_id);
                 let _ = self.persist_recovery(session_id);
                 return Err(error);
+            }
+            if restart_read_monitor {
+                let policy = dynamic_policy.clone().ok_or_else(|| {
+                    backend_error(
+                        ErrorStage::PolicyResolve,
+                        "AppContainer monitor restart policy is missing",
+                    )
+                })?;
+                let restart_result = self.with_lease_mut(session_id, |lease| {
+                    lease
+                        .app_container_monitor
+                        .as_mut()
+                        .ok_or_else(|| {
+                            backend_error(
+                                ErrorStage::PolicyResolve,
+                                "AppContainer read monitor is missing",
+                            )
+                        })?
+                        .restart(
+                            policy,
+                            materializer_config.clone(),
+                            Duration::from_millis(self.config.read_isolation_interval_ms),
+                        )
+                });
+                if let Err(error) = restart_result {
+                    self.fail_closed_after_pipe_error(session_id);
+                    let _ = self.persist_recovery(session_id);
+                    return Err(error);
+                }
             }
         }
         if dynamic_state_changed {

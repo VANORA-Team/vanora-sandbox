@@ -323,6 +323,24 @@ impl AppContainerReadMonitor {
     pub fn changed(&self) -> bool {
         self.changed.load(Ordering::Acquire)
     }
+
+    /// Stop a monitor that reported a change and establish a new baseline
+    /// after the coordinator has applied that change. Without this reset the
+    /// worker would terminate after the first refresh and later mutations
+    /// would only be observed synchronously by Spawn.
+    pub fn restart(
+        &mut self,
+        snapshot: PolicySnapshot,
+        config: ReadMaterializerConfig,
+        interval: Duration,
+    ) -> Result<(), SandboxError> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        *self = Self::start(snapshot, config, interval)?;
+        Ok(())
+    }
 }
 
 impl Drop for AppContainerReadMonitor {
@@ -372,5 +390,57 @@ mod tests {
         let error = MxcReadIsolation::new().expect_err("MXC must be explicit");
         assert_eq!(error.stage, ErrorStage::PolicyResolve);
         assert!(error.message.contains("not installed"));
+    }
+
+    #[test]
+    fn appcontainer_monitor_restarts_after_foreground_refresh() {
+        use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy};
+        let root = std::env::temp_dir().join(format!("sandbox-monitor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("root");
+        let root_text = root.to_string_lossy().into_owned();
+        let snapshot = Policy {
+            workspace: root_text.clone(),
+            read_roots: vec![root_text.clone()],
+            write_roots: vec![root_text.clone()],
+            deny_read: vec![format!(r"{}\*.secret", root_text)],
+            deny_write: vec![],
+            network: NetworkPolicy {
+                mode: NetworkMode::Offline,
+                proxy_ports: vec![],
+                allow_local_binding: false,
+            },
+            process: ProcessPolicy {
+                tty: false,
+                preserve_descendants: false,
+                max_processes: 2,
+                max_output_bytes: 1024,
+                timeout_ms: 1000,
+            },
+            environment: EnvironmentPolicy { allow: vec![] },
+        }
+        .resolve()
+        .expect("policy");
+        let config = ReadMaterializerConfig {
+            max_depth: 4,
+            max_entries: 32,
+        };
+        let mut monitor = AppContainerReadMonitor::start(
+            snapshot.clone(),
+            config.clone(),
+            Duration::from_millis(10),
+        )
+        .expect("monitor");
+        std::fs::write(root.join("new.secret"), b"secret").expect("new deny object");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !monitor.changed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(monitor.changed(), "monitor must report the new object");
+        monitor
+            .restart(snapshot, config, Duration::from_millis(10))
+            .expect("restart");
+        assert!(!monitor.changed(), "restart must establish a new baseline");
+        drop(monitor);
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

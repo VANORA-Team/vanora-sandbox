@@ -40,6 +40,8 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
 - 新 ACL snapshot 绑定 volume serial/file index，恢复前核对对象 identity；旧 recovery snapshot
   仍可读取用于诊断，但 service startup 遇到没有 object identity 的 legacy ACL lease 会
   fail-closed，必须先由管理员完成受控 reconcile/migration。
+- AppContainer deny-read monitor 在 foreground refresh 后重新建立 baseline 并继续后台
+  轮询，避免第一次目录变化后 monitor 永久退出。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

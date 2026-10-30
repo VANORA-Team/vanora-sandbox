@@ -28,6 +28,9 @@
 - recovery registry 仍可解析旧 snapshot JSON 以便诊断，但 Windows coordinator startup
   会发现缺少 object identity 的 legacy ACL snapshot 后 fail-closed，要求管理员完成
   受控 reconcile/migration；不会把当前同路径对象误认为旧对象。
+- AppContainer 动态 deny monitor 在 foreground refresh 成功后会停止旧 worker、以当前
+  concrete set 建立新 baseline 并重新轮询；首次变化不会让后续 Spawn 永久失去后台
+  检测。新增测试覆盖“新增 deny object → changed → refresh/restart → 新 baseline”。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
