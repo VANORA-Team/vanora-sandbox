@@ -202,6 +202,45 @@ pub(crate) fn shared_acl_snapshot(path: &str) -> Option<AclSnapshot> {
         .and_then(|ledger| ledger.get(&path).map(|entry| entry.snapshot.clone()))
 }
 
+pub(crate) fn rehydrate_shared_acl(
+    path: &str,
+    snapshot: &AclSnapshot,
+    key: &str,
+) -> Result<(), SandboxError> {
+    let path = normalize_windows_path(path)?;
+    if !snapshot.has_object_identity() || key.is_empty() || key.contains('\0') {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SharedAclLedger",
+            "cannot rehydrate an unbound shared ACL grant",
+        ));
+    }
+    let mut ledger = shared_acl_ledger()
+        .lock()
+        .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
+    if let Some(entry) = ledger.get_mut(&path) {
+        if entry.snapshot != *snapshot {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "SharedAclLedger",
+                "shared ACL baseline differs during rehydration",
+            ));
+        }
+        *entry.grants.entry(key.to_owned()).or_default() += 1;
+    } else {
+        let mut grants = BTreeMap::new();
+        grants.insert(key.to_owned(), 1);
+        ledger.insert(
+            path,
+            SharedAclEntry {
+                snapshot: snapshot.clone(),
+                grants,
+            },
+        );
+    }
+    Ok(())
+}
+
 impl AclSnapshot {
     pub(crate) fn has_object_identity(&self) -> bool {
         self.identity.is_some()

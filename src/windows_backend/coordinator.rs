@@ -19,14 +19,15 @@ use crate::read_isolation::{
     ReadIsolationBackendKind, ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig,
     materialize_deny_read, materialize_deny_write,
 };
+use crate::recovery::SharedAclRecord;
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 use crate::service_state::{ServiceLifecycle, ServiceState};
 
 use super::JobLimits;
 use super::account::AccountToken;
 use super::acl::{
-    AclSnapshot, SharedAclGrant, acquire_shared_writable_root, release_shared_writable_root,
-    shared_acl_snapshot, writable_root_acl_paths,
+    AclSnapshot, SharedAclGrant, acquire_shared_writable_root, rehydrate_shared_acl,
+    release_shared_writable_root, shared_acl_snapshot, writable_root_acl_paths,
 };
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
@@ -1131,11 +1132,24 @@ impl WindowsCoordinatorBackend {
             .filter(|lease| active_sessions.contains(&lease.session_id))
             .flat_map(|lease| lease.shared_acl_paths.iter().cloned())
             .collect::<BTreeSet<_>>();
-        if !active_shared_paths.is_empty() {
-            return Err(backend_error(
-                ErrorStage::Acl,
-                "active shared ACL leases require ledger rehydration before recovery can continue",
-            ));
+        for lease in registry
+            .leases
+            .iter()
+            .filter(|lease| active_sessions.contains(&lease.session_id))
+        {
+            for grant in &lease.shared_acl_grants {
+                let snapshot = lease
+                    .acl_snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.path.eq_ignore_ascii_case(&grant.path))
+                    .ok_or_else(|| {
+                        backend_error(
+                            ErrorStage::Acl,
+                            "active shared ACL grant has no persisted baseline snapshot",
+                        )
+                    })?;
+                rehydrate_shared_acl(&grant.path, snapshot, &grant.key)?;
+            }
         }
         // Enumerate the configured broker group on every service start. This
         // handles crashes that happened before a recovery lease was journaled
@@ -1158,11 +1172,17 @@ impl WindowsCoordinatorBackend {
             // before a dynamic mutation. Restore it even when the broker died
             // before the new descriptor set was folded into the lease.
             for snapshot in lease.pending_acl_snapshots.iter().rev() {
+                if active_shared_paths.contains(&snapshot.path) {
+                    continue;
+                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
             }
             for snapshot in lease.acl_snapshots.iter().rev() {
+                if active_shared_paths.contains(&snapshot.path) {
+                    continue;
+                }
                 if let Err(error) = snapshot.restore() {
                     failed.get_or_insert(error);
                 }
@@ -1253,6 +1273,14 @@ impl WindowsCoordinatorBackend {
         let lease = self.with_lease_mut(session_id, |lease| {
             let mut acl_snapshots = lease.acl_snapshots.clone();
             let mut shared_paths = BTreeSet::new();
+            let mut shared_grants = lease
+                .shared_acl_grants
+                .iter()
+                .map(|grant| SharedAclRecord {
+                    path: grant.path.clone(),
+                    key: grant.key.clone(),
+                })
+                .collect::<Vec<_>>();
             for grant in &lease.shared_acl_grants {
                 if shared_paths.insert(grant.path.clone()) {
                     if let Some(snapshot) = shared_acl_snapshot(&grant.path) {
@@ -1269,6 +1297,12 @@ impl WindowsCoordinatorBackend {
                         )
                     })?;
                     shared_paths.extend(app_container.shared_paths());
+                    shared_grants.extend(
+                        app_container
+                            .shared_grants()
+                            .into_iter()
+                            .map(|(path, key)| SharedAclRecord { path, key }),
+                    );
                     acl_snapshots.extend(app_container.snapshots());
                     (
                         Some(app_container.profile_name().to_owned()),
@@ -1277,6 +1311,12 @@ impl WindowsCoordinatorBackend {
                 } else {
                     (None, None)
                 };
+            shared_grants.sort_by(|left, right| {
+                left.path
+                    .cmp(&right.path)
+                    .then_with(|| left.key.cmp(&right.key))
+            });
+            shared_grants.dedup_by(|left, right| left.path == right.path && left.key == right.key);
             Ok(RecoveryLease {
                 session_id,
                 policy_hash: lease.policy_hash.clone().ok_or_else(|| {
@@ -1290,6 +1330,7 @@ impl WindowsCoordinatorBackend {
                 acl_snapshots,
                 pending_acl_snapshots: lease.pending_acl_snapshots.clone(),
                 shared_acl_paths: shared_paths.into_iter().collect(),
+                shared_acl_grants: shared_grants,
                 firewall_plan: lease.firewall_plan.clone(),
                 desktop_name: lease
                     .desktop

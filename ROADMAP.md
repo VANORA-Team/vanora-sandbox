@@ -46,6 +46,9 @@
 - Recovery lease 记录 shared ACL paths；如果 startup 发现 active lease 仍引用 shared
   grant，但当前进程尚未完成 ledger rehydration，则直接 fail-closed，不尝试 Ready 或
   静默跳过 restore。路径绑定要求绝对、无 NUL，并保留原有 object identity 检查。
+- Recovery lease 现在还保存每个 shared grant 的 path/key；startup 会用 persisted baseline
+  snapshot 校验并 rehydrate 进程内 ledger，随后才允许 active shared lease 继续。baseline
+  不存在、identity 不同或 grant key 不合法时仍 fail-closed。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
   创建 capability/temp/desktop/pipe、执行 sequential workloads、release 后服务继续
   完成 ConPTY 矩阵和 crash recovery。此证据覆盖 multi-session 资源归属，而非只有

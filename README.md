@@ -50,6 +50,8 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
   workspace/temp ACL。
 - recovery lease 还记录 shared ACL paths；启动恢复发现 active lease 仍引用 shared grant
   但 ledger 尚未 rehydrate 时会 fail-closed，不会带着无法释放的 grant 进入 Ready。
+- recovery lease 同时保存 shared grant path/key 和 baseline snapshot；startup 会在 object
+  identity 校验后重建进程内 ledger，只有 rehydration 完整时才继续 active lease recovery。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

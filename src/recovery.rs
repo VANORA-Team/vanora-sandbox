@@ -12,6 +12,12 @@ use crate::windows_backend::AclSnapshot;
 
 pub const RECOVERY_REGISTRY_SCHEMA: u32 = 1;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedAclRecord {
+    pub path: String,
+    pub key: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseLifecycle {
@@ -42,6 +48,8 @@ pub struct RecoveryLease {
     /// the same path.
     #[serde(default)]
     pub shared_acl_paths: Vec<String>,
+    #[serde(default)]
+    pub shared_acl_grants: Vec<SharedAclRecord>,
     pub firewall_plan: Option<FirewallPlan>,
     pub desktop_name: Option<String>,
     #[serde(default)]
@@ -242,6 +250,15 @@ fn validate_lease_identity(lease: &RecoveryLease) -> Result<(), SandboxError> {
     {
         return Err(recovery_error("invalid shared ACL path binding"));
     }
+    if lease.shared_acl_grants.iter().any(|grant| {
+        grant.path.is_empty()
+            || grant.path.contains('\0')
+            || !Path::new(&grant.path).is_absolute()
+            || grant.key.is_empty()
+            || grant.key.contains('\0')
+    }) {
+        return Err(recovery_error("invalid shared ACL grant binding"));
+    }
     if lease.loopback_exemption_owned
         && !lease
             .app_container_sid
@@ -339,6 +356,7 @@ mod tests {
             acl_snapshots: vec![],
             pending_acl_snapshots: vec![],
             shared_acl_paths: vec![],
+            shared_acl_grants: vec![],
             firewall_plan: Some(crate::firewall::FirewallPlan {
                 schema_version: 1,
                 loopback_ports: vec![],
@@ -464,11 +482,16 @@ mod tests {
     fn shared_acl_paths_round_trip_and_validate_absolute_paths() {
         let mut valid_lease = lease(Uuid::new_v4());
         valid_lease.shared_acl_paths = vec![r"C:\Sandbox\workspace".into()];
+        valid_lease.shared_acl_grants = vec![SharedAclRecord {
+            path: r"C:\Sandbox\workspace".into(),
+            key: "owner:S-1-5-21-1:00000001".into(),
+        }];
         let mut registry = RecoveryRegistry::empty();
         registry
             .upsert(valid_lease)
             .expect("absolute shared ACL path");
         assert_eq!(registry.leases[0].shared_acl_paths.len(), 1);
+        assert_eq!(registry.leases[0].shared_acl_grants.len(), 1);
         let mut invalid = lease(Uuid::new_v4());
         invalid.shared_acl_paths = vec!["relative\u{0}".into()];
         assert!(RecoveryRegistry::empty().upsert(invalid).is_err());
