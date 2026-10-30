@@ -14,6 +14,7 @@ param(
     [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
     [switch]$FrontendFacade,
     [switch]$InteractiveTerminal,
+    [ValidateSet('cmd','powershell')][string]$TerminalShell = 'cmd',
     [switch]$CleanupOnly,
     [string]$ManifestPath
 )
@@ -503,9 +504,9 @@ try {
                     $env:SANDBOX_FACADE_GRPC_ADDR="127.0.0.1:$facadeGrpcPort"
                     $interactiveFacade=Start-Process -FilePath $taskFacade -ArgumentList @('--pipe',$env:SANDBOX_FRONTEND_CONTROL_PIPE,'--http',$env:SANDBOX_FACADE_HTTP_ADDR,'--grpc',$env:SANDBOX_FACADE_GRPC_ADDR) -WindowStyle Hidden -PassThru
                     Start-Sleep -Milliseconds 500
-                    & $taskTerminal '--shell' 'cmd' '--cwd' $taskWorkspace '--websocket' $env:AGENT_SANDBOX_WEBSOCKET_URL
+                    & $taskTerminal '--shell' $TerminalShell '--cwd' $taskWorkspace '--websocket' $env:AGENT_SANDBOX_WEBSOCKET_URL
                     if ($LASTEXITCODE -ne 0) { throw "sandbox-terminal exited with code $LASTEXITCODE" }
-                    $taskCases.Add(@{case='interactive-sandbox-terminal';status='passed';shell='cmd';transport='websocket'})
+                    $taskCases.Add(@{case='interactive-sandbox-terminal';status='passed';shell=$TerminalShell;transport='websocket'})
                 } finally {
                     if ($null -ne $interactiveFacade) {
                         if (-not $interactiveFacade.HasExited) { $interactiveFacade.Kill() | Out-Null; $interactiveFacade.WaitForExit(5000) | Out-Null }

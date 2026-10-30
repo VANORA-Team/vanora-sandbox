@@ -80,4 +80,6 @@ sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile
   -InteractiveTerminal
 ```
 
+默认进入 `cmd.exe`；也可以用 `-TerminalShell powershell` 进入 Windows PowerShell。
+
 该夹具会生成 `target/windows-service-isolated-e2e.json` 和带时间/任务 ID 的 evidence 目录；成功时会清理服务、账户、profile、Firewall/WFP namespace、workspace ACL 和临时目录。清理失败会保留 manifest，之后可以用原脚本的 `-CleanupOnly -ManifestPath ...` 重试，不会遗忘资源。
