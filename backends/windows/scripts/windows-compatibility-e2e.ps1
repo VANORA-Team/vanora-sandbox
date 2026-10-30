@@ -131,8 +131,12 @@ try {
         foreach ($tty in $ttyModes) {
             $label = "{0}/tty={1}" -f [string]$case.id, [bool]$tty
             $argv = @($executable) + @($case.args | ForEach-Object {[string]$_})
+            $spawnEnvironment=@{
+                PATH=[Environment]::GetEnvironmentVariable('PATH')
+                PATHEXT=[Environment]::GetEnvironmentVariable('PATHEXT')
+            }
             $spawn = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
-                type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=@{};tty=[bool]$tty}
+                type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=$spawnEnvironment;tty=[bool]$tty}
             })
             if ([string]$spawn.type -ne 'accepted') { throw "Spawn was not accepted for $label." }
             $sawStart = $false; $sawExit = $false; $workloadPid = 0; $output = [IO.MemoryStream]::new()

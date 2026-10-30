@@ -163,7 +163,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
         let reply = self.request(ControlMessage::CreateSession {
             agent_id: request.agent_id,
             policy_ref: PolicyReference { id, hash },
-            constraints: SessionConstraints::default(),
+            constraints: map_constraints(request.constraints),
         })?;
         match reply {
             ControlReply::Session(session) => Ok(map_session(session)),
@@ -230,6 +230,19 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
         expect_accepted(self.request(ControlMessage::ReleaseSession { session_id })?)?;
         self.active_workloads.remove(&session_id);
         Ok(())
+    }
+}
+
+fn map_constraints(value: agent_sandbox_frontend::SessionConstraints) -> SessionConstraints {
+    SessionConstraints {
+        read_roots: value.read_roots,
+        write_roots: value.write_roots,
+        max_processes: value.max_processes,
+        max_output_bytes: value.max_output_bytes,
+        timeout_ms: value.timeout_ms,
+        offline: value.offline,
+        disable_local_binding: value.disable_local_binding,
+        environment_allow: value.environment_allow,
     }
 }
 
@@ -466,6 +479,7 @@ mod tests {
                 },
                 environment_allow: vec![],
             }),
+            constraints: agent_sandbox_frontend::SessionConstraints::default(),
         };
         let error = backend.create_session(request).expect_err("inline policy");
         assert_eq!(error.stage, ErrorStage::Unsupported);
@@ -519,6 +533,7 @@ mod tests {
                     id: "workspace".into(),
                     hash: "a".repeat(64),
                 },
+                constraints: agent_sandbox_frontend::SessionConstraints::default(),
             })
             .expect("registered session");
         assert_eq!(session.backend, BackendKind::Windows);

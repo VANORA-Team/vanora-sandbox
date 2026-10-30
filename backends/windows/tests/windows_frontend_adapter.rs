@@ -6,7 +6,8 @@ use agent_sandbox::{
     WindowsFrontendBackend,
 };
 use agent_sandbox_frontend::{
-    AgentSandbox, BackendKind, CreateSessionRequest, PolicySource, SandboxEvent, SpawnRequest,
+    AgentSandbox, BackendKind, CreateSessionRequest, PolicySource, SandboxEvent,
+    SessionConstraints, SpawnRequest,
 };
 
 #[test]
@@ -35,6 +36,7 @@ fn frontend_adapter_round_trips_a_real_service_session() {
                 id: descriptor.id,
                 hash: descriptor.hash,
             },
+            constraints: SessionConstraints::default(),
         })
         .expect("create registered session");
     assert_eq!(session.backend, BackendKind::Windows);

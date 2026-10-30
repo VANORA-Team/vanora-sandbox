@@ -12,6 +12,10 @@
 param(
     [ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',
     [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
+    [ValidateSet('Offline','ProxyOnly')][string]$NetworkMode = 'Offline',
+    [UInt16[]]$ProxyPort = @(),
+    [string[]]$ReadRoot = @(),
+    [string[]]$WriteRoot = @(),
     [switch]$FrontendFacade,
     [switch]$InteractiveTerminal,
     [ValidateSet('cmd','powershell')][string]$TerminalShell = 'cmd',
@@ -22,6 +26,7 @@ $ErrorActionPreference = 'Stop'
 if ($FrontendFacade -and $Scope -ne 'Provisioned') { throw 'FrontendFacade requires Scope=Provisioned.' }
 if ($FrontendFacade -and $ReadIsolationBackend -ne 'app-container') { throw 'FrontendFacade requires the app-container backend.' }
 if ($InteractiveTerminal -and -not $FrontendFacade) { throw 'InteractiveTerminal requires FrontendFacade.' }
+if ($NetworkMode -eq 'ProxyOnly' -and @($ProxyPort).Count -eq 0) { throw 'ProxyOnly requires at least one -ProxyPort.' }
 # Windows PowerShell 5.1 does not always preload the assembly containing
 # ProtectedData, while pwsh commonly does. Load the framework assembly before
 # the DPAPI fixture is created so the same administrator script works in both.
@@ -34,6 +39,14 @@ function Convert-BytesToHex([byte[]]$Bytes) {
 }
 function Read-Json([string]$Path) {
     return ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+function Resolve-TestRoot([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'test policy root is empty.' }
+    $full=[IO.Path]::GetFullPath($Path)
+    if (-not [IO.Path]::IsPathFullyQualified($full) -or -not (Test-Path -LiteralPath $full -PathType Container)) { throw "test policy root must be an existing directory: $Path" }
+    $item=Get-Item -LiteralPath $full -Force
+    if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw "test policy root cannot be a reparse point: $full" }
+    return $full
 }
 $taskProjectRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 $taskReportPath = if ($ManifestPath) {[IO.Path]::GetFullPath($ManifestPath)} else {Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'}
@@ -300,6 +313,10 @@ try {
     $taskNodeRoot=Join-Path $taskToolRoot 'node'
     $taskReadRoots=[Collections.Generic.List[string]]::new()
     $taskReadRoots.Add($taskWorkspace)
+    foreach ($root in $ReadRoot) { $taskReadRoots.Add((Resolve-TestRoot $root)) }
+    $taskWriteRoots=[Collections.Generic.List[string]]::new()
+    $taskWriteRoots.Add($taskWorkspace)
+    foreach ($root in $WriteRoot) { $taskWriteRoots.Add((Resolve-TestRoot $root)) }
     $pythonHost=Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $pythonHost -and (Test-Path -LiteralPath $pythonHost.Source -PathType Leaf)) {
         New-Item -ItemType Directory -Path $taskPythonRoot -Force | Out-Null
@@ -310,7 +327,8 @@ try {
     $nodeHost=Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $nodeHost -and (Test-Path -LiteralPath $nodeHost.Source -PathType Leaf)) {
         New-Item -ItemType Directory -Path $taskNodeRoot -Force | Out-Null
-        Copy-Item -LiteralPath $nodeHost.Source -Destination (Join-Path $taskNodeRoot 'node.exe') -Force
+        $nodeRoot=Split-Path $nodeHost.Source -Parent
+        Get-ChildItem -LiteralPath $nodeRoot -Force | Copy-Item -Destination $taskNodeRoot -Recurse -Force
         $taskReadRoots.Add($taskNodeRoot)
     }
     $taskBroker=Join-Path $taskBin 'sandbox-broker.exe'
@@ -375,17 +393,17 @@ try {
         $taskCapabilityPath=Join-Path $taskState 'capabilities.json'
         $taskPolicyCatalogPath=Join-Path $taskState 'policies.json'
         $taskControllerSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $taskSetup=[ordered]@{schemaVersion=1;runtimeVersion='0.1.0';offlineAccount=$taskOffline.name;onlineAccount=$taskOnline.name;firewallRuleVersion='wfp-2';proxyPorts=@();allowLocalBinding=$false;installedRunnerHash=('0'*64)}
+        $taskSetup=[ordered]@{schemaVersion=1;runtimeVersion='0.1.0';offlineAccount=$taskOffline.name;onlineAccount=$taskOnline.name;firewallRuleVersion='wfp-2';proxyPorts=@($ProxyPort);allowLocalBinding=$false;installedRunnerHash=('0'*64)}
         Write-Json $taskMarkerPath $taskSetup
         $taskPolicy=[ordered]@{
             workspace=$taskWorkspace
             readRoots=$taskReadRoots.ToArray()
-            writeRoots=@($taskWorkspace)
+             writeRoots=$taskWriteRoots.ToArray()
             denyRead=@()
             denyWrite=@()
-            network=@{mode='offline';proxyPorts=@();allowLocalBinding=$false}
+             network=@{mode=($NetworkMode.ToLowerInvariant());proxyPorts=@($ProxyPort);allowLocalBinding=$false}
             process=@{tty=$true;preserveDescendants=$false;maxProcesses=8;maxOutputBytes=1048576;timeoutMs=60000}
-            environment=@{allow=@()}
+             environment=@{allow=@('PATH','PATHEXT','SystemRoot','TEMP','TMP','COMSPEC')}
         }
         Write-Json $taskPolicyCatalogPath @{schema_version=1;policies=@(@{id='workspace';allowed_user_sids=@($taskControllerSid);policy=$taskPolicy})}
         Write-Json $taskConfigPath @{schema_version=2;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;policy_catalog_path=$taskPolicyCatalogPath;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=$taskControllerSid;control_min_integrity_level=8192;read_isolation_backend=$ReadIsolationBackend;read_isolation_interval_ms=100}
@@ -442,7 +460,7 @@ try {
             throw 'security posture exposed a sensitive field'
         }
         $posture=$postureText | ConvertFrom-Json
-        if ([string]$posture.enforcement -ne 'partial' -or [string]$posture.read_isolation_backend -ne $ReadIsolationBackend -or [int]$posture.compatibility_case_count -lt 6) {
+        if ([string]$posture.enforcement -ne 'partial' -or [string]$posture.read_isolation_backend -ne $ReadIsolationBackend -or [int]$posture.compatibility_case_count -lt 7) {
             throw 'security posture summary was incomplete'
         }
         $taskCases.Add(@{case='redacted-security-posture';status='passed';summary=$posture})
@@ -466,6 +484,11 @@ try {
                 SANDBOX_FACADE_SERVER_EXE=$env:SANDBOX_FACADE_SERVER_EXE
                 SANDBOX_FACADE_HTTP_ADDR=$env:SANDBOX_FACADE_HTTP_ADDR
                 SANDBOX_FACADE_GRPC_ADDR=$env:SANDBOX_FACADE_GRPC_ADDR
+                AGENT_SANDBOX_BEARER_TOKEN=$env:AGENT_SANDBOX_BEARER_TOKEN
+                AGENT_SANDBOX_POLICY_ID=$env:AGENT_SANDBOX_POLICY_ID
+                AGENT_SANDBOX_POLICY_HASH=$env:AGENT_SANDBOX_POLICY_HASH
+                AGENT_SANDBOX_WEBSOCKET_URL=$env:AGENT_SANDBOX_WEBSOCKET_URL
+                AGENT_SANDBOX_TERMINAL_PATH=$env:AGENT_SANDBOX_TERMINAL_PATH
             }
             try {
                 $env:SANDBOX_FRONTEND_CONTROL_PIPE="\\.\pipe\agent-sandbox-scm-e2e-$taskId"
@@ -497,6 +520,7 @@ try {
                     $env:AGENT_SANDBOX_POLICY_ID='workspace'
                     $env:AGENT_SANDBOX_POLICY_HASH=[string](Read-Json $sequenceReport).policy_hash
                     $env:AGENT_SANDBOX_WEBSOCKET_URL="ws://127.0.0.1:$facadeHttpPort/v1/stream"
+                    $env:AGENT_SANDBOX_TERMINAL_PATH=(@($taskNodeRoot,$taskPythonRoot,(Join-Path $env:SystemRoot 'System32')) | Where-Object { Test-Path -LiteralPath $_ -PathType Container }) -join ';'
                     $env:SANDBOX_FRONTEND_POLICY_ID='workspace'
                     $env:SANDBOX_FRONTEND_POLICY_HASH=[string](Read-Json $sequenceReport).policy_hash
                     $env:SANDBOX_FACADE_SERVER_EXE=$taskFacade
@@ -504,7 +528,10 @@ try {
                     $env:SANDBOX_FACADE_GRPC_ADDR="127.0.0.1:$facadeGrpcPort"
                     $interactiveFacade=Start-Process -FilePath $taskFacade -ArgumentList @('--pipe',$env:SANDBOX_FRONTEND_CONTROL_PIPE,'--http',$env:SANDBOX_FACADE_HTTP_ADDR,'--grpc',$env:SANDBOX_FACADE_GRPC_ADDR) -WindowStyle Hidden -PassThru
                     Start-Sleep -Milliseconds 500
-                    & $taskTerminal '--shell' $TerminalShell '--cwd' $taskWorkspace '--websocket' $env:AGENT_SANDBOX_WEBSOCKET_URL
+                    $terminalArguments=@('--shell',$TerminalShell,'--cwd',$taskWorkspace,'--websocket',$env:AGENT_SANDBOX_WEBSOCKET_URL)
+                    foreach ($root in $ReadRoot) { $terminalArguments += @('--read-root',(Resolve-TestRoot $root)) }
+                    foreach ($root in $WriteRoot) { $terminalArguments += @('--write-root',(Resolve-TestRoot $root)) }
+                    & $taskTerminal @terminalArguments
                     if ($LASTEXITCODE -ne 0) { throw "sandbox-terminal exited with code $LASTEXITCODE" }
                     $taskCases.Add(@{case='interactive-sandbox-terminal';status='passed';shell=$TerminalShell;transport='websocket'})
                 } finally {

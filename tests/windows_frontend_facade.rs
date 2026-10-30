@@ -230,6 +230,7 @@ async fn grpc_flow(
             Request::new(grpc::CreateSessionRequest {
                 agent_id: "facade-grpc-e2e".into(),
                 policy: Some(policy),
+                constraints: None,
             }),
             token,
         ))

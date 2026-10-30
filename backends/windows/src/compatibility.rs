@@ -95,6 +95,14 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
             "Node.js runtime with a single synchronous stdout write.",
         ),
         CompatibilityCase::new(
+            "npm-basic",
+            CompatibilityFamily::Interpreter,
+            &[r"%SystemRoot%\System32\cmd.exe", "cmd.exe"],
+            &["/d", "/s", "/c", "npm --version && echo npm-ok"],
+            "npm-ok",
+            "npm CLI resolution through the staged Node.js installation.",
+        ),
+        CompatibilityCase::new(
             "cng-bcrypt-provider",
             CompatibilityFamily::Crypto,
             &[
@@ -185,6 +193,7 @@ mod tests {
             "cmd-basic",
             "python-basic",
             "node-basic",
+            "npm-basic",
             "cng-bcrypt-provider",
             "dll-kernel32-init",
         ] {

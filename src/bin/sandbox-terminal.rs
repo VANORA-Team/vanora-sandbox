@@ -8,7 +8,7 @@
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::HeaderValue;
 use serde_json::{Value, json};
-use std::{env, error::Error, process::ExitCode, time::Duration};
+use std::{collections::BTreeMap, env, error::Error, process::ExitCode, time::Duration};
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::mpsc,
@@ -29,6 +29,10 @@ struct Config {
     policy_hash: String,
     cwd: String,
     shell: Shell,
+    read_roots: Vec<String>,
+    write_roots: Vec<String>,
+    network: NetworkSelection,
+    path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,12 +41,30 @@ enum Shell {
     PowerShell,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum NetworkSelection {
+    Registered,
+    Offline,
+}
+
 impl Shell {
     fn parse(value: &str) -> Result<Self> {
         match value.to_ascii_lowercase().as_str() {
             "cmd" => Ok(Self::Cmd),
             "powershell" | "pwsh" => Ok(Self::PowerShell),
             other => Err(format!("unsupported shell {other:?}; use cmd or powershell").into()),
+        }
+    }
+}
+
+impl NetworkSelection {
+    fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "policy" | "registered" => Ok(Self::Registered),
+            "offline" | "off" => Ok(Self::Offline),
+            other => {
+                Err(format!("unsupported network mode {other:?}; use policy or offline").into())
+            }
         }
     }
 }
@@ -57,6 +79,12 @@ impl Config {
         let mut policy_hash = env::var("AGENT_SANDBOX_POLICY_HASH").unwrap_or_default();
         let mut cwd = env::current_dir()?.to_string_lossy().into_owned();
         let mut shell = Shell::Cmd;
+        let mut read_roots = Vec::new();
+        let mut write_roots = Vec::new();
+        let mut network = NetworkSelection::parse(
+            &env::var("AGENT_SANDBOX_NETWORK").unwrap_or_else(|_| "policy".into()),
+        )?;
+        let mut path = env::var("AGENT_SANDBOX_TERMINAL_PATH").ok();
         let args: Vec<String> = env::args().skip(1).collect();
         let mut index = 0;
         while index < args.len() {
@@ -78,6 +106,10 @@ impl Config {
                 "--policy-hash" => policy_hash = value(argument, &mut index)?,
                 "--cwd" => cwd = value(argument, &mut index)?,
                 "--shell" => shell = Shell::parse(&value(argument, &mut index)?)?,
+                "--read-root" => read_roots.push(value(argument, &mut index)?),
+                "--write-root" => write_roots.push(value(argument, &mut index)?),
+                "--network" => network = NetworkSelection::parse(&value(argument, &mut index)?)?,
+                "--path" => path = Some(value(argument, &mut index)?),
                 other => return Err(format!("unknown argument {other:?}; use --help").into()),
             }
             index += 1;
@@ -93,6 +125,11 @@ impl Config {
         if !std::path::Path::new(&cwd).is_absolute() {
             return Err("--cwd must be an absolute path".into());
         }
+        for root in read_roots.iter().chain(write_roots.iter()) {
+            if !std::path::Path::new(root).is_absolute() {
+                return Err(format!("policy root must be absolute: {root}").into());
+            }
+        }
         Ok(Self {
             websocket_url,
             bearer_token,
@@ -100,6 +137,10 @@ impl Config {
             policy_hash,
             cwd,
             shell,
+            read_roots,
+            write_roots,
+            network,
+            path,
         })
     }
 }
@@ -117,6 +158,10 @@ Environment:
 Options:
   --shell cmd|powershell       workload shell (default: cmd)
   --cwd C:\absolute\path       sandbox working directory
+  --network policy|offline     use registered network policy or narrow to offline
+  --read-root C:\absolute\path  narrow a registered read root (repeatable)
+  --write-root C:\absolute\path narrow a registered write root (repeatable)
+  --path DIR1;DIR2             PATH passed to the workload (must be policy-allowed)
   --token SECRET               bearer token override
   --policy-id ID               registered policy id override
   --policy-hash HASH           registered policy hash override
@@ -155,7 +200,12 @@ async fn run() -> Result {
             "op": "create_session",
             "request": {
                 "agent_id": "sandbox-terminal",
-                "policy": { "kind": "registered", "id": config.policy_id, "hash": config.policy_hash }
+                "policy": { "kind": "registered", "id": config.policy_id, "hash": config.policy_hash },
+                "constraints": {
+                    "read_roots": config.read_roots,
+                    "write_roots": config.write_roots,
+                    "offline": matches!(config.network, NetworkSelection::Offline)
+                }
             }
         }),
     )
@@ -168,6 +218,10 @@ async fn run() -> Result {
         .to_owned();
 
     let (argv, shell_name) = shell_command(config.shell);
+    let mut environment = BTreeMap::new();
+    if let Some(path) = config.path {
+        environment.insert("PATH".to_owned(), path);
+    }
     send(
         &mut sink,
         json!({
@@ -178,7 +232,7 @@ async fn run() -> Result {
                     "session_id": session_id,
                     "argv": argv,
                     "cwd": config.cwd,
-                    "environment": {},
+                    "environment": environment,
                     "tty": true
                 }
             }

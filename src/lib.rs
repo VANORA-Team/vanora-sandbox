@@ -180,6 +180,23 @@ pub struct Policy {
     pub environment_allow: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionConstraints {
+    /// Optional narrowing of administrator-registered read roots. A backend
+    /// must reject roots outside the registered grant; an omitted value keeps
+    /// the grant's read roots unchanged.
+    pub read_roots: Option<Vec<String>>,
+    /// Optional narrowing of administrator-registered write roots.
+    pub write_roots: Option<Vec<String>>,
+    pub max_processes: Option<u32>,
+    pub max_output_bytes: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub offline: bool,
+    pub disable_local_binding: bool,
+    pub environment_allow: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub agent_id: String,
@@ -187,6 +204,8 @@ pub struct CreateSessionRequest {
     /// authority allows it. Service backends should normally use a registered
     /// policy reference so the frontend cannot smuggle ACL/network authority.
     pub policy: PolicySource,
+    #[serde(default)]
+    pub constraints: SessionConstraints,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

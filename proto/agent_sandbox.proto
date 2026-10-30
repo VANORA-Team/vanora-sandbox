@@ -19,6 +19,21 @@ message GetCapabilitiesRequest {}
 message CreateSessionRequest {
   string agent_id = 1;
   PolicySource policy = 2;
+  SessionConstraints constraints = 3;
+}
+
+message SessionConstraints {
+  repeated string read_roots = 1;
+  repeated string write_roots = 2;
+  uint32 max_processes = 3;
+  uint64 max_output_bytes = 4;
+  uint64 timeout_ms = 5;
+  bool offline = 6;
+  bool disable_local_binding = 7;
+  repeated string environment_allow = 8;
+  bool has_max_processes = 9;
+  bool has_max_output_bytes = 10;
+  bool has_timeout_ms = 11;
 }
 
 message PolicySource {

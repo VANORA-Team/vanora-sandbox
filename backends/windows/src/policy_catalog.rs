@@ -27,6 +27,10 @@ impl PolicyReference {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionConstraints {
+    #[serde(default)]
+    pub read_roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub write_roots: Option<Vec<String>>,
     pub max_processes: Option<u32>,
     pub max_output_bytes: Option<u64>,
     pub timeout_ms: Option<u64>,
@@ -196,6 +200,58 @@ impl AuthorizedPolicyCatalog {
             return Err(denied("policy reference hash is stale or mismatched"));
         }
         let mut policy = grant.snapshot.policy.clone();
+        if let Some(roots) = &constraints.read_roots {
+            let roots = roots
+                .iter()
+                .map(|root| normalize_windows_path(root))
+                .collect::<Result<Vec<_>, _>>()?;
+            if roots.is_empty()
+                || roots.iter().any(|root| {
+                    !grant
+                        .snapshot
+                        .policy
+                        .read_roots
+                        .iter()
+                        .any(|allowed| is_same_or_child(root, allowed))
+                })
+            {
+                return Err(denied("read_roots may only narrow registered read roots"));
+            }
+            let mut roots = roots;
+            if !roots
+                .iter()
+                .any(|root| is_same_or_child(&policy.workspace, root))
+            {
+                roots.push(policy.workspace.clone());
+            }
+            policy.read_roots = roots;
+        }
+        if let Some(roots) = &constraints.write_roots {
+            let roots = roots
+                .iter()
+                .map(|root| normalize_windows_path(root))
+                .collect::<Result<Vec<_>, _>>()?;
+            if roots.is_empty()
+                || roots.iter().any(|root| {
+                    !grant
+                        .snapshot
+                        .policy
+                        .write_roots
+                        .iter()
+                        .any(|allowed| is_same_or_child(root, allowed))
+                })
+            {
+                return Err(denied("write_roots may only narrow registered write roots"));
+            }
+            let mut roots = roots;
+            if !roots
+                .iter()
+                .any(|root| is_same_or_child(&policy.workspace, root))
+            {
+                roots.push(policy.workspace.clone());
+            }
+            policy.write_roots = roots;
+        }
         if let Some(value) = constraints.max_processes {
             if value == 0 || value > policy.process.max_processes {
                 return Err(denied("max_processes may only be lowered"));
@@ -336,6 +392,8 @@ mod tests {
                 &reference,
                 SID,
                 &SessionConstraints {
+                    read_roots: None,
+                    write_roots: None,
                     max_processes: Some(2),
                     timeout_ms: Some(1000),
                     max_output_bytes: Some(512),
@@ -351,6 +409,37 @@ mod tests {
         assert!(narrowed.policy.network.proxy_ports.is_empty());
         assert!(!narrowed.policy.network.allow_local_binding);
         assert_eq!(narrowed.policy.environment.allow, ["TEMP"]);
+        let root_narrowed = catalog
+            .authorize(
+                &reference,
+                SID,
+                &SessionConstraints {
+                    read_roots: Some(vec![r"C:\Repo\src".into()]),
+                    write_roots: Some(vec![r"C:\Repo\out".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            root_narrowed.policy.read_roots,
+            [r"C:\REPO", r"C:\REPO\SRC"]
+        );
+        assert_eq!(
+            root_narrowed.policy.write_roots,
+            [r"C:\REPO", r"C:\REPO\OUT"]
+        );
+        assert!(
+            catalog
+                .authorize(
+                    &reference,
+                    SID,
+                    &SessionConstraints {
+                        read_roots: Some(vec![r"C:\Other".into()]),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
         for constraints in [
             SessionConstraints {
                 max_processes: Some(9),

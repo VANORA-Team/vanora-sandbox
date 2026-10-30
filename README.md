@@ -75,11 +75,25 @@ sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile
 终端后才继续 service、账户和临时资源清理：
 
 ```powershell
+New-Item -ItemType Directory -Force "$pwd\sandbox-output" | Out-Null
 sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
   C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1 `
   -InteractiveTerminal
 ```
 
 默认进入 `cmd.exe`；也可以用 `-TerminalShell powershell` 进入 Windows PowerShell。
+
+能力验证夹具还支持显式 policy 选项。`-ReadRoot` 和 `-WriteRoot` 会加入管理员注册的 policy；终端的同名参数只能进一步缩小这些已注册 roots，不能扩大权限。`-NetworkMode Offline` 会强制断网；`ProxyOnly` 需要同时提供一个或多个 `-ProxyPort`：
+
+```powershell
+sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
+  C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1 `
+  -InteractiveTerminal `
+  -NetworkMode Offline `
+  -ReadRoot "$env:USERPROFILE\Documents" `
+  -WriteRoot "$pwd\sandbox-output"
+```
+
+夹具会显式 stage Python 和完整 Node 安装目录（包括 `npm.cmd` 与 npm 模块），并把 staged runtime roots 放进 policy。交互终端可通过 `PATH` 选项使用它们；因此可以直接验证 `python`、`node` 和 `npm`。没有显式 `-ReadRoot` 时，policy 只授予 workspace 和必要 runtime roots，避免默认把整个用户 profile 暴露给 workload。
 
 该夹具会生成 `target/windows-service-isolated-e2e.json` 和带时间/任务 ID 的 evidence 目录；成功时会清理服务、账户、profile、Firewall/WFP namespace、workspace ACL 和临时目录。清理失败会保留 manifest，之后可以用原脚本的 `-CleanupOnly -ManifestPath ...` 重试，不会遗忘资源。

@@ -7,7 +7,8 @@
 
 use crate::{
     AgentSandbox, BackendCapabilities, CreateSessionRequest, ErrorStage, Policy, PolicySource,
-    SandboxBackend, SandboxError, SandboxEvent, Session, SessionId, SpawnRequest, Workload,
+    SandboxBackend, SandboxError, SandboxEvent, Session, SessionConstraints, SessionId,
+    SpawnRequest, Workload,
 };
 use axum::{
     Json, Router,
@@ -271,6 +272,7 @@ async fn websocket<B: SandboxBackend + Send + 'static>(
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", content = "request", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 enum WsRequest {
     Capabilities,
     CreateSession(CreateSessionRequest),
@@ -496,6 +498,10 @@ impl<B: SandboxBackend + Send + 'static> grpc::agent_sandbox_server::AgentSandbo
             .create_session(CreateSessionRequest {
                 agent_id: request.agent_id,
                 policy,
+                constraints: request
+                    .constraints
+                    .map(map_grpc_constraints)
+                    .unwrap_or_default(),
             })
             .map_err(status_from_error)?;
         Ok(GrpcResponse::new(session_to_proto(session)))
@@ -577,6 +583,19 @@ impl<B: SandboxBackend + Send + 'static> grpc::agent_sandbox_server::AgentSandbo
             .release_session(session_id)
             .map_err(status_from_error)?;
         Ok(GrpcResponse::new(grpc::Accepted {}))
+    }
+}
+
+fn map_grpc_constraints(value: grpc::SessionConstraints) -> SessionConstraints {
+    SessionConstraints {
+        read_roots: (!value.read_roots.is_empty()).then_some(value.read_roots),
+        write_roots: (!value.write_roots.is_empty()).then_some(value.write_roots),
+        max_processes: value.has_max_processes.then_some(value.max_processes),
+        max_output_bytes: value.has_max_output_bytes.then_some(value.max_output_bytes),
+        timeout_ms: value.has_timeout_ms.then_some(value.timeout_ms),
+        offline: value.offline,
+        disable_local_binding: value.disable_local_binding,
+        environment_allow: (!value.environment_allow.is_empty()).then_some(value.environment_allow),
     }
 }
 

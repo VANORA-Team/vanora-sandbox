@@ -21,6 +21,7 @@
 | frontend → Windows authenticated pipe | 已实测 | 高完整性管理员 SCM 夹具通过根 frontend adapter 创建 registered-policy session、spawn cmd、接收 Started/stdout/Exited 并 release。 |
 | HTTP/gRPC/WebSocket facade → Windows Service pipe | 已实测 | 高完整性 `Provisioned` SCM 夹具在同一真实 service 生命周期中启动 `sandbox-frontend-server`，分别完成 HTTP、gRPC、WebSocket 的 create→spawn→Started/stdout/Exited→release；三种传输共用 bearer auth 和同一个 authenticated named pipe。 |
 | 交互式 sandbox-terminal | 已实测 | 同一夹具通过 WebSocket facade 启动 `cmd.exe`，自动写入 `echo sandbox-terminal-smoke` 和 `exit`，完成 stdin、stdout、Exited、release，并在退出后清理所有资源。 |
+| Python/Node/npm runtime | Python/Node 已实测，npm 复验中 | 夹具复制 Python runtime 和完整 Node 安装目录（含 npm CLI），policy read roots/PATH 显式包含 staged roots；compatibility matrix 已加入 python、node、npm、cmd、PowerShell、CNG、DLL。之前管理员报告中的 Python/Node 已通过；新增 npm case 首次暴露 runtime parent traversal 缺口，代码已改为跳过卷根并使用 traverse-only ACL，需下一次管理员运行确认。 |
 | 普通 AppContainer | 可用但 partial | package SID、read/write/runtime/temp/desktop/pipe 和子进程身份已验证；平台默认授权可能超出 policy。 |
 | WFP 网络边界 | 可用但需目标环境复核 | IPv4 TCP/UDP、监听、offline、删除和宿主用户对照已有真实流量证据。 |
 
@@ -43,6 +44,7 @@
 4. **object-level read confinement**：当前是 bounded ACL/AppContainer 路径语义和对象身份检查；真正对象级 open 拦截需要 MXC 或文件系统 minifilter。
 5. **外部 NIC/GPO/provider 组合**：不同 NIC、企业 GPO、第三方 Firewall provider、IPv6 policy 和代理流量仍需目标主机验收。
 6. **专用账户 Restricted Token SCM 验收**：高完整性 `snapshot-acl` 夹具已经实际运行，但当前宿主在 workload 创建阶段返回 `CreateProcessW` Win32 267；报告位于 [target/windows-restricted-token-e2e.json](target/windows-restricted-token-e2e.json)，`cleanup_ok=true`。这证明失败保持 fail-closed 并完成清理，但不能宣称 Restricted Token session 0 兼容性已经通过。AppContainer adapter 路径已经独立通过。
+7. **新增 capability-terminal 管线的管理员复验**：本次新增 read/write root narrowing、offline/registered network 选项、PATH 传递和 runtime parent traverse-only ACL 后，管理员 npm 复验在旧实现阶段被 fail-closed 捕获；该次夹具已停止并清理 service/account/workspace，但宿主 C:\ 根 ACL 中本次旧实现留下的测试 ACE 需要在下一步管理员恢复操作中移除。后续验证必须先确认根 ACL 恢复，再重新运行矩阵。
 
 ## 安全声明
 

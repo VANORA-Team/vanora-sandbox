@@ -12,6 +12,10 @@
 [CmdletBinding()]
 param(
     [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
+    [ValidateSet('Offline','ProxyOnly')][string]$NetworkMode = 'Offline',
+    [UInt16[]]$ProxyPort = @(),
+    [string[]]$ReadRoot = @(),
+    [string[]]$WriteRoot = @(),
     [switch]$InteractiveTerminal,
     [ValidateSet('cmd','powershell')][string]$TerminalShell = 'cmd',
     [string]$ManifestPath
@@ -23,7 +27,10 @@ $buildArgs = @('build','--workspace','--bins','--tests','--locked')
 & cargo @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 $isolated = Join-Path $PSScriptRoot 'windows-service-isolated-e2e.ps1'
-$args = @('-NoLogo','-NoProfile','-NonInteractive','-File',$isolated,'-Scope','Provisioned','-ReadIsolationBackend',$ReadIsolationBackend,'-FrontendFacade')
+$args = @('-NoLogo','-NoProfile','-NonInteractive','-File',$isolated,'-Scope','Provisioned','-ReadIsolationBackend',$ReadIsolationBackend,'-NetworkMode',$NetworkMode,'-FrontendFacade')
+foreach ($port in $ProxyPort) { $args += @('-ProxyPort',$port) }
+foreach ($root in $ReadRoot) { $args += @('-ReadRoot',$root) }
+foreach ($root in $WriteRoot) { $args += @('-WriteRoot',$root) }
 if ($InteractiveTerminal) { $args += '-InteractiveTerminal' }
 if ($InteractiveTerminal) { $args += @('-TerminalShell',$TerminalShell) }
 if ($ManifestPath) { $args += @('-ManifestPath',$ManifestPath) }
