@@ -14,8 +14,7 @@ use uuid::Uuid;
 use super::AppContainerProfile;
 use super::acl::{
     AclSnapshot, SharedAclGrant, acquire_shared_acl, apply_app_container_write_root,
-    apply_materialized_deny_read, apply_read_root, apply_runtime_traverse_root, release_shared_acl,
-    shared_acl_snapshot,
+    apply_materialized_deny_read, apply_read_root, release_shared_acl, shared_acl_snapshot,
 };
 use super::token::parse_broker_sid;
 
@@ -120,29 +119,6 @@ impl AppContainerReadIsolation {
     }
 
     pub fn grant_runtime_path(&mut self, path: &str, writable: bool) -> Result<(), SandboxError> {
-        for parent in runtime_parent_paths(path) {
-            let first = acquire_shared_acl(
-                &parent,
-                self.owner,
-                &self.enforcement_sid,
-                crate::windows_backend::acl::RUNTIME_TRAVERSE_PERMISSIONS,
-                || apply_runtime_traverse_root(&parent, &self.enforcement_sid),
-            )?;
-            let second = match acquire_shared_acl(
-                &parent,
-                self.owner,
-                self.profile.sid(),
-                crate::windows_backend::acl::RUNTIME_TRAVERSE_PERMISSIONS,
-                || apply_runtime_traverse_root(&parent, self.profile.sid()),
-            ) {
-                Ok(grant) => grant,
-                Err(error) => {
-                    let _ = release_shared_acl(&first);
-                    return Err(error);
-                }
-            };
-            self.root_grants.extend([first, second]);
-        }
         let permissions = if writable {
             crate::windows_backend::acl::WORKSPACE_WRITE_PERMISSIONS
         } else {
@@ -318,28 +294,6 @@ impl AppContainerReadIsolation {
         }
         Ok(snapshots)
     }
-}
-
-fn runtime_parent_paths(path: &str) -> Vec<String> {
-    let mut parents = Vec::new();
-    let mut current = path.trim_end_matches('\\').to_owned();
-    while let Some(index) = current.rfind('\\') {
-        let parent = if index == 2 && current.as_bytes().get(1) == Some(&b':') {
-            current[..3].to_owned()
-        } else {
-            current[..index].to_owned()
-        };
-        if parent.len() == 3 && parent.as_bytes().get(1) == Some(&b':') {
-            break;
-        }
-        if parent.starts_with("\\\\") && parent.trim_start_matches('\\').split('\\').count() <= 2 {
-            break;
-        }
-        parents.push(parent.clone());
-        current = parent;
-    }
-    parents.reverse();
-    parents
 }
 
 impl Drop for AppContainerReadIsolation {

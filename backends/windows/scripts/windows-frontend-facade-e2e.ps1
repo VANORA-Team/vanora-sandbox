@@ -17,6 +17,7 @@ param(
     [string[]]$ReadRoot = @(),
     [string[]]$WriteRoot = @(),
     [switch]$InteractiveTerminal,
+    [switch]$SkipFrontendAdapter,
     [ValidateSet('cmd','powershell')][string]$TerminalShell = 'cmd',
     [string]$ManifestPath
 )
@@ -32,6 +33,7 @@ foreach ($port in $ProxyPort) { $args += @('-ProxyPort',$port) }
 foreach ($root in $ReadRoot) { $args += @('-ReadRoot',$root) }
 foreach ($root in $WriteRoot) { $args += @('-WriteRoot',$root) }
 if ($InteractiveTerminal) { $args += '-InteractiveTerminal' }
+if ($SkipFrontendAdapter) { $args += '-SkipFrontendAdapter' }
 if ($InteractiveTerminal) { $args += @('-TerminalShell',$TerminalShell) }
 if ($ManifestPath) { $args += @('-ManifestPath',$ManifestPath) }
 & (Get-Command powershell.exe).Source @args

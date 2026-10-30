@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_WRITE_ATTRIBUTES, GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
     OPEN_EXISTING, READ_CONTROL,
 };
@@ -40,10 +40,6 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
 
 /// Read-only access inherited by an AppContainer-compatible identity.
 pub const READ_ROOT_PERMISSIONS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-/// Traverse/read-attributes only, used on runtime parent directories so a
-/// staged interpreter can resolve its own absolute path without granting file
-/// reads outside the registered runtime root.
-pub const RUNTIME_TRAVERSE_PERMISSIONS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 /// Write/delete operations denied to the sandbox account for denyWrite paths.
 pub const DENY_WRITE_PERMISSIONS: u32 = FILE_GENERIC_WRITE | FILE_DELETE_CHILD | DELETE;
 
@@ -582,42 +578,6 @@ fn apply_package_root(root: &str, read_sid: &str, permissions: u32) -> Result<()
         grfAccessPermissions: permissions,
         grfAccessMode: SET_ACCESS,
         grfInheritance: inheritance,
-        Trustee: trustee(sid.as_ptr()),
-    };
-    if let Err(error) = update_dacl(&root, &[entry]).and_then(|_| verify_dacl_present(&root)) {
-        let rollback = transaction.rollback();
-        return Err(merge_acl_error(error, rollback));
-    }
-    transaction.commit();
-    Ok(())
-}
-
-/// Grant only directory traversal and attribute reads on a runtime parent.
-/// Volume roots are allowed here deliberately: this ACL does not grant file
-/// reads and is captured/restored transactionally by the caller.
-pub(crate) fn apply_runtime_traverse_root(root: &str, read_sid: &str) -> Result<(), SandboxError> {
-    let root = normalize_windows_path(root)?;
-    validate_path_components(&root)?;
-    let attributes = unsafe { GetFileAttributesW(wide(&root).as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        return Err(win32_error(
-            ErrorStage::Acl,
-            "GetFileAttributesW(runtime parent)",
-        ));
-    }
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "GetFileAttributesW(runtime parent)",
-            "refusing to apply traversal ACL to a reparse-point object",
-        ));
-    }
-    let sid = parse_sid(read_sid)?;
-    let transaction = AclTransaction::capture(&[&root])?;
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: RUNTIME_TRAVERSE_PERMISSIONS,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: NO_INHERITANCE,
         Trustee: trustee(sid.as_ptr()),
     };
     if let Err(error) = update_dacl(&root, &[entry]).and_then(|_| verify_dacl_present(&root)) {

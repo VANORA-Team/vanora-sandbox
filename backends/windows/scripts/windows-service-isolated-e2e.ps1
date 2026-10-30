@@ -18,6 +18,7 @@ param(
     [string[]]$WriteRoot = @(),
     [switch]$FrontendFacade,
     [switch]$InteractiveTerminal,
+    [switch]$SkipFrontendAdapter,
     [ValidateSet('cmd','powershell')][string]$TerminalShell = 'cmd',
     [switch]$CleanupOnly,
     [string]$ManifestPath
@@ -434,7 +435,7 @@ try {
             throw 'fresh Ready recovery audit was not empty'
         }
         $taskCases.Add(@{case='read-only-recovery-audit';status='passed';summary=$audit})
-        if ($ReadIsolationBackend -eq 'app-container') {
+        if ($ReadIsolationBackend -eq 'app-container' -and -not $SkipFrontendAdapter) {
             $savedFrontendPipe=$env:SANDBOX_FRONTEND_CONTROL_PIPE
             $savedFrontendWorkspace=$env:SANDBOX_FRONTEND_WORKSPACE
             try {
@@ -450,6 +451,8 @@ try {
                 $env:SANDBOX_FRONTEND_WORKSPACE=$savedFrontendWorkspace
             }
             $taskCases.Add(@{case='frontend-adapter-control-pipe';status='passed';backend='windows';transport='authenticated-control-pipe'})
+        } elseif ($SkipFrontendAdapter) {
+            $taskCases.Add(@{case='frontend-adapter-control-pipe';status='skipped';reason='explicitly skipped for focused capability matrix'})
         } else {
             $taskCases.Add(@{case='frontend-adapter-control-pipe';status='skipped';reason='snapshot-acl restricted-token service adapter requires separate GUI/process compatibility gate'})
         }
