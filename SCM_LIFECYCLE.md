@@ -117,3 +117,5 @@ deny-read/deny-write 和动态 AppContainer deny 的 ACL mutation 都在执行�
 `pending_app_container_name`；启动恢复或当前 cleanup 会删除半创建 profile、恢复
 pending DACL，再继续正式 lease cleanup。Windows profile provider 自身的跨断电原子性、
 完整 refcount、LPAC runner 兼容性和 MXC provider 仍保留，整体 enforcement 仍为 partial。
+ACL snapshot 还绑定 volume serial/file index；恢复时对象被替换、变成 reparse 或普通文件
+出现 hard-link 时会拒绝 SetFileSecurity，避免按旧路径修改新对象。

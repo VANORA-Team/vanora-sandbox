@@ -22,6 +22,9 @@
   初始化涉及的 read/write/deny/runtime/temp 对象快照写入同一 intent；启动或当前进程
   cleanup 会删除半创建 profile、恢复 pending DACL，再继续正式 lease cleanup。profile
   provider 自身的内核原子性仍依赖 Windows API，不能宣称跨断电事务。
+- `AclSnapshot` 现在同时记录 volume serial/file index；restore 前重新打开对象并核对
+  identity，发现路径替换、reparse 或普通文件 hard-link 后拒绝恢复。新增原生测试验证
+  删除并替换同一路径时 snapshot restore fail-closed。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |

@@ -5,6 +5,23 @@ use std::io::Read;
 use std::os::windows::io::FromRawHandle;
 
 #[test]
+fn acl_snapshot_refuses_a_replaced_object() {
+    use agent_sandbox::windows_backend::AclSnapshot;
+    let base = std::env::temp_dir().join(format!("sandbox-acl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let path = base.join("target.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let snapshot = AclSnapshot::capture(&path.to_string_lossy()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    let error = snapshot
+        .restore()
+        .expect_err("replacement identity must fail closed");
+    assert!(error.message.contains("identity changed"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn creates_and_distinguishes_appcontainer_and_lpac_tokens() {
     let mut profile = AppContainerProfile::create(uuid::Uuid::new_v4()).unwrap();
     let root = std::env::var("SystemRoot").unwrap();

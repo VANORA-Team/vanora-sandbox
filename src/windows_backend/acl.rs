@@ -12,16 +12,19 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_WRITE_ATTRIBUTES, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
+    OPEN_EXISTING, READ_CONTROL,
 };
 
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy::{PolicySnapshot, normalize_windows_path};
 use crate::read_isolation::{ReadMaterialization, ReadMaterializerConfig, materialize_deny_read};
 
-use super::handles::OwnedSid;
+use super::handles::{OwnedHandle, OwnedSid};
 use super::{wide, win32_error};
 
 /// The access granted to a workspace capability on a writable directory.
@@ -41,11 +44,20 @@ pub const DENY_WRITE_PERMISSIONS: u32 = FILE_GENERIC_WRITE | FILE_DELETE_CHILD |
 pub struct AclSnapshot {
     pub path: String,
     descriptor: Vec<u8>,
+    #[serde(default)]
+    identity: Option<AclObjectIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AclObjectIdentity {
+    volume_serial_number: u32,
+    file_index: u64,
 }
 
 impl AclSnapshot {
     pub fn capture(path: &str) -> Result<Self, SandboxError> {
         let path = normalize_windows_path(path)?;
+        let identity = capture_acl_identity(&path)?;
         let wide_path = wide(&path);
         let mut descriptor = null_mut();
         let status = unsafe {
@@ -81,10 +93,21 @@ impl AclSnapshot {
         Ok(Self {
             path,
             descriptor: bytes,
+            identity: Some(identity),
         })
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
+        if let Some(expected) = &self.identity {
+            let current = capture_acl_identity(&self.path)?;
+            if &current != expected {
+                return Err(SandboxError::new(
+                    ErrorStage::Acl,
+                    "AclSnapshot::restore",
+                    "ACL target object identity changed",
+                ));
+            }
+        }
         let wide_path = wide(&self.path);
         let ok = unsafe {
             SetFileSecurityW(
@@ -98,6 +121,50 @@ impl AclSnapshot {
         }
         Ok(())
     }
+}
+
+fn capture_acl_identity(path: &str) -> Result<AclObjectIdentity, SandboxError> {
+    let wide_path = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    let handle = unsafe { OwnedHandle::from_raw(handle, "CreateFileW(ACL snapshot identity)")? };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle.raw(), &mut information) } == 0 {
+        return Err(win32_error(
+            ErrorStage::Acl,
+            "GetFileInformationByHandle(ACL snapshot identity)",
+        ));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "AclSnapshot::capture",
+            "ACL snapshot target is a reparse point",
+        ));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        && information.nNumberOfLinks > 1
+    {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "AclSnapshot::capture",
+            "ACL snapshot target is hard-linked",
+        ));
+    }
+    Ok(AclObjectIdentity {
+        volume_serial_number: information.dwVolumeSerialNumber,
+        file_index: (u64::from(information.nFileIndexHigh) << 32)
+            | u64::from(information.nFileIndexLow),
+    })
 }
 
 #[derive(Debug)]
