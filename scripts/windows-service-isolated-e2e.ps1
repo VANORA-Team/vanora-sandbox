@@ -372,6 +372,13 @@ try {
         & sc.exe start $taskName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'provisioned service start failed' }
         $ready=Wait-Ready $taskName $taskServiceState $failedMarker.instance_id
+        $auditJson=& $taskBroker '--audit-recovery' '--config' $taskConfigPath
+        if ($LASTEXITCODE -ne 0) { throw 'recovery audit command failed' }
+        $audit=($auditJson -join [Environment]::NewLine) | ConvertFrom-Json
+        if ([int]$audit.lease_count -ne 0 -or [int]$audit.pending_acl_count -ne 0 -or [int]$audit.shared_grant_count -ne 0) {
+            throw 'fresh Ready recovery audit was not empty'
+        }
+        $taskCases.Add(@{case='read-only-recovery-audit';status='passed';summary=$audit})
         $sequenceReport=Join-Path $taskState 'sequential-result.json'
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
         $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})

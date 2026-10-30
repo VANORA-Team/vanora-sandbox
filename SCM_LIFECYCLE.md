@@ -56,6 +56,7 @@ broker/runner，创建两个临时普通账户和 batch logon right，密码以 
 | --- | --- |
 | 35 秒启动、2.5 秒停止 | SCM startup checkpoints 1..35、stop checkpoints 1..3，Stopped marker 与 cleanup marker |
 | runner hash 错误 | SCM 非零 Stopped、degraded marker，6 秒后仍未重启 |
+| 只读 recovery audit | Ready 后 `--audit-recovery` 输出 lease/pending/profile/shared/legacy 全部为 0，不修改资源；随后完整 session/recovery 流程继续通过 |
 | 真实服务多 workload | 同一低盒 session 顺序 cmd 两次，stdout 与 exit 0 |
 | 真实服务并行 session | 两个独立 authenticated control clients 同时创建 session、各自执行两次 cmd workload 并 release；两套 session 的 policy hash/exit/stdout 均通过 |
 | 并行 session crash recovery | 两个 active session 同时保留 workload 后强杀 broker；两条 recovery lease、两个 Job workload、共享账户 profile guardian 和各自 temp 均收敛，随后第二次单 session crash 仍在 SCM 两次自动 recovery 上限内通过 |
