@@ -111,6 +111,8 @@ Loaded true→false，随后账户、profile、目录全部删除；记录保存
 
 当前 Rust 全量回归为 93 个通过、1 个显式 ignored，Windows 集成测试与 clippy/fmt
 通过。真实 SCM 的长启动、失败日志、两轮自动恢复、多 workload、profile、策略
-catalog、六项 service-pipe 兼容矩阵及资源回收已有证据。动态 AppContainer deny
-刷新已加入 ACL write-ahead intent；初始 provisioning ACL 的完整 WAL/refcount、LPAC
-runner 兼容性和 MXC provider 仍保留，整体 enforcement 仍为 partial。
+catalog、六项 service-pipe 兼容矩阵及资源回收已有证据。temp、writable root、
+deny-read/deny-write 和动态 AppContainer deny 的 ACL mutation 都在执行前写入
+`pending_acl_snapshots`，成功后才并入正式 lease；初始 AppContainer profile 构造的
+provider-level 原子性、完整 refcount、LPAC runner 兼容性和 MXC provider 仍保留，
+整体 enforcement 仍为 partial。

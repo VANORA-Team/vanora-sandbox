@@ -76,6 +76,16 @@ pub trait CoordinatorBackend: Send + Sync {
         session_id: SessionId,
         capabilities: &CapabilitySet,
     ) -> Result<CapabilityBindings, SandboxError>;
+    /// Bind the immutable policy identity before the first persistent ACL or
+    /// temp mutation. Backends with a recovery journal use this to make their
+    /// write-ahead intents self-describing.
+    fn set_policy_hash(
+        &self,
+        _session_id: SessionId,
+        _policy_hash: &str,
+    ) -> Result<(), SandboxError> {
+        Ok(())
+    }
     fn create_temp(
         &self,
         session_id: SessionId,
@@ -345,6 +355,10 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.capability_bindings = Some(bindings.clone());
         lease.capabilities_bound = true;
+
+        self.backend
+            .set_policy_hash(session_id, &policy.policy_hash)
+            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
         let root = self.config.temp_root.as_deref().map(Path::new);
         lease.temp_path = self

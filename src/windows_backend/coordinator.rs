@@ -394,6 +394,23 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         Ok(bindings)
     }
 
+    fn set_policy_hash(
+        &self,
+        session_id: SessionId,
+        policy_hash: &str,
+    ) -> Result<(), SandboxError> {
+        if policy_hash.len() != 64 || !policy_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(backend_error(
+                ErrorStage::PolicyResolve,
+                "policy hash is not canonical",
+            ));
+        }
+        self.with_lease_mut(session_id, |lease| {
+            lease.policy_hash = Some(policy_hash.to_ascii_lowercase());
+            Ok(())
+        })
+    }
+
     fn create_temp(
         &self,
         session_id: SessionId,
@@ -414,18 +431,34 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             .iter()
             .map(|item| AclSnapshot::capture(item))
             .collect::<Result<Vec<_>, _>>()?;
+        self.with_lease_mut(session_id, |lease| {
+            lease.temp = Some(temp);
+            lease.pending_acl_snapshots = snapshots.clone();
+            Ok(())
+        })?;
+        if let Err(error) = self.persist_recovery(session_id) {
+            let _ = self.with_lease_mut(session_id, |lease| {
+                lease.pending_acl_snapshots.clear();
+                lease.temp.take();
+                Ok(())
+            });
+            return Err(error);
+        }
+        let path = self.with_lease_mut(session_id, |lease| {
+            lease
+                .temp
+                .as_ref()
+                .map(|temp| temp.path().to_string_lossy().into_owned())
+                .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
+        })?;
         if let Err(error) = apply_writable_root(&path, &_bindings.temp_sid) {
             for snapshot in snapshots.iter().rev() {
                 let _ = snapshot.restore();
             }
-            let _ = temp.cleanup();
+            let _ = self.persist_recovery(session_id);
             return Err(error);
         }
-        self.with_lease_mut(session_id, |lease| {
-            lease.temp = Some(temp);
-            lease.acl_snapshots.extend(snapshots);
-            Ok(())
-        })?;
+        self.commit_acl_snapshots(session_id, snapshots)?;
         Ok(Some(path))
     }
 
@@ -442,28 +475,32 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .iter()
                 .map(|path| AclSnapshot::capture(path))
                 .collect::<Result<Vec<_>, _>>()?;
+            self.journal_pending_acl(session_id, &snapshots)?;
             if let Err(error) = apply_writable_root(root, &bindings.workspace_sid) {
                 for snapshot in snapshots.iter().rev() {
                     let _ = snapshot.restore();
                 }
+                let _ = self.persist_recovery(session_id);
                 return Err(error);
             }
-            self.with_lease_mut(session_id, |lease| {
-                lease.acl_snapshots.extend(snapshots);
-                Ok(())
-            })?;
+            self.commit_acl_snapshots(session_id, snapshots)?;
         }
         match self.config.read_isolation_backend {
             ReadIsolationBackendKind::SnapshotAcl => {
-                let (read_materialization, read_snapshots) =
-                    super::acl::materialize_and_apply_deny_read(
-                        policy,
-                        &self.config.read_materializer,
-                        self.account_token.sid(),
-                    )?;
+                let read_materialization =
+                    materialize_deny_read(policy, &self.config.read_materializer)?;
+                let pending = read_materialization
+                    .deny_paths
+                    .iter()
+                    .map(|path| AclSnapshot::capture(path))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.journal_pending_acl(session_id, &pending)?;
+                let read_snapshots = super::acl::apply_materialized_deny_read(
+                    &read_materialization,
+                    self.account_token.sid(),
+                )?;
+                self.commit_acl_snapshots(session_id, read_snapshots)?;
                 self.with_lease_mut(session_id, |lease| {
-                    lease.acl_snapshots.extend(read_snapshots);
-                    lease.policy_hash = Some(policy.policy_hash.clone());
                     lease.read_materialization = Some(read_materialization);
                     lease.read_monitor = Some(ReadIsolationMonitor::start(
                         policy.clone(),
@@ -511,14 +548,20 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         // denyWrite is an independent account-scoped boundary. Apply it after
         // the read backend so a read-backend failure never leaves a write
         // deny without a corresponding lease and cleanup path.
-        let (deny_write_materialization, deny_write_snapshots) =
-            super::acl::materialize_and_apply_deny_write(
-                policy,
-                &self.config.read_materializer,
-                self.account_token.sid(),
-            )?;
+        let deny_write_materialization =
+            materialize_deny_write(policy, &self.config.read_materializer)?;
+        let pending = deny_write_materialization
+            .deny_paths
+            .iter()
+            .map(|path| AclSnapshot::capture(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.journal_pending_acl(session_id, &pending)?;
+        let deny_write_snapshots = super::acl::apply_materialized_deny_write(
+            &deny_write_materialization,
+            self.account_token.sid(),
+        )?;
+        self.commit_acl_snapshots(session_id, deny_write_snapshots)?;
         self.with_lease_mut(session_id, |lease| {
-            lease.acl_snapshots.extend(deny_write_snapshots);
             lease.deny_write_materialization = Some(deny_write_materialization);
             Ok(())
         })?;
@@ -1184,6 +1227,31 @@ impl WindowsCoordinatorBackend {
         let mut registry = RecoveryRegistry::load(path)?;
         registry.upsert(lease)?;
         registry.write_atomic(path)
+    }
+
+    fn journal_pending_acl(
+        &self,
+        session_id: SessionId,
+        snapshots: &[AclSnapshot],
+    ) -> Result<(), SandboxError> {
+        self.with_lease_mut(session_id, |lease| {
+            lease.pending_acl_snapshots = snapshots.to_vec();
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)
+    }
+
+    fn commit_acl_snapshots(
+        &self,
+        session_id: SessionId,
+        snapshots: Vec<AclSnapshot>,
+    ) -> Result<(), SandboxError> {
+        self.with_lease_mut(session_id, |lease| {
+            lease.acl_snapshots.extend(snapshots);
+            lease.pending_acl_snapshots.clear();
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)
     }
 
     fn remove_recovery_record(&self, session_id: SessionId) -> Result<(), SandboxError> {

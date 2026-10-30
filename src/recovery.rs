@@ -96,6 +96,7 @@ impl RecoveryRegistry {
             || lease.acl_snapshots.is_empty()
                 && lease.pending_acl_snapshots.is_empty()
                 && lease.firewall_plan.is_none()
+                && lease.temp_path.is_none()
         {
             return Err(recovery_error("recovery lease lacks policy/resource state"));
         }

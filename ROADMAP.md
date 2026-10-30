@@ -14,6 +14,10 @@
   测试覆盖 schema 默认值和仅有 pending ACL 状态的 lease。
 - 动态 ACL mutation 在 coordinator 内串行化，避免两个 Spawn 同时改变同一 session 的
   DACL。该阶段仍不把普通 AppContainer 宣称为完整 object-level read confinement。
+- session provisioning 的 temp、writable root、deny-read 与 deny-write 也复用同一
+  `pending_acl_snapshots` intent：恢复记录先绑定 policy hash，再执行 SetNamedSecurityInfo，
+  成功后转入正式 snapshots。AppContainer profile 创建本身仍有 provider-level 资源窗口，
+  因此仍保持 partial enforcement 声明。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
