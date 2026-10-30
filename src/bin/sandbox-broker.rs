@@ -72,6 +72,29 @@ fn main() {
                 PathBuf::from(r"C:\ProgramData\WindowsAgentSandbox\provisioning.json")
             })
     };
+    if args.iter().any(|argument| argument == "--audit-recovery") {
+        let config_path = argument("--config").unwrap_or_else(default_config);
+        let config = match ProvisioningConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("sandbox-broker recovery audit: {error}");
+                std::process::exit(78);
+            }
+        };
+        let registry =
+            match agent_sandbox::recovery::RecoveryRegistry::load(&config.recovery_registry) {
+                Ok(registry) => registry,
+                Err(error) => {
+                    eprintln!("sandbox-broker recovery audit: {error}");
+                    std::process::exit(78);
+                }
+            };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&registry.audit_summary()).expect("serialize audit")
+        );
+        return;
+    }
     if args.iter().any(|argument| argument == "--install-service") {
         let config_path = argument("--config").unwrap_or_else(default_config);
         let binary = std::env::current_exe().map_err(|error| error.to_string());

@@ -173,6 +173,15 @@ Control listener 的原生测试还会核对 dispatch 收到的 peer SID、PID �
 来自每条 pipe message 的有效 impersonation token，并在 broker 恢复自己的线程 token
 后再进入 dispatch；不会用客户端 PID 的 primary token 代替 pipe 身份。
 
+管理员可用只读 recovery audit 查看状态摘要，不会执行清理或输出路径、密码、命令行：
+
+```powershell
+.\target\debug\sandbox-broker.exe --audit-recovery --config C:\ProgramData\WindowsAgentSandbox\provisioning.json
+```
+
+输出包含 lease/lifecycle、runner identity、pending ACL/profile、shared grant 和 legacy
+snapshot 数量，适合 startup failure 或人工 migration 前留存证据。
+
 ### Service 启动诊断
 
 broker 在读取配置前向显式绝对 config 路径的父目录写入 `bootstrap-state.json` 和

@@ -85,6 +85,29 @@ pub struct RecoveryRegistry {
     pub leases: Vec<RecoveryLease>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryAuditSummary {
+    pub schema_version: u32,
+    pub lease_count: usize,
+    pub pending_acl_count: usize,
+    pub pending_profile_count: usize,
+    pub shared_grant_count: usize,
+    pub runner_count: usize,
+    pub legacy_acl_snapshot_count: usize,
+    pub leases: Vec<RecoveryAuditLease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryAuditLease {
+    pub session_id: Uuid,
+    pub policy_hash: String,
+    pub lifecycle: LeaseLifecycle,
+    pub has_runner_identity: bool,
+    pub pending_acl: bool,
+    pub pending_profile: bool,
+    pub shared_grant_count: usize,
+}
+
 impl RecoveryRegistry {
     pub fn empty() -> Self {
         Self {
@@ -149,6 +172,58 @@ impl RecoveryRegistry {
                     .iter()
                     .any(|grant| !grant.expected.has_object_identity())
         })
+    }
+
+    pub fn audit_summary(&self) -> RecoveryAuditSummary {
+        let leases = self
+            .leases
+            .iter()
+            .map(|lease| RecoveryAuditLease {
+                session_id: lease.session_id,
+                policy_hash: lease.policy_hash.clone(),
+                lifecycle: lease.lifecycle,
+                has_runner_identity: lease.runner_pid.is_some(),
+                pending_acl: !lease.pending_acl_snapshots.is_empty(),
+                pending_profile: lease.pending_app_container_name.is_some(),
+                shared_grant_count: lease.shared_acl_grants.len(),
+            })
+            .collect::<Vec<_>>();
+        RecoveryAuditSummary {
+            schema_version: self.schema_version,
+            lease_count: self.leases.len(),
+            pending_acl_count: self
+                .leases
+                .iter()
+                .filter(|lease| !lease.pending_acl_snapshots.is_empty())
+                .count(),
+            pending_profile_count: self
+                .leases
+                .iter()
+                .filter(|lease| lease.pending_app_container_name.is_some())
+                .count(),
+            shared_grant_count: self
+                .leases
+                .iter()
+                .map(|lease| lease.shared_acl_grants.len())
+                .sum(),
+            runner_count: self
+                .leases
+                .iter()
+                .filter(|lease| lease.runner_pid.is_some())
+                .count(),
+            legacy_acl_snapshot_count: self
+                .leases
+                .iter()
+                .flat_map(|lease| {
+                    lease
+                        .acl_snapshots
+                        .iter()
+                        .chain(lease.pending_acl_snapshots.iter())
+                })
+                .filter(|snapshot| !snapshot.has_object_identity())
+                .count(),
+            leases,
+        }
     }
 
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), SandboxError> {
@@ -508,6 +583,30 @@ mod tests {
         let mut invalid = lease(Uuid::new_v4());
         invalid.shared_acl_paths = vec!["relative\u{0}".into()];
         assert!(RecoveryRegistry::empty().upsert(invalid).is_err());
+    }
+
+    #[test]
+    fn audit_summary_reports_pending_and_shared_state_without_paths() {
+        let mut lease = lease(Uuid::new_v4());
+        lease.pending_app_container_name =
+            Some(format!("AgentSandbox-AC-{}", lease.session_id.simple()));
+        lease.shared_acl_grants = vec![SharedAclRecord {
+            path: r"C:\Sandbox\workspace".into(),
+            key: "owner:S-1-5-21-1:00000001".into(),
+            expected: serde_json::from_value(serde_json::json!({
+                "path": r"C:\Sandbox\workspace",
+                "descriptor": [1],
+                "identity": {"volume_serial_number": 1, "file_index": 2}
+            }))
+            .unwrap(),
+        }];
+        let mut registry = RecoveryRegistry::empty();
+        registry.upsert(lease).unwrap();
+        let summary = registry.audit_summary();
+        assert_eq!(summary.lease_count, 1);
+        assert_eq!(summary.pending_profile_count, 1);
+        assert_eq!(summary.shared_grant_count, 1);
+        assert_eq!(summary.leases[0].session_id, registry.leases[0].session_id);
     }
 
     #[test]

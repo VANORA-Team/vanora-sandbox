@@ -66,6 +66,9 @@
   外部 ACL drift 会让 service 健康检查失败并保持 fail-closed，而不是等到 session release。
 - coordinator health check 还按 5 秒节流验证 active WFP plans；外部 rule/profile drift
   会在下一个健康窗口失败，不依赖下一次 Spawn 才发现。
+- 新增只读 `sandbox-broker --audit-recovery --config` 运维入口，输出 lease/lifecycle、
+  pending ACL/profile、shared grant、runner identity 和 legacy snapshot 摘要，不执行
+  清理、不打印路径/密码/命令，供 startup failure 与人工 migration 审计。
 - ledger rehydration 还增加了 baseline mismatch 单元覆盖：相同对象/key 可恢复，不同
   object identity 的 baseline 会拒绝，避免 recovery JSON 被路径相似对象污染。
 - 管理员 SCM 夹具新增两个独立 authenticated control clients 的并行 session 观察：各自
