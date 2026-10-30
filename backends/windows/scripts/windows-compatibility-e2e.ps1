@@ -146,7 +146,7 @@ try {
                     'spawn_started' { $sawStart = $true; $workloadPid = [uint32]$event.message.payload.process_id }
                     'stdout' { $bytes = [byte[]]$event.message.payload; $output.Write($bytes,0,$bytes.Length) }
                     'stderr' { }
-                    'error' { throw "runner error for $label - $($event.message.payload.message)" }
+                    'error' { throw "runner error for $label - $($event.message.payload.stage)/$($event.message.payload.api) win32=$($event.message.payload.win32_error): $($event.message.payload.message)" }
                     'exit' { $sawExit = $true; if ($null -ne $event.message.payload.code) {$exitCode=[int]$event.message.payload.code} }
                 }
             }

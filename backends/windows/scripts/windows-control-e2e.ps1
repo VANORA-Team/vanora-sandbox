@@ -152,7 +152,7 @@ try {
                 $bytes = [byte[]]$event.message.payload
                 $output.Write($bytes, 0, $bytes.Length)
             } elseif ([string]$event.message.type -eq 'error') {
-                throw "runner error for ${text}: $($event.message.payload.message)"
+                throw "runner error for ${text}: $($event.message.payload.stage)/$($event.message.payload.api) win32=$($event.message.payload.win32_error): $($event.message.payload.message)"
             } elseif ([string]$event.message.type -eq 'exit') {
                 $sawExit = $true
                 if ([int]$event.message.payload.code -ne 0) { throw "Nonzero workload exit for ${text}: $($event.message.payload.code)" }

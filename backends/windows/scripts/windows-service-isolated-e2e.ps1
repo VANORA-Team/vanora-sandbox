@@ -16,7 +16,20 @@ param(
     [string]$ManifestPath
 )
 $ErrorActionPreference = 'Stop'
-$taskProjectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# Windows PowerShell 5.1 does not always preload the assembly containing
+# ProtectedData, while pwsh commonly does. Load the framework assembly before
+# the DPAPI fixture is created so the same administrator script works in both.
+try { Add-Type -AssemblyName System.Security.Cryptography.ProtectedData -ErrorAction Stop }
+catch { Add-Type -AssemblyName System.Security -ErrorAction Stop }
+function Convert-BytesToHex([byte[]]$Bytes) {
+    # Windows PowerShell 5.1 has no [Convert]::ToHexString; keep the
+    # administrator validation script compatible with both 5.1 and pwsh.
+    return ([BitConverter]::ToString($Bytes) -replace '-', '').ToLowerInvariant()
+}
+function Read-Json([string]$Path) {
+    return ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+$taskProjectRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 $taskReportPath = if ($ManifestPath) {[IO.Path]::GetFullPath($ManifestPath)} else {Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'}
 if ($ManifestPath -and -not $CleanupOnly) {throw 'ManifestPath is only supported for owned cleanup.'}
 
@@ -142,7 +155,7 @@ function Wait-Ready([string]$Name,[string]$Path,[string]$PreviousInstance='') {
     $deadline=[DateTime]::UtcNow.AddSeconds(90)
     do {
         if (Test-Path -LiteralPath $Path) {
-            $state=Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            $state=Read-Json $Path
             if ([string]$state.instance_id -ne $PreviousInstance) {
                 if ($state.lifecycle -eq 'degraded') { throw "startup degraded: $($state.error_stage)/$($state.error_api) win32=$($state.error_win32_error)" }
                 $scm=[SandboxScmNative]::Status($Name)
@@ -180,7 +193,7 @@ function Remove-TemporaryProfile($Owned) {
     [SandboxScmNative]::DeleteOwnedUserProfile($Owned.sid)
 }
 if ($CleanupOnly) {
-    $saved=Get-Content -LiteralPath $taskReportPath -Raw | ConvertFrom-Json
+    $saved=Read-Json $taskReportPath
     try {
     $id=[guid]::ParseExact($saved.id,'N').ToString('N')
     $expected=Join-Path ([IO.Path]::GetFullPath($env:ProgramData)) "sandbox-service-e2e-$id"
@@ -194,11 +207,11 @@ if ($CleanupOnly) {
         if ($service.name -notin @("AgentSandboxTiming-$id","AgentSandboxProvisioned-$id") -or $null -ne [SandboxScmNative]::Status($service.name)) { throw 'cleanup requires absent owned services' }
     }
     $recovery=Join-Path $expected 'state/recovery.json'
-    if ((Test-Path -LiteralPath $recovery) -and @((Get-Content -LiteralPath $recovery -Raw | ConvertFrom-Json).leases).Count -ne 0) { throw 'live recovery records require broker reconciliation' }
+    if ((Test-Path -LiteralPath $recovery) -and @((Read-Json $recovery).leases).Count -ne 0) { throw 'live recovery records require broker reconciliation' }
     [SandboxScmNative]::DeleteEmptyNetworkNamespace("AgentSandbox-scm-e2e-$id")
     $hash=[Security.Cryptography.SHA256]::Create()
     try {$workspaceDigest=$hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("workspace$([char]0)$((Join-Path $expected 'workspace').ToUpperInvariant())"))}finally{$hash.Dispose()}
-    $workspaceName='AgentSandbox-workspace-'+[Convert]::ToHexString($workspaceDigest).ToLowerInvariant()
+    $workspaceName='AgentSandbox-workspace-'+(Convert-BytesToHex $workspaceDigest)
     $workspaceGroup=Get-LocalGroup -Name $workspaceName -ErrorAction SilentlyContinue
     if ($workspaceGroup) {
         if ($workspaceGroup.Description -ne 'windows-agent-sandbox capability') {throw 'workspace group ownership mismatch'}
@@ -235,7 +248,7 @@ if ($CleanupOnly) {
 # Retain an earlier failed deployment manifest before starting a fresh run.
 # Its protected fixture and account must remain discoverable across retries.
 if (Test-Path -LiteralPath $taskReportPath) {
-    $prior=Get-Content -LiteralPath $taskReportPath -Raw | ConvertFrom-Json
+    $prior=Read-Json $taskReportPath
     if ($prior.cleanup_ok -eq $false) {
         $priorId=[guid]::ParseExact($prior.id,'N').ToString('N')
         $retained=Join-Path $taskProjectRoot 'target/windows-service-retained'
@@ -247,6 +260,7 @@ if (Test-Path -LiteralPath $taskReportPath) {
 $taskId=[guid]::NewGuid().ToString('N')
 $taskOwner="AS-SCM-$taskId"
 $taskEvidenceRoot=Join-Path $taskProjectRoot "target/windows-service-evidence/$taskId"
+$null=New-Item -ItemType Directory -Path $taskEvidenceRoot -Force
 $taskRoot=Join-Path $env:ProgramData "sandbox-service-e2e-$taskId"
 $taskServices=[Collections.Generic.List[object]]::new()
 $taskAccounts=[Collections.Generic.List[object]]::new()
@@ -259,7 +273,7 @@ $taskCanonicalWorkspace=$taskWorkspace.ToUpperInvariant()
 $taskHash=[Security.Cryptography.SHA256]::Create()
 try { $taskWorkspaceDigest=$taskHash.ComputeHash([Text.Encoding]::UTF8.GetBytes("workspace$([char]0)$taskCanonicalWorkspace")) }
 finally { $taskHash.Dispose() }
-$taskWorkspaceGroup='AgentSandbox-workspace-'+[Convert]::ToHexString($taskWorkspaceDigest).ToLowerInvariant()
+$taskWorkspaceGroup='AgentSandbox-workspace-'+(Convert-BytesToHex $taskWorkspaceDigest)
 if (Get-LocalGroup -Name $taskWorkspaceGroup -ErrorAction SilentlyContinue) { throw 'workspace capability group already exists' }
 New-Item -ItemType Directory -Path $taskRoot | Out-Null
 $taskAcl=[Security.AccessControl.DirectorySecurity]::new()
@@ -332,7 +346,7 @@ try {
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
         if ($status.CurrentState -ne 1 -or $stopCheckpoints.Count -lt 2 -or -not (Test-Path -LiteralPath $taskSlowCleanup)) { throw 'stop checkpoint/cleanup failure' }
-        if ((Get-Content -LiteralPath $taskSlowState -Raw | ConvertFrom-Json).lifecycle -ne 'stopped') { throw 'missing stopped marker' }
+        if ((Read-Json $taskSlowState).lifecycle -ne 'stopped') { throw 'missing stopped marker' }
         $taskCases.Add(@{case='long-start-and-stop';status='passed';start_checkpoints=@($startCheckpoints);stop_checkpoints=@($stopCheckpoints)})
     }
     if ($Scope -ne 'Timing') {
@@ -367,7 +381,7 @@ try {
         if ([SandboxScmNative]::Recovery($taskName) -ne '86400:1:5000:1:30000:0:0') { throw 'broker recovery policy readback mismatch' }
         & sc.exe start $taskName | Out-Null
         $failed=Wait-State $taskName 1
-        $failedMarker=Get-Content -LiteralPath $taskServiceState -Raw | ConvertFrom-Json
+        $failedMarker=Read-Json $taskServiceState
         if ($failed.Win32ExitCode -eq 0 -or $failedMarker.lifecycle -ne 'degraded') { throw 'bad runner hash did not fail closed' }
         Start-Sleep -Seconds 6
         if (([SandboxScmNative]::Status($taskName)).CurrentState -ne 1) { throw 'configuration failure restarted unexpectedly' }
@@ -388,6 +402,25 @@ try {
             throw 'fresh Ready recovery audit was not empty'
         }
         $taskCases.Add(@{case='read-only-recovery-audit';status='passed';summary=$audit})
+        if ($ReadIsolationBackend -eq 'app-container') {
+            $savedFrontendPipe=$env:SANDBOX_FRONTEND_CONTROL_PIPE
+            $savedFrontendWorkspace=$env:SANDBOX_FRONTEND_WORKSPACE
+            try {
+                $env:SANDBOX_FRONTEND_CONTROL_PIPE="\\.\pipe\agent-sandbox-scm-e2e-$taskId"
+                $env:SANDBOX_FRONTEND_WORKSPACE=$taskWorkspace
+                $adapterLogPath=Join-Path $taskEvidenceRoot 'frontend-adapter-test.log'
+                $adapterCommand="cargo test --locked --package windows-agent-sandbox --test windows_frontend_adapter -- --ignored --nocapture > `"$adapterLogPath`" 2>&1"
+                & cmd.exe /d /c $adapterCommand
+                $adapterExit = $LASTEXITCODE
+                if ($adapterExit -ne 0) { throw "frontend adapter authenticated service E2E failed (exit $adapterExit)" }
+            } finally {
+                $env:SANDBOX_FRONTEND_CONTROL_PIPE=$savedFrontendPipe
+                $env:SANDBOX_FRONTEND_WORKSPACE=$savedFrontendWorkspace
+            }
+            $taskCases.Add(@{case='frontend-adapter-control-pipe';status='passed';backend='windows';transport='authenticated-control-pipe'})
+        } else {
+            $taskCases.Add(@{case='frontend-adapter-control-pipe';status='skipped';reason='snapshot-acl restricted-token service adapter requires separate GUI/process compatibility gate'})
+        }
         $postureJson=& $taskBroker '--print-security-posture' '--config' $taskConfigPath
         if ($LASTEXITCODE -ne 0) { throw 'security posture command failed' }
         $postureText=$postureJson -join [Environment]::NewLine
@@ -401,7 +434,7 @@ try {
         $taskCases.Add(@{case='redacted-security-posture';status='passed';summary=$posture})
         $sequenceReport=Join-Path $taskState 'sequential-result.json'
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -ReportPath $sequenceReport
-        $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Get-Content -LiteralPath $sequenceReport -Raw | ConvertFrom-Json)})
+        $taskCases.Add(@{case='provisioned-multi-workload';status='passed';result=(Read-Json $sequenceReport)})
         $parallelReports=@(1,2 | ForEach-Object { Join-Path $taskState "parallel-$_.json" })
         $parallelClients=[Collections.Generic.List[object]]::new()
         for ($parallelIndex=0; $parallelIndex -lt $parallelReports.Count; $parallelIndex++) {
@@ -416,7 +449,7 @@ try {
             if (-not $client.WaitForExit(120000) -or $client.ExitCode -ne 0) { throw 'parallel session client failed' }
             $client.Dispose()
         }
-        $parallelResults=@($parallelReports | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
+        $parallelResults=@($parallelReports | ForEach-Object { Read-Json $_ })
         if (@($parallelResults | Where-Object { $_.status -ne 'passed' }).Count -ne 0) { throw 'parallel session report failed' }
         $taskCases.Add(@{case='provisioned-parallel-sessions';status='passed';results=$parallelResults})
         $profileRecordPath=Join-Path $taskState 'service-state.profile-lease.json'
@@ -434,12 +467,12 @@ try {
             if (-not $client.WaitForExit(120000) -or $client.ExitCode -ne 0) { throw 'parallel active client failed' }
             $client.Dispose()
         }
-        $parallelActiveResults=@($parallelActiveReports | ForEach-Object { Get-Content -LiteralPath $_ -Raw | ConvertFrom-Json })
+        $parallelActiveResults=@($parallelActiveReports | ForEach-Object { Read-Json $_ })
         $parallelActiveWorkloads=@($parallelActiveResults | ForEach-Object { Get-Process -Id $_.observations[0].workload_pid })
-        $parallelJournal=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        $parallelJournal=Read-Json $taskRecoveryPath
         if (@($parallelJournal.leases).Count -ne 2) { throw 'expected two active recovery leases' }
         foreach ($parallelWorkload in $parallelActiveWorkloads) { [void]$parallelWorkload.Handle }
-        $parallelProfile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        $parallelProfile=Read-Json $profileRecordPath
         $parallelGuardian=Get-Process -Id $parallelProfile.guardian_pid
         [void]$parallelGuardian.Handle
         $parallelStatus=[SandboxScmNative]::Status($taskName)
@@ -455,7 +488,7 @@ try {
         if (-not $parallelGuardian.WaitForExit(30000) -or $parallelGuardian.ExitCode -ne 0) { throw 'parallel profile guardian did not unload' }
         $parallelGuardian.Dispose()
         $parallelRecovered=Wait-Ready $taskName $taskServiceState $ready.instance_id
-        $parallelAfter=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        $parallelAfter=Read-Json $taskRecoveryPath
         if (@($parallelAfter.leases).Count -ne 0) { throw 'parallel stale leases survived recovery' }
         foreach ($parallelLease in $parallelJournal.leases) {
             if (Test-Path -LiteralPath $parallelLease.temp_path) { throw 'parallel stale temp survived recovery' }
@@ -468,20 +501,20 @@ try {
             $env:PATH=(@($taskPythonRoot,$taskNodeRoot,$savedPath) -join ';')
             & (Join-Path $PSScriptRoot 'windows-compatibility-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -BrokerBinary $taskBroker -IncludeConPty -ReportPath $compatibilityReport
         } finally { $env:PATH=$savedPath }
-        $taskCases.Add(@{case='provisioned-compatibility-matrix';status='passed';result=(Get-Content -LiteralPath $compatibilityReport -Raw | ConvertFrom-Json)})
+        $taskCases.Add(@{case='provisioned-compatibility-matrix';status='passed';result=(Read-Json $compatibilityReport)})
         $activeReport=Join-Path $taskState 'active-result.json'
         # The SCM recovery policy permits two automatic restarts. The first
         # restart was consumed by parallel-session-crash-recovery above, so
         # this loop contributes the second and final consecutive crash.
         foreach ($crashIteration in @(2)) {
         & (Join-Path $PSScriptRoot 'windows-control-e2e.ps1') -ConfigPath $taskConfigPath -Workspace $taskWorkspace -Mode LeaveActive -ReportPath $activeReport
-        $active=Get-Content -LiteralPath $activeReport -Raw | ConvertFrom-Json
+        $active=Read-Json $activeReport
         $workload=Get-Process -Id $active.observations[0].workload_pid
         [void]$workload.Handle
-        $journal=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        $journal=Read-Json $taskRecoveryPath
         if (@($journal.leases).Count -ne 1) { throw 'expected one active recovery lease' }
         $oldLease=$journal.leases[0]
-        $profile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        $profile=Read-Json $profileRecordPath
         if ($profile.phase -ne 'loaded' -or $profile.account_sid -ne $taskOffline.sid) {throw 'profile guardian was not loaded for the expected account'}
         $guardian=Get-Process -Id $profile.guardian_pid
         [void]$guardian.Handle
@@ -499,7 +532,7 @@ try {
         if (-not $guardian.WaitForExit(30000) -or $guardian.ExitCode -ne 0) {throw 'guardian did not pair its profile unload after owner death'}
         $guardian.Dispose()
         $recovered=Wait-Ready $taskName $taskServiceState $ready.instance_id
-        $after=Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json
+        $after=Read-Json $taskRecoveryPath
         if (@($after.leases).Count -ne 0 -or (Test-Path -LiteralPath $oldLease.temp_path)) { throw 'stale resources survived recovery' }
         $taskCases.Add(@{case='automatic-crash-recovery-with-workload';iteration=$crashIteration;status='passed';old_instance=$ready.instance_id;new_instance=$recovered.instance_id;old_session=$active.session_id;profile_lease_id=$profile.lease_id;guardian_pid=$profile.guardian_pid;guardian_unload_exit=0})
         $ready=$recovered
@@ -510,11 +543,11 @@ try {
         [void]$finalProcess.Handle
         & sc.exe stop $taskName | Out-Null
         $stopped=Wait-State $taskName 1
-        $state=Get-Content -LiteralPath $taskServiceState -Raw | ConvertFrom-Json
+        $state=Read-Json $taskServiceState
         if ($state.lifecycle -ne 'stopped' -or $stopped.Win32ExitCode -ne 0) { throw 'clean broker stop failed' }
         if (-not $finalProcess.WaitForExit(10000)) {throw 'clean stop process did not exit'}
         $finalProcess.Dispose()
-        $profile=Get-Content -LiteralPath $profileRecordPath -Raw | ConvertFrom-Json
+        $profile=Read-Json $profileRecordPath
         if ($profile.phase -ne 'unloaded') {throw 'normal stop did not confirm profile unload'}
         $taskCases.Add(@{case='post-recovery-workloads-and-clean-stop';status='passed'})
     }
@@ -535,12 +568,12 @@ finally {
     # DPAPI credential or arbitrary files produced by a workload.
     New-Item -ItemType Directory -Path $taskEvidenceRoot -Force | Out-Null
     if ($taskState -and (Test-Path -LiteralPath $taskState)) {
-        Get-ChildItem -LiteralPath $taskState -File | Where-Object { $_.Extension -in @('.json','.jsonl') } | Copy-Item -Destination $taskEvidenceRoot
+        Get-ChildItem -LiteralPath $taskState -File | Where-Object { $_.Extension -in @('.json','.jsonl','.log') } | Copy-Item -Destination $taskEvidenceRoot
     }
     try {
         if ($taskCleanupErrors.Count -ne 0) { throw 'service cleanup incomplete; retaining owned resources' }
         if ($taskRecoveryPath -and (Test-Path -LiteralPath $taskRecoveryPath)) {
-            if (@((Get-Content -LiteralPath $taskRecoveryPath -Raw | ConvertFrom-Json).leases).Count -ne 0) { throw 'recovery journal is nonempty; retaining owned credentials/resources' }
+            if (@((Read-Json $taskRecoveryPath).leases).Count -ne 0) { throw 'recovery journal is nonempty; retaining owned credentials/resources' }
         }
         [SandboxScmNative]::DeleteEmptyNetworkNamespace($taskNetworkGroup)
         $workspaceGroup=Get-LocalGroup -Name $taskWorkspaceGroup -ErrorAction SilentlyContinue

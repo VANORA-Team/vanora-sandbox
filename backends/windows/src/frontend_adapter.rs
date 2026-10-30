@@ -342,9 +342,13 @@ fn map_error(error: crate::error::SandboxError) -> FrontendError {
         crate::error::ErrorStage::Terminate => ErrorStage::Recovery,
         _ => ErrorStage::Configuration,
     };
+    let message = match error.win32_error {
+        Some(code) => format!("{}: {} (Win32 error {code})", error.api, error.message),
+        None => format!("{}: {}", error.api, error.message),
+    };
     FrontendError {
         stage,
-        message: format!("{}: {}", error.api, error.message),
+        message,
         backend: Some(BackendKind::Windows),
         retryable: matches!(error.stage, crate::error::ErrorStage::Ipc),
     }
