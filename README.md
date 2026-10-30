@@ -154,6 +154,10 @@ PACKAGES` 而返回 Access Denied。service 默认使用普通 AppContainer，�
 PowerShell、Python、Node 和 CNG/DLL 的兼容性；LPAC 部署必须显式 stage runtime
 dependencies 和 read roots，不能自动放宽到 ambient grants。
 
+Control listener 的原生测试还会核对 dispatch 收到的 peer SID、PID 和 integrity。身份
+来自每条 pipe message 的有效 impersonation token，并在 broker 恢复自己的线程 token
+后再进入 dispatch；不会用客户端 PID 的 primary token 代替 pipe 身份。
+
 ### Service 启动诊断
 
 broker 在读取配置前向显式绝对 config 路径的父目录写入 `bootstrap-state.json` 和

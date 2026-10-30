@@ -3,7 +3,9 @@
 #![cfg(windows)]
 // Match the library API: SandboxError deliberately carries structured metadata.
 #![allow(clippy::result_large_err)]
-use agent_sandbox::control::{ControlFrame, ControlMessage, ControlReply, ControlReplyFrame};
+use agent_sandbox::control::{
+    ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply, ControlReplyFrame,
+};
 use agent_sandbox::ipc::{IpcFrame, IpcMessage};
 use agent_sandbox::service_host::ServiceControlListener;
 use agent_sandbox::windows_backend::{
@@ -309,6 +311,34 @@ fn listener_shutdown_waits_for_inflight_dispatch_before_releasing_handle() {
         .unwrap();
     drop(client);
     drop(ControlPipeServer::create(&name, own_sid(), 1).unwrap());
+}
+
+#[test]
+fn listener_dispatch_receives_effective_authenticated_peer_identity() {
+    let name = format!(r"\\.\pipe\sandbox-effective-peer-{}", Uuid::new_v4());
+    let sid = own_sid();
+    let server = ControlPipeServer::create(&name, sid.clone(), 1).unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(None::<ControlPeerIdentity>));
+    let captured_dispatch = Arc::clone(&captured);
+    let mut listener = ServiceControlListener::prepare(server, move |peer, _| {
+        *captured_dispatch.lock().unwrap() = Some(peer.clone());
+        Ok(ControlReply::Accepted)
+    })
+    .unwrap();
+    listener.activate().unwrap();
+    let mut client = connect(&name);
+    hello(&mut client);
+    assert_eq!(reply(&mut client).reply, ControlReply::Accepted);
+    let peer = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("authenticated peer");
+    assert_eq!(peer.user_sid, sid);
+    assert_ne!(peer.pid, 0);
+    assert!(peer.integrity_level > 0);
+    stop_bounded(listener);
+    drop(client);
 }
 
 #[test]

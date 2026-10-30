@@ -44,6 +44,9 @@
   System32 runtime dependency chain 缺少 ambient `ALL APPLICATION PACKAGES` 读取；不
   自动放宽 ACL，LPAC 产品部署必须先 stage 依赖并注册 read roots。普通 AppContainer
   继续作为 service 默认后端，保障现有工具矩阵兼容。
+- Control listener 增加原生回调证据：dispatch 收到的 peer SID/integrity 来自每条 pipe
+  message 的有效 impersonation token，listener 测试核对 SID、PID 和 integrity；服务不
+  以 PID primary token 替代有效 pipe 身份。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |
