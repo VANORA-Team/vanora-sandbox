@@ -58,6 +58,8 @@ symlink/reparse point、非普通文件以及 SHA-256 不匹配的 runner。mark
   restore 检测外部 drift 后同样拒绝覆盖。
 - coordinator health check 会主动检查 shared ledger 的 expected DACL；运行期间发生
   外部 ACL drift 时服务健康状态失败并保持 fail-closed。
+- coordinator health check 每 5 秒节流验证 active WFP plans，使 rule/profile drift 在
+  运行期被发现，而不是等到下一个 Spawn。
 - `ConPty`/`ConPtyStreams` 提供 Windows pseudoconsole RAII 和 resize；`ProcessSpec.tty=true` 走 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`，失败时不会降级成普通 pipe，stderr 与 pseudoconsole 合并到 stdout。
 - `NamedPipeServer::runner_handshake` 读取有超时的 overlapped IPC frame，要求首帧 session id、runner PID、policy hash 和 image hash 全部匹配后才接受 runner；`write_frame` 同样受 frame 上限和 I/O timeout 约束。
 - `RestrictedToken::from_account_token` 只能从 broker 持有的 `AccountToken` 派生 primary restricted token，隔离了裸 HANDLE 和 Agent 请求。

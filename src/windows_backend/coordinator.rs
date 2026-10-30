@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::SessionId;
@@ -193,6 +193,7 @@ pub struct WindowsCoordinatorBackend {
     setup: Mutex<Option<ProvisioningState>>,
     leases: Mutex<BTreeMap<SessionId, WindowsLease>>,
     acl_mutation: Mutex<()>,
+    firewall_health: Mutex<Option<Instant>>,
     startup_ready: AtomicBool,
 }
 
@@ -240,6 +241,7 @@ impl WindowsCoordinatorBackend {
             setup: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
             acl_mutation: Mutex::new(()),
+            firewall_health: Mutex::new(None),
             startup_ready: AtomicBool::new(false),
         }
     }
@@ -1015,7 +1017,36 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
     }
     fn health_check(&self) -> Result<(), SandboxError> {
         self.account_token.profile_health()?;
-        verify_shared_acl_drift()
+        verify_shared_acl_drift()?;
+        let should_verify_firewall = {
+            let mut last = self.firewall_health.lock().map_err(|_| {
+                backend_error(ErrorStage::Firewall, "firewall health lock poisoned")
+            })?;
+            if last.is_some_and(|timestamp| timestamp.elapsed() < Duration::from_secs(5)) {
+                false
+            } else {
+                *last = None;
+                true
+            }
+        };
+        if should_verify_firewall {
+            let plans = self
+                .leases
+                .lock()
+                .map_err(|_| {
+                    backend_error(ErrorStage::Firewall, "coordinator lease store poisoned")
+                })?
+                .values()
+                .filter_map(|lease| lease.firewall_plan.clone())
+                .collect::<Vec<_>>();
+            for plan in plans {
+                self.firewall.verify(&plan)?;
+            }
+            *self.firewall_health.lock().map_err(|_| {
+                backend_error(ErrorStage::Firewall, "firewall health lock poisoned")
+            })? = Some(Instant::now());
+        }
+        Ok(())
     }
 
     fn active_session_ids(&self) -> Result<BTreeSet<SessionId>, SandboxError> {
