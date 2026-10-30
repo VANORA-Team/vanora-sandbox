@@ -9,7 +9,12 @@
     manifest and resources for diagnosis instead of forgetting recovery state.
 #>
 [CmdletBinding()]
-param([ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',[switch]$CleanupOnly,[string]$ManifestPath)
+param(
+    [ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',
+    [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
+    [switch]$CleanupOnly,
+    [string]$ManifestPath
+)
 $ErrorActionPreference = 'Stop'
 $taskProjectRoot = Split-Path -Parent $PSScriptRoot
 $taskReportPath = if ($ManifestPath) {[IO.Path]::GetFullPath($ManifestPath)} else {Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'}
@@ -355,7 +360,7 @@ try {
             environment=@{allow=@()}
         }
         Write-Json $taskPolicyCatalogPath @{schema_version=1;policies=@(@{id='workspace';allowed_user_sids=@($taskControllerSid);policy=$taskPolicy})}
-        Write-Json $taskConfigPath @{schema_version=2;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;policy_catalog_path=$taskPolicyCatalogPath;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=$taskControllerSid;control_min_integrity_level=8192;read_isolation_backend='app-container';read_isolation_interval_ms=100}
+        Write-Json $taskConfigPath @{schema_version=2;runtime_version='0.1.0';marker_path=$taskMarkerPath;runner_path=$taskRunner;protected_password_path=$taskPasswordPath;account_name=$taskOffline.name;account_domain='.';temp_root=(Join-Path $taskRoot 'sandbox-temp');recovery_registry=$taskRecoveryPath;capability_registry=$taskCapabilityPath;service_state=$taskServiceState;firewall_group=$taskNetworkGroup;policy_catalog_path=$taskPolicyCatalogPath;control_pipe_name="\\.\pipe\agent-sandbox-scm-e2e-$taskId";control_user_sid=$taskControllerSid;control_min_integrity_level=8192;read_isolation_backend=$ReadIsolationBackend;read_isolation_interval_ms=100}
         if ($null -ne [SandboxScmNative]::Status($taskName)) { throw 'provisioned service already exists' }
         $taskServices.Add(@{name=$taskName;binary=$taskBroker})
         Invoke-Binary $taskBroker @('--install-service','--service-name',$taskName,'--config',$taskConfigPath)
@@ -390,7 +395,7 @@ try {
             throw 'security posture exposed a sensitive field'
         }
         $posture=$postureText | ConvertFrom-Json
-        if ([string]$posture.enforcement -ne 'partial' -or [string]$posture.read_isolation_backend -ne 'app-container' -or [int]$posture.compatibility_case_count -lt 6) {
+        if ([string]$posture.enforcement -ne 'partial' -or [string]$posture.read_isolation_backend -ne $ReadIsolationBackend -or [int]$posture.compatibility_case_count -lt 6) {
             throw 'security posture summary was incomplete'
         }
         $taskCases.Add(@{case='redacted-security-posture';status='passed';summary=$posture})
