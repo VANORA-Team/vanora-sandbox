@@ -48,6 +48,8 @@ pub struct RecoveryLease {
     #[serde(default)]
     pub app_container_name: Option<String>,
     #[serde(default)]
+    pub pending_app_container_name: Option<String>,
+    #[serde(default)]
     pub app_container_sid: Option<String>,
     #[serde(default)]
     pub loopback_exemption_owned: bool,
@@ -204,6 +206,20 @@ impl RecoveryProgress {
 }
 
 fn validate_lease_identity(lease: &RecoveryLease) -> Result<(), SandboxError> {
+    for name in [
+        lease.app_container_name.as_deref(),
+        lease.pending_app_container_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !name.starts_with("AgentSandbox-AC-")
+            || name.len() != 48
+            || !name[16..].bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(recovery_error("invalid AppContainer profile binding"));
+        }
+    }
     if lease.loopback_exemption_owned
         && !lease
             .app_container_sid
@@ -324,6 +340,7 @@ mod tests {
             window_station_name: None,
             window_station_descriptor: None,
             app_container_name: None,
+            pending_app_container_name: None,
             app_container_sid: None,
             loopback_exemption_owned: false,
             runner_pid: None,
@@ -405,6 +422,18 @@ mod tests {
             restored.leases[0].pending_acl_snapshots[0].path,
             r"C:\Temp\new-secret.txt"
         );
+    }
+
+    #[test]
+    fn pending_appcontainer_profile_binding_is_owned_and_validated() {
+        let mut lease = lease(Uuid::new_v4());
+        lease.pending_app_container_name =
+            Some(format!("AgentSandbox-AC-{}", lease.session_id.simple()));
+        RecoveryRegistry::empty()
+            .upsert(lease.clone())
+            .expect("owned pending profile");
+        lease.pending_app_container_name = Some("foreign-profile".into());
+        assert!(RecoveryRegistry::empty().upsert(lease).is_err());
     }
 
     #[test]

@@ -173,6 +173,7 @@ struct WindowsLease {
     deny_write_materialization: Option<ReadMaterialization>,
     read_monitor: Option<ReadIsolationMonitor>,
     app_container: Option<Arc<Mutex<AppContainerReadIsolation>>>,
+    pending_app_container_name: Option<String>,
     app_container_monitor: Option<AppContainerReadMonitor>,
     loopback_exemption_owned: bool,
     lifecycle: LeaseLifecycle,
@@ -386,6 +387,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     deny_write_materialization: None,
                     read_monitor: None,
                     app_container: None,
+                    pending_app_container_name: None,
                     app_container_monitor: None,
                     loopback_exemption_owned: false,
                     lifecycle: LeaseLifecycle::Provisioning,
@@ -511,13 +513,39 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })?;
             }
             ReadIsolationBackendKind::AppContainer => {
+                let setup = self.setup_snapshot()?;
+                let profile_name = super::AppContainerProfile::owned_name(session_id);
+                self.with_lease_mut(session_id, |lease| {
+                    lease.pending_app_container_name = Some(profile_name.clone());
+                    Ok(())
+                })?;
+                self.persist_recovery(session_id)?;
+                let read_materialization =
+                    materialize_deny_read(policy, &self.config.read_materializer)?;
+                let mut protected_paths = BTreeSet::new();
+                protected_paths.extend(policy.policy.read_roots.iter().cloned());
+                protected_paths.extend(policy.policy.write_roots.iter().cloned());
+                protected_paths.extend(read_materialization.deny_paths.iter().cloned());
+                protected_paths.insert(setup.runner.path.to_string_lossy().into_owned());
+                if let Some(temp) = self.with_lease_mut(session_id, |lease| {
+                    Ok(lease
+                        .temp
+                        .as_ref()
+                        .map(|temp| temp.path().to_string_lossy().into_owned()))
+                })? {
+                    protected_paths.insert(temp);
+                }
+                let pending = protected_paths
+                    .iter()
+                    .map(|path| AclSnapshot::capture(path))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.journal_pending_acl(session_id, &pending)?;
                 let (mut isolation, read_materialization) = AppContainerReadIsolation::for_account(
                     session_id,
                     policy,
                     &self.config.read_materializer,
                     &self.account_token,
                 )?;
-                let setup = self.setup_snapshot()?;
                 isolation.grant_runtime_path(&setup.runner.path.to_string_lossy(), false)?;
                 self.with_lease_mut(session_id, |lease| {
                     if let Some(temp) = &lease.temp {
@@ -532,12 +560,14 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     Duration::from_millis(self.config.read_isolation_interval_ms),
                 )?;
                 self.with_lease_mut(session_id, |lease| {
-                    lease.policy_hash = Some(policy.policy_hash.clone());
                     lease.read_materialization = Some(read_materialization);
                     lease.app_container = Some(isolation);
+                    lease.pending_app_container_name = None;
+                    lease.pending_acl_snapshots.clear();
                     lease.app_container_monitor = Some(monitor);
                     Ok(())
                 })?;
+                self.persist_recovery(session_id)?;
             }
             ReadIsolationBackendKind::Mxc => {
                 // MXC has a dedicated backend boundary. Never silently fall
@@ -897,6 +927,13 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 }
             }
         }
+        if let Some(profile_name) = owned.pending_app_container_name.take() {
+            if let Err(error) =
+                AppContainerReadIsolation::delete_profile(&profile_name, &self.account_token)
+            {
+                first_error.get_or_insert(error);
+            }
+        }
         if let Some(plan) = owned.firewall_plan.take() {
             // Firewall rules are account-scoped and may be shared by more
             // than one session. Only remove the rule prefix when no other
@@ -911,6 +948,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 if let Err(error) = self.firewall.remove(&plan) {
                     first_error.get_or_insert(error);
                 }
+            }
+        }
+        for snapshot in owned.pending_acl_snapshots.iter().rev() {
+            if let Err(error) = snapshot.restore() {
+                first_error.get_or_insert(error);
             }
         }
         for snapshot in owned.acl_snapshots.iter().rev() {
@@ -1139,6 +1181,13 @@ impl WindowsCoordinatorBackend {
                     failed.get_or_insert(error);
                 }
             }
+            if let Some(profile_name) = &lease.pending_app_container_name {
+                if let Err(error) =
+                    AppContainerReadIsolation::delete_profile(profile_name, &self.account_token)
+                {
+                    failed.get_or_insert(error);
+                }
+            }
             if !capability_recovered.contains(&lease.session_id) {
                 if let Err(error) = self
                     .capabilities
@@ -1208,6 +1257,7 @@ impl WindowsCoordinatorBackend {
                     .transpose()?
                     .flatten(),
                 app_container_name,
+                pending_app_container_name: lease.pending_app_container_name.clone(),
                 app_container_sid,
                 loopback_exemption_owned: lease.loopback_exemption_owned,
                 runner_pid: lease.runner_pid,

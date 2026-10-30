@@ -18,6 +18,10 @@
   `pending_acl_snapshots` intent：恢复记录先绑定 policy hash，再执行 SetNamedSecurityInfo，
   成功后转入正式 snapshots。AppContainer profile 创建本身仍有 provider-level 资源窗口，
   因此仍保持 partial enforcement 声明。
+- AppContainer profile 创建现在先记录受控 `pending_app_container_name`，并将 profile
+  初始化涉及的 read/write/deny/runtime/temp 对象快照写入同一 intent；启动或当前进程
+  cleanup 会删除半创建 profile、恢复 pending DACL，再继续正式 lease cleanup。profile
+  provider 自身的内核原子性仍依赖 Windows API，不能宣称跨断电事务。
 
 | Commit | 阶段 | 已落地能力 |
 | --- | --- | --- |

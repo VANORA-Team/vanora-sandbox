@@ -36,6 +36,10 @@ pub struct AppContainerProfile {
 }
 
 impl AppContainerProfile {
+    pub(crate) fn owned_name(session_id: Uuid) -> String {
+        format!("AgentSandbox-AC-{}", session_id.simple())
+    }
+
     pub(crate) fn create_for_account(
         session_id: Uuid,
         account: &super::AccountToken,
@@ -46,7 +50,7 @@ impl AppContainerProfile {
         Ok(profile)
     }
     pub fn create(session_id: Uuid) -> Result<Self, SandboxError> {
-        let name = format!("AgentSandbox-AC-{}", session_id.simple());
+        let name = Self::owned_name(session_id);
         let mut raw = null_mut();
         // Derivation does not check profile existence. Always create first;
         // a UUID collision/pre-existing profile is an error, not ownership.
