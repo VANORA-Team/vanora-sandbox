@@ -64,7 +64,11 @@ fn wfp_layer_schema_or_explicit_privilege_gate_is_recorded() {
         Err(error) => panic!("{error:?}"),
     };
     std::fs::write(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/windows-wfp-schema.json"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("target/windows-wfp-schema.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();
@@ -133,8 +137,11 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
     let backend = agent_sandbox::windows_backend::WfpBackend::new(&group).unwrap();
     let foreign_group = format!("{group}-foreign");
     let foreign = agent_sandbox::windows_backend::WfpBackend::new(&foreign_group).unwrap();
-    let report_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/windows-wfp-metadata.json");
+    let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root")
+        .join("target/windows-wfp-metadata.json");
     // Preserve the preceding manifest until its exact test namespace is clean.
     // Never use a report to select a production namespace or a different group.
     if elevated() {
@@ -209,7 +216,11 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
         serde_json::json!({"status":"requires-elevation","api":error.api,"code":5,"traffic_enforcement_verified":false})
     };
     std::fs::write(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/windows-wfp-metadata.json"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("target/windows-wfp-metadata.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();

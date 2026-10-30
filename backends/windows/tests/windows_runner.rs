@@ -363,6 +363,9 @@ fn required_compatibility_cases_run_through_pipe_and_conpty() {
     }
     let report = json!({ "scope": "current-user-runner-transport", "isolation_verified": false, "results": results });
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root")
         .join("target/windows-runner-compatibility-report.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));

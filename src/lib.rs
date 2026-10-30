@@ -1,44 +1,354 @@
-//! Core, platform-neutral pieces of the Windows Agent sandbox.
+//! Cross-platform Agent sandbox frontend.
 //!
-//! This crate intentionally does not perform privileged Windows operations.  It
-//! provides the immutable policy snapshot, broker API types, authenticated
-//! runner protocol, and structured failures that the Windows service will use.
-#![allow(clippy::result_large_err)]
+//! This crate owns the portable control contract. Platform backends implement
+//! [`SandboxBackend`] and translate these values into native service, token,
+//! filesystem, network, desktop and process primitives. The frontend never
+//! accepts platform-specific handles, SIDs, ACL masks or executable paths as
+//! authority from an Agent.
 
-//! A caller must not fall back to the ambient user when a broker operation
-//! fails.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use uuid::Uuid;
 
-pub mod api;
-pub mod capability;
-pub mod capability_registry;
-pub mod compatibility;
-pub mod control;
-pub mod coordinator;
-pub mod error;
-pub mod firewall;
-pub mod ipc;
-pub mod policy;
-pub mod policy_catalog;
-pub mod provisioning;
-pub mod read_isolation;
-#[cfg(windows)]
-pub mod recovery;
-pub mod runner;
-pub mod runner_runtime;
-pub mod service_config;
-pub mod service_diagnostics;
-#[cfg(windows)]
-pub mod service_host;
-pub mod service_state;
-pub mod setup;
+pub type SessionId = Uuid;
+pub type WorkloadId = Uuid;
 
-#[cfg(windows)]
-pub mod windows_backend;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendKind {
+    Windows,
+    Linux,
+    Macos,
+    Other,
+}
 
-pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
-pub use control::{
-    ControlFrame, ControlFrameDecoder, ControlMessage, ControlPeerIdentity, ControlReply,
-    ControlReplyFrame,
-};
-pub use error::{ErrorStage, SandboxError};
-pub use policy::{Policy, PolicySnapshot};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Enforcement {
+    Partial,
+    Strong,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Capability {
+    FilesystemWriteIsolation,
+    ReadIsolation,
+    NetworkIsolation,
+    ProcessTreeIsolation,
+    InteractiveDesktop,
+    Pseudoconsole,
+    AuthenticatedControl,
+    CrashRecovery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub backend: BackendKind,
+    pub enforcement: Enforcement,
+    pub capabilities: Vec<Capability>,
+    pub limitations: Vec<String>,
+    pub protocol_version: u32,
+}
+
+impl BackendCapabilities {
+    pub const PROTOCOL_VERSION: u32 = 1;
+
+    pub fn unavailable(backend: BackendKind, limitation: impl Into<String>) -> Self {
+        Self {
+            backend,
+            enforcement: Enforcement::Unavailable,
+            capabilities: Vec::new(),
+            limitations: vec![limitation.into()],
+            protocol_version: Self::PROTOCOL_VERSION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPolicy {
+    pub mode: NetworkMode,
+    pub proxy_ports: Vec<u16>,
+    pub allow_local_binding: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkMode {
+    Offline,
+    ProxyOnly,
+    Unrestricted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLimits {
+    pub max_processes: u32,
+    pub max_output_bytes: u64,
+    pub timeout_ms: u64,
+    pub tty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub workspace: String,
+    pub read_roots: Vec<String>,
+    pub write_roots: Vec<String>,
+    pub deny_read: Vec<String>,
+    pub deny_write: Vec<String>,
+    pub network: NetworkPolicy,
+    pub process: ProcessLimits,
+    pub environment_allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub agent_id: String,
+    pub policy: Policy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub session_id: SessionId,
+    pub policy_hash: String,
+    pub backend: BackendKind,
+    pub enforcement: Enforcement,
+    pub limitations: Vec<String>,
+    /// Backend-owned diagnostics are intentionally returned as names and
+    /// statuses only. SIDs, handles, ACL masks and credentials stay private.
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRequest {
+    pub session_id: SessionId,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub environment: BTreeMap<String, String>,
+    pub tty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workload {
+    pub workload_id: WorkloadId,
+    pub process_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type", content = "payload")]
+pub enum SandboxEvent {
+    Started {
+        workload_id: WorkloadId,
+        process_id: u32,
+    },
+    Stdout {
+        workload_id: WorkloadId,
+        bytes: Vec<u8>,
+    },
+    Stderr {
+        workload_id: WorkloadId,
+        bytes: Vec<u8>,
+    },
+    Exited {
+        workload_id: WorkloadId,
+        code: Option<u32>,
+    },
+    Failed {
+        workload_id: WorkloadId,
+        error: SandboxError,
+    },
+    NoEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxError {
+    pub stage: ErrorStage,
+    pub message: String,
+    pub backend: Option<BackendKind>,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorStage {
+    Configuration,
+    Authorization,
+    Session,
+    Workload,
+    Transport,
+    Recovery,
+    Unsupported,
+}
+
+impl SandboxError {
+    pub fn unsupported(backend: BackendKind, message: impl Into<String>) -> Self {
+        Self {
+            stage: ErrorStage::Unsupported,
+            message: message.into(),
+            backend: Some(backend),
+            retryable: false,
+        }
+    }
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.stage, self.message)
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+/// Native backend contract used by the portable frontend.
+pub trait SandboxBackend {
+    fn capabilities(&self) -> BackendCapabilities;
+    fn create_session(&mut self, request: CreateSessionRequest) -> Result<Session, SandboxError>;
+    fn spawn(&mut self, request: SpawnRequest) -> Result<Workload, SandboxError>;
+    fn poll_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, SandboxError>;
+    fn write_stdin(&mut self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError>;
+    fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), SandboxError>;
+    fn release_session(&mut self, session_id: SessionId) -> Result<(), SandboxError>;
+}
+
+/// Thin frontend coordinator. Policy validation and authorization belong in
+/// the selected backend's trusted broker; this type only enforces the common
+/// session/workload ownership shape at the API boundary.
+#[derive(Debug)]
+pub struct AgentSandbox<B> {
+    backend: B,
+    sessions: BTreeMap<SessionId, Session>,
+}
+
+impl<B: SandboxBackend> AgentSandbox<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.backend.capabilities()
+    }
+
+    pub fn create_session(
+        &mut self,
+        request: CreateSessionRequest,
+    ) -> Result<Session, SandboxError> {
+        let session = self.backend.create_session(request)?;
+        self.sessions.insert(session.session_id, session.clone());
+        Ok(session)
+    }
+
+    pub fn spawn(&mut self, request: SpawnRequest) -> Result<Workload, SandboxError> {
+        self.require_session(request.session_id)?;
+        self.backend.spawn(request)
+    }
+
+    pub fn poll_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, SandboxError> {
+        self.require_session(session_id)?;
+        self.backend.poll_event(session_id)
+    }
+
+    pub fn write_stdin(
+        &mut self,
+        session_id: SessionId,
+        bytes: Vec<u8>,
+    ) -> Result<(), SandboxError> {
+        self.require_session(session_id)?;
+        self.backend.write_stdin(session_id, bytes)
+    }
+
+    pub fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), SandboxError> {
+        self.require_session(session_id)?;
+        self.backend.terminate(session_id, reason)
+    }
+
+    pub fn release_session(&mut self, session_id: SessionId) -> Result<(), SandboxError> {
+        self.require_session(session_id)?;
+        self.backend.release_session(session_id)?;
+        self.sessions.remove(&session_id);
+        Ok(())
+    }
+
+    fn require_session(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        if self.sessions.contains_key(&session_id) {
+            Ok(())
+        } else {
+            Err(SandboxError {
+                stage: ErrorStage::Session,
+                message: "unknown session".into(),
+                backend: Some(self.backend.capabilities().backend),
+                retryable: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontend_rejects_workload_operations_for_unknown_session() {
+        let backend = UnavailableBackend;
+        let mut frontend = AgentSandbox::new(backend);
+        let error = frontend
+            .poll_event(Uuid::new_v4())
+            .expect_err("unknown session");
+        assert_eq!(error.stage, ErrorStage::Session);
+    }
+
+    #[derive(Debug)]
+    struct UnavailableBackend;
+
+    impl SandboxBackend for UnavailableBackend {
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::unavailable(BackendKind::Other, "no backend selected")
+        }
+        fn create_session(
+            &mut self,
+            _request: CreateSessionRequest,
+        ) -> Result<Session, SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+        fn spawn(&mut self, _request: SpawnRequest) -> Result<Workload, SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+        fn poll_event(&mut self, _session_id: SessionId) -> Result<SandboxEvent, SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+        fn write_stdin(
+            &mut self,
+            _session_id: SessionId,
+            _bytes: Vec<u8>,
+        ) -> Result<(), SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+        fn terminate(&mut self, _session_id: SessionId, _reason: &str) -> Result<(), SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+        fn release_session(&mut self, _session_id: SessionId) -> Result<(), SandboxError> {
+            Err(SandboxError::unsupported(
+                BackendKind::Other,
+                "no backend selected",
+            ))
+        }
+    }
+}

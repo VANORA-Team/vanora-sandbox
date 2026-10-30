@@ -113,6 +113,9 @@ mod tests {
         let mut profile = super::super::AppContainerProfile::create(uuid::Uuid::new_v4()).unwrap();
         let sid = profile.sid().to_owned();
         let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
             .join("target/windows-loopback-exemption.json");
         std::fs::write(
             &report_path,

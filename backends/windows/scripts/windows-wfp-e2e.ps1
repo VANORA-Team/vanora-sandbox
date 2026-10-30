@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
-$taskProjectRoot = Split-Path -Parent $PSScriptRoot
+$taskProjectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $taskProjectRoot
 try {
     & cargo test --locked --test windows_firewall -- --nocapture

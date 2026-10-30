@@ -1,0 +1,66 @@
+[package]
+name = "windows-agent-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fail-closed policy and runner protocol for a Windows Agent sandbox"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "agent_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sandbox-broker"
+path = "src/bin/sandbox-broker.rs"
+
+[[bin]]
+name = "sandbox-runner"
+path = "src/bin/sandbox-runner.rs"
+
+[[example]]
+name = "scm-lifecycle-fixture"
+path = "tests/fixtures/scm_lifecycle.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.18", features = ["serde", "v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Rpc",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Services",
+    "Win32_UI_Shell",
+    "Win32_System_Services",
+] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

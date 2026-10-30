@@ -240,6 +240,9 @@ fn actual_case(case: &str) -> (&'static str, u32) {
 }
 fn save_report(case: &str, scope: &str, outcome: (&str, u32)) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root")
         .join("target")
         .join(format!("windows-desktop-{case}.json"));
     std::fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"case":case,"scope":scope,"status":outcome.0,"exit_code":outcome.1,

@@ -314,7 +314,11 @@ fn record(
 }
 fn write_report(report: &Value) {
     std::fs::write(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/windows-wfp-traffic.json"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("target/windows-wfp-traffic.json"),
         serde_json::to_vec_pretty(report).unwrap(),
     )
     .unwrap();
@@ -361,8 +365,11 @@ fn record_udp(
 #[ignore = "administrator; creates and cleans one temporary account/WFP namespace; local traffic only"]
 fn wfp_enforces_real_traffic_for_an_owned_temporary_account() {
     assert!(elevated(), "explicit administrator run required");
-    let previous_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/windows-wfp-traffic.json");
+    let previous_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("target/windows-wfp-traffic.json");
     if let Ok(bytes) = std::fs::read(&previous_path) {
         let previous: Value = serde_json::from_slice(&bytes).unwrap();
         if previous["cleanup_ok"] == false {

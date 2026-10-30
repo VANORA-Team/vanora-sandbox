@@ -16,7 +16,7 @@ param(
     [string]$ManifestPath
 )
 $ErrorActionPreference = 'Stop'
-$taskProjectRoot = Split-Path -Parent $PSScriptRoot
+$taskProjectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $taskReportPath = if ($ManifestPath) {[IO.Path]::GetFullPath($ManifestPath)} else {Join-Path $taskProjectRoot 'target/windows-service-isolated-e2e.json'}
 if ($ManifestPath -and -not $CleanupOnly) {throw 'ManifestPath is only supported for owned cleanup.'}
 
