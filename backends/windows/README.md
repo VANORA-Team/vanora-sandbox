@@ -8,6 +8,12 @@ session/workload contract. `frontend_adapter.rs` provides the typed mapping and
 the native Windows service remains the authority for policy, token, ACL and
 process creation.
 
+The administrator SCM fixture now runs `windows_frontend_adapter.rs` for the
+AppContainer backend. The evidence is kept at the workspace target as
+`windows-frontend-adapter-e2e.json`. A separate `snapshot-acl` run records the
+Restricted Token compatibility boundary; on the current host it fails closed at
+`CreateProcessW` with Win32 267 and cleans all owned resources.
+
 这是《通用 Windows Agent 沙箱设计指南》第一阶段的 Rust 骨架，先实现与
 Windows API 无关的控制面协议：
 

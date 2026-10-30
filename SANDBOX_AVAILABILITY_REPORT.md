@@ -18,10 +18,11 @@
 | Job/stdio/ConPTY | 可用 | 进程树收敛、超时、取消、输出预算和 pipe/ConPTY 矩阵已覆盖。 |
 | 专用账户 profile | 可用 | profile guardian、owner/creation-time 绑定、broker crash 后恢复和正常卸载已验证。 |
 | primary token → Restricted Token | 实现可用 | `LogonUserW` 后强制验证 `TokenPrimary`；Restricted/AppContainer 派生入口再次验证。 |
+| frontend → Windows authenticated pipe | 已实测 | 高完整性管理员 SCM 夹具通过根 frontend adapter 创建 registered-policy session、spawn cmd、接收 Started/stdout/Exited 并 release。 |
 | 普通 AppContainer | 可用但 partial | package SID、read/write/runtime/temp/desktop/pipe 和子进程身份已验证；平台默认授权可能超出 policy。 |
 | WFP 网络边界 | 可用但需目标环境复核 | IPv4 TCP/UDP、监听、offline、删除和宿主用户对照已有真实流量证据。 |
 
-现有管理员 SCM 报告：[target/windows-service-isolated-e2e.json](target/windows-service-isolated-e2e.json)。报告为 `status=passed`、`scope=Provisioned`、`cleanup_ok=true`，覆盖真实 install/start/stop、并行 session、crash recovery、profile guardian 和 PowerShell/cmd/Python/Node/CNG/DLL 矩阵。该报告使用 AppContainer backend。
+现有管理员 SCM 报告：[target/windows-service-isolated-e2e.json](target/windows-service-isolated-e2e.json)。历史 AppContainer 报告为 `status=passed`、`scope=Provisioned`、`cleanup_ok=true`，覆盖真实 install/start/stop、并行 session、crash recovery、profile guardian 和 PowerShell/cmd/Python/Node/CNG/DLL 矩阵。frontend adapter 的独立证据位于 [target/windows-frontend-adapter-e2e.json](target/windows-frontend-adapter-e2e.json)，同样为 `status=passed`、`cleanup_ok=true`，并包含 `frontend-adapter-control-pipe` case。
 
 本地 Rust 回归基线为 `cargo test --locked --all-targets`：106 passed、1 ignored、0 failed；clippy 和格式检查通过。
 
@@ -39,7 +40,7 @@
 3. **profile provider 跨断电原子性**：guardian 能处理 broker crash 和不确定 lease phase，但 `LoadUserProfileW`/`UnloadUserProfile` 不提供本项目可证明的物理断电事务。
 4. **object-level read confinement**：当前是 bounded ACL/AppContainer 路径语义和对象身份检查；真正对象级 open 拦截需要 MXC 或文件系统 minifilter。
 5. **外部 NIC/GPO/provider 组合**：不同 NIC、企业 GPO、第三方 Firewall provider、IPv6 policy 和代理流量仍需目标主机验收。
-6. **专用账户 Restricted Token SCM 验收**：代码路径和脚本已完成，`snapshot-acl` 后端的最新高完整性 service/session 0 报告仍需在管理员 UAC 上下文运行。当前普通 shell 的 Administrators 组是 deny-only，不能把该 shell 的结果当作管理员证据。
+6. **专用账户 Restricted Token SCM 验收**：高完整性 `snapshot-acl` 夹具已经实际运行，但当前宿主在 workload 创建阶段返回 `CreateProcessW` Win32 267；报告位于 [target/windows-restricted-token-e2e.json](target/windows-restricted-token-e2e.json)，`cleanup_ok=true`。这证明失败保持 fail-closed 并完成清理，但不能宣称 Restricted Token session 0 兼容性已经通过。AppContainer adapter 路径已经独立通过。
 
 ## 安全声明
 
