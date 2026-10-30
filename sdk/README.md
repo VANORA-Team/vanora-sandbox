@@ -10,7 +10,9 @@ events and the `SecurityModel`. They never expose Windows SIDs, ACL masks,
 native handles, credentials or provider-private objects. Clients must treat a
 `unavailable` or `fail-closed` security assurance as a hard capability boundary.
 
-Included dependency-free clients:
+The v1 clients use semantic version `1.0.0`; additive fields are allowed, while
+removing or changing an operation requires a new API version. Included
+dependency-free clients:
 
 - `python/agent_sandbox.py` for Python 3.10+
 - `typescript/index.ts` for Node 18+/browser `fetch`
