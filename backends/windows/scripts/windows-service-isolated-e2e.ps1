@@ -13,12 +13,14 @@ param(
     [ValidateSet('All','Timing','Provisioned')][string]$Scope = 'All',
     [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
     [switch]$FrontendFacade,
+    [switch]$InteractiveTerminal,
     [switch]$CleanupOnly,
     [string]$ManifestPath
 )
 $ErrorActionPreference = 'Stop'
 if ($FrontendFacade -and $Scope -ne 'Provisioned') { throw 'FrontendFacade requires Scope=Provisioned.' }
 if ($FrontendFacade -and $ReadIsolationBackend -ne 'app-container') { throw 'FrontendFacade requires the app-container backend.' }
+if ($InteractiveTerminal -and -not $FrontendFacade) { throw 'InteractiveTerminal requires FrontendFacade.' }
 # Windows PowerShell 5.1 does not always preload the assembly containing
 # ProtectedData, while pwsh commonly does. Load the framework assembly before
 # the DPAPI fixture is created so the same administrator script works in both.
@@ -313,10 +315,14 @@ try {
     $taskBroker=Join-Path $taskBin 'sandbox-broker.exe'
     $taskRunner=Join-Path $taskBin 'sandbox-runner.exe'
     $taskFacade=Join-Path $taskBin 'sandbox-frontend-server.exe'
+    $taskTerminal=Join-Path $taskBin 'sandbox-terminal.exe'
     Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-broker.exe') -Destination $taskBroker
     Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-runner.exe') -Destination $taskRunner
     if ($FrontendFacade) {
         Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-frontend-server.exe') -Destination $taskFacade
+        if ($InteractiveTerminal) {
+            Copy-Item -LiteralPath (Join-Path $taskProjectRoot 'target/debug/sandbox-terminal.exe') -Destination $taskTerminal
+        }
     }
     if ($Scope -ne 'Provisioned') {
         $taskFixture=Join-Path $taskBin 'scm-lifecycle-fixture.exe'
@@ -480,6 +486,37 @@ try {
                 }
             }
             $taskCases.Add(@{case='external-http-grpc-websocket-facade';status='passed';transports=@('http','grpc','websocket');evidence='frontend-facade-e2e.log'})
+            if ($InteractiveTerminal) {
+                $interactiveFacade=$null
+                try {
+                    $env:SANDBOX_FRONTEND_CONTROL_PIPE="\\.\pipe\agent-sandbox-scm-e2e-$taskId"
+                    $env:SANDBOX_FRONTEND_WORKSPACE=$taskWorkspace
+                    $env:SANDBOX_FRONTEND_BEARER_TOKEN=$facadeToken
+                    $env:AGENT_SANDBOX_BEARER_TOKEN=$facadeToken
+                    $env:AGENT_SANDBOX_POLICY_ID='workspace'
+                    $env:AGENT_SANDBOX_POLICY_HASH=[string](Read-Json $sequenceReport).policy_hash
+                    $env:AGENT_SANDBOX_WEBSOCKET_URL="ws://127.0.0.1:$facadeHttpPort/v1/stream"
+                    $env:SANDBOX_FRONTEND_POLICY_ID='workspace'
+                    $env:SANDBOX_FRONTEND_POLICY_HASH=[string](Read-Json $sequenceReport).policy_hash
+                    $env:SANDBOX_FACADE_SERVER_EXE=$taskFacade
+                    $env:SANDBOX_FACADE_HTTP_ADDR="127.0.0.1:$facadeHttpPort"
+                    $env:SANDBOX_FACADE_GRPC_ADDR="127.0.0.1:$facadeGrpcPort"
+                    $interactiveFacade=Start-Process -FilePath $taskFacade -ArgumentList @('--pipe',$env:SANDBOX_FRONTEND_CONTROL_PIPE,'--http',$env:SANDBOX_FACADE_HTTP_ADDR,'--grpc',$env:SANDBOX_FACADE_GRPC_ADDR) -WindowStyle Hidden -PassThru
+                    Start-Sleep -Milliseconds 500
+                    & $taskTerminal '--shell' 'cmd' '--cwd' $taskWorkspace '--websocket' $env:AGENT_SANDBOX_WEBSOCKET_URL
+                    if ($LASTEXITCODE -ne 0) { throw "sandbox-terminal exited with code $LASTEXITCODE" }
+                    $taskCases.Add(@{case='interactive-sandbox-terminal';status='passed';shell='cmd';transport='websocket'})
+                } finally {
+                    if ($null -ne $interactiveFacade) {
+                        if (-not $interactiveFacade.HasExited) { $interactiveFacade.Kill() | Out-Null; $interactiveFacade.WaitForExit(5000) | Out-Null }
+                        $interactiveFacade.Dispose()
+                    }
+                    foreach ($name in $savedFacadeEnvironment.Keys) {
+                        if ($null -eq $savedFacadeEnvironment[$name]) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue }
+                        else { Set-Item -Path "Env:$name" -Value $savedFacadeEnvironment[$name] }
+                    }
+                }
+            }
         }
         $parallelReports=@(1,2 | ForEach-Object { Join-Path $taskState "parallel-$_.json" })
         $parallelClients=[Collections.Generic.List[object]]::new()

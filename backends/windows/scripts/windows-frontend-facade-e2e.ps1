@@ -12,6 +12,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('app-container','snapshot-acl')][string]$ReadIsolationBackend = 'app-container',
+    [switch]$InteractiveTerminal,
     [string]$ManifestPath
 )
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ $buildArgs = @('build','--workspace','--bins','--tests','--locked')
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 $isolated = Join-Path $PSScriptRoot 'windows-service-isolated-e2e.ps1'
 $args = @('-NoLogo','-NoProfile','-NonInteractive','-File',$isolated,'-Scope','Provisioned','-ReadIsolationBackend',$ReadIsolationBackend,'-FrontendFacade')
+if ($InteractiveTerminal) { $args += '-InteractiveTerminal' }
 if ($ManifestPath) { $args += @('-ManifestPath',$ManifestPath) }
 & (Get-Command powershell.exe).Source @args
 if ($LASTEXITCODE -ne 0) { throw "Windows Service/facade E2E failed (exit $LASTEXITCODE)" }

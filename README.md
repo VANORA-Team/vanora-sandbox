@@ -26,6 +26,14 @@ cargo run -p windows-agent-sandbox --bin sandbox-frontend-server -- \
 
 跨语言 contract 和 client 位于 [sdk](sdk)，机器可读 HTTP 定义位于 [schema/agent-sandbox.openapi.json](schema/agent-sandbox.openapi.json)。`BackendCapabilities.security` 是跨平台 security model：每个 identity、filesystem、network、process、desktop、transport、recovery 和 runtime-dependency domain 都必须报告 assurance、mechanism 和 limitations。调用方必须把 `unavailable` 或 `fail-closed` 当作不可绕过的能力边界。
 
+小型交互式客户端位于 [src/bin/sandbox-terminal.rs](src/bin/sandbox-terminal.rs)，它通过 WebSocket facade 启动 `cmd.exe` 或 PowerShell，按行转发输入并显示 stdout/stderr。已有 facade 配置时可以这样启动：
+
+```powershell
+$env:AGENT_SANDBOX_BEARER_TOKEN = '<facade-token>'
+$env:AGENT_SANDBOX_POLICY_HASH = '<registered-policy-sha256>'
+cargo run -p agent-sandbox --bin sandbox-terminal -- --shell cmd
+```
+
 ## 目录
 
 ```text
@@ -60,6 +68,16 @@ Windows 专用管理员验收和实现文档见 [backends/windows/scripts](backe
 ```powershell
 sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
   C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1
+```
+
+如果要在同一套临时账户和真实 Service 上手动试用终端，在脚本末尾加上
+`-InteractiveTerminal`。脚本会把 `sandbox-terminal` 交给当前管理员窗口；退出
+终端后才继续 service、账户和临时资源清理：
+
+```powershell
+sudo.exe --new-window -D C:\Data\codes\Sandbox powershell.exe -NoLogo -NoProfile -File `
+  C:\Data\codes\Sandbox\backends\windows\scripts\windows-frontend-facade-e2e.ps1 `
+  -InteractiveTerminal
 ```
 
 该夹具会生成 `target/windows-service-isolated-e2e.json` 和带时间/任务 ID 的 evidence 目录；成功时会清理服务、账户、profile、Firewall/WFP namespace、workspace ACL 和临时目录。清理失败会保留 manifest，之后可以用原脚本的 `-CleanupOnly -ManifestPath ...` 重试，不会遗忘资源。
