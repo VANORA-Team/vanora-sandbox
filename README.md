@@ -4,7 +4,7 @@
 
 当前 Windows 实现位于 [backends/windows](backends/windows)。它保留 Windows Service、专用账户、AppContainer/Restricted Token、WFP、private desktop、named pipe、ConPTY、profile guardian 和真实 Windows 验收脚本。Windows 后端的实现说明和可用性报告位于 [backends/windows/README.md](backends/windows/README.md) 和 [SANDBOX_AVAILABILITY_REPORT.md](SANDBOX_AVAILABILITY_REPORT.md)。
 
-根 frontend 的统一契约位于 [src/lib.rs](src/lib.rs)。backend 实现 `SandboxBackend`，frontend 通过 `AgentSandbox<B>` 管理 session ownership 和跨平台 workload 生命周期。frontend 不接收或暴露 SID、ACL mask、native handle、平台凭据或 provider 私有对象。
+根 frontend 的统一契约位于 [src/lib.rs](src/lib.rs)。backend 实现 `SandboxBackend`，frontend 通过 `AgentSandbox<B>` 管理 session ownership 和跨平台 workload 生命周期。frontend 不接收或暴露 SID、ACL mask、native handle、平台凭据或 provider 私有对象。Windows backend 已提供 `WindowsFrontendBackend` 和受信配置驱动的 `WindowsControlPipeTransport`，把注册 policy reference、spawn、event、stdin、terminate 和 release 映射到 authenticated service control pipe。
 
 ## 目录
 

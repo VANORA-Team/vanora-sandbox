@@ -35,6 +35,9 @@ pub mod setup;
 #[cfg(windows)]
 pub mod windows_backend;
 
+#[cfg(windows)]
+pub mod frontend_adapter;
+
 pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
 pub use control::{
     ControlFrame, ControlFrameDecoder, ControlMessage, ControlPeerIdentity, ControlReply,
@@ -42,3 +45,8 @@ pub use control::{
 };
 pub use error::{ErrorStage, SandboxError};
 pub use policy::{Policy, PolicySnapshot};
+
+#[cfg(windows)]
+pub use frontend_adapter::{
+    WindowsControlPipeTransport, WindowsControlTransport, WindowsFrontendBackend,
+};

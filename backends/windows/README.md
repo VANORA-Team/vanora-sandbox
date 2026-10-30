@@ -3,10 +3,10 @@
 This directory is the Windows platform backend of the cross-platform frontend
 at [`../../src/lib.rs`](../../src/lib.rs). The backend keeps its native broker
 protocol and service implementation while the root crate defines the portable
-session/workload contract. A typed adapter from this native service API to the
-root `SandboxBackend` trait is the next integration stage; the native Windows
-service and its authenticated control pipe remain the authoritative execution
-path today.
+session/workload contract. `frontend_adapter.rs` provides the typed mapping and
+`WindowsControlPipeTransport` connects it to the authenticated service pipe;
+the native Windows service remains the authority for policy, token, ACL and
+process creation.
 
 这是《通用 Windows Agent 沙箱设计指南》第一阶段的 Rust 骨架，先实现与
 Windows API 无关的控制面协议：

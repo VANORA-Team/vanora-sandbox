@@ -520,6 +520,13 @@ impl NamedPipeClient {
 
     pub fn send_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
         let bytes = frame.encode()?;
+        self.write_message(&bytes)
+    }
+
+    /// Send an already encoded bounded message. The Windows frontend control
+    /// adapter uses the same message-mode transport with its own versioned
+    /// control-frame codec.
+    pub(crate) fn write_message(&self, bytes: &[u8]) -> Result<(), SandboxError> {
         let written = self.transfer(bytes.as_ptr() as *mut u8, bytes.len(), false)?;
         if written != bytes.len() {
             return Err(SandboxError::new(
@@ -529,6 +536,26 @@ impl NamedPipeClient {
             ));
         }
         Ok(())
+    }
+
+    /// Read one bounded message without interpreting its payload. Runner IPC
+    /// continues to use [`read_frame`]; the service control adapter decodes
+    /// the returned bytes as a `ControlReplyFrame`.
+    pub(crate) fn read_message(&self) -> Result<Vec<u8>, SandboxError> {
+        let mut prefix = [0u8; 4];
+        self.read_exact(&mut prefix)?;
+        let length = u32::from_le_bytes(prefix) as usize;
+        if length > MAX_FRAME_LEN {
+            return Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ReadFile(named pipe)",
+                "message exceeds maximum frame size",
+            ));
+        }
+        let mut encoded = vec![0; 4 + length];
+        encoded[..4].copy_from_slice(&prefix);
+        self.read_exact(&mut encoded[4..])?;
+        Ok(encoded)
     }
 
     pub fn wait_for_close(&self) -> Result<(), SandboxError> {
@@ -546,20 +573,7 @@ impl NamedPipeClient {
     }
 
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
-        let mut prefix = [0u8; 4];
-        self.read_exact(&mut prefix)?;
-        let length = u32::from_le_bytes(prefix) as usize;
-        if length > MAX_FRAME_LEN {
-            return Err(SandboxError::new(
-                ErrorStage::Ipc,
-                "ReadFile(named pipe)",
-                "frame too large",
-            ));
-        }
-        let mut encoded = vec![0; 4 + length];
-        encoded[..4].copy_from_slice(&prefix);
-        self.read_exact(&mut encoded[4..])?;
-        IpcFrame::decode(&encoded)
+        IpcFrame::decode(&self.read_message()?)
     }
 
     fn read_exact(&self, buffer: &mut [u8]) -> Result<(), SandboxError> {

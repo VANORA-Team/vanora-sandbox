@@ -105,7 +105,23 @@ pub struct Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub agent_id: String,
-    pub policy: Policy,
+    /// A backend may accept an inline policy only when its trusted policy
+    /// authority allows it. Service backends should normally use a registered
+    /// policy reference so the frontend cannot smuggle ACL/network authority.
+    pub policy: PolicySource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PolicySource {
+    Inline(Policy),
+    Registered { id: String, hash: String },
+}
+
+impl From<Policy> for PolicySource {
+    fn from(policy: Policy) -> Self {
+        Self::Inline(policy)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
