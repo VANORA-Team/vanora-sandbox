@@ -206,6 +206,10 @@ pub fn private_session_paths(cwd: &Path) -> BTreeMap<String, String> {
             cwd.join(".npmrc").to_string_lossy().into_owned(),
         ),
         (
+            "NPM_CONFIG_GLOBALCONFIG".into(),
+            cwd.join(".npm-global.npmrc").to_string_lossy().into_owned(),
+        ),
+        (
             "NPM_CONFIG_PREFIX".into(),
             cwd.join(".npm-prefix").to_string_lossy().into_owned(),
         ),
