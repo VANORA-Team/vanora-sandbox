@@ -13,6 +13,170 @@ pub const RUNTIME_MANIFEST_SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RuntimeBundleManifest {
+    pub schema_version: u32,
+    pub profile: RuntimeProfile,
+    #[serde(default)]
+    pub dependency_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub dll_search_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub launcher_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub cache_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub config_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub prefix_roots: Vec<PathBuf>,
+}
+
+impl RuntimeBundleManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != RUNTIME_MANIFEST_SCHEMA {
+            return Err("unsupported runtime bundle manifest schema".into());
+        }
+        self.profile.validate()?;
+        let roots = self
+            .profile
+            .runtime_roots
+            .iter()
+            .chain(self.profile.dependency_roots.iter())
+            .chain(self.cache_roots.iter())
+            .chain(self.config_roots.iter())
+            .chain(self.prefix_roots.iter())
+            .collect::<Vec<_>>();
+        for path in self
+            .dependency_files
+            .iter()
+            .chain(self.dll_search_roots.iter())
+            .chain(self.launcher_files.iter())
+            .chain(self.cache_roots.iter())
+            .chain(self.config_roots.iter())
+            .chain(self.prefix_roots.iter())
+        {
+            validate_absolute_canonical(path)?;
+        }
+        for path in self
+            .dependency_files
+            .iter()
+            .chain(self.dll_search_roots.iter())
+            .chain(self.launcher_files.iter())
+        {
+            if !roots.iter().any(|root| is_same_or_child(path, root)) {
+                return Err("runtime bundle dependency escapes its declared roots".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that a staged bundle still refers to the same canonical files.
+    /// This is called by provisioning before exposing a profile to a session.
+    pub fn verify_files(&self) -> Result<(), String> {
+        self.validate()?;
+        for path in self
+            .dependency_files
+            .iter()
+            .chain(self.launcher_files.iter())
+        {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("runtime dependency is unreadable: {error}"))?;
+            if metadata.file_type().is_symlink() {
+                return Err("runtime dependency reparse/symlink is not allowed".into());
+            }
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|error| format!("runtime dependency cannot be canonicalized: {error}"))?;
+            if canonical != *path {
+                return Err("runtime dependency canonical identity changed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build administrator-authored profile skeletons for the supported runtime
+/// families. Provisioning fills the roots with verified staged files.
+pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, String> {
+    if !root.is_absolute() {
+        return Err("runtime bundle root must be absolute".into());
+    }
+    let specs = [
+        (
+            "node",
+            "node.exe",
+            vec![("node", "node.exe"), ("npm", "node.exe")],
+        ),
+        ("git", "git.exe", vec![("git", "git.exe")]),
+        (
+            "rust",
+            "cargo.exe",
+            vec![("cargo", "cargo.exe"), ("rustc", "rustc.exe")],
+        ),
+        ("python", "python.exe", vec![("python", "python.exe")]),
+    ];
+    specs
+        .into_iter()
+        .map(|(bundle, _entry, launchers)| {
+            let runtime_root = root.join(bundle);
+            let mut rules = Vec::new();
+            for (command, executable) in launchers {
+                let prefix_args = if bundle == "node" && command == "npm" {
+                    vec![
+                        runtime_root
+                            .join(r"node_modules\npm\bin\npm-cli.js")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                rules.push(LauncherRule {
+                    command_name: command.into(),
+                    executable: runtime_root.join(executable),
+                    prefix_args,
+                    runtime_profile_id: bundle.into(),
+                });
+            }
+            let mut profile = RuntimeProfile {
+                bundle_id: bundle.into(),
+                version: "managed".into(),
+                shell: "cmd.exe".into(),
+                runtime_roots: vec![runtime_root.clone()],
+                dependency_roots: vec![runtime_root.join("deps")],
+                path_entries: vec![runtime_root.join("bin")],
+                environment_defaults: BTreeMap::new(),
+                environment_allow: [
+                    "PATH",
+                    "SYSTEMROOT",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "TEMP",
+                    "TMP",
+                    "NPM_CONFIG_CACHE",
+                    "NPM_CONFIG_USERCONFIG",
+                    "NPM_CONFIG_PREFIX",
+                    "CARGO_HOME",
+                    "RUSTUP_HOME",
+                    "CARGO_TARGET_DIR",
+                    "GIT_TERMINAL_PROMPT",
+                    "GIT_PAGER",
+                    "PAGER",
+                    "CI",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                launcher_rules: rules,
+                policy_compatible: true,
+                manifest_hash: String::new(),
+            };
+            profile.manifest_hash = profile.compute_manifest_hash();
+            Ok(profile)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LauncherRule {
     pub command_name: String,
     pub executable: PathBuf,
@@ -308,5 +472,47 @@ mod tests {
         value.launcher_rules[0].executable = PathBuf::from(r"C:\Windows\System32\cmd.exe");
         value.manifest_hash = value.compute_manifest_hash();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn standard_profiles_cover_required_runtime_families_and_npm_launcher() {
+        let profiles =
+            standard_runtime_profiles(Path::new(r"C:\managed-runtimes")).expect("profiles");
+        assert_eq!(profiles.len(), 4);
+        let node = profiles
+            .iter()
+            .find(|profile| profile.bundle_id == "node")
+            .unwrap();
+        let launch = node.resolve("npm").expect("npm launcher");
+        assert_eq!(
+            launch.executable,
+            PathBuf::from(r"C:\managed-runtimes\node\node.exe")
+        );
+        assert_eq!(launch.prefix_args.len(), 1);
+    }
+
+    #[test]
+    fn bundle_manifest_rejects_unknown_fields_and_dependency_escape() {
+        let value = profile();
+        let manifest = RuntimeBundleManifest {
+            schema_version: RUNTIME_MANIFEST_SCHEMA,
+            profile: value,
+            dependency_files: vec![PathBuf::from(r"C:\runtimes\node\node.exe")],
+            dll_search_roots: vec![],
+            launcher_files: vec![PathBuf::from(r"C:\runtimes\node\node.exe")],
+            cache_roots: vec![],
+            config_roots: vec![],
+            prefix_roots: vec![],
+        };
+        manifest.validate().expect("manifest");
+        let mut invalid = manifest.clone();
+        invalid.dependency_files = vec![PathBuf::from(r"C:\Windows\System32\evil.dll")];
+        assert!(invalid.validate().is_err());
+        assert!(
+            serde_json::from_str::<RuntimeBundleManifest>(
+                r#"{"schema_version":1,"profile":{},"unknown":true}"#
+            )
+            .is_err()
+        );
     }
 }

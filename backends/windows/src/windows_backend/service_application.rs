@@ -33,6 +33,20 @@ struct OwnedSession {
 }
 
 impl ProvisionedServiceApplication {
+    fn runtime_profiles(&self) -> Vec<agent_sandbox_frontend::RuntimeProfile> {
+        self.config
+            .runtime_profiles
+            .iter()
+            .cloned()
+            .chain(
+                self.config
+                    .runtime_bundles
+                    .iter()
+                    .map(|bundle| bundle.profile.clone()),
+            )
+            .collect()
+    }
+
     fn load_catalog(&self) -> Result<AuthorizedPolicyCatalog, SandboxError> {
         let bytes = super::read_trusted_file(&self.config.policy_catalog_path, 1024 * 1024)?;
         let catalog: PolicyCatalog = serde_json::from_slice(&bytes).map_err(|_| {
@@ -338,8 +352,7 @@ impl ProvisionedServiceApplication {
             ControlMessage::ListRuntimeProfiles { profile } => {
                 self.require_authorized_profile(peer, &profile)?;
                 let descriptors = self
-                    .config
-                    .runtime_profiles
+                    .runtime_profiles()
                     .iter()
                     .filter_map(|runtime| RuntimeProfileDescriptor::from_profile(runtime).ok())
                     .collect();
@@ -351,12 +364,11 @@ impl ProvisionedServiceApplication {
             } => {
                 self.require_authorized_profile(peer, &profile)?;
                 let runtime = self
-                    .config
-                    .runtime_profiles
-                    .iter()
+                    .runtime_profiles()
+                    .into_iter()
                     .find(|runtime| runtime.bundle_id == runtime_profile_id)
                     .ok_or_else(|| service_error("runtime profile was not found"))?;
-                RuntimeProfileDescriptor::from_profile(runtime)
+                RuntimeProfileDescriptor::from_profile(&runtime)
                     .map(ControlReply::RuntimeProfile)
                     .map_err(|error| {
                         SandboxError::new(
@@ -381,13 +393,12 @@ impl ProvisionedServiceApplication {
                     ));
                 }
                 let runtime = self
-                    .config
-                    .runtime_profiles
-                    .iter()
+                    .runtime_profiles()
+                    .into_iter()
                     .find(|runtime| runtime.bundle_id == runtime_profile_id)
                     .ok_or_else(|| service_error("runtime profile was not found"))?;
                 let descriptor =
-                    RuntimeProfileDescriptor::from_profile(runtime).map_err(|error| {
+                    RuntimeProfileDescriptor::from_profile(&runtime).map_err(|error| {
                         SandboxError::new(ErrorStage::Setup, "RuntimeProfile", error.to_string())
                     })?;
                 Ok(ControlReply::RuntimeStatus(RuntimeStatus::from_descriptor(
@@ -474,6 +485,11 @@ impl ServiceApplication for ProvisionedServiceApplication {
             return Err(service_error("service application is already started"));
         }
         let catalog = self.load_catalog()?;
+        for bundle in &self.config.runtime_bundles {
+            bundle
+                .verify_files()
+                .map_err(|error| SandboxError::new(ErrorStage::Setup, "RuntimeBundle", error))?;
+        }
         // All authority validation precedes account/profile or per-session state.
         super::read_trusted_file(&self.config.marker_path, 65536)?;
         let _runner_guard = super::open_trusted_file(&self.config.runner_path)?;

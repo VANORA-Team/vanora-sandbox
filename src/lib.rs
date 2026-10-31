@@ -22,7 +22,9 @@ pub use host_client::{
     ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
     TransportMode, WorkloadEvents, WorkloadHandle, run_command, run_command_with_transport,
 };
-pub use runtime::{LauncherRule, ResolvedLaunch, RuntimeProfile};
+pub use runtime::{
+    LauncherRule, ResolvedLaunch, RuntimeBundleManifest, RuntimeProfile, standard_runtime_profiles,
+};
 
 pub type SessionId = Uuid;
 pub type WorkloadId = Uuid;

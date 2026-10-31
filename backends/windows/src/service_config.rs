@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy_catalog::RegisteredTool;
 use crate::read_isolation::ReadIsolationBackendKind;
-use agent_sandbox_frontend::RuntimeProfile;
+use agent_sandbox_frontend::{RuntimeBundleManifest, RuntimeProfile};
 
 pub const PROVISIONING_CONFIG_SCHEMA: u32 = 2;
 
@@ -34,6 +34,10 @@ pub struct ProvisioningConfig {
     /// Administrator-staged, hash-bound runtime bundles.
     #[serde(default)]
     pub runtime_profiles: Vec<RuntimeProfile>,
+    /// Full staged bundle manifests. Their file identities are verified at
+    /// service startup before discovery is enabled.
+    #[serde(default)]
+    pub runtime_bundles: Vec<RuntimeBundleManifest>,
     #[serde(default)]
     pub control_pipe_name: Option<String>,
     #[serde(default)]
@@ -166,6 +170,14 @@ impl ProvisioningConfig {
                 .validate()
                 .map_err(|_| config_error("invalid runtime profile manifest"))?;
         }
+        if self.runtime_bundles.len() > 128 {
+            return Err(config_error("runtime bundle catalog is oversized"));
+        }
+        for bundle in &self.runtime_bundles {
+            bundle
+                .validate()
+                .map_err(|_| config_error("invalid runtime bundle manifest"))?;
+        }
         for tool in &self.registered_tools {
             tool.validate()
                 .map_err(|_| config_error("invalid registered tool"))?;
@@ -207,6 +219,7 @@ mod tests {
             policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
             registered_tools: vec![],
             runtime_profiles: vec![],
+            runtime_bundles: vec![],
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
             lpac_runtime_roots: vec![],
