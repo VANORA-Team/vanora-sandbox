@@ -275,6 +275,8 @@ mod tests {
                 version: None,
                 runtime_roots: vec![r"C:\tooling".into()],
                 policy_compatible: true,
+                prefix_args: vec![],
+                runtime_profile_id: None,
             });
         config
             .validate()

@@ -75,6 +75,10 @@ pub struct RegisteredTool {
     pub runtime_roots: Vec<String>,
     #[serde(default = "default_policy_compatible")]
     pub policy_compatible: bool,
+    #[serde(default)]
+    pub prefix_args: Vec<String>,
+    #[serde(default)]
+    pub runtime_profile_id: Option<String>,
 }
 
 /// Stable, redacted runtime projection exposed through the authenticated
@@ -128,6 +132,16 @@ impl RegisteredTool {
             if !valid_text(root) || !std::path::Path::new(root).is_absolute() {
                 return Err(denied("registered tool runtime root must be absolute"));
             }
+        }
+        if self.prefix_args.iter().any(|arg| !valid_text(arg)) {
+            return Err(denied("registered tool launcher prefix is invalid"));
+        }
+        if self
+            .runtime_profile_id
+            .as_deref()
+            .is_some_and(|id| !valid_text(id))
+        {
+            return Err(denied("registered tool runtime profile id is invalid"));
         }
         Ok(())
     }

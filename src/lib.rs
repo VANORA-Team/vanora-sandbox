@@ -256,6 +256,23 @@ pub struct SpawnRequest {
     pub tty: bool,
 }
 
+/// Fully resolved, immutable spawn input shared by platform adapters.  The
+/// Agent supplies only `command` and `argv`; executable and prefix arguments
+/// are populated after broker-authorized runtime resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnContext {
+    pub command: String,
+    pub executable: std::path::PathBuf,
+    pub argv_prefix: Vec<String>,
+    pub cwd: std::path::PathBuf,
+    pub environment: BTreeMap<String, String>,
+    pub runtime_profile_id: String,
+    pub policy_hash: String,
+    pub timeout: Option<std::time::Duration>,
+    pub tty: bool,
+    pub stdin_open: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workload {
     pub workload_id: WorkloadId,

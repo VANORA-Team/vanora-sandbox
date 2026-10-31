@@ -109,6 +109,8 @@ pub struct ToolDescriptor {
     pub version: Option<String>,
     pub runtime_roots: Vec<PathBuf>,
     pub policy_compatible: bool,
+    pub prefix_args: Vec<String>,
+    pub runtime_profile_id: Option<String>,
 }
 
 /// Administrator-owned tool registry. Agent input can only select a command
@@ -900,6 +902,8 @@ mod tests {
                 version: None,
                 runtime_roots: vec![PathBuf::from(r"C:\runtime")],
                 policy_compatible: true,
+                prefix_args: vec![],
+                runtime_profile_id: None,
             })
         }
 
@@ -1050,6 +1054,8 @@ mod tests {
             version: Some("2".into()),
             runtime_roots: vec![],
             policy_compatible: true,
+            prefix_args: vec![],
+            runtime_profile_id: None,
         };
         registry.add_tool(descriptor).unwrap();
         assert!(registry.resolve("git").is_ok());

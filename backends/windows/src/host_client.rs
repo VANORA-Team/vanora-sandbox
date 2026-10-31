@@ -4,6 +4,7 @@
 //! authenticated control-pipe messages.  Token, ACL, WFP, desktop and runner
 //! authority remain in the broker/service.
 
+use agent_sandbox_frontend::SpawnContext;
 use agent_sandbox_frontend::host_client::{
     HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, SandboxHost,
     SandboxHostConfig, ToolDescriptor,
@@ -23,6 +24,7 @@ pub struct WindowsHostTransport<T> {
     transport: T,
     active: BTreeMap<SessionId, WorkloadId>,
     profile_cache: BTreeMap<String, ResolvedProfile>,
+    session_policy_hash: BTreeMap<SessionId, String>,
     sidecar_child: Option<std::process::Child>,
 }
 
@@ -103,6 +105,7 @@ impl<T> WindowsHostTransport<T> {
             transport,
             active: BTreeMap::new(),
             profile_cache: BTreeMap::new(),
+            session_policy_hash: BTreeMap::new(),
             sidecar_child: None,
         }
     }
@@ -258,7 +261,11 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
             },
         })?;
         match reply {
-            ControlReply::Session(session) => Ok(session.session_id),
+            ControlReply::Session(session) => {
+                self.session_policy_hash
+                    .insert(session.session_id, profile.policy_hash.clone());
+                Ok(session.session_id)
+            }
             other => Err(protocol_error(format!(
                 "expected session reply, received {other:?}"
             ))),
@@ -275,20 +282,45 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         tty: bool,
     ) -> Result<WorkloadId, HostError> {
         let workload_id = WorkloadId::new_v4();
-        let mut resolved_argv = argv.to_vec();
-        if resolved_argv.is_empty() {
+        if argv.is_empty() {
             return Err(HostError::new(
                 HostErrorStage::Configuration,
                 "registered tool spawn received an empty argv",
             ));
         }
-        // Agent-facing argv may contain the registered command name. Replace
-        // only argv[0] with the broker-registered absolute executable; all
-        // user arguments remain byte-for-byte unchanged.
-        resolved_argv[0] = executable
-            .absolute_executable
-            .to_string_lossy()
-            .into_owned();
+        let mut resolved_argv = Vec::with_capacity(1 + executable.prefix_args.len() + argv.len());
+        // Agent-facing argv may contain the registered command name. Expand
+        // the administrator-owned launcher prefix, then append user args.
+        resolved_argv.push(
+            executable
+                .absolute_executable
+                .to_string_lossy()
+                .into_owned(),
+        );
+        resolved_argv.extend(executable.prefix_args.iter().cloned());
+        resolved_argv.extend(argv.iter().skip(1).cloned());
+        let context = SpawnContext {
+            command: argv[0].clone(),
+            executable: executable.absolute_executable.clone(),
+            argv_prefix: executable.prefix_args.clone(),
+            cwd: cwd.to_path_buf(),
+            environment: environment.clone(),
+            runtime_profile_id: executable
+                .runtime_profile_id
+                .clone()
+                .unwrap_or_else(|| "legacy-registered-tool".into()),
+            policy_hash: self
+                .session_policy_hash
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default(),
+            timeout: None,
+            tty,
+            stdin_open: true,
+        };
+        if context.policy_hash.is_empty() {
+            return Err(protocol_error("spawn session has no policy hash"));
+        }
         let reply = self.request(ControlMessage::Spawn(SpawnRequest {
             session_id,
             argv: resolved_argv,
@@ -303,7 +335,6 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 "expected spawn acceptance, received {reply:?}"
             )));
         }
-        let _ = executable;
         self.active.insert(session_id, workload_id);
         Ok(workload_id)
     }
@@ -348,6 +379,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
     fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
         let result = expect_accepted(self.request(ControlMessage::ReleaseSession { session_id })?);
         self.active.remove(&session_id);
+        self.session_policy_hash.remove(&session_id);
         result
     }
 
@@ -374,6 +406,8 @@ fn map_registered_tool(tool: RegisteredTool) -> Result<ToolDescriptor, HostError
         version: tool.version,
         runtime_roots: tool.runtime_roots.into_iter().map(PathBuf::from).collect(),
         policy_compatible: tool.policy_compatible,
+        prefix_args: tool.prefix_args,
+        runtime_profile_id: tool.runtime_profile_id,
     })
 }
 
