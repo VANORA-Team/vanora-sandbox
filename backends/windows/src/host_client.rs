@@ -5,7 +5,8 @@
 //! authority remain in the broker/service.
 
 use agent_sandbox_frontend::host_client::{
-    HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, ToolDescriptor,
+    HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, SandboxHost,
+    SandboxHostConfig, ToolDescriptor,
 };
 use agent_sandbox_frontend::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +27,26 @@ pub struct WindowsHostTransport<T> {
 }
 
 impl WindowsHostTransport<WindowsControlPipeTransport> {
+    pub fn connect_service_host(
+        profile: impl Into<String>,
+        pipe_name: &str,
+    ) -> Result<SandboxHost, HostError> {
+        let config = SandboxHostConfig::service(profile, pipe_name)?;
+        let transport = Self::connect_service(pipe_name)?;
+        SandboxHost::connect_with_transport(config, Box::new(transport))
+    }
+
+    pub fn connect_sidecar_host(
+        profile: impl Into<String>,
+        broker_path: &Path,
+        trusted_config: &Path,
+        parent_pid: Option<u32>,
+    ) -> Result<SandboxHost, HostError> {
+        let config = SandboxHostConfig::sidecar(profile, broker_path, trusted_config)?;
+        let transport = Self::connect_sidecar(broker_path, trusted_config, parent_pid)?;
+        SandboxHost::connect_with_transport(config, Box::new(transport))
+    }
+
     pub fn connect_service(pipe_name: &str) -> Result<Self, HostError> {
         let transport = WindowsControlPipeTransport::connect(pipe_name).map_err(map_error)?;
         Ok(Self::new(transport))
