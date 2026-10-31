@@ -162,7 +162,7 @@ broker 在 pipe 上回复 ready、protocol_version、instance_id。control-pipe 
 
 返回只包含 tool_id、command_name、absolute executable、version、runtime_roots、policy_compatible。不得返回 SID、ACL、token 或 HANDLE。tool 只能来自管理员注册的 roots；Agent 不得注册新 root 或把任意 PATH 变成 trusted root。
 
-当前 Windows adapter 尚未通过 control protocol 暴露完整 `ResolveTool`，因此 `run` 暂时要求 `command[0]` 为绝对 registered executable；这不是把任意 PATH 变成 authority，后续 broker tool registry 仍必须只返回管理员注册 roots 中的工具。
+Windows adapter 已通过 `ResolveTool` 将命令名解析为管理员注册 root 中的绝对 executable；任意 PATH 仍不能获得 authority。
 
 ## run 的内部流程
 
@@ -299,7 +299,7 @@ Windows integration tests 必须覆盖：
 | 以 `SandboxHost` 作为高层入口 | 已实现于 [`src/host_client.rs`](src/host_client.rs)。 |
 | Service mode + authenticated named pipe | 已实现；复用 `WindowsControlPipeTransport` 和 ControlFrame v2。 |
 | Profile lookup、policy hash 和 constraints 收窄 | 已实现；service 返回 caller SID 可见的 policy descriptors。 |
-| Registered tool registry | root client 已实现 roots/tool 校验；Windows broker 的完整 tool discovery 仍在继续接入，当前 adapter 要求绝对 executable。 |
+| Registered tool registry | provisioning 配置、`ListTools/ResolveTool`、runtime roots、profile PATH 和 argv[0] 替换均已接入；Agent 只提交命令名。 |
 | Sidecar + parent-death cleanup | 已实现；`sandbox-broker --sidecar` 使用随机 private pipe 和 parent PID。 |
 | C ABI | 已实现；ABI version、opaque handle、caller buffer、polling event、panic-safe free。 |
 | 旧网络 facade 删除 | 已完成；HTTP/gRPC/WebSocket、OpenAPI、protobuf、旧 SDK 和 frontend-server 不再进入 workspace 默认构建。 |
@@ -308,3 +308,4 @@ Windows integration tests 必须覆盖：
 后续工作集中在 broker tool registry 的完整发现接口、目标主机兼容性和 Windows 安全边界，而不是恢复旧的远程 transport。
 
 不得通过放宽默认 read roots、把当前用户 profile 全部加入 ACL、禁用 AppContainer、绕过 WFP 或回退到当前用户 token 来让测试通过。
+

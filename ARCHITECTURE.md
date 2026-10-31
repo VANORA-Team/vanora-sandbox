@@ -301,7 +301,7 @@ constraints 只能收紧已注册 grant：read/write roots 必须是允许 root 
 
 host client 的 `RegisteredToolRegistry` 由管理员 provisioning 填充：每个工具有 tool ID、命令名、绝对 executable、可选版本、runtime roots 和 policy compatibility。`resolve` 只返回位于已注册 roots 且与 profile 兼容的工具。
 
-当前 Windows adapter 尚未通过 control protocol 暴露完整 `ListTools/ResolveTool`，因此第一阶段允许 `command[0]` 为绝对 registered executable；该临时限制不能被解释为允许任意 PATH。未来补齐 broker tool registry 时，仍须保持 Agent 只能选择 registered tool。
+Windows adapter 已通过 authenticated control protocol 暴露 `ListTools/ResolveTool`；Agent 只能选择 broker 返回的 registered tool，绝对 executable 只在 broker 内部使用。
 
 ### 8.3 SessionProvisioner 事务
 
@@ -494,3 +494,4 @@ provider 必须接入 coordinator 的显式阶段、`ResourceLease`、recovery j
 - 实现规格：[`HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md`](HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md)
 - Windows 深度架构：[`backends/windows/ARCHITECTURE.md`](backends/windows/ARCHITECTURE.md)
 - 可用性边界：[`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md)
+

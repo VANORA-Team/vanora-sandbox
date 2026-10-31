@@ -27,7 +27,7 @@ host.close()?;
 
 桌面 Agent 可以使用 sidecar 模式：host client 启动 `sandbox-broker.exe --sidecar`，broker 在随机 private pipe 上提供同一 control protocol，并绑定 parent PID。父进程退出、pipe 断开或 broker 出错时，sidecar 保持 fail-closed 并执行 broker cleanup/recovery。
 
-`SandboxHost::run` 使用 argv 数组，不自动拼接 shell 字符串。profile 必须映射到管理员注册的 policy；工具必须来自 registered tool roots，当前 Windows adapter 在 broker tool registry 完整接入前暂时要求绝对 executable。环境变量是 override，未获 profile allowlist 授权的变量会被拒绝；`TEMP`、`TMP`、runtime `PATH` 和 workspace-scoped npm 配置由 client 统一设置。
+`SandboxHost::run` 使用 argv 数组，不自动拼接 shell 字符串。profile 必须映射到管理员注册的 policy；工具必须来自 registered tool roots，Windows adapter 通过 authenticated control pipe 使用 broker 的 registered tool registry，Agent 可以提交命令名。环境变量是 override，未获 profile allowlist 授权的变量会被拒绝；`TEMP`、`TMP`、runtime `PATH` 和 workspace-scoped npm 配置由 client 统一设置。
 
 跨语言场景使用 [`src/host_client_ffi.rs`](src/host_client_ffi.rs) 提供的 opaque C ABI：ABI/protocol version 协商、caller-owned buffer、polling `next_event` 和 panic-safe `host_free`。该 ABI 只包装 host client，不包装 Windows authority。
 
@@ -110,3 +110,4 @@ Windows 当前整体安全声明仍为 `enforcement=partial`。普通 AppContain
 - runner IPC protocol：`1`
 
 公共文档应描述当前代码和可验证证据。设计目标、历史阶段和未来路线必须明确标注，不能把 roadmap 或背景对比当作已实现能力。新增或移动文档时，请同时更新本 README 的文档地图，并使用从该文档位置出发的相对链接。
+
