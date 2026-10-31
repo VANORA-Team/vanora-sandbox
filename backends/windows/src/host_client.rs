@@ -22,12 +22,57 @@ pub struct WindowsHostTransport<T> {
     transport: T,
     active: BTreeMap<SessionId, WorkloadId>,
     profile_cache: BTreeMap<String, ResolvedProfile>,
+    sidecar_child: Option<std::process::Child>,
 }
 
 impl WindowsHostTransport<WindowsControlPipeTransport> {
     pub fn connect_service(pipe_name: &str) -> Result<Self, HostError> {
         let transport = WindowsControlPipeTransport::connect(pipe_name).map_err(map_error)?;
         Ok(Self::new(transport))
+    }
+
+    /// Start a broker sidecar on a random private pipe.  The broker is passed
+    /// only a trusted configuration path and a parent PID; it remains the
+    /// authority for ACLs, policy and workload cleanup.
+    pub fn connect_sidecar(
+        broker_path: &Path,
+        trusted_config: &Path,
+        parent_pid: Option<u32>,
+    ) -> Result<Self, HostError> {
+        if !broker_path.is_absolute() || !trusted_config.is_absolute() {
+            return Err(HostError::configuration(
+                "sidecar broker and trusted config paths must be absolute",
+            ));
+        }
+        let pipe_name = format!(r"\\.\pipe\agent-sandbox-sidecar-{}", uuid::Uuid::new_v4());
+        let parent_pid = parent_pid.unwrap_or_else(std::process::id);
+        let mut command = std::process::Command::new(broker_path);
+        command
+            .arg("--sidecar")
+            .arg("--config")
+            .arg(trusted_config)
+            .arg("--control-pipe")
+            .arg(&pipe_name)
+            .arg("--parent-pid")
+            .arg(parent_pid.to_string());
+        let child = command.spawn().map_err(|_| {
+            HostError::new(
+                HostErrorStage::BrokerUnavailable,
+                "failed to start sandbox broker sidecar",
+            )
+        })?;
+        let transport = match WindowsControlPipeTransport::connect(&pipe_name) {
+            Ok(transport) => transport,
+            Err(error) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(map_error(error));
+            }
+        };
+        let mut result = Self::new(transport);
+        result.sidecar_child = Some(child);
+        Ok(result)
     }
 }
 
@@ -37,10 +82,15 @@ impl<T> WindowsHostTransport<T> {
             transport,
             active: BTreeMap::new(),
             profile_cache: BTreeMap::new(),
+            sidecar_child: None,
         }
     }
 
-    pub fn into_inner(self) -> T {
+    pub fn into_inner(mut self) -> T {
+        if let Some(mut child) = self.sidecar_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.transport
     }
 }
@@ -236,6 +286,10 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
     }
 
     fn close(&mut self) -> Result<(), HostError> {
+        if let Some(mut child) = self.sidecar_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         Ok(())
     }
 }
