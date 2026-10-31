@@ -10,7 +10,7 @@ use crate::ipc::IpcFrame;
 use crate::policy::normalize_windows_path;
 use crate::policy_catalog::{
     AuthorizedPolicyCatalog, ControlPlaneProtection, PolicyCatalog, PolicyReference,
-    SessionConstraints,
+    RuntimeProfileDescriptor, RuntimeStatus, SessionConstraints,
 };
 use crate::provisioning::ProvisioningState;
 use crate::service_config::ProvisioningConfig;
@@ -335,6 +335,65 @@ impl ProvisionedServiceApplication {
                     .map(ControlReply::Tool)
                     .ok_or_else(|| service_error("registered tool was not found"))
             }
+            ControlMessage::ListRuntimeProfiles { profile } => {
+                self.require_authorized_profile(peer, &profile)?;
+                let descriptors = self
+                    .config
+                    .runtime_profiles
+                    .iter()
+                    .filter_map(|runtime| RuntimeProfileDescriptor::from_profile(runtime).ok())
+                    .collect();
+                Ok(ControlReply::RuntimeProfiles(descriptors))
+            }
+            ControlMessage::ResolveRuntime {
+                profile,
+                runtime_profile_id,
+            } => {
+                self.require_authorized_profile(peer, &profile)?;
+                let runtime = self
+                    .config
+                    .runtime_profiles
+                    .iter()
+                    .find(|runtime| runtime.bundle_id == runtime_profile_id)
+                    .ok_or_else(|| service_error("runtime profile was not found"))?;
+                RuntimeProfileDescriptor::from_profile(runtime)
+                    .map(ControlReply::RuntimeProfile)
+                    .map_err(|error| {
+                        SandboxError::new(
+                            ErrorStage::PolicyAuthorize,
+                            "RuntimeProfile",
+                            error.to_string(),
+                        )
+                    })
+            }
+            ControlMessage::GetRuntimeStatus { runtime_profile_id } => {
+                if self
+                    .catalog
+                    .as_ref()
+                    .ok_or_else(|| service_error("policy catalog is unavailable"))?
+                    .list(&peer.user_sid)
+                    .is_empty()
+                {
+                    return Err(SandboxError::new(
+                        ErrorStage::PolicyAuthorize,
+                        "RuntimeProfile",
+                        "runtime discovery is not authorized for this caller",
+                    ));
+                }
+                let runtime = self
+                    .config
+                    .runtime_profiles
+                    .iter()
+                    .find(|runtime| runtime.bundle_id == runtime_profile_id)
+                    .ok_or_else(|| service_error("runtime profile was not found"))?;
+                let descriptor =
+                    RuntimeProfileDescriptor::from_profile(runtime).map_err(|error| {
+                        SandboxError::new(ErrorStage::Setup, "RuntimeProfile", error.to_string())
+                    })?;
+                Ok(ControlReply::RuntimeStatus(RuntimeStatus::from_descriptor(
+                    &descriptor,
+                )))
+            }
             ControlMessage::CreateSession {
                 agent_id,
                 policy_ref,
@@ -377,6 +436,29 @@ impl ProvisionedServiceApplication {
                 Ok(ControlReply::Accepted)
             }
         }
+    }
+
+    fn require_authorized_profile(
+        &self,
+        peer: &ControlPeerIdentity,
+        profile: &str,
+    ) -> Result<(), SandboxError> {
+        if profile.trim().is_empty()
+            || !self
+                .catalog
+                .as_ref()
+                .ok_or_else(|| service_error("policy catalog is unavailable"))?
+                .list(&peer.user_sid)
+                .iter()
+                .any(|policy| policy.id == profile)
+        {
+            return Err(SandboxError::new(
+                ErrorStage::PolicyAuthorize,
+                "RuntimeProfile",
+                "runtime profile is not authorized",
+            ));
+        }
+        Ok(())
     }
 }
 

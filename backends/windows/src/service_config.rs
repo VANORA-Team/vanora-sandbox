@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy_catalog::RegisteredTool;
 use crate::read_isolation::ReadIsolationBackendKind;
+use agent_sandbox_frontend::RuntimeProfile;
 
 pub const PROVISIONING_CONFIG_SCHEMA: u32 = 2;
 
@@ -30,6 +31,9 @@ pub struct ProvisioningConfig {
     /// resolve entries from this list.
     #[serde(default)]
     pub registered_tools: Vec<RegisteredTool>,
+    /// Administrator-staged, hash-bound runtime bundles.
+    #[serde(default)]
+    pub runtime_profiles: Vec<RuntimeProfile>,
     #[serde(default)]
     pub control_pipe_name: Option<String>,
     #[serde(default)]
@@ -154,6 +158,14 @@ impl ProvisioningConfig {
         if self.registered_tools.len() > 512 {
             return Err(config_error("registered tool catalog is oversized"));
         }
+        if self.runtime_profiles.len() > 128 {
+            return Err(config_error("runtime profile catalog is oversized"));
+        }
+        for profile in &self.runtime_profiles {
+            profile
+                .validate()
+                .map_err(|_| config_error("invalid runtime profile manifest"))?;
+        }
         for tool in &self.registered_tools {
             tool.validate()
                 .map_err(|_| config_error("invalid registered tool"))?;
@@ -194,6 +206,7 @@ mod tests {
             firewall_group: "WindowsAgentSandbox".into(),
             policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
             registered_tools: vec![],
+            runtime_profiles: vec![],
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
             lpac_runtime_roots: vec![],

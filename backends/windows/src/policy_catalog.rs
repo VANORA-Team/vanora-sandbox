@@ -5,6 +5,7 @@ use crate::policy::{
     NetworkMode, Policy, PolicySnapshot, is_same_or_child, normalize_windows_path,
 };
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 pub const POLICY_CATALOG_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,42 @@ pub struct RegisteredTool {
     pub policy_compatible: bool,
 }
 
+/// Stable, redacted runtime projection exposed through the authenticated
+/// control protocol.  Absolute executable paths and native authority are
+/// deliberately omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLauncherProjection {
+    pub command_name: String,
+    pub executable_name: String,
+    #[serde(default)]
+    pub prefix_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeProfileDescriptor {
+    pub runtime_profile_id: String,
+    pub version: String,
+    pub manifest_hash: String,
+    pub runtime_root_identities: Vec<String>,
+    pub launchers: Vec<RuntimeLauncherProjection>,
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeStatus {
+    pub runtime_profile_id: String,
+    pub version: String,
+    pub manifest_hash: String,
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 impl RegisteredTool {
     pub fn validate(&self) -> Result<(), SandboxError> {
         let valid_text =
@@ -93,6 +130,74 @@ impl RegisteredTool {
             }
         }
         Ok(())
+    }
+}
+
+impl RuntimeProfileDescriptor {
+    pub fn from_profile(
+        profile: &agent_sandbox_frontend::RuntimeProfile,
+    ) -> Result<Self, SandboxError> {
+        profile.validate().map_err(|message| denied(&message))?;
+        let runtime_root_identities = profile
+            .runtime_roots
+            .iter()
+            .map(|root| {
+                let digest = sha2::Sha256::digest(root.to_string_lossy().as_bytes());
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            })
+            .collect();
+        let launchers = profile
+            .launcher_rules
+            .iter()
+            .map(|rule| RuntimeLauncherProjection {
+                command_name: rule.command_name.clone(),
+                executable_name: rule
+                    .executable
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("<invalid>")
+                    .to_owned(),
+                prefix_args: rule.prefix_args.clone(),
+            })
+            .collect();
+        Ok(Self {
+            runtime_profile_id: profile.bundle_id.clone(),
+            version: profile.version.clone(),
+            manifest_hash: profile.manifest_hash.clone(),
+            runtime_root_identities,
+            launchers,
+            available: true,
+            reason: None,
+        })
+    }
+
+    pub fn unavailable(
+        profile_id: impl Into<String>,
+        version: impl Into<String>,
+        manifest_hash: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            runtime_profile_id: profile_id.into(),
+            version: version.into(),
+            manifest_hash: manifest_hash.into(),
+            runtime_root_identities: Vec::new(),
+            launchers: Vec::new(),
+            available: false,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+impl RuntimeStatus {
+    pub fn from_descriptor(value: &RuntimeProfileDescriptor) -> Self {
+        Self {
+            runtime_profile_id: value.runtime_profile_id.clone(),
+            version: value.version.clone(),
+            manifest_hash: value.manifest_hash.clone(),
+            available: value.available,
+            reason: value.reason.clone(),
+        }
     }
 }
 
