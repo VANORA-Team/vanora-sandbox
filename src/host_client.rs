@@ -734,12 +734,23 @@ fn build_environment(
         validate_text(value)?;
         result.insert(normalized, value.clone());
     }
-    let path = profile
+    let runtime_path = profile
         .runtime_path
         .iter()
         .map(|p| p.to_string_lossy())
         .collect::<Vec<_>>()
         .join(";");
+    let path = result
+        .remove("PATH")
+        .map_or(runtime_path.clone(), |override_path| {
+            if runtime_path.is_empty() {
+                override_path
+            } else if override_path.is_empty() {
+                runtime_path.clone()
+            } else {
+                format!("{runtime_path};{override_path}")
+            }
+        });
     result.insert("PATH".into(), path);
     let workspace_temp = options.cwd.join(".sandbox-session-temp");
     result.insert("TEMP".into(), workspace_temp.to_string_lossy().into_owned());
