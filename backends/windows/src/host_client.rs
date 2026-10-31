@@ -9,7 +9,7 @@ use agent_sandbox_frontend::host_client::{
     SandboxHostConfig, ToolDescriptor,
 };
 use agent_sandbox_frontend::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::api::{Environment, SpawnRequest};
