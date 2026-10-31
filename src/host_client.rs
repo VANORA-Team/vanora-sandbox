@@ -673,25 +673,32 @@ fn run_command_on_host(
     command: &[String],
     options: RunOptions,
 ) -> Result<RunResult, HostError> {
-    let mut workload = host.run(command, options)?;
-    let mut events = Vec::new();
-    for event in workload.events() {
-        let event = event?;
-        let terminal = matches!(
-            event,
-            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
-        );
-        events.push(event);
-        if terminal {
-            break;
+    let result = (|| {
+        let mut workload = host.run(command, options)?;
+        let mut events = Vec::new();
+        for event in workload.events() {
+            let event = event?;
+            let terminal = matches!(
+                event,
+                SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
         }
+        Ok(RunResult {
+            workload_id: workload.workload_id,
+            events,
+        })
+    })();
+    let cleanup = host.close().err();
+    match (result, cleanup) {
+        (Ok(result), None) => Ok(result),
+        (Ok(_), Some(cleanup)) => Err(cleanup),
+        (Err(error), None) => Err(error),
+        (Err(error), Some(cleanup)) => Err(error.with_cleanup(cleanup)),
     }
-    let run_result = RunResult {
-        workload_id: workload.workload_id,
-        events,
-    };
-    host.close()?;
-    Ok(run_result)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
