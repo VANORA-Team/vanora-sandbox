@@ -24,7 +24,17 @@ pub struct HostBuffer {
 
 #[repr(C)]
 pub struct HostHandle {
-    host: SandboxHost,
+    pub(crate) host: SandboxHost,
+    pub(crate) workload: Option<crate::WorkloadHandle>,
+}
+
+impl HostHandle {
+    pub fn from_host(host: SandboxHost) -> Self {
+        Self {
+            host,
+            workload: None,
+        }
+    }
 }
 
 pub const HOST_ABI_MAJOR: u16 = 1;
@@ -95,11 +105,76 @@ pub unsafe extern "C" fn agent_sandbox_host_next_event(
             return -1;
         }
         // SAFETY: handle is validated non-null and remains owned by caller.
-        let _handle = unsafe { &mut *handle };
-        // Platform bindings replace this fail-closed shim with a handle that
-        // owns a linked authenticated transport.  Never synthesize an event
-        // or fall back to the ambient user here.
-        -1
+        let handle = unsafe { &mut *handle };
+        let Some(workload) = handle.workload.as_mut() else {
+            return -1;
+        };
+        let event = match workload.next_event() {
+            Ok(event) => event,
+            Err(_) => return -1,
+        };
+        let result = encode_event(&event, _out, _out_len, required_len);
+        if matches!(
+            event,
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+        ) {
+            handle.workload = None;
+        }
+        result
+    }));
+    result.unwrap_or(-2)
+}
+
+/// Start one workload from a UTF-8 JSON argv array and UTF-8 absolute cwd.
+/// The command remains argv-shaped; no shell parsing is performed.
+///
+/// # Safety
+/// `handle` must be valid; `command_ptr`/`cwd_ptr` must reference readable
+/// buffers for the supplied lengths; `error_required` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn agent_sandbox_host_run_json(
+    handle: *mut HostHandle,
+    command_ptr: *const u8,
+    command_len: usize,
+    cwd_ptr: *const u8,
+    cwd_len: usize,
+    error_required: *mut usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || command_ptr.is_null()
+            || cwd_ptr.is_null()
+            || error_required.is_null()
+        {
+            return -1;
+        }
+        // SAFETY: the caller provides readable buffers for the declared sizes.
+        let command_bytes = unsafe { std::slice::from_raw_parts(command_ptr, command_len) };
+        let cwd_bytes = unsafe { std::slice::from_raw_parts(cwd_ptr, cwd_len) };
+        let command: Vec<String> = match serde_json::from_slice(command_bytes) {
+            Ok(command) => command,
+            Err(_) => return -1,
+        };
+        let cwd = match std::str::from_utf8(cwd_bytes) {
+            Ok(cwd) => cwd,
+            Err(_) => return -1,
+        };
+        // SAFETY: handle is validated non-null.
+        let handle = unsafe { &mut *handle };
+        let mut options = crate::RunOptions::new(cwd);
+        options.timeout = None;
+        match handle.host.run(&command, options) {
+            Ok(workload) => {
+                handle.workload = Some(workload);
+                0
+            }
+            Err(error) => {
+                let message = error.to_string();
+                // SAFETY: error_required is validated non-null.
+                unsafe { *error_required = message.len() };
+                -1
+            }
+        }
     }));
     result.unwrap_or(-2)
 }
