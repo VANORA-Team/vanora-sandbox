@@ -122,7 +122,7 @@ pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, Str
                 let prefix_args = if bundle == "node" && command == "npm" {
                     vec![
                         "-e".into(),
-                        "const cli=process.argv[1];process.argv=['node','npm',...process.argv.slice(2)];require(cli)".into(),
+                        "const fs=require('fs'),Module=require('module'),path=require('path'),cli=process.argv[1];process.argv=['node','npm',...process.argv.slice(2)];const m=new Module(cli,module);m.filename=cli;m.paths=Module._nodeModulePaths(path.dirname(cli));m._compile(fs.readFileSync(cli,'utf8'),cli)".into(),
                         runtime_root
                             .join(r"node_modules\npm\bin\npm-cli.js")
                             .to_string_lossy()
