@@ -427,7 +427,7 @@ fn map_error(error: crate::error::SandboxError) -> HostError {
             crate::error::ErrorStage::ProcessCreate => HostErrorStage::WorkloadStartFailed,
             _ => HostErrorStage::BrokerUnavailable,
         },
-        message: "broker operation failed".into(),
+        message: error.message,
         retryable: matches!(error.stage, crate::error::ErrorStage::Ipc),
         backend: Some("windows".into()),
         cleanup_error: None,
