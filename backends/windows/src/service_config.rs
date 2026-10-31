@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorStage, SandboxError};
+use crate::policy_catalog::RegisteredTool;
 use crate::read_isolation::ReadIsolationBackendKind;
 
 pub const PROVISIONING_CONFIG_SCHEMA: u32 = 2;
@@ -25,6 +26,10 @@ pub struct ProvisioningConfig {
     pub service_state: PathBuf,
     pub firewall_group: String,
     pub policy_catalog_path: PathBuf,
+    /// Administrator-owned runtime/tool registry. Agent requests can only
+    /// resolve entries from this list.
+    #[serde(default)]
+    pub registered_tools: Vec<RegisteredTool>,
     #[serde(default)]
     pub control_pipe_name: Option<String>,
     #[serde(default)]
@@ -146,6 +151,13 @@ impl ProvisioningConfig {
                 ));
             }
         }
+        if self.registered_tools.len() > 512 {
+            return Err(config_error("registered tool catalog is oversized"));
+        }
+        for tool in &self.registered_tools {
+            tool.validate()
+                .map_err(|_| config_error("invalid registered tool"))?;
+        }
         Ok(())
     }
 }
@@ -181,6 +193,7 @@ mod tests {
             service_state: r"C:\ProgramData\Sandbox\service-state.json".into(),
             firewall_group: "WindowsAgentSandbox".into(),
             policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
+            registered_tools: vec![],
             read_isolation_backend: ReadIsolationBackendKind::SnapshotAcl,
             read_isolation_interval_ms: 1_000,
             lpac_runtime_roots: vec![],

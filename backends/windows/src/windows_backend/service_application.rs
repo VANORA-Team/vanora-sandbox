@@ -290,6 +290,27 @@ impl ProvisionedServiceApplication {
                     .ok_or_else(|| service_error("policy catalog is unavailable"))?
                     .list(&peer.user_sid),
             )),
+            ControlMessage::ListTools { profile } => {
+                if profile.trim().is_empty() {
+                    return Err(service_error("tool profile is empty"));
+                }
+                Ok(ControlReply::Tools(self.config.registered_tools.clone()))
+            }
+            ControlMessage::ResolveTool {
+                profile,
+                command_name,
+            } => {
+                if profile.trim().is_empty() {
+                    return Err(service_error("tool profile is empty"));
+                }
+                self.config
+                    .registered_tools
+                    .iter()
+                    .find(|tool| tool.command_name.eq_ignore_ascii_case(&command_name))
+                    .cloned()
+                    .map(ControlReply::Tool)
+                    .ok_or_else(|| service_error("registered tool was not found"))
+            }
             ControlMessage::CreateSession {
                 agent_id,
                 policy_ref,

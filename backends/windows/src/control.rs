@@ -10,7 +10,9 @@ use uuid::Uuid;
 use crate::api::{Session, SessionId, SpawnRequest, SpawnResponse};
 use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::{IpcFrame, MAX_FRAME_LEN};
-use crate::policy_catalog::{PolicyDescriptor, PolicyReference, SessionConstraints};
+use crate::policy_catalog::{
+    PolicyDescriptor, PolicyReference, RegisteredTool, SessionConstraints,
+};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
@@ -44,6 +46,13 @@ pub enum ControlMessage {
         client_nonce: Uuid,
     },
     ListPolicies,
+    ListTools {
+        profile: String,
+    },
+    ResolveTool {
+        profile: String,
+        command_name: String,
+    },
     CreateSession {
         agent_id: String,
         policy_ref: PolicyReference,
@@ -83,6 +92,8 @@ pub enum ControlMessage {
 pub enum ControlReply {
     HelloAccepted { protocol_version: u16 },
     Policies(Vec<PolicyDescriptor>),
+    Tools(Vec<RegisteredTool>),
+    Tool(RegisteredTool),
     Session(Session),
     Spawn(SpawnResponse),
     Event(IpcFrame),
@@ -283,6 +294,16 @@ fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
         }
         ControlMessage::CreateSession { agent_id, .. } if agent_id.trim().is_empty() => {
             Err(control_error("control agent id must not be empty"))
+        }
+        ControlMessage::ListTools { profile } | ControlMessage::ResolveTool { profile, .. }
+            if profile.trim().is_empty() || profile.contains(['\0', '\r', '\n']) =>
+        {
+            Err(control_error("tool profile is invalid"))
+        }
+        ControlMessage::ResolveTool { command_name, .. }
+            if command_name.trim().is_empty() || command_name.contains(['\0', '\r', '\n']) =>
+        {
+            Err(control_error("tool command name is invalid"))
         }
         ControlMessage::CreateSession { policy_ref, .. } => policy_ref.validate(),
         ControlMessage::Spawn(request) if request.session_id.is_nil() => {

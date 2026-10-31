@@ -59,6 +59,46 @@ pub struct PolicyDescriptor {
     pub id: String,
     pub hash: String,
 }
+
+/// Administrator-registered executable. It is loaded only from trusted
+/// provisioning state; an Agent cannot add roots or alter these fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredTool {
+    pub tool_id: String,
+    pub command_name: String,
+    pub absolute_executable: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub runtime_roots: Vec<String>,
+    #[serde(default = "default_policy_compatible")]
+    pub policy_compatible: bool,
+}
+
+impl RegisteredTool {
+    pub fn validate(&self) -> Result<(), SandboxError> {
+        let valid_text =
+            |value: &str| !value.trim().is_empty() && !value.contains(['\0', '\r', '\n']);
+        if !valid_text(&self.tool_id)
+            || !valid_text(&self.command_name)
+            || !valid_text(&self.absolute_executable)
+            || !std::path::Path::new(&self.absolute_executable).is_absolute()
+        {
+            return Err(denied("registered tool has invalid identity or executable"));
+        }
+        for root in &self.runtime_roots {
+            if !valid_text(root) || !std::path::Path::new(root).is_absolute() {
+                return Err(denied("registered tool runtime root must be absolute"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_policy_compatible() -> bool {
+    true
+}
 #[derive(Debug, Clone, Default)]
 pub struct ControlPlaneProtection {
     read_forbidden: Vec<String>,

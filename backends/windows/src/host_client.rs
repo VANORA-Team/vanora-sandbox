@@ -16,7 +16,7 @@ use crate::api::{Environment, SpawnRequest};
 use crate::control::{ControlMessage, ControlReply};
 use crate::frontend_adapter::{WindowsControlPipeTransport, WindowsControlTransport};
 use crate::ipc::{IpcFrame, IpcMessage};
-use crate::policy_catalog::{PolicyReference, SessionConstraints};
+use crate::policy_catalog::{PolicyReference, RegisteredTool, SessionConstraints};
 
 #[derive(Debug)]
 pub struct WindowsHostTransport<T> {
@@ -199,29 +199,17 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
 
     fn resolve_tool(
         &mut self,
-        _profile: &str,
+        profile: &str,
         command_name: &str,
     ) -> Result<ToolDescriptor, HostError> {
-        let path = PathBuf::from(command_name);
-        if !path.is_absolute() {
-            return Err(HostError::new(
-                HostErrorStage::ToolNotFound,
-                "this adapter requires an absolute registered executable until broker tool registry is enabled",
-            ));
-        }
-        if command_name.contains(['\0', '\r', '\n']) {
-            return Err(HostError::configuration(
-                "tool path contains NUL or newline",
-            ));
-        }
-        Ok(ToolDescriptor {
-            tool_id: command_name.into(),
+        let reply = self.request(ControlMessage::ResolveTool {
+            profile: profile.into(),
             command_name: command_name.into(),
-            absolute_executable: path,
-            version: None,
-            runtime_roots: vec![],
-            policy_compatible: true,
-        })
+        })?;
+        let ControlReply::Tool(tool) = reply else {
+            return Err(protocol_error("expected registered tool reply"));
+        };
+        map_registered_tool(tool)
     }
 
     fn create_session(
@@ -338,6 +326,23 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         }
         Ok(())
     }
+}
+
+fn map_registered_tool(tool: RegisteredTool) -> Result<ToolDescriptor, HostError> {
+    if !std::path::Path::new(&tool.absolute_executable).is_absolute() {
+        return Err(HostError::new(
+            HostErrorStage::Protocol,
+            "broker returned a non-absolute registered executable",
+        ));
+    }
+    Ok(ToolDescriptor {
+        tool_id: tool.tool_id,
+        command_name: tool.command_name,
+        absolute_executable: PathBuf::from(tool.absolute_executable),
+        version: tool.version,
+        runtime_roots: tool.runtime_roots.into_iter().map(PathBuf::from).collect(),
+        policy_compatible: tool.policy_compatible,
+    })
 }
 
 impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
