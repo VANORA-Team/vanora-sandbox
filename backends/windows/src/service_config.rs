@@ -249,4 +249,24 @@ mod tests {
         invalid.lpac_runtime_roots[0] = "lpac".into();
         assert!(invalid.validate().is_err());
     }
+
+    #[test]
+    fn registered_tools_require_absolute_executables_and_roots() {
+        let mut config = config();
+        config
+            .registered_tools
+            .push(crate::policy_catalog::RegisteredTool {
+                tool_id: "cargo".into(),
+                command_name: "cargo".into(),
+                absolute_executable: r"C:\tooling\cargo.exe".into(),
+                version: None,
+                runtime_roots: vec![r"C:\tooling".into()],
+                policy_compatible: true,
+            });
+        config
+            .validate()
+            .expect("absolute registered tool is valid");
+        config.registered_tools[0].absolute_executable = "cargo.exe".into();
+        assert!(config.validate().is_err());
+    }
 }
