@@ -49,4 +49,4 @@ AppContainerToken 仅移除 base 特权，不添加 legacy custom restricting SI
 runner 和顺序 cmd workload；重启恢复后可再次创建并执行。此证据不替代 session 0
 USER32 hidden-window/CNG 的专门测试，也不改变 strict token GUI 的 unsupported 结果。
 SCM profile hive 的 broker-crash 回收已由 guardian 修复，两轮强杀和清理通过；
-session 0 GUI/CNG 和完整工具/网络矩阵仍需验证，见 SCM_LIFECYCLE.md。
+session 0 GUI/CNG 和完整工具/网络矩阵仍需验证，见 [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md)。

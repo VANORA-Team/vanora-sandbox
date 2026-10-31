@@ -1,185 +1,322 @@
-# Agent Sandbox 架构文档
+# Agent Sandbox 项目架构
 
-> 文档版本：v1（与当前仓库实现同步）  
-> 更新日期：2026-10-31  
-> 适用范围：仓库根目录的跨平台 frontend、Windows backend、对外 API 和 SDK
+> 文档版本：v2
+> 更新日期：2026-10-31（Asia/Singapore）
+> 适用范围：当前 workspace 的 host-level client、Windows broker/backend、Linux/macOS fail-closed backend
 
-## 1. 定位与设计目标
+## 1. 架构结论
 
-Agent Sandbox 是一个跨平台 Agent workload 沙箱。仓库把“调用方能看到的 session/workload 控制契约”和“平台如何实现隔离”分成两层：
+当前项目的本地执行入口是 `SandboxHost`，不是 HTTP、gRPC 或 WebSocket 服务。Agent 提交高层的 command、绝对 cwd、profile、TTY、stdin 和受控环境变量；host client 将这些请求转换为经过认证的本机 control-pipe 操作；Windows broker 才拥有 token、ACL、WFP、private desktop、runner、ConPTY、profile 和 recovery authority。
 
-- **frontend** 规定稳定的 session、policy、spawn、event、stdin、terminate、release 和 capability 接口。
-- **backend** 在受信边界内把这些接口映射到操作系统身份、文件系统、网络、进程、桌面、IPC 和恢复机制。
+当前执行链路如下：
 
-核心设计目标是：
-
-1. 调用方只使用 UUID、策略引用、事件和 `SecurityModel`，不能提交 SID、ACL mask、native handle、密码或 provider 私有对象。
-2. 每一次隔离能力都必须显式报告 assurance、mechanism 和 limitation；能力缺失时拒绝操作，不能静默退回 ambient user。
-3. 对外 HTTP、WebSocket、gRPC 三种入口共享同一个 `AgentSandbox<B>`，避免协议之间出现不同的授权和生命周期语义。
-4. Windows session 创建采用有序事务。任何中间阶段失败都回滚已创建资源，只有 runner handshake 成功后才把 session 暴露给上层。
-5. broker 崩溃、服务重启和部分清理失败都能通过持久化 lease/journal 进入可审计、可重试的恢复路径。
-
-当前实现重点是 Windows；Linux 和 macOS crate 可以链接，但在没有可证明的隔离实现前，所有能力均返回 unavailable 并拒绝执行。
-
-## 2. 总体拓扑
-
-```mermaid
-flowchart LR
-    A[Agent / SDK] -->|Bearer token| F[Windows frontend server\nHTTP + WebSocket + gRPC]
-    F -->|authenticated named pipe\nControlFrame| S[Windows Service / sandbox-broker]
-    S --> C[ProvisionedServiceApplication]
-    C --> PC[AuthorizedPolicyCatalog]
-    C --> SP[SessionProvisioner]
-    SP --> WC[WindowsCoordinatorBackend]
-    WC --> N[Windows native primitives]
-    N --> T[Account / Token / AppContainer]
-    N --> FS[ACL / read isolation / temp]
-    N --> NW[WFP / Firewall / loopback]
-    N --> P[Job / Process / ConPTY / Desktop]
-    N --> I[Named pipe / runner IPC]
-    I --> R[sandbox-runner]
-    R --> W[Workload process tree]
-
-    S --> J[(Recovery registry / service state)]
-    S --> G[Profile guardian]
-    F -.->|portable contract| L[AgentSandbox<B>]
+```text
+Agent / language binding
+        |
+        v
+SandboxHost（高层生命周期、策略入口、事件 API）
+        |
+        v
+HostTransport（版本、request-id、sequence、错误和清理）
+        |
+        +--> Windows Service：provisioning 固定的 authenticated named pipe
+        |
+        +--> Windows Sidecar：host 启动 broker，随机 private pipe，parent PID 绑定
+        |
+        v
+sandbox-broker / Windows Service
+        |
+        v
+ProvisionedServiceApplication
+        |
+        +--> policy catalog / profile / tool authorization
+        +--> SessionProvisioner
+        +--> WindowsCoordinatorBackend
+        |
+        +--> sandbox-runner（每个 session 的 runner pipe）
+        |
+        v
+Workload process tree（token、ACL、WFP、Job、desktop、stdio/ConPTY 约束）
 ```
 
-部署有两个控制面：
+这次架构调整删除了本地网络 facade：OpenAPI、protobuf、HTTP SDK、`sandbox-frontend-server` 和旧 WebSocket terminal 不再参与 workspace 默认构建。未来如果需要远程 API，应单独建立 remote facade，不能重新成为本地执行路径。
 
-- **外部控制面**：`sandbox-frontend-server` 对 Agent 暴露统一 v1 API。它只持有 bearer token 和一个已经认证的 Windows control-pipe transport。
-- **受信控制面**：`sandbox-broker` 运行在 Windows Service/SCM 管理的受信进程中，负责 policy authority、身份、ACL、Firewall、runner 和 recovery。Agent 请求不能越过该层直接调用 Windows 原语。
+## 2. 目标与信任边界
 
-在不需要真实 Windows Service 的单元测试或协议测试中，可以使用 `InMemoryBroker` 或注入 `WindowsControlTransport` 的 fake transport；这些实现同样不会在 ambient user 下执行命令。
+项目将稳定的 Agent API 和平台特权分离：
+
+- **Agent-facing client** 只处理高层 profile、tool、run、event、stdin、resize、cancel 和 release。
+- **本机 transport** 只负责连接经过 OS 认证的 named pipe、校验 frame 和映射错误。
+- **Windows broker/service** 读取管理员 provisioning 和 policy catalog，负责 caller identity、session provisioning、native resource 和恢复。
+- **runner** 在 broker 创建的受限 token、Job、desktop、pipe 和 runtime 下启动 workload。
+- **workload** 不直接接触 broker 的 policy 文件、SID、ACL、token、HANDLE 或 recovery journal。
+
+明确禁止的边界穿透包括：
+
+- host client 不接收 bearer token、SID、ACL mask、token、HANDLE 或 policy 文件路径作为 Agent 输入；
+- host client 不直接调用 `CreateProcessAsUserW`、ACL/WFP mutation、private desktop provisioning 或 recovery cleanup；
+- command 始终是 argv 数组，不自动拼接 shell 字符串；
+- transport 断开、协议错误、runner 异常和清理失败都保持 fail-closed，不回退到当前用户 token 或 TCP listener。
 
 ## 3. 仓库分层
 
-| 层 | 主要位置 | 责任 |
+| 层 | 位置 | 责任 |
 | --- | --- | --- |
-| Portable domain / frontend | [`src/lib.rs`](src/lib.rs) | 定义 `SandboxBackend`、`AgentSandbox`、policy/session/workload/event/error/capability 数据模型，并维护 session ownership。 |
-| Service adapters | [`src/service.rs`](src/service.rs) | 认证、HTTP/JSON 路由、WebSocket envelope、gRPC protobuf 映射；所有入口调用同一个 frontend coordinator。 |
-| Versioned contracts | [`proto/agent_sandbox.proto`](proto/agent_sandbox.proto)、[`schema/agent-sandbox.openapi.json`](schema/agent-sandbox.openapi.json) | 对外协议的机器可读来源；Rust 构建时生成 gRPC server/client 类型。 |
-| Cross-language SDK | [`sdk`](sdk) | Python、TypeScript、Go 的轻量 HTTP client；不暴露 Windows 私有字段。 |
-| Windows portable broker layer | [`backends/windows/src/api.rs`](backends/windows/src/api.rs)、`policy.rs`、`ipc.rs`、`control.rs` | Windows broker 的策略快照、错误、IPC/control frame 和测试替身；这些模块本身尽量不直接执行特权 Windows API。 |
-| Windows orchestration | [`backends/windows/src/coordinator.rs`](backends/windows/src/coordinator.rs)、`windows_backend/service_application.rs` | 把 policy catalog、session lease、资源顺序和 native provider 组合起来，提供 service-ready 后的 session/workload 操作。 |
-| Windows enforcement | [`backends/windows/src/windows_backend`](backends/windows/src/windows_backend) | 账户/token、AppContainer、ACL、read isolation、WFP、private desktop、Job、进程、ConPTY、named pipe、profile guardian 等原语。 |
-| Service lifecycle / recovery | `service_host.rs`、`service_state.rs`、`recovery.rs`、`capability_registry.rs` | SCM 状态、readiness gate、启动恢复、资源 lease、stale capability 回收和安全诊断。 |
-| Binaries | `src/bin`、`backends/windows/src/bin` | interface introspection、交互终端、broker、runner、frontend facade。 |
-| Other backends | [`backends/linux/src/lib.rs`](backends/linux/src/lib.rs)、[`backends/macos/src/lib.rs`](backends/macos/src/lib.rs) | 显式 unavailable/fail-closed 占位实现。 |
+| Host client API | [`src/host_client.rs`](src/host_client.rs) | `SandboxHost`、`RunOptions`、`WorkloadHandle`、profile/tool lookup、session reuse、环境构造、超时、取消和 cleanup。 |
+| C ABI | [`src/host_client_ffi.rs`](src/host_client_ffi.rs) | opaque handle、ABI/protocol version、caller-owned buffer、polling `next_event` 和 panic-safe free。 |
+| Portable contract | [`src/lib.rs`](src/lib.rs) | `SandboxBackend`、`AgentSandbox`、policy/session/workload/event/capability/security/error 数据模型；作为 host client 与 backend 的内部稳定契约。 |
+| Windows host adapter | [`backends/windows/src/host_client.rs`](backends/windows/src/host_client.rs) | 将高层 `HostTransport` 映射到 `ControlMessage`；支持 service 和 sidecar 两种连接方式。 |
+| Windows control adapter | [`backends/windows/src/frontend_adapter.rs`](backends/windows/src/frontend_adapter.rs) | 低层 `WindowsControlPipeTransport`、ControlFrame request/reply 校验和 portable backend 映射。 |
+| Control protocol | [`backends/windows/src/control.rs`](backends/windows/src/control.rs) | v2 ControlFrame、ControlReplyFrame、ListPolicies、session/workload 控制消息和 bounded decoder。 |
+| Windows service lifecycle | `backends/windows/src/service_host.rs`、`service_state.rs`、`service_diagnostics.rs` | SCM 安装、启动、停止、health check、sidecar 生命周期、父进程检测和结构化诊断。 |
+| Broker application | [`backends/windows/src/windows_backend/service_application.rs`](backends/windows/src/windows_backend/service_application.rs) | policy catalog、caller ownership、service-ready gate、control dispatch 和 session store。 |
+| Session orchestration | [`backends/windows/src/coordinator.rs`](backends/windows/src/coordinator.rs)、`windows_backend/coordinator.rs` | provision 顺序、rollback、resource lease、runner 控制、health check 和 recovery。 |
+| Native Windows enforcement | `backends/windows/src/windows_backend` | account/token/AppContainer、ACL、read isolation、WFP/Firewall、desktop、Job、process、ConPTY、named pipe、profile guardian。 |
+| Runner | `backends/windows/src/runner_runtime.rs`、`ipc.rs`、`src/bin/sandbox-runner.rs` | 受限 token 下启动 workload，处理 stdout/stderr/stdin/resize/terminate/timeout 和事件序列。 |
+| Other backends | [`backends/linux/src/lib.rs`](backends/linux/src/lib.rs)、[`backends/macos/src/lib.rs`](backends/macos/src/lib.rs) | 未实现时返回 unavailable/unsupported，绝不使用 ambient user。 |
 
-## 4. Portable frontend 设计
+## 4. Host-level client
 
-### 4.1 核心抽象
+### 4.1 公共入口
 
-`src/lib.rs` 中的 `SandboxBackend` 是平台适配的最小接口：
+`src/host_client.rs` 是当前稳定的 Rust 使用入口：
 
-```text
-capabilities()
-create_session(CreateSessionRequest) -> Session
-spawn(SpawnRequest) -> Workload
-poll_event(SessionId) -> SandboxEvent
-write_stdin(SessionId, bytes)
-terminate(SessionId, reason)
-release_session(SessionId)
+```rust
+let config = SandboxHostConfig::service(
+    "workspace",
+    r"\\.\pipe\agent-sandbox-control",
+)?;
+let host = SandboxHost::connect(config)?;
+let mut workload = host.run(
+    &["git".into(), "status".into(), "--short".into()],
+    RunOptions::new(r"C:\workspace"),
+)?;
+for event in workload.events() {
+    println!("{event:?}");
+}
+workload.release()?;
+host.close()?;
 ```
 
-`AgentSandbox<B>` 持有 backend 和 `BTreeMap<SessionId, Session>`。它负责：
+主要类型及职责：
 
-- 在成功创建 session 后登记 session ownership；
-- 对 spawn、event、stdin、terminate、release 先检查 session 是否存在；
-- release 成功后删除 frontend 中的 session 记录；
-- 把 backend 的结构化错误原样向服务层传递。
+| 类型 | 作用 |
+| --- | --- |
+| `SandboxHostConfig` | profile、transport mode 和 broker launch options；service pipe 名和 sidecar 路径必须通过配置校验。 |
+| `TransportMode` | `Service { pipe_name }` 或 `Sidecar { broker_path, trusted_config }`。 |
+| `RunOptions` | 绝对 cwd、TTY、network override、环境变量 override、timeout、可选初始 stdin。 |
+| `RegisteredToolRegistry` | 管理员注册的 tool roots 和 `ToolDescriptor`；Agent 只能选择已注册工具。 |
+| `ResolvedProfile` | profile 名、policy id/hash、环境 allowlist 和 runtime PATH。 |
+| `HostTransport` | broker-facing 的 capabilities、profile/tool resolve、session/workload、stdin、resize、terminate、release、close 抽象。 |
+| `SandboxHost` | host 生命周期、session map、active workload、超时和统一 cleanup。 |
+| `WorkloadHandle` | `next_event`、`events`、stdin、CloseStdin、resize、cancel、release。 |
+| `RunResult` | 一次性运行 API 收集的 workload ID 和事件列表。 |
 
-策略授权、路径校验、Windows identity 和 ACL 操作不在这个薄 coordinator 中完成，而由受信 backend/broker 完成。这保证 frontend 不会成为绕过平台授权的第二个策略实现。
+`SandboxHost::connect` 本身不会创建不受信 transport；root crate 在没有平台 adapter 链接时直接返回 `BrokerUnavailable`。Windows adapter 使用 `connect_with_transport` 注入已经完成本机认证的 transport。
 
-### 4.2 可移植安全模型
+### 4.2 `run` 的实际流程
 
-`BackendCapabilities.security` 由九个 domain 组成：`Identity`、`FilesystemWrite`、`FilesystemRead`、`Network`、`ProcessTree`、`InteractiveDesktop`、`ControlTransport`、`CrashRecovery` 和 `RuntimeDependencies`。每个 domain 返回：
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant H as SandboxHost
+    participant T as HostTransport
+    participant B as Broker
+    participant R as Runner
 
-- `assurance`：`strong`、`partial`、`unavailable` 或 `fail-closed`；
-- `mechanism`：实现机制的摘要；
-- `limitations`：调用方必须理解的边界。
-
-调用方应把 `unavailable` 和 `fail-closed` 当成硬边界，而不是尝试降低安全要求继续运行。Windows 当前整体 enforcement 为 `partial`，原因包括普通 AppContainer 的平台读取授权、对象级 read confinement、MXC/provider 依赖和 profile provider 的跨断电原子性仍有明确限制。
-
-### 4.3 Policy 与约束
-
-公共 `Policy` 包含 workspace、read/write roots、deny read/write、network、process limits 和允许注入的环境变量。`SessionConstraints` 只允许收窄已登记策略：
-
-- read/write roots 必须是 registered grant 的子路径；
-- max processes、output bytes、timeout 只能降低；
-- `offline` 和 `disable_local_binding` 只能增加限制；
-- 环境变量只能从 allow list 中进一步筛选。
-
-Windows Service 通常要求 `PolicySource::Registered { id, hash }`，不接受 Agent 直接提交可以扩张权限的 inline policy。policy hash 贯穿 session、runner handshake 和 recovery lease，作为授权版本的稳定身份。
-
-## 5. 对外服务边界
-
-### 5.1 认证与并发模型
-
-`src/service.rs` 的 `serve` 同时绑定 HTTP 和 gRPC listener，并为 WebSocket 复用 HTTP listener。三种入口共享：
-
-```text
-Arc<Mutex<AgentSandbox<B>>>
+    A->>H: run(argv, RunOptions)
+    H->>H: 校验 argv、绝对 cwd、NUL/newline
+    H->>T: resolve_profile(profile)
+    H->>T: resolve_tool(profile, command[0])
+    H->>H: 构造受限 environment
+    H->>T: create_session(profile, options)
+    T->>B: Hello / ListPolicies / CreateSession
+    B-->>T: session_id + policy hash
+    H->>T: spawn(session, registered tool, argv, cwd, env, tty)
+    T->>B: Spawn
+    B->>R: SpawnRequest
+    R-->>B: SpawnStarted / stdout / stderr / Exit|Error
+    B-->>T: ReadEvent reply
+    T-->>H: SandboxEvent
+    H-->>A: WorkloadHandle / events
 ```
 
-每个请求先验证 `Authorization: Bearer <token>`；没有匿名模式。HTTP handler、WebSocket dispatcher 和 gRPC service 都只通过这个共享 coordinator 操作 session，因此 session ownership 和错误映射一致。
+具体规则：
 
-### 5.2 HTTP/JSON 与 WebSocket
+1. 空 command、相对 cwd、NUL 或 newline 输入立即拒绝；
+2. profile 必须映射到当前 caller 可见的 registered policy；
+3. command[0] 必须解析为已注册工具。当前 Windows host adapter 在 broker tool registry 完成前暂时要求绝对 executable；它不会把任意 PATH 当作 authority；
+4. 相同 policy hash 的 session 可以顺序复用，但一个 session 同时只能有一个 active workload；
+5. 新 session 的 spawn、stdin 或 close-stdin 失败会立即执行 release，并把 cleanup error 附加到原始错误；
+6. workload 事件收到 `Exited` 或 `Failed` 后标记 terminal，才允许复用 session；
+7. timeout 到期时 host 发送 terminate，并返回 `HostErrorStage::Timeout`；
+8. `SandboxHost::close` 会 terminate active workload、release 所有 session，再关闭 transport；任何 cleanup 错误都会保留。
 
-HTTP v1 路由如下：
+### 4.3 环境构造
 
-| 方法 | 路径 | 语义 |
-| --- | --- | --- |
-| GET | `/v1/capabilities` | 查询 backend capability/security model |
-| POST | `/v1/sessions` | 创建 session |
-| POST | `/v1/sessions/{id}/workloads` | 启动 workload |
-| GET | `/v1/sessions/{id}/events` | 轮询一个事件；没有事件时返回 `NoEvent` |
-| POST | `/v1/sessions/{id}/stdin` | 写入 stdin bytes |
-| POST | `/v1/sessions/{id}/terminate` | 终止 session workload |
-| DELETE | `/v1/sessions/{id}` | 释放 session 及其资源 |
-| GET | `/v1/stream` | 升级到 WebSocket |
+环境是 override 集合，不是当前 host 环境的完整复制。`build_environment` 会：
 
-WebSocket 使用带 `op` 和 `request` 的 JSON envelope，操作名与上表一一对应：`capabilities`、`create_session`、`spawn`、`poll_event`、`write_stdin`、`terminate`、`release_session`。响应统一为 `{ ok, result, error }`。
+- 只接受 profile allowlist 中的环境变量，并统一为大写；
+- 注入 profile 提供的 runtime `PATH`；
+- 将 `TEMP`/`TMP` 指向 workspace 下的 session-private temp；
+- 保留 `SystemRoot`、`COMSPEC`、`PATHEXT` 这类运行时键；
+- 将 npm cache、user config 和 prefix 固定到 workspace 下的 `.npm-cache`、`.npmrc`、`.npm-prefix`；
+- 不允许调用方通过 environment override 覆盖这些受控路径。
 
-### 5.3 gRPC
+### 4.4 HostError
 
-`proto/agent_sandbox.proto` 定义 `agent.sandbox.v1.AgentSandbox` service，方法与 HTTP 对齐。`build.rs` 使用 vendored `protoc` 和 `tonic-prost-build` 生成 Rust 类型；协议源文件变化会触发重新生成，从构建阶段阻止未记录的协议漂移。
+host client 使用自己的 `HostError`，区分 authorization、configuration、broker unavailable、transport、protocol、policy denied、tool not found、dependency unreadable、workload start failed、timeout、terminated、cleanup failed 和 recovery required。Windows native 细节先由 broker 的 `SandboxError` 脱敏，再映射到 `HostError`；只有明确可重试的 transport/backend failure 才允许重试。
 
-### 5.4 错误语义
+## 5. 两种本机 transport
 
-`SandboxError` 至少带有 stage、message、backend 和 retryable。HTTP 映射规则为：授权失败 401/403、未知 session 404、未实现 501，其余结构化输入和 backend 错误为 400。gRPC 将 stage 映射到对应 `Status`，不会把 SID、密码、native handle 或 ACL mask 写入公共错误。
+### 5.1 Service mode
 
-## 6. Windows backend 分层
+service mode 连接管理员 provisioning 中的固定 named pipe，例如 `\\.\pipe\agent-sandbox-control`：
 
-### 6.1 Broker API 与策略解析
+- pipe 名必须是 trusted configuration 提供的本地 pipe namespace，不由 Agent 每次请求指定；
+- 连接后第一帧必须是 `Hello`；
+- control protocol version、request ID、请求 sequence 和 reply sequence 都必须严格校验；
+- peer 身份由 Windows service 读取 named-pipe client PID 的真实 token SID/integrity；
+- host client 不使用 bearer token，也不绑定 TCP/loopback；
+- transport 断开后 host 标记 channel 失效，不继续向未知 session 发送 workload。
 
-`backends/windows/src/api.rs` 保留 Windows broker 的内部 session/workload API 和 `InMemoryBroker` 测试实现。`policy.rs` 将可变输入解析为不可变 `PolicySnapshot`，执行 Windows 路径规范化、设备路径/reparse/越界路径检查并计算 SHA-256 policy hash。
+### 5.2 Sidecar mode
 
-`policy_catalog.rs` 是管理员策略 authority：
+sidecar 是桌面 Agent 的本机 broker 模式。`WindowsHostTransport::connect_sidecar`：
 
-1. 通过受保护文件读取 catalog；
-2. 校验 schema、ID、允许的 caller SID、路径数量和 control-plane protection；
-3. 将 policy 解析成 hash 固定的 grant；
-4. 根据 control-pipe peer SID 授权 policy reference；
-5. 应用 session constraints，只生成比原 grant 更窄的有效 policy。
+1. 验证 broker image 和 trusted config 为绝对路径；
+2. 生成不可预测的 `agent-sandbox-sidecar-<UUID>` private pipe；
+3. 启动 `sandbox-broker.exe --sidecar --config ... --control-pipe ... --parent-pid ...`；
+4. broker 在 private pipe 上启动 `ProvisionedServiceApplication` 和 `ControlPipeServer`；
+5. sidecar 循环检查 parent PID，父进程退出后停止 listener、终止 workload、释放 session 并执行 broker cleanup；
+6. host close 或连接失败时尽力杀掉 sidecar，并保留 broker recovery journal 语义。
 
-`setup.rs`/`provisioning.rs` 加载版本化 setup marker，并把 marker 中记录的 runner SHA-256 与真实 runner image 绑定。runner 只能来自绝对路径、普通非 symlink/reparse 文件，且 hash 不匹配时拒绝启动。
+sidecar 默认不启动 HTTP、gRPC、WebSocket 或 loopback listener。control-pipe 参数只选择受保护的本机端点，不扩大 policy authority。
 
-### 6.2 SessionProvisioner 的事务顺序
+## 6. Windows host adapter 与 control protocol
 
-`coordinator.rs` 规定唯一的 session provisioning 顺序：
+### 6.1 Adapter 分层
+
+`backends/windows/src/host_client.rs` 的 `WindowsHostTransport<T>` 实现 root crate 的 `HostTransport`：
+
+- service 连接使用 `WindowsControlPipeTransport::connect`；
+- sidecar 连接使用同一 `ControlFrame` transport，但额外持有 child process；
+- profile resolve 发送 `ListPolicies`，按 policy id 建立 profile cache；
+- create session 发送 policy reference、hash 和可收窄 constraints；
+- spawn、ReadEvent、stdin、CloseStdin、resize、terminate、release 映射为 control messages；
+- runner `IpcFrame` 的 `SpawnStarted`、stdout、stderr、Exit、Error 映射为 portable `SandboxEvent`；
+- sidecar child 在 `close` 和 `into_inner` 时被回收。
+
+低层 [`frontend_adapter.rs`](backends/windows/src/frontend_adapter.rs) 保留 `WindowsFrontendBackend<T>`，用于将现有 control pipe 映射到 `SandboxBackend`。它是 broker/backend 的兼容适配层，不是新的 Agent-facing API。
+
+### 6.2 ControlFrame v2
+
+control protocol 在 [`backends/windows/src/control.rs`](backends/windows/src/control.rs) 中定义为 v2，使用长度前缀 JSON：
+
+```text
+4 bytes little-endian payload length
+ControlFrame / ControlReplyFrame JSON
+```
+
+请求含 `version`、`sequence`、`request_id` 和 `message`；响应含 `version`、响应 `sequence`、原始 `request_id` 和 `reply`。frame 上限复用 runner IPC 的 1 MiB 上限，decoder 支持分片读取并拒绝未知字段、错误版本、长度不一致和超限 frame。
+
+消息包括：
+
+| 消息 | 作用 |
+| --- | --- |
+| `Hello` | 建立连接并协商 control protocol version |
+| `ListPolicies` | 返回当前真实 caller SID 可见的 policy descriptors |
+| `CreateSession` | 以 policy reference/hash 和只能收紧的 constraints 创建 session |
+| `Spawn` | 启动 workload |
+| `ReadEvent` | 非阻塞读取 runner event |
+| `WriteStdin` / `CloseStdin` | 写入或关闭 stdin |
+| `Resize` | 修改 ConPTY 尺寸 |
+| `Terminate` | 终止当前 workload |
+| `GetStatus` | 查询 session 状态 |
+| `ReleaseSession` | 释放 session 资源 |
+
+这些消息只存在于 host client、adapter 和 broker 之间；Agent API 不暴露 control frame。
+
+### 6.3 Runner IPC
+
+runner 使用独立的 IPC protocol v1。首帧必须是 `SpawnReady`，并匹配 session ID、runner PID、policy hash 和 runner image hash；后续 sequence 必须严格递增。
+
+`IpcEventValidator` 还检查：
+
+- 一个 session 不得并发启动多个 workload；
+- stdout/stderr 合计不超过 policy output budget；
+- terminal event 之后不得继续输出；
+- runner 不能为错误 session 发送事件；
+- runner 断开、异常退出、timeout 或 output overflow 时 workload Job 被终止并进入单一终态错误。
+
+pipe 模式保留 stdout/stderr 两条流；ConPTY 模式由 Windows pseudoconsole 合并输出，并支持 resize。关闭 ConPTY 输入是 hangup 语义，需要普通 EOF 的程序应使用 pipe 模式。
+
+## 7. Broker 与 Windows Service
+
+### 7.1 进程角色
+
+| 进程/组件 | 责任 |
+| --- | --- |
+| `sandbox-broker.exe --service` | 由 SCM 管理，读取 provisioning config，启动 `ProvisionedServiceApplication`，发布 readiness 并处理 stop/shutdown。 |
+| `sandbox-broker.exe --sidecar` | 由 host client 启动，绑定 private pipe 和 parent PID，不启动网络 listener。 |
+| `ProvisionedServiceApplication` | 加载 trusted policy catalog、创建专用账户/profile/coordinator、维护 caller-owned session store、dispatch control message。 |
+| `WindowsCoordinatorBackend` | 按事务阶段创建和清理 token、capability、temp、ACL、Firewall、desktop、runner 和 recovery lease。 |
+| `sandbox-runner.exe` | 在受限 token/AppContainer 下创建 workload，并维护 runner IPC。 |
+| profile guardian | 独立持有 profile lease，broker crash 后继续完成配对 unload；不持有 workload Job。 |
+
+### 7.2 Service startup gate
+
+服务只有在以下状态全部满足后才进入 ready/running：
+
+1. provisioning config、policy catalog、setup marker 和受保护文件通过 trusted-file 校验；
+2. runner image 是绝对路径、普通非 symlink/reparse 文件，且 SHA-256 与 marker 一致；
+3. machine DPAPI credential 可以解密，专用账户登录并固定真实 SID；
+4. profile guardian、capability registry 和 WFP backend 建立；
+5. coordinator 完成 stale lease、ACL、Firewall、AppContainer、profile 和 runner 恢复；
+6. control listener 准备完成；
+7. service heartbeat 停止并 join 后，SCM 才发布 Running/ready。
+
+任一步失败都会阻止 workload 创建，写入结构化 failure/diagnostic，并尽力回滚。SCM crash recovery 有界：第一次 5 秒、第二次 30 秒重启，随后停止重试，不执行 reboot 或任意 command action。
+
+### 7.3 ControlPipeServer 与 listener
+
+Windows native control server 负责 broker-owned SDDL、message mode、overlapped I/O、bounded frame、取消/断开、client PID、真实 SID/integrity 读取和 allowlist 校验。listener 负责 Hello-first、请求 sequence、request ID 去重、peer identity 稳定性、dispatch 和 graceful stop。
+
+`ProvisionedServiceApplication::handle_control_message` 在 dispatch 前检查：
+
+- peer identity 有效；
+- session ID 存在且属于当前 peer SID；
+- policy reference/hash 经过 catalog authorize；
+- 所有 session/workload 操作只能作用于 broker-owned lease。
+
+## 8. Policy、工具和 session provisioning
+
+### 8.1 Policy authority
+
+Windows Service 以管理员注册的 policy catalog 为 authority。host client 只获得 `ListPolicies` 返回的当前 caller 可见的 `policy_id + policy_hash`，再提交 reference；不直接提交可以扩大权限的 inline policy。
+
+constraints 只能收紧已注册 grant：read/write roots 必须是允许 root 的子路径，max processes/output/timeout 只能降低，offline 和 disable local binding 只能增加限制，environment allowlist 只能缩小。hash 绑定 policy 内容，stale/mismatched reference 被拒绝。
+
+### 8.2 Tool registry
+
+host client 的 `RegisteredToolRegistry` 由管理员 provisioning 填充：每个工具有 tool ID、命令名、绝对 executable、可选版本、runtime roots 和 policy compatibility。`resolve` 只返回位于已注册 roots 且与 profile 兼容的工具。
+
+当前 Windows adapter 尚未通过 control protocol 暴露完整 `ListTools/ResolveTool`，因此第一阶段允许 `command[0]` 为绝对 registered executable；该临时限制不能被解释为允许任意 PATH。未来补齐 broker tool registry 时，仍须保持 Agent 只能选择 registered tool。
+
+### 8.3 SessionProvisioner 事务
+
+`SessionProvisioner` 只有在全部阶段完成后才发布 `ProvisionedSession`：
 
 ```mermaid
 flowchart TD
-    A[Verify host setup] --> B[Bind capability identities]
-    B --> C[Create private temp]
-    C --> D[Apply ACL and read/write isolation]
-    D --> E[Apply Firewall/WFP plan]
-    E --> F[Create runtime token / desktop / Job / pipe]
-    F --> G[Runner handshake]
-    G --> H[Expose ProvisionedSession]
-    A -. failure .-> X[Reverse cleanup + retain recovery lease]
+    A[verify setup / host] --> B[bind capability identities]
+    B --> C[create private temp]
+    C --> D[apply ACL + read/write isolation]
+    D --> E[apply WFP/Firewall]
+    E --> F[create runtime token/desktop/Job/pipe]
+    F --> G[runner handshake]
+    G --> H[session visible to host client]
+    A -. failure .-> X[reverse cleanup + recovery journal]
     B -. failure .-> X
     C -. failure .-> X
     D -. failure .-> X
@@ -188,198 +325,172 @@ flowchart TD
     G -. failure .-> X
 ```
 
-`ResourceLease` 记录每一个已完成阶段。失败时只清理已经获得的资源；清理错误与原始错误合并返回。成功的 `ProvisionedSession` 同时持有公共 `Session` 和内部 lease，release 时按逆序撤销。
+lease 记录已完成的资源阶段。release 和失败回滚都按逆序撤销；持久 ACL、shared grant、Firewall、desktop、AppContainer、runner 和 profile 状态在 cleanup 未完成时保留 journal，而不是报告一个虚假的成功。
 
-### 6.3 Native enforcement providers
+## 9. Windows 原生隔离层
 
-`windows_backend` 下的 provider 按职责拆分：
+深度设计见 [`backends/windows/ARCHITECTURE.md`](backends/windows/ARCHITECTURE.md)、[`APP_CONTAINER.md`](backends/windows/APP_CONTAINER.md) 和 [`NETWORK_ISOLATION.md`](backends/windows/NETWORK_ISOLATION.md)。当前职责划分如下：
 
-| Provider | 主要职责 |
+| 组件 | 机制 |
 | --- | --- |
-| `account.rs` / `token.rs` / `app_container.rs` | 专用账户登录、primary token 检查、Restricted Token、AppContainer/LPAC identity 和 package SID。 |
-| `acl.rs` / `read_isolation.rs` | workspace/read/write ACL、deny-read/deny-write materialization、DACL snapshot、对象身份核对和 drift 检测。 |
-| `wfp.rs` / `firewall.rs` / `loopback.rs` | Offline、ProxyOnly、local binding 和按账户/会话匹配的 WFP/Firewall 规则。 |
-| `job.rs` / `process.rs` | Job Object 的 kill-on-close、进程数/资源限制、受控 handle list、显式 stdio 和进程树生命周期。 |
-| `desktop.rs` / `pty.rs` | private desktop、window station ACL、ConPTY、resize 和 TTY stream。 |
-| `pipe.rs` / `control.rs` | runner IPC、control pipe、message mode、超时、frame size、peer PID/SID/integrity 校验。 |
-| `profile.rs` / `impersonation.rs` | 账户 profile lease、guardian、加载/卸载配对和 token context 恢复。 |
-| `trusted_file.rs` / `secret.rs` | 受保护 authority 文件读取、machine DPAPI secret 和内存清零。 |
+| identity/token | 专用账户 `LogonUserW`、primary token gate、Restricted Token、AppContainer/LPAC package identity。 |
+| filesystem | workspace/read/write roots、private temp、DACL snapshot、shared ACL ledger、deny-read/deny-write bounded materialization。 |
+| read isolation | `snapshot-acl`、`app-container`，以及 provider 缺失时明确拒绝的 `mxc` 选择。动态 AppContainer deny materialization 有 monitor 和 pending ACL intent。 |
+| network | account/session scoped WFP ALE filters、offline/proxy-only、显式 loopback ports、owned AppContainer loopback exemption；旧 Defender backend 仅承担兼容清理。 |
+| process tree | Job Object、kill-on-close、max process/output/timeout、受控 stdio 和 handle list。 |
+| desktop/TTY | private Window Station/Desktop、participant ACL、ConPTY、resize 和 TTY stream。 |
+| IPC | runner named pipe、control named pipe、PID/SID/integrity 认证、长度上限和 sequence 校验。 |
+| profile/recovery | 独立 guardian、profile lease、creation-time 绑定、启动 reconcile、service state 和 recovery journal。 |
 
-这些 provider 只接受 broker 已验证的值；不把 Agent 请求中的账户名、SID、ACL mask、可执行文件路径或密码当作 authority。
+## 10. 生命周期与错误处理
 
-## 7. Windows 服务与 control pipe
+### 10.1 成功路径
 
-### 7.1 进程角色
-
-| 进程 | 角色 |
-| --- | --- |
-| `sandbox-frontend-server` | 读取受保护的 bearer token，通过 `WindowsControlPipeTransport` 连接服务，然后提供公共 HTTP/WS/gRPC facade。拒绝命令行 token。 |
-| `sandbox-broker` | SCM service authority。加载 provisioning config、DPAPI 密码、policy catalog 和 setup marker，执行 coordinator、control pipe dispatch 和 recovery。 |
-| `sandbox-runner` | 运行在 broker 创建的受限 token/AppContainer 下，接收首个 `SpawnRequest`，启动 workload 并把 stdout/stderr/Exit/Error 回送给 broker。 |
-| `sandbox-terminal` | 仅用于交互式试用的 WebSocket client，负责创建 session、发送输入、轮询事件、处理 EOF/terminate/release。 |
-
-### 7.2 ControlFrame
-
-受信 control plane 使用版本化、request-id、sequence、session-id 绑定的长度前缀 JSON frame。`control.rs` 提供 `ControlFrame`、`ControlFrameDecoder`、`ControlMessage` 和 `ControlReplyFrame`；单帧上限为 1 MiB，支持 named pipe 分片读取。
-
-服务端先通过 named pipe 取得真实 client PID，再读取 token user SID 和 integrity RID，与 provisioning 配置中的 allowlist 比较。请求体内自报的身份不会被信任。认证失败、sequence 回退、request-id 不匹配和非预期 session 都直接返回 IPC 错误。
-
-### 7.3 Runner IPC
-
-`ipc.rs` 定义 runner frame：包含 protocol version、monotonic sequence、session ID 和 `IpcMessage`。首帧必须是 `SpawnReady`，并匹配预期 PID、policy hash 和 runner image hash。`IpcEventValidator` 继续校验：
-
-- session ID 与 sequence 单调递增；
-- 同一 session 不得并发 Spawn；
-- workload 必须经过 Started/Exit 或 Error 终态；
-- stdout 与 stderr 共享 max output bytes；
-- 终态后不得再出现输出事件。
-
-runner runtime 支持 pipe 和 ConPTY 两种模式。TTY 失败不会静默降级为普通 pipe；ConPTY 会把 stderr 合并到 stdout，关闭输入表示 hangup。超时、输出预算超限、pipe 断开和 runner crash 都会终止 workload Job，并只发送一个终态错误。
-
-## 8. 关键生命周期
-
-### 8.1 创建 session
-
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant F as Frontend facade
-    participant B as Broker service
-    participant C as Catalog/Coordinator
-    participant W as Windows providers
-
-    A->>F: POST CreateSession(agent_id, policy_ref, constraints)
-    F->>B: Hello / CreateSession over authenticated pipe
-    B->>C: validate peer + authorize policy_ref
-    C->>W: verify setup, bind capability, temp, ACL, Firewall, runtime
-    W-->>C: runner handshake success
-    C-->>B: ProvisionedSession + policy hash
-    B-->>F: Session
-    F-->>A: Session + SecurityModel
+```text
+connect transport
+  -> capabilities/version check
+  -> resolve profile
+  -> resolve registered tool
+  -> validate command/cwd
+  -> build restricted environment
+  -> create or reuse session
+  -> spawn runner workload
+  -> read Started/stdout/stderr/Exit
+  -> release or sequentially reuse session
+  -> close transport
 ```
 
-任一阶段失败都不返回可用 session；cleanup 失败会保留 recovery lease，服务保持 degraded/fail-closed。
+### 10.2 失败路径
 
-### 8.2 Spawn 与事件
+- profile、tool、cwd、environment 或 protocol 错误在创建 workload 前返回；
+- 新 session 的 spawn/stdin/close-stdin 失败会 release session；
+- timeout/cancel 调用 broker terminate；
+- runner pipe disconnect、sequence 错误、身份错配或异常退出会使 session channel 失效，终止 Job 并持久化 recovery；
+- host close 会遍历所有 session，先 terminate active workload，再 release，最后关闭 transport；
+- 原始错误和 cleanup 错误均保存在 `HostError.cleanup_error` 中。
 
-1. frontend 先检查 session ownership；Windows service 再检查 session lease 和 policy hash。
-2. coordinator 重新校验 cwd、argv、environment、TTY 和动态 deny snapshot。
-3. broker 向 runner 发送 `SpawnRequest`；runner 在受限 token、Job 和可选 ConPTY 下创建 workload。
-4. runner 发送 `SpawnStarted`，随后发送 stdout/stderr，最后发送 Exit 或 Error。
-5. broker 校验 frame 后映射为 portable `SandboxEvent`；客户端通过 HTTP poll、WebSocket op 或 gRPC `PollEvent` 消费。
+### 10.3 崩溃恢复
 
-同一 runner session 可以顺序运行多个 workload；前一个 workload 必须完成终态后才能开始下一个。
+`recovery.rs` 持久化 policy hash、capability binding、ACL snapshots/pending intents、shared grants、temp、Firewall、desktop、AppContainer、runner PID/creation time、pipe 和 lifecycle。启动恢复根据 process instance identity、object identity 和 expected DACL 判断资源归属；外部 ACL/WFP drift 或不完整 journal 会保持 fail-closed。
 
-### 8.3 Terminate / release
+profile guardian 在 broker 被强杀时继续配对卸载用户 profile；sidecar 则由 parent PID 退出触发 stop drain。新的 broker 只有在旧 lease 和 guardian 进入可解释终态后才允许重新 ready。
 
-- `terminate` 先请求 workload graceful stop，超时后关闭 Job tree；随后关闭 pipe/ConPTY 和 monitors。
-- `release_session` 撤销 runner/runtime、desktop、Firewall、ACL、temp、capability binding，并最终删除 recovery lease。
-- 服务停止时枚举 active sessions，执行 grace terminate，再 shutdown coordinator；清理的第一处错误会使 service state 保持 degraded。
+## 11. C ABI 与跨语言调用
 
-### 8.4 崩溃恢复
+`src/host_client_ffi.rs` 只包装高层 host client，不暴露 Windows authority：
 
-`recovery.rs` 持久化每个 session 的 policy hash、capability bindings、temp、ACL snapshots、pending ACL、shared grants、Firewall plan、desktop、AppContainer、runner PID/creation time 和 pipe 信息。写入采用 temp file + flush + atomic replace。
+- `HostAbiVersion` 明确协商 ABI major/minor 和 host protocol version；
+- `HostHandle` 是 opaque handle，内部持有 `SandboxHost` 和可选 `WorkloadHandle`；
+- `agent_sandbox_host_run_json` 接收 UTF-8 JSON argv 和绝对 cwd，不进行 shell 拼接；
+- `agent_sandbox_host_next_event` 使用 polling，事件 JSON 写入 caller-owned buffer；buffer 太小时先返回 required length；
+- `agent_sandbox_host_free` 对 null 安全，并执行 best-effort terminate/release/close；
+- 所有 extern 函数在 ABI 边界 `catch_unwind`，Rust panic 不穿过 C ABI；
+- 不跨 ABI 暴露 Rust `String`、`Vec`、trait、`Result` 或 native handle。
 
-启动流程是：
+## 12. 安全声明与当前限制
 
-1. service host 报告 `starting`，建立 heartbeat；
-2. trusted-file gate 读取 setup、policy catalog、capability registry 和 recovery registry；
-3. 按 PID creation time、object identity、DACL expected state 和 lease lifecycle 识别 stale 资源；
-4. guardian 配对卸载账户 profile，Job 终止孤儿 workload，恢复 ACL/Firewall/capability；
-5. 只有 recovery 完整且健康检查通过后才发布 `ready`；否则进入 `degraded`，拒绝创建 session。
+### 已实现的硬边界
 
-profile guardian 是独立进程，持有目标 profile 的原生引用，不持有 workload Job。broker 被强杀时 guardian 继续完成 unload，避免 profile refcount 泄漏；新的 broker 会等待旧 guardian 和 lease 终态。
+- 本地执行不绑定 HTTP、gRPC、WebSocket 或 loopback TCP；
+- service/sidecar 都使用 authenticated named pipe；
+- control frame 和 runner frame 都有版本、长度上限、request/sequence/session 绑定；
+- peer identity 使用 OS 真实 token，不信任请求体自报身份；
+- policy reference 使用 ID + hash，constraints 只能收紧；
+- tool roots、cwd、environment、runtime PATH 和 npm paths 都受 registered/trusted 配置约束；
+- Job 默认收敛进程树，runner crash/pipe disconnect 不会继续让 workload 脱离 broker 控制；
+- cleanup/recovery 失败不会被标记成成功，也不会回退到当前用户执行。
 
-## 9. 安全边界与已知限制
+### 当前不能宣称的能力
 
-### 9.1 已落实的边界
+当前 Windows 总体安全声明仍为 `enforcement=partial`，详见 [`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md)。已知限制包括：
 
-- public API 统一要求 bearer token；
-- frontend 不暴露 SID、ACL mask、native handle、密码和 provider-private object；
-- Windows control pipe 以真实 peer PID/token 认证，且 pipe 名来自 trusted provisioning config；
-- registered policy 通过 ID + hash 绑定，constraints 只能收窄；
-- runner image 必须绝对路径、非 symlink/reparse、SHA-256 匹配；
-- 路径默认拒绝设备 namespace、越界 `..`、受保护 control-plane 目录和不受控 reparse；
-- Job 默认 `KILL_ON_JOB_CLOSE`，runner crash/pipe disconnect 不会留下脱离 broker 的 workload；
-- ACL mutation 先写入 pending snapshot，恢复前核对 volume serial/file index 和 expected DACL，发现外部 drift 则拒绝覆盖；
-- 失败不会切换到当前登录用户继续执行。
+- 普通 AppContainer 的平台默认读取授权可能超出 policy；
+- 对象级 read confinement 仍需要 MXC 或文件系统 filter provider；
+- MXC provider 未接入时选择 `mxc` 会 fail-closed，不回退到 snapshot ACL；
+- LPAC 依赖必须由管理员显式 staging，未列出的 runtime 依赖保持拒绝；
+- deny glob 是有界 materialization/snapshot，hard-link 仍是 path-based 限制；
+- `LoadUserProfileW` provider 的跨物理断电原子性未声明；
+- 外部 NIC、GPO、第三方 Firewall provider、IPv6 和代理组合仍需目标主机验证；
+- 同一专用账户下的多个 session 有 capability/ACL/Job/desktop/pipe 隔离，但不应描述为互不信任的独立安全域；
+- Linux/macOS backend 尚未实现，所有操作返回 unavailable/unsupported。
 
-### 9.2 当前明确的限制
+注意：低层 `WindowsFrontendBackend` 的 canonical capability projection 按当前实现声明 `partial`；`WindowsHostTransport` 为高层 host protocol version check 提供 Windows capability snapshot，但 broker 的实际安全姿态仍以 service `--print-security-posture` 和管理员 provisioning/e2e 证据为准。两者不是新的权限边界，也不应替代 broker posture。
 
-调用方应从 capability/security response 读取限制，而不要假设“Windows backend = 完整隔离”。当前已知限制包括：
+## 13. 部署与运行
 
-- Windows backend 的整体 enforcement 为 `partial`；
-- 普通 AppContainer 的平台读取 grant 仍可能需要更强 provider；
-- 对象级 read confinement、MXC provider 和 LPAC runtime 闭包不是默认可用能力；
-- deny glob 是 bounded materialization/snapshot，hard-link 语义保持 path-based 边界；
-- profile provider 的跨断电原子性、完整 refcount 和外部 NIC/GPO/provider 组合未被整体声明为强保证；
-- Linux/macOS 尚未实现沙箱 backend，返回 unavailable；
-- 交互式 ConPTY 的 stderr 合并和 hangup 语义与 pipe 模式不同。
-
-## 10. 配置、部署与运行
-
-根 workspace 使用 Rust 2024、rustc 1.85，成员包括 root frontend、Windows backend、Linux placeholder 和 macOS placeholder。常用检查：
+根 workspace 当前只有 serde、serde_json、uuid 等本地契约依赖；HTTP/gRPC/WebSocket runtime 依赖已删除。常用回归命令：
 
 ```powershell
+cargo fmt --all -- --check
 cargo test --workspace --locked --all-targets
-cargo run -- --print-interface
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Windows facade 启动后，HTTP/gRPC listener 只绑定配置地址；bearer token 从受保护的 `AGENT_SANDBOX_BEARER_TOKEN` 环境注入，不能放在命令行。典型形态：
+host client 的 service mode 需要管理员预先安装和启动 Windows Service，并提供：
 
-```powershell
-cargo run -p windows-agent-sandbox --bin sandbox-frontend-server -- `
-  --pipe \\\.\pipe\agent-sandbox-control `
-  --http 127.0.0.1:8790 `
-  --grpc 127.0.0.1:8791
-```
+- provisioning config；
+- policy catalog；
+- setup marker 和 runner SHA-256；
+- machine DPAPI credential；
+- 专用账户、profile、capability registry；
+- WFP/Firewall 配置；
+- control pipe 名、caller SID 和最低 integrity。
 
-真正的 Windows deployment 还需要管理员 provisioning：专用账户、machine DPAPI credential、setup marker、policy catalog、runner hash、Firewall/WFP 状态、control-pipe allowlist 和受保护状态目录。SCM service 只在 setup、account、profile、host/recovery、endpoint、日志和 marker 都通过后进入 ready。
+sidecar mode 需要 host 侧提供绝对 broker image 和 trusted config 路径；broker 进程由 host client 启动，不接受 Agent 动态扩展 authority。
 
-## 11. 观测、测试与证据
+根 `agent-sandbox --print-interface` 现在只输出 host protocol、支持的 transport 和 backend capability 摘要，不启动任何 listener。Windows broker 额外支持 `--print-security-posture`、`--audit-recovery`、`--install-service`、`--uninstall-service`、`--service` 和 `--sidecar` 角色。
 
-测试按层次组织：
+## 14. 验证与证据
 
-- root crate：frontend ownership、HTTP auth/error mapping、gRPC conversion；
-- Windows portable modules：policy normalization、catalog authorization、control/runner frame、recovery journal；
-- Windows native tests：account/token、ACL、desktop、Job、pipe、ConPTY、WFP、profile guardian；
-- integration/e2e scripts：SCM lifecycle、authenticated control pipe、frontend facade、兼容性矩阵、恢复和资源清理。
+测试分为四层：
 
-兼容性矩阵在 [`backends/windows/COMPATIBILITY_MATRIX.md`](backends/windows/COMPATIBILITY_MATRIX.md) 中维护；服务生命周期和 guardian 约束见 [`backends/windows/SCM_LIFECYCLE.md`](backends/windows/SCM_LIFECYCLE.md)。管理员验收脚本会把结构化结果写入 `target/`，失败清理保留 manifest，以便 `-CleanupOnly` 重试。
+1. **root host client**：command/cwd 校验、environment allowlist、tool roots、session reuse、duplicate workload、timeout/cancel、cleanup error、C ABI buffer 和 no-fallback 行为；
+2. **Windows protocol/portable**：ControlFrame v2、request/reply sequence、policy catalog、runner IPC、recovery journal；
+3. **Windows native**：token、AppContainer、ACL、desktop、Job、pipe、ConPTY、profile、WFP 和 listener lifecycle；
+4. **管理员 E2E**：service/sidecar、random private pipe、parent death、broker crash recovery、unauthorized peer、policy hash mismatch、registered tool roots、stdin/CloseStdin、resize、timeout/cancel 和无 TCP listener。
 
-诊断输出只包含 stage、API、状态和摘要，不应包含密码、完整 command line、temp path、共享路径或其他 authority secret。`--print-security-posture` 和 recovery audit 面向管理员提供 capability/recovery 摘要，不替代真实 workload 隔离验证。
+兼容性矩阵和 SCM 证据见：
 
-## 12. 扩展方式
+- [`backends/windows/COMPATIBILITY_MATRIX.md`](backends/windows/COMPATIBILITY_MATRIX.md)
+- [`backends/windows/SCM_LIFECYCLE.md`](backends/windows/SCM_LIFECYCLE.md)
+- [`backends/windows/README.md`](backends/windows/README.md)
+- [`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md)
+
+## 15. 扩展规则
 
 ### 新增平台 backend
 
-1. 实现根 `SandboxBackend`，先完整返回 capability/security model；
-2. 对每个不具备强保证的 domain 返回 `partial`、`unavailable` 或 `fail-closed`，不要伪装成 strong；
-3. 将 policy authority、身份、资源生命周期和 recovery 放在 backend 的受信边界内；
-4. 复用 `AgentSandbox` 和 `src/service.rs`，不要为每个平台复制公共 API；
-5. 增加对应的 integration evidence，证明 session、workload、terminate、release 和 crash cleanup 的实际行为。
+实现根 `SandboxBackend`，同时提供明确的 `BackendCapabilities` 和 `SecurityModel`。没有强证明的 domain 必须返回 `partial`、`unavailable` 或 `fail-closed`；不能为了让 host client 继续工作而使用 ambient user 或伪造 strong assurance。平台 adapter 应实现 `HostTransport`，而不是把平台细节加入 `SandboxHost`。
 
-### 扩展公共协议
+### 新增 host client 功能
 
-新增字段优先采用向后兼容的 additive 方式，保持 `agent.sandbox.v1` 的现有操作语义。删除或改变操作需要新 API version，同时更新 OpenAPI、protobuf、SDK 和 `--print-interface` 输出。
+优先扩展高层 `SandboxHost`/`WorkloadHandle` 和 `HostTransport`。新增的 broker 操作必须继续复用 ControlFrame v2，并在 broker 侧完成 caller/session ownership、policy hash 和 bounded input 校验；不应为 Agent 暴露 native authority。
 
-### 扩展 Windows provider
+### 新增 Windows provider
 
-新的 native provider 必须接入 `SessionProvisioner` 的明确阶段、`ResourceLease` 和 recovery journal；必须有失败回滚、trusted input 校验、health check 和可审计的 capability limitation。provider 不应直接从 Agent 请求读取 authority 字段。
+provider 必须接入 coordinator 的显式阶段、`ResourceLease`、recovery journal、health check 和逆序 cleanup。任何新 ACL、Firewall、profile 或 runtime mutation 都必须有 pending/recovery 记录和外部 drift 检查。
 
-## 13. 代码导航
+### 协议与 ABI 版本
 
-- 根契约：[`src/lib.rs`](src/lib.rs)
-- HTTP/WS/gRPC：[`src/service.rs`](src/service.rs)
-- gRPC schema：[`proto/agent_sandbox.proto`](proto/agent_sandbox.proto)
-- HTTP schema：[`schema/agent-sandbox.openapi.json`](schema/agent-sandbox.openapi.json)
-- Windows backend 入口：[`backends/windows/src/lib.rs`](backends/windows/src/lib.rs)
-- Windows coordinator：[`backends/windows/src/coordinator.rs`](backends/windows/src/coordinator.rs)
-- Windows service application：[`backends/windows/src/windows_backend/service_application.rs`](backends/windows/src/windows_backend/service_application.rs)
-- Windows frontend adapter：[`backends/windows/src/frontend_adapter.rs`](backends/windows/src/frontend_adapter.rs)
-- Control protocol：[`backends/windows/src/control.rs`](backends/windows/src/control.rs)
-- Runner IPC/runtime：[`backends/windows/src/ipc.rs`](backends/windows/src/ipc.rs)、[`backends/windows/src/runner_runtime.rs`](backends/windows/src/runner_runtime.rs)
-- Windows 原生实现：[`backends/windows/src/windows_backend`](backends/windows/src/windows_backend)
-- Windows 设计说明：[`backends/windows/ARCHITECTURE.md`](backends/windows/ARCHITECTURE.md)
+- host client protocol 当前为 `1`；
+- host C ABI 当前为 major `1`、minor `0`；
+- Windows control protocol 当前为 `2`；
+- runner IPC protocol 当前为 `1`。
+
+新增字段优先 additive；改变 control frame 语义、host lifecycle 或 ABI ownership 时，应提升对应版本。旧的远程 API 不属于兼容目标，不应以隐式 fallback 重新引入。
+
+## 16. 代码导航
+
+- 主入口：[`src/host_client.rs`](src/host_client.rs)
+- C ABI：[`src/host_client_ffi.rs`](src/host_client_ffi.rs)
+- 可移植模型：[`src/lib.rs`](src/lib.rs)
+- Windows host adapter：[`backends/windows/src/host_client.rs`](backends/windows/src/host_client.rs)
+- ControlFrame：[`backends/windows/src/control.rs`](backends/windows/src/control.rs)
+- Runner IPC：[`backends/windows/src/ipc.rs`](backends/windows/src/ipc.rs)
+- Broker service：[`backends/windows/src/service_host.rs`](backends/windows/src/service_host.rs)
+- Broker application：[`backends/windows/src/windows_backend/service_application.rs`](backends/windows/src/windows_backend/service_application.rs)
+- Coordinator：[`backends/windows/src/coordinator.rs`](backends/windows/src/coordinator.rs)、[`backends/windows/src/windows_backend/coordinator.rs`](backends/windows/src/windows_backend/coordinator.rs)
+- Native providers：[`backends/windows/src/windows_backend`](backends/windows/src/windows_backend)
+- 实现规格：[`HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md`](HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md)
+- Windows 深度架构：[`backends/windows/ARCHITECTURE.md`](backends/windows/ARCHITECTURE.md)
 - 可用性边界：[`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md)
-

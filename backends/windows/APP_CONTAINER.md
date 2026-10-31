@@ -67,7 +67,7 @@ read/write/runtime/temp grant 同时覆盖 dedicated account 正常访问检查�
 PrivateDesktop 现在持有独立、非交互的 station 和 desktop，授权不修改共享 WinSta0。
 本机普通 AppContainer 的 USER32 hidden-window 与 CNG 初始化实测通过；严格 legacy
 WRITE_RESTRICTED 在同一测试中仍返回 0xC0000142，未通过，也没有重试宽松身份。
-没有发布自动加入 Everyone 的兼容模式。详细权限和测试边界见 DESKTOP_SCOPE.md。
+没有发布自动加入 Everyone 的兼容模式。详细权限和测试边界见 [`DESKTOP_SCOPE.md`](DESKTOP_SCOPE.md)。
 
 ## 网络阶段
 
@@ -75,7 +75,7 @@ coordinator 已接入持久 WFP，以及按唯一 package SID 记录意图、合
 outbound loopback exemption。原生 exemption 增删/幂等/保留其他条目测试通过；普通
 临时账户的 WFP 真实流量已验证。这两项尚未组合为专用账户低盒代理流量验收。
 AppContainer inbound loopback authorization 未配置，local binding 请求显式拒绝。
-网络证据及限制见 NETWORK_ISOLATION.md。
+网络证据及限制见 [`NETWORK_ISOLATION.md`](NETWORK_ISOLATION.md)。
 
 ## 专用账户 / service session 0
 
@@ -91,4 +91,4 @@ ConPTY 的行明确记录为 skip；连续强杀后的 workload 终止、自动�
 也已通过。非交互开发/归档工具的 ConPTY 行按设计记录为 skipped-conpty。
 profile 引用由受保护 guardian 配对卸载，完整 SCM 测试资源清理通过，历史遗留也已
 回收。MXC、LPAC runtime staging、外部 NIC/GPO 组合和完整对象级读取隔离仍保留，
-详细证据及 guardian 自身失败的边界见 SCM_LIFECYCLE.md。
+详细证据及 guardian 自身失败的边界见 [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md)。

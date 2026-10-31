@@ -1,10 +1,21 @@
-# Windows Agent Sandbox 实施路线
+# Windows Agent Sandbox 实施路线与历史
 
-本文对应《通用 Windows Agent 沙箱设计指南》，记录当前代码已经达到的边界和下一阶段的验收条件。
+> 文档性质：实现阶段记录和后续验证清单，不是当前 API 或安全能力的唯一来源。
+> 更新时间：2026-10-31（Asia/Singapore）
 
-## 已提交阶段
+本文保留 Windows backend 的阶段性演进记录，并把后续工作与当前 host-level client 架构对齐。当前代码和可验证能力以根目录 [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md)、[`../../SANDBOX_AVAILABILITY_REPORT.md`](../../SANDBOX_AVAILABILITY_REPORT.md) 以及本目录专题文档为准；历史条目中的测试数量、暂存路径和“待实现”描述不应被当作当前状态。
 
-### 2026-10-30 动态 ACL 写前日志阶段（工作区当前阶段）
+## 当前快照（2026-10-31）
+
+- host-level `SandboxHost` 已成为本地唯一高层入口；Windows 支持 provisioning service pipe 和 parent-bound sidecar 两种 transport。
+- ControlFrame v2、runner IPC v1、registered policy reference、session ownership、stdin/CloseStdin、ConPTY resize、timeout/cancel 和 cleanup/recovery 已接入。
+- Windows 原生隔离覆盖专用账户、AppContainer/Restricted Token、ACL、WFP、private desktop、Job、runner 和 profile guardian；整体安全声明仍为 `partial`。
+- broker tool registry 的完整发现接口、MXC provider、LPAC 依赖闭包、对象级读取隔离和目标主机网络组合仍是后续工作。
+- 当前验收入口和证据以 [`../../README.md`](../../README.md)、[`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)、[`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md) 和 [`../../SANDBOX_AVAILABILITY_REPORT.md`](../../SANDBOX_AVAILABILITY_REPORT.md) 为准。
+
+## 已记录阶段
+
+### 2026-10-30 动态 ACL 写前日志阶段（历史记录）
 
 - AppContainer deny-read 动态刷新在新增 concrete object 前先捕获原始 DACL，写入
   `pending_acl_snapshots` recovery intent，并在 intent 持久化成功后才执行 ACL mutation。
@@ -118,22 +129,22 @@
 | `cf25214` / `54fec17` | 3E | workspace/session/temp/network capability、session temp 生命周期 |
 | `9b834f7` / `1727a4c` / `96d1a70` | 3F | account-scoped FirewallPlan、规则形状验证、Windows `INetFwPolicy2` backend |
 | `313adb5` | 3G | Private Desktop wrapper、显式 `STARTUPINFOW.lpDesktop` 绑定 |
-| 当前阶段 | 4A | `SessionProvisioner` fail-closed transaction、阶段顺序、故障注入和 cleanup 回滚契约 |
-| 当前阶段 | 4B | `AclSnapshot`/`AclTransaction` 原始 security descriptor 捕获、回滚和未提交自动恢复 |
-| 当前阶段 | 4C | ConPTY RAII、resize、pseudoconsole process attribute，TTY 失败不降级 |
-| 当前阶段 | 4D | runner 首帧 handshake、session/PID/policy/image hash 校验和有超时 overlapped pipe I/O |
-| 当前阶段 | 4E | broker-owned `AccountToken` 到 `RestrictedToken` 的安全派生边界 |
-| 当前阶段 | 4F | coordinator capability binding：key 与 broker SID 分离，绑定先于 temp/ACL/runtime |
-| 当前阶段 | 4G | runner named-pipe client、参数 fail-closed、真实 `SpawnReady` 发送和 broker-close 等待 |
-| 当前阶段 | 4H | `LogonUserW` token user SID 提取、清零 UTF-16 密码对象、统一 broker account identity |
-| 当前阶段 | 5A | `WindowsCoordinatorBackend` 初版：account/token、temp、ACL、Firewall、desktop、runner/process、pipe lease 串联 |
-| 当前阶段 | 5B | NetAPI local-group capability provider：真实 group SID、account membership、session/temp/network revoke 和 workspace standing grant |
-| 当前阶段 | 5C | capability group binding rollback：部分创建/成员加入失败时删除本次新建 group |
-| 当前阶段 | 5D | capability lease created-state：revoke 只删除本次创建的 session/temp/network group |
-| 当前阶段 | 5E | Private Desktop security descriptor capture、participant Allow ACE、revoke/drop DACL restore |
-| 当前阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
-| 当前阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
-| 当前阶段 | 5N | runner session 多次顺序 Spawn、单 active child、Exit 后复用 session |
+| 已记录阶段 | 4A | `SessionProvisioner` fail-closed transaction、阶段顺序、故障注入和 cleanup 回滚契约 |
+| 已记录阶段 | 4B | `AclSnapshot`/`AclTransaction` 原始 security descriptor 捕获、回滚和未提交自动恢复 |
+| 已记录阶段 | 4C | ConPTY RAII、resize、pseudoconsole process attribute，TTY 失败不降级 |
+| 已记录阶段 | 4D | runner 首帧 handshake、session/PID/policy/image hash 校验和有超时 overlapped pipe I/O |
+| 已记录阶段 | 4E | broker-owned `AccountToken` 到 `RestrictedToken` 的安全派生边界 |
+| 已记录阶段 | 4F | coordinator capability binding：key 与 broker SID 分离，绑定先于 temp/ACL/runtime |
+| 已记录阶段 | 4G | runner named-pipe client、参数 fail-closed、真实 `SpawnReady` 发送和 broker-close 等待 |
+| 已记录阶段 | 4H | `LogonUserW` token user SID 提取、清零 UTF-16 密码对象、统一 broker account identity |
+| 已记录阶段 | 5A | `WindowsCoordinatorBackend` 初版：account/token、temp、ACL、Firewall、desktop、runner/process、pipe lease 串联 |
+| 已记录阶段 | 5B | NetAPI local-group capability provider：真实 group SID、account membership、session/temp/network revoke 和 workspace standing grant |
+| 已记录阶段 | 5C | capability group binding rollback：部分创建/成员加入失败时删除本次新建 group |
+| 已记录阶段 | 5D | capability lease created-state：revoke 只删除本次创建的 session/temp/network group |
+| 已记录阶段 | 5E | Private Desktop security descriptor capture、participant Allow ACE、revoke/drop DACL restore |
+| 已记录阶段 | 5F | runner workload loop：SpawnRequest、受限子进程、stdio/exit/stdin/terminate IPC 转发 |
+| 已记录阶段 | 5G | runner 二次输入校验、spawn Error frame、绝对 executable/cwd 和环境块约束 |
+| 已记录阶段 | 5N | runner session 多次顺序 Spawn、单 active child、Exit 后复用 session |
 | `93a123d` | 5O | broker event validator 跨顺序 workload 状态机：每次 Spawn begin、全局 sequence 保留、单 workload 输出预算和并发 Spawn 拒绝 |
 | `41729e5` | 5H | coordinator workload control API：spawn/event/stdin/resize/terminate、policy revalidation 和 sequence |
 | `e61bd31` | 5P | ProvisionedServiceApplication broker-owned create/release/control adapter，接入外部 RPC 前保持 service readiness 和 SID 边界 |
@@ -149,33 +160,33 @@
 | `8b35fad` | 5X | 每个 control connection 的 request-id replay 集合上限 4096，超限后发送错误并关闭连接 |
 | `3c95cef` | 5Y | control endpoint 创建/配置失败时先停止 coordinator，再持久化 degraded marker，避免 ready 资源残留 |
 | `ee575f0` | 5AA | control pipe 配置在 provisioning 阶段拒绝空 leaf、通配符、控制字符、过长 namespace |
-| 当前阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
-| 当前阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
-| 当前阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
-| 当前阶段 | 5K | timeoutMs policy、runner watchdog、超时 Error + workload kill + Exit |
-| 当前阶段 | 5L | coordinator 将 maxProcesses 落到 runner Job Object，保持 kill-on-close 默认 |
-| 当前阶段 | 6A | bounded deny-read materialization、glob 展开、symlink/reparse 拒绝和扫描 metadata |
-| 当前阶段 | 6B | concrete deny-read ACL、account SID Deny Read ACE、snapshot/rollback 和 coordinator lease 接入 |
-| 当前阶段 | 6E | deny-read object identity：Windows file ID/number-of-links 检查，hard link fail-closed |
-| 当前阶段 | 6M | 每次 Spawn 前 deny-read snapshot revalidation，检测新增/删除 concrete paths 后拒绝执行 |
-| 当前阶段 | 6N | read isolation polling monitor：周期扫描、变化/错误 fail-closed、lease release 停止 worker |
-| 当前阶段 | 7A | Windows coordinator startup readiness gate：host verify + recovery reconcile 成功后开放 session |
-| 当前阶段 | 7B | service-state marker、startup/degraded/stopping 状态和安全错误摘要 |
-| 当前阶段 | 7C | SCM dispatcher、service status pending/running/stopping/stopped、STOP/SHUTDOWN 控制处理 |
-| 当前阶段 | 7D | provisioning config、DPAPI credential blob、service application 构造真实 coordinator 并调用 startup gate |
-| 当前阶段 | 7E | SCM stop active-session enumeration、grace terminate、Job tree fallback 和错误汇总 |
-| 当前阶段 | 7F | pipe disconnect fail-closed：runner running probe、Job terminate、exited lifecycle 和 recovery persist |
-| 当前阶段 | 7G | Windows Firewall host profile readiness gate（Domain/Private/Public enabled） |
-| 当前阶段 | 7H | SCM install/uninstall CLI、绝对 binary/config command line 和服务部署入口 |
-| 当前阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
-| 当前阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
-| 当前阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |
-| 当前阶段 | 6G | recovery runner PID tracking、stale process termination 和退出等待 |
-| 当前阶段 | 6H | coordinator 与 capability registry reconcile 合并，避免 restart 后重复 revoke 误失败 |
-| 当前阶段 | 6I | Private Desktop descriptor recovery、stale desktop DACL restore 和 handle cleanup |
-| 当前阶段 | 6J | terminate grace period、runner running probe、超时 Job tree terminate |
-| 当前阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
-| 当前阶段 | 6L | recovery startup capability hook 与 resource journal 协同，避免重复 revoke |
+| 已记录阶段 | 5I | runner event session/sequence validation，handshake seq=0 与后续事件单调递增 |
+| 已记录阶段 | 5M | broker-side `IpcEventValidator`：终态、sequence、session 和累计输出预算二次校验 |
+| 已记录阶段 | 5J | maxOutputBytes policy、stdout/stderr 共享预算、超限 Error 和 workload kill |
+| 已记录阶段 | 5K | timeoutMs policy、runner watchdog、超时 Error + workload kill + Exit |
+| 已记录阶段 | 5L | coordinator 将 maxProcesses 落到 runner Job Object，保持 kill-on-close 默认 |
+| 已记录阶段 | 6A | bounded deny-read materialization、glob 展开、symlink/reparse 拒绝和扫描 metadata |
+| 已记录阶段 | 6B | concrete deny-read ACL、account SID Deny Read ACE、snapshot/rollback 和 coordinator lease 接入 |
+| 已记录阶段 | 6E | deny-read object identity：Windows file ID/number-of-links 检查，hard link fail-closed |
+| 已记录阶段 | 6M | 每次 Spawn 前 deny-read snapshot revalidation，检测新增/删除 concrete paths 后拒绝执行 |
+| 已记录阶段 | 6N | read isolation polling monitor：周期扫描、变化/错误 fail-closed、lease release 停止 worker |
+| 已记录阶段 | 7A | Windows coordinator startup readiness gate：host verify + recovery reconcile 成功后开放 session |
+| 已记录阶段 | 7B | service-state marker、startup/degraded/stopping 状态和安全错误摘要 |
+| 已记录阶段 | 7C | SCM dispatcher、service status pending/running/stopping/stopped、STOP/SHUTDOWN 控制处理 |
+| 已记录阶段 | 7D | provisioning config、DPAPI credential blob、service application 构造真实 coordinator 并调用 startup gate |
+| 已记录阶段 | 7E | SCM stop active-session enumeration、grace terminate、Job tree fallback 和错误汇总 |
+| 已记录阶段 | 7F | pipe disconnect fail-closed：runner running probe、Job terminate、exited lifecycle 和 recovery persist |
+| 已记录阶段 | 7G | Windows Firewall host profile readiness gate（Domain/Private/Public enabled） |
+| 已记录阶段 | 7H | SCM install/uninstall CLI、绝对 binary/config command line 和服务部署入口 |
+| 已记录阶段 | 6C | capability registry atomic persistence、stale session listing 和 group reconcile 输入 |
+| 已记录阶段 | 6D | LocalGroup provider registry 接入、启动 stale temporary group reconcile、workspace standing 保留 |
+| 已记录阶段 | 6F | 完整 resource recovery journal、ACL/Firewall/temp stale reconcile、失败保留重试 |
+| 已记录阶段 | 6G | recovery runner PID tracking、stale process termination 和退出等待 |
+| 已记录阶段 | 6H | coordinator 与 capability registry reconcile 合并，避免 restart 后重复 revoke 误失败 |
+| 已记录阶段 | 6I | Private Desktop descriptor recovery、stale desktop DACL restore 和 handle cleanup |
+| 已记录阶段 | 6J | terminate grace period、runner running probe、超时 Job tree terminate |
+| 已记录阶段 | 6K | recovery lease lifecycle（provisioning/ready/terminating/exited）和 terminate 状态持久化 |
+| 已记录阶段 | 6L | recovery startup capability hook 与 resource journal 协同，避免重复 revoke |
 | `2e57ade` | 7I | account-scoped Firewall 共享、按 broker rule group 枚举 stale 规则并在启动时回收；profile 查询失败继续 fail-closed |
 | `2e57ade` | 7J | pipe EOF/broken-pipe/写失败统一 fail-closed，关闭失效句柄、终止 runner 并保留 PID journal 供重启回收 |
 | `6bd9874` | 8A | 显式 read-isolation backend 选择；AppContainer-derived restricting SID、read-root inheritance、动态 deny-read ACL monitor 和 crash recovery journal；MXC 缺失时 fail-closed |
@@ -183,7 +194,7 @@
 | `bd1f6f1` | 9A | Rust 兼容性 smoke matrix（PowerShell/cmd/Python/Node/CNG/DLL）与管理员 SCM install/start/stop/crash-restart 验收脚本 |
 | `10f644c` | 7I | Firewall COM 删除错误分类：规则不存在可幂等，权限/传输错误保留到 recovery |
 
-## 下一阶段：Windows Service 验收与严格读取后端
+## 后续验证清单：Windows Service 与严格读取后端
 
 现有受保护的 service coordinator 已把下列步骤串成单个 fail-closed 事务，下一步要在真实管理员主机逐项验收并补齐严格读取后端：
 

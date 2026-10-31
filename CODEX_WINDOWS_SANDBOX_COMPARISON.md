@@ -2,6 +2,8 @@
 
 更新时间：2026-10-31（Asia/Singapore）
 
+> 文档性质：外部实现和本机运行时的背景对比，不是本项目的实现规范、权限配置或安全承诺。项目当前架构和能力边界请以根目录 [`ARCHITECTURE.md`](ARCHITECTURE.md) 与 [`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md) 为准。
+
 这份对比基于 Codex 官方文档和本机只读运行时证据：
 
 - 官方 [Windows sandbox](https://learn.chatgpt.com/docs/windows/windows-sandbox)

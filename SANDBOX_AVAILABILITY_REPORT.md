@@ -2,6 +2,8 @@
 
 更新时间：2026-10-31（Asia/Singapore）
 
+> 文档性质：Windows backend 的当前可用性和证据报告。总体架构请看根目录 [`ARCHITECTURE.md`](ARCHITECTURE.md)；本文不替代代码、host client API 或 Windows 专题实现说明。
+
 ## 结论
 
 当前 Windows 后端已经可以在受控 Windows 主机上运行通用 Agent 任务：真实 Windows Service、专用账户、session 资源、named pipe runner、Job、ConPTY、Firewall/WFP、AppContainer、恢复和常见工具兼容矩阵均已接入。整体安全声明仍为 `enforcement=partial`，因为完整对象级 read confinement、MXC、LPAC 全依赖闭包、跨断电 profile provider 原子性和外部 NIC/GPO/provider 组合尚未完成或尚未在目标环境验证。

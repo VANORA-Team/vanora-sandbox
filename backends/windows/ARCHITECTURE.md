@@ -1,14 +1,14 @@
 # Windows Agent Sandbox 架构文档
 
-> 文档版本：0.2（按当前 HEAD 重新评估）
-> 评估日期：2026-10-30
-> 当前分支：`master`（提交历史为实现与验收阶段记录）
+> 文档版本：0.3（按当前 host-level client 架构重新评估）
+> 评估日期：2026-10-31（Asia/Singapore）
+> 当前分支：`main`
 > 项目版本：`0.1.0`
 > 适用目录：`C:\Data\codes\Sandbox`
 
 ## 1. 结论和范围
 
-本项目已经从早期的控制面协议和 Windows 原语骨架，推进为一个可以在 Windows Service 中运行的、带本机认证控制管道的隔离执行系统。当前代码包含：
+本项目已经从早期的控制面协议和 Windows 原语骨架，推进为一个以 host-level client 为本地唯一入口、可运行在 Windows Service 或 parent-bound sidecar 中的隔离执行系统。当前代码包含：
 
 - 管理员签署的策略目录和按调用方 SID 授权的策略引用；
 - Windows SCM 服务安装、启动、停止、崩溃恢复和 readiness 状态；
@@ -20,6 +20,9 @@
 - Private Window Station/Desktop、Job Object、三路 stdio、ConPTY 和受限 runner；
 - runner IPC 与 service control IPC 两套有版本、长度上限、sequence、request-id 和身份校验的协议；
 - recovery journal、capability registry、profile lease、service diagnostics 和 Windows 集成验收脚本。
+- `SandboxHost` 到 authenticated named pipe 的 service/sidecar adapter、registered profile/tool 解析和高层 workload 生命周期。
+
+HTTP、gRPC、WebSocket、OpenAPI、protobuf、旧网络 SDK 和 `sandbox-frontend-server` 已经从本地执行路径删除；本文件只描述 Windows 特权 backend，host-level client 的跨平台入口见根目录 [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md)。
 
 当前默认 `enforcement` 仍是 `partial`。代码已经实现了很多“失败即拒绝”的边界，但严格读取隔离、LPAC/MXC、共享账户互不信任隔离和完整生产环境验证仍然是明确限制。本文按当前源代码和仓库中的验收说明描述实现状态，不把设计目标当成已验证事实。
 

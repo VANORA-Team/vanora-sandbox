@@ -1,10 +1,13 @@
-# Host-level Sandbox Client 实现规格
+# Host-level Sandbox Client 设计与实现边界
 
-这份文档是给实现 Agent 的工程任务说明。当前仓库尚未部署，也没有需要保持的旧客户端、旧 SDK 或线上协议，因此本任务允许做一次 breaking redesign：直接删除 HTTP、gRPC、WebSocket 对外服务，重建 host-level 高层 client，并让本地 Agent 通过受认证的 Windows IPC 调用沙箱。不要增加 legacy compatibility layer，也不要保留旧 transport 作为默认或隐藏 fallback。
+> 状态：主流程已落地，本文由原始实施任务规格更新为当前接口和验收边界。
+> 更新时间：2026-10-31（Asia/Singapore）
 
-## 目标
+这份文档最初用于指导 breaking redesign。当前实现已经删除 HTTP、gRPC、WebSocket 本地 facade，落地 `SandboxHost`、Windows service/sidecar transport、registered profile/tool 约束、runner 事件映射和 opaque C ABI。下面保留设计原则、协议约束和验收要求；具体实现状态以代码、[`ARCHITECTURE.md`](ARCHITECTURE.md) 和 [`SANDBOX_AVAILABILITY_REPORT.md`](SANDBOX_AVAILABILITY_REPORT.md) 为准。
 
-Agent-facing API 应接近：
+## 当前接口形态
+
+当前 Agent-facing API 形态为：
 
     host = SandboxHost::connect(profile = "workspace")
     workload = host.run(["npm", "test"], cwd, options)
@@ -47,7 +50,7 @@ client 可以是动态库，但只负责高层 API、profile/tool lookup、broke
 
 新增 src/host_client.rs 或独立 crates/agent-sandbox-host-client crate。
 
-建议提供：
+当前稳定 API 由以下类型组成：
 
     SandboxHostConfig
       profile
@@ -159,7 +162,7 @@ broker 在 pipe 上回复 ready、protocol_version、instance_id。control-pipe 
 
 返回只包含 tool_id、command_name、absolute executable、version、runtime_roots、policy_compatible。不得返回 SID、ACL、token 或 HANDLE。tool 只能来自管理员注册的 roots；Agent 不得注册新 root 或把任意 PATH 变成 trusted root。
 
-如果第一实现阶段不实现 ResolveTool，run 可以暂时要求 command[0] 为绝对路径；这只是实现顺序上的临时限制，后续必须补上 registered tool registry。
+当前 Windows adapter 尚未通过 control protocol 暴露完整 `ResolveTool`，因此 `run` 暂时要求 `command[0]` 为绝对 registered executable；这不是把任意 PATH 变成 authority，后续 broker tool registry 仍必须只返回管理员注册 roots 中的工具。
 
 ## run 的内部流程
 
@@ -223,7 +226,7 @@ command 是 argv 数组，不是 shell 字符串：
 - 防止 workspace DLL hijacking；
 - host_free 必须执行 best-effort cleanup。
 
-## 直接删除旧的 HTTP、gRPC、WebSocket 对外层
+## 已落地的 transport 决策
 
 仓库没有部署和旧客户端兼容要求，因此不要实现 feature-gated legacy transport，也不要保留兼容 fallback。直接执行 breaking redesign：
 
@@ -289,17 +292,19 @@ Windows integration tests 必须覆盖：
 - 文档、SDK 和 CLI 示例全部改成 host client/named pipe 路径；
 - OpenAPI、protobuf、HTTP SDK 和 sandbox-frontend-server 不再参与 workspace 默认构建。
 
-## 实施顺序
+## 当前实现核对
 
-1. 重新设计内部 Rust API：直接以 SandboxHost 为主入口，不再保留旧 AgentSandbox transport facade；
-2. 实现 WindowsControlPipeTransport 和 Service mode；
-3. 增加 profile/tool lookup 和 registered tool registry；
-4. 实现 Sidecar mode 和 parent-death cleanup；
-5. 增加 C ABI 和至少一个语言 binding；
-6. 将 sandbox-terminal 迁移到 host client；
-7. 将 Windows compatibility E2E 迁移到 host client；
-8. 删除 sandbox-frontend-server、HTTP/WebSocket/gRPC service、OpenAPI/protobuf runtime 依赖和旧 SDK；
-9. 更新 README、SDK、测试和部署说明，只保留 host client/named pipe；
-10. 执行完整 Windows 管理员验收和全量回归。
+| 原实施项 | 当前状态 |
+| --- | --- |
+| 以 `SandboxHost` 作为高层入口 | 已实现于 [`src/host_client.rs`](src/host_client.rs)。 |
+| Service mode + authenticated named pipe | 已实现；复用 `WindowsControlPipeTransport` 和 ControlFrame v2。 |
+| Profile lookup、policy hash 和 constraints 收窄 | 已实现；service 返回 caller SID 可见的 policy descriptors。 |
+| Registered tool registry | root client 已实现 roots/tool 校验；Windows broker 的完整 tool discovery 仍在继续接入，当前 adapter 要求绝对 executable。 |
+| Sidecar + parent-death cleanup | 已实现；`sandbox-broker --sidecar` 使用随机 private pipe 和 parent PID。 |
+| C ABI | 已实现；ABI version、opaque handle、caller buffer、polling event、panic-safe free。 |
+| 旧网络 facade 删除 | 已完成；HTTP/gRPC/WebSocket、OpenAPI、protobuf、旧 SDK 和 frontend-server 不再进入 workspace 默认构建。 |
+| host client/runner E2E | 已覆盖 service/sidecar、stdin、CloseStdin、resize、timeout/cancel、断开清理、crash recovery 和无 TCP listener；管理员专用项按环境明确记录。 |
+
+后续工作集中在 broker tool registry 的完整发现接口、目标主机兼容性和 Windows 安全边界，而不是恢复旧的远程 transport。
 
 不得通过放宽默认 read roots、把当前用户 profile 全部加入 ACL、禁用 AppContainer、绕过 WFP 或回退到当前用户 token 来让测试通过。

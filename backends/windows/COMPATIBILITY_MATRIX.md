@@ -1,7 +1,7 @@
 # Windows workload compatibility matrix
 
 The source of truth is `compatibility::compatibility_matrix()` in
-[`src/compatibility.rs`](C:/Data/codes/Sandbox/src/compatibility.rs). The
+[`src/compatibility.rs`](src/compatibility.rs). The
 matrix is a set of broker workload descriptors; it is not permission to run
 an ambient command. A real result is only valid when the case is submitted
 through a provisioned Windows coordinator and the observed stdout, exit code,
@@ -132,7 +132,7 @@ is actually invoked by the parent tests; it is not a skipped workload test.
 metadata/stale reconciliation, 28 temporary-standard-account traffic observations,
 and owned AppContainer outbound-exemption roundtrip. All passed on the current host.
 These results do not upgrade the current-user seven-tool matrix to provisioned
-AppContainer/service compatibility. Scope and reports: NETWORK_ISOLATION.md.
+AppContainer/service compatibility. Scope and reports: [`NETWORK_ISOLATION.md`](NETWORK_ISOLATION.md).
 
 ## Provisioned SCM/session-0 observations
 
@@ -141,4 +141,4 @@ workloads under a dedicated account before and after an automatic crash restart.
 Expected stdout and exit 0 are checked. PowerShell is only a live crash fixture;
 it is not a full compatibility pass. Profile guardians now pair unload after
 two consecutive broker crashes; the full SCM harness and resource cleanup pass.
-The earlier retained test profile/account has also been reclaimed. See SCM_LIFECYCLE.md.
+The earlier retained test profile/account has also been reclaimed. See [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md).
