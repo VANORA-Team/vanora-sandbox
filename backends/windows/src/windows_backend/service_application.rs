@@ -291,8 +291,20 @@ impl ProvisionedServiceApplication {
                     .list(&peer.user_sid),
             )),
             ControlMessage::ListTools { profile } => {
-                if profile.trim().is_empty() {
-                    return Err(service_error("tool profile is empty"));
+                if profile.trim().is_empty()
+                    || !self
+                        .catalog
+                        .as_ref()
+                        .ok_or_else(|| service_error("policy catalog is unavailable"))?
+                        .list(&peer.user_sid)
+                        .iter()
+                        .any(|policy| policy.id == profile)
+                {
+                    return Err(SandboxError::new(
+                        ErrorStage::PolicyAuthorize,
+                        "ToolProfile",
+                        "tool profile is not authorized",
+                    ));
                 }
                 Ok(ControlReply::Tools(self.config.registered_tools.clone()))
             }
@@ -300,8 +312,20 @@ impl ProvisionedServiceApplication {
                 profile,
                 command_name,
             } => {
-                if profile.trim().is_empty() {
-                    return Err(service_error("tool profile is empty"));
+                if profile.trim().is_empty()
+                    || !self
+                        .catalog
+                        .as_ref()
+                        .ok_or_else(|| service_error("policy catalog is unavailable"))?
+                        .list(&peer.user_sid)
+                        .iter()
+                        .any(|policy| policy.id == profile)
+                {
+                    return Err(SandboxError::new(
+                        ErrorStage::PolicyAuthorize,
+                        "ToolProfile",
+                        "tool profile is not authorized",
+                    ));
                 }
                 self.config
                     .registered_tools
