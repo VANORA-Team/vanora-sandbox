@@ -31,8 +31,11 @@ pub const HOST_ABI_MAJOR: u16 = 1;
 pub const HOST_ABI_MINOR: u16 = 0;
 
 /// Return the ABI and control-protocol versions without allocating memory.
+///
+/// # Safety
+/// `out` must be null or point to writable storage for one `HostAbiVersion`.
 #[unsafe(no_mangle)]
-pub extern "C" fn agent_sandbox_host_abi_version(out: *mut HostAbiVersion) -> i32 {
+pub unsafe extern "C" fn agent_sandbox_host_abi_version(out: *mut HostAbiVersion) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if out.is_null() {
             return -1;
@@ -51,8 +54,12 @@ pub extern "C" fn agent_sandbox_host_abi_version(out: *mut HostAbiVersion) -> i3
 }
 
 /// Free a host handle and perform best-effort workload/session cleanup.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by this ABI that has not already
+/// been freed.
 #[unsafe(no_mangle)]
-pub extern "C" fn agent_sandbox_host_free(handle: *mut HostHandle) -> i32 {
+pub unsafe extern "C" fn agent_sandbox_host_free(handle: *mut HostHandle) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() {
             return 0;
@@ -70,8 +77,13 @@ pub extern "C" fn agent_sandbox_host_free(handle: *mut HostHandle) -> i32 {
 /// a client error, `-2` panic caught at the ABI boundary.  When `out` is too
 /// small, `required_len` is filled and `-3` is returned; no allocation crosses
 /// the ABI.
+///
+/// # Safety
+/// `handle` and `required_len` must be null or valid pointers for the duration
+/// of this call. If an event is returned, `out` must point to a writable buffer
+/// of `out_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn agent_sandbox_host_next_event(
+pub unsafe extern "C" fn agent_sandbox_host_next_event(
     handle: *mut HostHandle,
     _timeout_ms: u32,
     _out: *mut u8,
@@ -119,13 +131,16 @@ mod tests {
 
     #[test]
     fn abi_version_is_explicit_and_null_safe() {
-        assert_eq!(agent_sandbox_host_abi_version(std::ptr::null_mut()), -1);
+        assert_eq!(
+            unsafe { agent_sandbox_host_abi_version(std::ptr::null_mut()) },
+            -1
+        );
         let mut version = HostAbiVersion {
             abi_major: 0,
             abi_minor: 0,
             protocol_version: 0,
         };
-        assert_eq!(agent_sandbox_host_abi_version(&mut version), 0);
+        assert_eq!(unsafe { agent_sandbox_host_abi_version(&mut version) }, 0);
         assert_eq!(version.abi_major, HOST_ABI_MAJOR);
         assert_eq!(
             version.protocol_version,
@@ -155,6 +170,6 @@ mod tests {
 
     #[test]
     fn free_is_null_safe() {
-        assert_eq!(agent_sandbox_host_free(std::ptr::null_mut()), 0);
+        assert_eq!(unsafe { agent_sandbox_host_free(std::ptr::null_mut()) }, 0);
     }
 }

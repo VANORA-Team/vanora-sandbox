@@ -25,19 +25,10 @@ pub enum TransportMode {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrokerLaunchOptions {
     pub parent_pid: Option<u32>,
     pub extra_args: Vec<String>,
-}
-
-impl Default for BrokerLaunchOptions {
-    fn default() -> Self {
-        Self {
-            parent_pid: None,
-            extra_args: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,9 +620,34 @@ fn build_environment(
         .collect::<Vec<_>>()
         .join(";");
     result.insert("PATH".into(), path);
+    let workspace_temp = options.cwd.join(".sandbox-session-temp");
+    result.insert("TEMP".into(), workspace_temp.to_string_lossy().into_owned());
+    result.insert("TMP".into(), workspace_temp.to_string_lossy().into_owned());
     for key in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
         result.entry(key.into()).or_insert_with(String::new);
     }
+    // npm is kept inside the registered workspace. These values are generated
+    // by the client and cannot be overridden through the environment map.
+    result.insert(
+        "NPM_CONFIG_CACHE".into(),
+        options
+            .cwd
+            .join(".npm-cache")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    result.insert(
+        "NPM_CONFIG_USERCONFIG".into(),
+        options.cwd.join(".npmrc").to_string_lossy().into_owned(),
+    );
+    result.insert(
+        "NPM_CONFIG_PREFIX".into(),
+        options
+            .cwd
+            .join(".npm-prefix")
+            .to_string_lossy()
+            .into_owned(),
+    );
     Ok(result)
 }
 
@@ -689,6 +705,7 @@ mod tests {
         spawns: usize,
         releases: usize,
         terminated: usize,
+        last_environment: BTreeMap<String, String>,
     }
 
     impl MockTransport {
@@ -702,6 +719,7 @@ mod tests {
                 spawns: 0,
                 releases: 0,
                 terminated: 0,
+                last_environment: BTreeMap::new(),
             }
         }
     }
@@ -764,10 +782,11 @@ mod tests {
             _executable: &ToolDescriptor,
             _argv: &[String],
             _cwd: &std::path::Path,
-            _environment: &BTreeMap<String, String>,
+            environment: &BTreeMap<String, String>,
             _tty: bool,
         ) -> Result<WorkloadId, HostError> {
             self.spawns += 1;
+            self.last_environment = environment.clone();
             Ok(WorkloadId::new_v4())
         }
 
