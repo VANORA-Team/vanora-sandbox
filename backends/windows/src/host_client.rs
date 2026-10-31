@@ -257,9 +257,23 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         tty: bool,
     ) -> Result<WorkloadId, HostError> {
         let workload_id = WorkloadId::new_v4();
+        let mut resolved_argv = argv.to_vec();
+        if resolved_argv.is_empty() {
+            return Err(HostError::new(
+                HostErrorStage::Configuration,
+                "registered tool spawn received an empty argv",
+            ));
+        }
+        // Agent-facing argv may contain the registered command name. Replace
+        // only argv[0] with the broker-registered absolute executable; all
+        // user arguments remain byte-for-byte unchanged.
+        resolved_argv[0] = executable
+            .absolute_executable
+            .to_string_lossy()
+            .into_owned();
         let reply = self.request(ControlMessage::Spawn(SpawnRequest {
             session_id,
-            argv: argv.to_vec(),
+            argv: resolved_argv,
             cwd: cwd.to_string_lossy().into_owned(),
             env: Environment {
                 values: environment.clone(),
