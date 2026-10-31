@@ -108,6 +108,76 @@ pub struct ToolDescriptor {
     pub policy_compatible: bool,
 }
 
+/// Administrator-owned tool registry. Agent input can only select a command
+/// already present in this registry; it cannot add roots or turn PATH into an
+/// authority.
+#[derive(Debug, Clone, Default)]
+pub struct RegisteredToolRegistry {
+    roots: Vec<PathBuf>,
+    tools: BTreeMap<String, ToolDescriptor>,
+}
+
+impl RegisteredToolRegistry {
+    pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Result<Self, HostError> {
+        let mut registered = Self::default();
+        for root in roots {
+            if !root.is_absolute() {
+                return Err(HostError::configuration(
+                    "registered tool roots must be absolute",
+                ));
+            }
+            validate_text(&root.to_string_lossy())?;
+            if !registered.roots.contains(&root) {
+                registered.roots.push(root);
+            }
+        }
+        Ok(registered)
+    }
+
+    /// Add an administrator-authored tool entry. This method is intended for
+    /// provisioning code, never for Agent request handling.
+    pub fn add_tool(&mut self, descriptor: ToolDescriptor) -> Result<(), HostError> {
+        if !descriptor.absolute_executable.is_absolute()
+            || !self
+                .roots
+                .iter()
+                .any(|root| is_same_or_child_path(&descriptor.absolute_executable, root))
+        {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "tool executable is outside registered roots",
+            ));
+        }
+        validate_text(&descriptor.command_name)?;
+        self.tools
+            .insert(descriptor.command_name.clone(), descriptor);
+        Ok(())
+    }
+
+    pub fn resolve(&self, command_name: &str) -> Result<ToolDescriptor, HostError> {
+        validate_text(command_name)?;
+        let descriptor = self.tools.get(command_name).ok_or_else(|| {
+            HostError::new(HostErrorStage::ToolNotFound, "tool is not registered")
+        })?;
+        if !descriptor.policy_compatible
+            || !self
+                .roots
+                .iter()
+                .any(|root| is_same_or_child_path(&descriptor.absolute_executable, root))
+        {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "registered tool root is not authorized",
+            ));
+        }
+        Ok(descriptor.clone())
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProfile {
     pub profile: String,
@@ -692,6 +762,21 @@ fn validate_text(value: &str) -> Result<(), HostError> {
     Ok(())
 }
 
+fn is_same_or_child_path(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let path = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let root = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,5 +987,33 @@ mod tests {
         workload.resize(24, 80).unwrap();
         workload.cancel("test").unwrap();
         host.close().unwrap();
+    }
+
+    #[test]
+    fn registered_registry_rejects_arbitrary_path_and_accepts_managed_root() {
+        let mut registry = RegisteredToolRegistry::new([PathBuf::from(r"C:\tools")]).unwrap();
+        let descriptor = ToolDescriptor {
+            tool_id: "git".into(),
+            command_name: "git".into(),
+            absolute_executable: PathBuf::from(r"C:\tools\git.exe"),
+            version: Some("2".into()),
+            runtime_roots: vec![],
+            policy_compatible: true,
+        };
+        registry.add_tool(descriptor).unwrap();
+        assert!(registry.resolve("git").is_ok());
+        assert_eq!(
+            registry
+                .resolve(r"C:\Windows\System32\cmd.exe")
+                .unwrap_err()
+                .stage,
+            HostErrorStage::ToolNotFound
+        );
+        assert_eq!(
+            RegisteredToolRegistry::new([PathBuf::from("relative")])
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
     }
 }

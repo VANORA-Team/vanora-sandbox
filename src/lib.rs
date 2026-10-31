@@ -15,9 +15,9 @@ pub mod host_client;
 pub mod host_client_ffi;
 
 pub use host_client::{
-    BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions,
-    RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor, TransportMode, WorkloadEvents,
-    WorkloadHandle, run_command,
+    BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, RegisteredToolRegistry,
+    ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
+    TransportMode, WorkloadEvents, WorkloadHandle, run_command,
 };
 
 pub type SessionId = Uuid;
