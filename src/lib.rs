@@ -13,12 +13,14 @@ use uuid::Uuid;
 
 pub mod host_client;
 pub mod host_client_ffi;
+pub mod runtime;
 
 pub use host_client::{
     BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, RegisteredToolRegistry,
     ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
     TransportMode, WorkloadEvents, WorkloadHandle, run_command, run_command_with_transport,
 };
+pub use runtime::{LauncherRule, ResolvedLaunch, RuntimeProfile};
 
 pub type SessionId = Uuid;
 pub type WorkloadId = Uuid;
