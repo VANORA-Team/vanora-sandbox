@@ -11,7 +11,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
 
+pub mod host_client;
 pub mod service;
+
+pub use host_client::{
+    BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions,
+    RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor, TransportMode, WorkloadEvents,
+    WorkloadHandle, run_command,
+};
 
 pub type SessionId = Uuid;
 pub type WorkloadId = Uuid;

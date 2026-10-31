@@ -1,0 +1,887 @@
+//! High-level host client for authenticated local sandbox execution.
+//!
+//! The client deliberately contains no Windows authority.  It owns the
+//! agent-facing lifecycle and delegates all privileged work to a transport
+//! supplied by the broker adapter.  This keeps SID, ACL, token, WFP, runner
+//! pipe and recovery details outside the stable API.
+
+use crate::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const HOST_CLIENT_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportMode {
+    Service {
+        pipe_name: String,
+    },
+    Sidecar {
+        broker_path: PathBuf,
+        trusted_config: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerLaunchOptions {
+    pub parent_pid: Option<u32>,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for BrokerLaunchOptions {
+    fn default() -> Self {
+        Self {
+            parent_pid: None,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxHostConfig {
+    pub profile: String,
+    pub transport: TransportMode,
+    pub broker: BrokerLaunchOptions,
+}
+
+impl SandboxHostConfig {
+    pub fn service(
+        profile: impl Into<String>,
+        pipe_name: impl Into<String>,
+    ) -> Result<Self, HostError> {
+        let pipe_name = pipe_name.into();
+        validate_pipe_name(&pipe_name)?;
+        Ok(Self {
+            profile: validate_profile(profile.into())?,
+            transport: TransportMode::Service { pipe_name },
+            broker: BrokerLaunchOptions::default(),
+        })
+    }
+
+    pub fn sidecar(
+        profile: impl Into<String>,
+        broker_path: impl Into<PathBuf>,
+        trusted_config: impl Into<PathBuf>,
+    ) -> Result<Self, HostError> {
+        let broker_path = broker_path.into();
+        let trusted_config = trusted_config.into();
+        if !broker_path.is_absolute() || !trusted_config.is_absolute() {
+            return Err(HostError::configuration(
+                "sidecar broker and trusted config paths must be absolute",
+            ));
+        }
+        Ok(Self {
+            profile: validate_profile(profile.into())?,
+            transport: TransportMode::Sidecar {
+                broker_path,
+                trusted_config,
+            },
+            broker: BrokerLaunchOptions::default(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    pub cwd: PathBuf,
+    pub tty: bool,
+    pub network: Option<crate::NetworkMode>,
+    pub environment: BTreeMap<String, String>,
+    pub timeout: Option<Duration>,
+    pub stdin: Option<Vec<u8>>,
+}
+
+impl RunOptions {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            tty: false,
+            network: None,
+            environment: BTreeMap::new(),
+            timeout: None,
+            stdin: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDescriptor {
+    pub tool_id: String,
+    pub command_name: String,
+    pub absolute_executable: PathBuf,
+    pub version: Option<String>,
+    pub runtime_roots: Vec<PathBuf>,
+    pub policy_compatible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProfile {
+    pub profile: String,
+    pub policy_id: String,
+    pub policy_hash: String,
+    pub allowed_environment: BTreeSet<String>,
+    pub runtime_path: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostErrorStage {
+    Authorization,
+    Configuration,
+    BrokerUnavailable,
+    Transport,
+    Protocol,
+    PolicyDenied,
+    ToolNotFound,
+    DependencyUnreadable,
+    WorkloadStartFailed,
+    Timeout,
+    Terminated,
+    CleanupFailed,
+    RecoveryRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostError {
+    pub stage: HostErrorStage,
+    pub message: String,
+    pub retryable: bool,
+    pub backend: Option<String>,
+    pub cleanup_error: Option<Box<HostError>>,
+}
+
+impl HostError {
+    pub fn new(stage: HostErrorStage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            retryable: false,
+            backend: None,
+            cleanup_error: None,
+        }
+    }
+
+    pub fn configuration(message: impl Into<String>) -> Self {
+        Self::new(HostErrorStage::Configuration, message)
+    }
+
+    fn with_cleanup(mut self, cleanup: HostError) -> Self {
+        self.cleanup_error = Some(Box::new(cleanup));
+        self
+    }
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.stage, self.message)?;
+        if let Some(cleanup) = &self.cleanup_error {
+            write!(f, "; cleanup: {cleanup}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Broker-facing operations required by [`SandboxHost`].  Implementations
+/// must authenticate the local peer before exposing this trait to an Agent.
+pub trait HostTransport: Send {
+    fn capabilities(&mut self) -> Result<BackendCapabilities, HostError>;
+    fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError>;
+    fn resolve_tool(
+        &mut self,
+        profile: &str,
+        command_name: &str,
+    ) -> Result<ToolDescriptor, HostError>;
+    fn create_session(
+        &mut self,
+        profile: &ResolvedProfile,
+        options: &RunOptions,
+    ) -> Result<SessionId, HostError>;
+    fn spawn(
+        &mut self,
+        session_id: SessionId,
+        executable: &ToolDescriptor,
+        argv: &[String],
+        cwd: &std::path::Path,
+        environment: &BTreeMap<String, String>,
+        tty: bool,
+    ) -> Result<WorkloadId, HostError>;
+    fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError>;
+    fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError>;
+    fn close_stdin(&mut self, session_id: SessionId) -> Result<(), HostError>;
+    fn resize(&mut self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), HostError>;
+    fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), HostError>;
+    fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError>;
+    fn close(&mut self) -> Result<(), HostError>;
+}
+
+struct HostInner {
+    config: SandboxHostConfig,
+    transport: Box<dyn HostTransport>,
+    capabilities: BackendCapabilities,
+    sessions: BTreeMap<SessionId, SessionState>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct SessionState {
+    policy_hash: String,
+    workload: Option<WorkloadState>,
+}
+
+#[derive(Debug)]
+struct WorkloadState {
+    workload_id: WorkloadId,
+    started: Instant,
+    timeout: Option<Duration>,
+    terminal: bool,
+}
+
+#[derive(Clone)]
+pub struct SandboxHost {
+    inner: Arc<Mutex<HostInner>>,
+}
+
+impl fmt::Debug for SandboxHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxHost").finish_non_exhaustive()
+    }
+}
+
+impl SandboxHost {
+    /// Construct a host with a platform transport.  `connect` is the common
+    /// entry point for adapters; the root crate intentionally does not spawn
+    /// privileged processes or open unauthenticated sockets itself.
+    pub fn connect_with_transport(
+        config: SandboxHostConfig,
+        mut transport: Box<dyn HostTransport>,
+    ) -> Result<Self, HostError> {
+        let capabilities = transport.capabilities()?;
+        if capabilities.protocol_version != HOST_CLIENT_PROTOCOL_VERSION {
+            return Err(HostError::new(
+                HostErrorStage::Protocol,
+                "host and broker protocol versions do not match",
+            ));
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(HostInner {
+                config,
+                transport,
+                capabilities,
+                sessions: BTreeMap::new(),
+                closed: false,
+            })),
+        })
+    }
+
+    /// The platform-specific adapter supplies the authenticated transport.
+    /// This method is intentionally fail-closed until such an adapter is
+    /// linked; it never falls back to the current user's token or TCP.
+    pub fn connect(_config: SandboxHostConfig) -> Result<Self, HostError> {
+        Err(HostError::new(
+            HostErrorStage::BrokerUnavailable,
+            "no authenticated local broker transport is linked for this platform",
+        ))
+    }
+
+    pub fn capabilities(&self) -> Result<BackendCapabilities, HostError> {
+        let inner = self.lock()?;
+        Ok(inner.capabilities.clone())
+    }
+
+    pub fn run(
+        &self,
+        command: &[String],
+        options: RunOptions,
+    ) -> Result<WorkloadHandle, HostError> {
+        validate_command(command)?;
+        validate_cwd(&options.cwd)?;
+        let mut inner = self.lock()?;
+        if inner.closed {
+            return Err(HostError::new(HostErrorStage::Transport, "host is closed"));
+        }
+        let profile = inner.config.profile.clone();
+        let resolved_profile = inner.transport.resolve_profile(&profile)?;
+        let tool = inner.transport.resolve_tool(&profile, &command[0])?;
+        if !tool.policy_compatible {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "tool is not compatible with the selected profile",
+            ));
+        }
+        let environment = build_environment(&resolved_profile, &options)?;
+        let (session_id, new_session) = if let Some((session_id, state)) = inner
+            .sessions
+            .iter()
+            .find(|(_, state)| state.policy_hash == resolved_profile.policy_hash)
+        {
+            if state
+                .workload
+                .as_ref()
+                .is_some_and(|workload| !workload.terminal)
+            {
+                return Err(HostError::new(
+                    HostErrorStage::WorkloadStartFailed,
+                    "session already has an active workload",
+                ));
+            }
+            (*session_id, false)
+        } else {
+            (
+                inner
+                    .transport
+                    .create_session(&resolved_profile, &options)?,
+                true,
+            )
+        };
+        let workload_id = match inner.transport.spawn(
+            session_id,
+            &tool,
+            command,
+            &options.cwd,
+            &environment,
+            options.tty,
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(if new_session {
+                    cleanup_session(&mut inner, session_id, error)
+                } else {
+                    error
+                });
+            }
+        };
+        if let Some(stdin) = &options.stdin {
+            if let Err(error) = inner.transport.write_stdin(session_id, stdin) {
+                return Err(if new_session {
+                    cleanup_session(&mut inner, session_id, error)
+                } else {
+                    error
+                });
+            }
+            if let Err(error) = inner.transport.close_stdin(session_id) {
+                return Err(if new_session {
+                    cleanup_session(&mut inner, session_id, error)
+                } else {
+                    error
+                });
+            }
+        }
+        inner.sessions.insert(
+            session_id,
+            SessionState {
+                policy_hash: resolved_profile.policy_hash,
+                workload: Some(WorkloadState {
+                    workload_id,
+                    started: Instant::now(),
+                    timeout: options.timeout,
+                    terminal: false,
+                }),
+            },
+        );
+        Ok(WorkloadHandle {
+            host: self.clone(),
+            session_id,
+            workload_id,
+        })
+    }
+
+    pub fn close(&self) -> Result<(), HostError> {
+        let mut inner = self.lock()?;
+        if inner.closed {
+            return Ok(());
+        }
+        let ids: Vec<_> = inner.sessions.keys().copied().collect();
+        let mut first_error = None;
+        for session_id in ids {
+            if let Err(error) = inner.transport.terminate(session_id, "host closed") {
+                first_error.get_or_insert(error);
+            }
+            if let Err(error) = inner.transport.release_session(session_id) {
+                first_error.get_or_insert(error);
+            }
+        }
+        inner.sessions.clear();
+        inner.closed = true;
+        if let Err(error) = inner.transport.close() {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HostInner>, HostError> {
+        self.inner
+            .lock()
+            .map_err(|_| HostError::new(HostErrorStage::RecoveryRequired, "host state is poisoned"))
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkloadHandle {
+    host: SandboxHost,
+    pub session_id: SessionId,
+    pub workload_id: WorkloadId,
+}
+
+impl fmt::Debug for WorkloadHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkloadHandle")
+            .field("session_id", &self.session_id)
+            .field("workload_id", &self.workload_id)
+            .finish()
+    }
+}
+
+impl WorkloadHandle {
+    pub fn next_event(&mut self) -> Result<SandboxEvent, HostError> {
+        let mut inner = self.host.lock()?;
+        let (workload_id, started, timeout, terminal) = {
+            let state = inner.sessions.get(&self.session_id).ok_or_else(|| {
+                HostError::new(HostErrorStage::Transport, "session is no longer available")
+            })?;
+            let workload = state.workload.as_ref().ok_or_else(|| {
+                HostError::new(HostErrorStage::Transport, "workload is no longer available")
+            })?;
+            (
+                workload.workload_id,
+                workload.started,
+                workload.timeout,
+                workload.terminal,
+            )
+        };
+        if workload_id != self.workload_id {
+            return Err(HostError::new(
+                HostErrorStage::Protocol,
+                "workload identity mismatch",
+            ));
+        }
+        if let Some(timeout) = timeout {
+            if started.elapsed() >= timeout && !terminal {
+                let _ = inner.transport.terminate(self.session_id, "timeout");
+                if let Some(workload) = inner
+                    .sessions
+                    .get_mut(&self.session_id)
+                    .and_then(|state| state.workload.as_mut())
+                {
+                    workload.terminal = true;
+                }
+                return Err(HostError::new(
+                    HostErrorStage::Timeout,
+                    "workload timed out",
+                ));
+            }
+        }
+        let event = inner.transport.read_event(self.session_id)?;
+        if matches!(
+            event,
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+        ) {
+            if let Some(workload) = inner
+                .sessions
+                .get_mut(&self.session_id)
+                .and_then(|state| state.workload.as_mut())
+            {
+                workload.terminal = true;
+            }
+        }
+        Ok(event)
+    }
+
+    pub fn events(&mut self) -> WorkloadEvents<'_> {
+        WorkloadEvents {
+            handle: self,
+            done: false,
+        }
+    }
+
+    pub fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        self.host
+            .lock()?
+            .transport
+            .write_stdin(self.session_id, bytes)
+    }
+
+    pub fn close_stdin(&mut self) -> Result<(), HostError> {
+        self.host.lock()?.transport.close_stdin(self.session_id)
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), HostError> {
+        if rows == 0 || cols == 0 {
+            return Err(HostError::configuration(
+                "terminal dimensions must be non-zero",
+            ));
+        }
+        self.host
+            .lock()?
+            .transport
+            .resize(self.session_id, rows, cols)
+    }
+
+    pub fn cancel(&mut self, reason: &str) -> Result<(), HostError> {
+        let mut inner = self.host.lock()?;
+        let result = inner.transport.terminate(self.session_id, reason);
+        if let Some(state) = inner.sessions.get_mut(&self.session_id) {
+            if let Some(workload) = &mut state.workload {
+                workload.terminal = true;
+            }
+        }
+        result
+    }
+
+    pub fn release(self) -> Result<(), HostError> {
+        let mut inner = self.host.lock()?;
+        let result = inner.transport.release_session(self.session_id);
+        inner.sessions.remove(&self.session_id);
+        result
+    }
+}
+
+pub struct WorkloadEvents<'a> {
+    handle: &'a mut WorkloadHandle,
+    done: bool,
+}
+
+impl Iterator for WorkloadEvents<'_> {
+    type Item = Result<SandboxEvent, HostError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let event = self.handle.next_event();
+        if matches!(
+            event,
+            Ok(SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }) | Err(_)
+        ) {
+            self.done = true;
+        }
+        Some(event)
+    }
+}
+
+pub fn run_command(
+    config: SandboxHostConfig,
+    command: &[String],
+    options: RunOptions,
+) -> Result<RunResult, HostError> {
+    let host = SandboxHost::connect(config)?;
+    let mut workload = host.run(command, options)?;
+    let mut events = Vec::new();
+    for event in workload.events() {
+        let event = event?;
+        let terminal = matches!(
+            event,
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+        );
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let run_result = RunResult {
+        workload_id: workload.workload_id,
+        events,
+    };
+    host.close()?;
+    Ok(run_result)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub workload_id: WorkloadId,
+    pub events: Vec<SandboxEvent>,
+}
+
+fn cleanup_session(inner: &mut HostInner, session_id: SessionId, error: HostError) -> HostError {
+    let cleanup = inner.transport.release_session(session_id).err();
+    inner.sessions.remove(&session_id);
+    if let Some(cleanup) = cleanup {
+        error.with_cleanup(cleanup)
+    } else {
+        error
+    }
+}
+
+fn build_environment(
+    profile: &ResolvedProfile,
+    options: &RunOptions,
+) -> Result<BTreeMap<String, String>, HostError> {
+    let mut result = BTreeMap::new();
+    for (name, value) in &options.environment {
+        let normalized = name.to_ascii_uppercase();
+        if !profile.allowed_environment.contains(&normalized) {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                format!("environment variable is not allowed: {name}"),
+            ));
+        }
+        validate_text(name)?;
+        validate_text(value)?;
+        result.insert(normalized, value.clone());
+    }
+    let path = profile
+        .runtime_path
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(";");
+    result.insert("PATH".into(), path);
+    for key in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
+        result.entry(key.into()).or_insert_with(String::new);
+    }
+    Ok(result)
+}
+
+fn validate_profile(profile: String) -> Result<String, HostError> {
+    validate_text(&profile)?;
+    if profile.trim().is_empty() {
+        return Err(HostError::configuration("profile must not be empty"));
+    }
+    Ok(profile)
+}
+
+fn validate_pipe_name(pipe: &str) -> Result<(), HostError> {
+    if !pipe.starts_with(r"\\.\pipe\") || pipe.len() > 240 {
+        return Err(HostError::configuration(
+            "pipe name must be a trusted local named-pipe path",
+        ));
+    }
+    validate_text(pipe)
+}
+
+fn validate_command(command: &[String]) -> Result<(), HostError> {
+    if command.is_empty() {
+        return Err(HostError::configuration("command must not be empty"));
+    }
+    for argument in command {
+        validate_text(argument)?;
+    }
+    Ok(())
+}
+
+fn validate_cwd(cwd: &std::path::Path) -> Result<(), HostError> {
+    if !cwd.is_absolute() {
+        return Err(HostError::configuration("cwd must be absolute"));
+    }
+    validate_text(&cwd.to_string_lossy())
+}
+
+fn validate_text(value: &str) -> Result<(), HostError> {
+    if value.contains(['\0', '\r', '\n']) {
+        return Err(HostError::configuration("input contains NUL or newline"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BackendKind, Enforcement, SecurityModel};
+    use std::collections::VecDeque;
+
+    #[derive(Debug)]
+    struct MockTransport {
+        events: VecDeque<SandboxEvent>,
+        sessions: usize,
+        spawns: usize,
+        releases: usize,
+        terminated: usize,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self {
+                events: VecDeque::from([SandboxEvent::Exited {
+                    workload_id: WorkloadId::nil(),
+                    code: Some(0),
+                }]),
+                sessions: 0,
+                spawns: 0,
+                releases: 0,
+                terminated: 0,
+            }
+        }
+    }
+
+    impl HostTransport for MockTransport {
+        fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+            Ok(BackendCapabilities {
+                backend: BackendKind::Windows,
+                enforcement: Enforcement::Strong,
+                capabilities: vec![],
+                limitations: vec![],
+                protocol_version: HOST_CLIENT_PROTOCOL_VERSION,
+                security: SecurityModel::unavailable("test"),
+            })
+        }
+
+        fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+            Ok(ResolvedProfile {
+                profile: profile.into(),
+                policy_id: "workspace-policy".into(),
+                policy_hash: "hash".into(),
+                allowed_environment: ["FOO".into()].into_iter().collect(),
+                runtime_path: vec![PathBuf::from(r"C:\runtime")],
+            })
+        }
+
+        fn resolve_tool(
+            &mut self,
+            _profile: &str,
+            command_name: &str,
+        ) -> Result<ToolDescriptor, HostError> {
+            if command_name == "missing" {
+                return Err(HostError::new(
+                    HostErrorStage::ToolNotFound,
+                    "tool not registered",
+                ));
+            }
+            Ok(ToolDescriptor {
+                tool_id: "tool".into(),
+                command_name: command_name.into(),
+                absolute_executable: PathBuf::from(r"C:\tools\tool.exe"),
+                version: None,
+                runtime_roots: vec![PathBuf::from(r"C:\runtime")],
+                policy_compatible: true,
+            })
+        }
+
+        fn create_session(
+            &mut self,
+            _profile: &ResolvedProfile,
+            _options: &RunOptions,
+        ) -> Result<SessionId, HostError> {
+            self.sessions += 1;
+            Ok(SessionId::new_v4())
+        }
+
+        fn spawn(
+            &mut self,
+            _session_id: SessionId,
+            _executable: &ToolDescriptor,
+            _argv: &[String],
+            _cwd: &std::path::Path,
+            _environment: &BTreeMap<String, String>,
+            _tty: bool,
+        ) -> Result<WorkloadId, HostError> {
+            self.spawns += 1;
+            Ok(WorkloadId::new_v4())
+        }
+
+        fn read_event(&mut self, _session_id: SessionId) -> Result<SandboxEvent, HostError> {
+            Ok(self.events.pop_front().unwrap_or(SandboxEvent::NoEvent))
+        }
+
+        fn write_stdin(&mut self, _session_id: SessionId, _bytes: &[u8]) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn close_stdin(&mut self, _session_id: SessionId) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn resize(
+            &mut self,
+            _session_id: SessionId,
+            _rows: u16,
+            _cols: u16,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn terminate(&mut self, _session_id: SessionId, _reason: &str) -> Result<(), HostError> {
+            self.terminated += 1;
+            Ok(())
+        }
+
+        fn release_session(&mut self, _session_id: SessionId) -> Result<(), HostError> {
+            self.releases += 1;
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn host(transport: MockTransport) -> SandboxHost {
+        SandboxHost::connect_with_transport(
+            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            Box::new(transport),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rejects_invalid_command_and_relative_cwd() {
+        let host = host(MockTransport::new());
+        assert_eq!(
+            host.run(&[], RunOptions::new(r"C:\workspace"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
+        assert_eq!(
+            host.run(&["tool\n".into()], RunOptions::new(r"C:\workspace"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
+        assert_eq!(
+            host.run(&["tool".into()], RunOptions::new("relative"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
+    }
+
+    #[test]
+    fn environment_is_allowlisted_and_tool_lookup_is_registered() {
+        let host = host(MockTransport::new());
+        let mut options = RunOptions::new(r"C:\workspace");
+        options.environment.insert("NOPE".into(), "x".into());
+        assert_eq!(
+            host.run(&["tool".into()], options).unwrap_err().stage,
+            HostErrorStage::PolicyDenied
+        );
+        assert_eq!(
+            host.run(&["missing".into()], RunOptions::new(r"C:\workspace"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::ToolNotFound
+        );
+    }
+
+    #[test]
+    fn session_reuse_rejects_duplicate_workload_and_preserves_cleanup() {
+        let host = host(MockTransport::new());
+        let mut first = host
+            .run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            .unwrap();
+        let duplicate = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
+        assert_eq!(
+            duplicate.unwrap_err().stage,
+            HostErrorStage::WorkloadStartFailed
+        );
+        let _ = first.next_event().unwrap();
+        let second = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
+        assert!(second.is_ok());
+        host.close().unwrap();
+    }
+
+    #[test]
+    fn resize_and_cancel_validate_lifecycle() {
+        let host = host(MockTransport::new());
+        let mut workload = host
+            .run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            .unwrap();
+        assert_eq!(
+            workload.resize(0, 80).unwrap_err().stage,
+            HostErrorStage::Configuration
+        );
+        workload.resize(24, 80).unwrap();
+        workload.cancel("test").unwrap();
+        host.close().unwrap();
+    }
+}
