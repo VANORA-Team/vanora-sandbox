@@ -165,7 +165,32 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
             profile: profile.into(),
             policy_id: policy.id,
             policy_hash: policy.hash,
-            allowed_environment: BTreeSet::new(),
+            // The broker policy still performs the final environment check.
+            // This adapter exposes only the fixed set of runtime variables
+            // that the host client may synthesize or explicitly override;
+            // arbitrary host secrets never enter the allowlist.
+            allowed_environment: [
+                "PATH",
+                "PATHEXT",
+                "SYSTEMROOT",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "NPM_CONFIG_CACHE",
+                "NPM_CONFIG_USERCONFIG",
+                "NPM_CONFIG_GLOBALCONFIG",
+                "NPM_CONFIG_PREFIX",
+                "NPM_CONFIG_UPDATE_NOTIFIER",
+                "NPM_CONFIG_FUND",
+                "NPM_CONFIG_AUDIT",
+                "NPM_CONFIG_LOGLEVEL",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "CARGO_NET_OFFLINE",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             runtime_path: vec![PathBuf::from(r"C:\Windows\System32")],
         };
         self.profile_cache.insert(profile.into(), resolved.clone());
