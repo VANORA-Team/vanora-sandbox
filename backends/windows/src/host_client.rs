@@ -208,6 +208,10 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 "GIT_PAGER",
                 "PAGER",
                 "CI",
+                "PIP_CACHE_DIR",
+                "PYTHONUSERBASE",
+                "PYTHONNOUSERSITE",
+                "PYTHONUNBUFFERED",
             ]
             .into_iter()
             .map(str::to_owned)

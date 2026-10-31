@@ -214,6 +214,18 @@ pub fn private_session_paths(cwd: &Path) -> BTreeMap<String, String> {
             cwd.join(".npm-prefix").to_string_lossy().into_owned(),
         ),
         (
+            "GIT_CONFIG_GLOBAL".into(),
+            cwd.join(".gitconfig").to_string_lossy().into_owned(),
+        ),
+        (
+            "PIP_CACHE_DIR".into(),
+            cwd.join(".pip-cache").to_string_lossy().into_owned(),
+        ),
+        (
+            "PYTHONUSERBASE".into(),
+            cwd.join(".python-userbase").to_string_lossy().into_owned(),
+        ),
+        (
             "CARGO_HOME".into(),
             cwd.join(".cargo-home").to_string_lossy().into_owned(),
         ),

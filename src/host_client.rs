@@ -750,9 +750,16 @@ fn build_environment(
     let mut private = crate::environment::private_session_paths(&options.cwd);
     private.extend([
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_PAGER".into(), "cat".into()),
         ("PAGER".into(), "cat".into()),
         ("CI".into(), "1".into()),
+        ("PYTHONNOUSERSITE".into(), "1".into()),
+        ("PYTHONUNBUFFERED".into(), "1".into()),
+        ("NPM_CONFIG_UPDATE_NOTIFIER".into(), "false".into()),
+        ("NPM_CONFIG_FUND".into(), "false".into()),
+        ("NPM_CONFIG_AUDIT".into(), "false".into()),
+        ("NPM_CONFIG_LOGLEVEL".into(), "error".into()),
     ]);
     if matches!(options.network, Some(crate::NetworkMode::Offline)) {
         private.insert("CARGO_NET_OFFLINE".into(), "true".into());
