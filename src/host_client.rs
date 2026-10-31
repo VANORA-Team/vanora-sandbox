@@ -458,8 +458,15 @@ impl SandboxHost {
         let ids: Vec<_> = inner.sessions.keys().copied().collect();
         let mut first_error = None;
         for session_id in ids {
-            if let Err(error) = inner.transport.terminate(session_id, "host closed") {
-                first_error.get_or_insert(error);
+            let active = inner
+                .sessions
+                .get(&session_id)
+                .and_then(|state| state.workload.as_ref())
+                .is_some_and(|workload| !workload.terminal);
+            if active {
+                if let Err(error) = inner.transport.terminate(session_id, "host closed") {
+                    first_error.get_or_insert(error);
+                }
             }
             if let Err(error) = inner.transport.release_session(session_id) {
                 first_error.get_or_insert(error);
@@ -594,9 +601,26 @@ impl WorkloadHandle {
 
     pub fn release(self) -> Result<(), HostError> {
         let mut inner = self.host.lock()?;
-        let result = inner.transport.release_session(self.session_id);
+        let active = inner
+            .sessions
+            .get(&self.session_id)
+            .and_then(|state| state.workload.as_ref())
+            .is_some_and(|workload| !workload.terminal);
+        let terminate_error = if active {
+            inner
+                .transport
+                .terminate(self.session_id, "workload released")
+                .err()
+        } else {
+            None
+        };
+        let release_error = inner.transport.release_session(self.session_id).err();
         inner.sessions.remove(&self.session_id);
-        result
+        match (terminate_error, release_error) {
+            (None, None) => Ok(()),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (Some(error), Some(cleanup)) => Err(error.with_cleanup(cleanup)),
+        }
     }
 }
 
@@ -629,6 +653,26 @@ pub fn run_command(
     options: RunOptions,
 ) -> Result<RunResult, HostError> {
     let host = SandboxHost::connect(config)?;
+    run_command_on_host(host, command, options)
+}
+
+/// Convenience API for a platform binding that has already connected an
+/// authenticated transport.
+pub fn run_command_with_transport(
+    config: SandboxHostConfig,
+    transport: Box<dyn HostTransport>,
+    command: &[String],
+    options: RunOptions,
+) -> Result<RunResult, HostError> {
+    let host = SandboxHost::connect_with_transport(config, transport)?;
+    run_command_on_host(host, command, options)
+}
+
+fn run_command_on_host(
+    host: SandboxHost,
+    command: &[String],
+    options: RunOptions,
+) -> Result<RunResult, HostError> {
     let mut workload = host.run(command, options)?;
     let mut events = Vec::new();
     for event in workload.events() {
