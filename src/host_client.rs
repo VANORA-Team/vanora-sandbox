@@ -189,6 +189,7 @@ pub struct ResolvedProfile {
     pub policy_id: String,
     pub policy_hash: String,
     pub allowed_environment: BTreeSet<String>,
+    pub environment_defaults: BTreeMap<String, String>,
     pub runtime_path: Vec<PathBuf>,
 }
 
@@ -764,7 +765,7 @@ fn build_environment(
         .collect::<Vec<_>>();
     EnvironmentSnapshot::compose(
         &policy,
-        &BTreeMap::new(),
+        &profile.environment_defaults,
         &shell,
         &options.environment,
         &private,
@@ -880,6 +881,7 @@ mod tests {
                 policy_id: "workspace-policy".into(),
                 policy_hash: "hash".into(),
                 allowed_environment: ["FOO".into()].into_iter().collect(),
+                environment_defaults: BTreeMap::new(),
                 runtime_path: vec![PathBuf::from(r"C:\runtime")],
             })
         }

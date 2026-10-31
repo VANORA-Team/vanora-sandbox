@@ -212,6 +212,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
             .into_iter()
             .map(str::to_owned)
             .collect(),
+            environment_defaults: BTreeMap::new(),
             runtime_path,
         };
         self.profile_cache.insert(profile.into(), resolved.clone());
