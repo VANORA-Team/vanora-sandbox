@@ -1,10 +1,12 @@
 //! Windows Service Control Manager lifecycle host.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART,
@@ -14,6 +16,9 @@ use windows_sys::Win32::System::Services::{
     SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
     SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
@@ -49,6 +54,73 @@ pub trait ServiceApplication: Send {
     ) -> Result<ControlReply, SandboxError> {
         Err(service_error("service application has no control adapter"))
     }
+}
+
+/// Run the provisioned broker as a sidecar bound to a private pipe. The
+/// parent process owns the lifetime; when it exits, the sidecar drains and
+/// cleans all sessions before returning.
+pub fn run_sidecar(
+    config_path: &Path,
+    control_pipe: &str,
+    parent_pid: u32,
+) -> Result<(), SandboxError> {
+    if parent_pid == 0 {
+        return Err(service_error("sidecar parent PID must be non-zero"));
+    }
+    if !control_pipe.starts_with(r"\\.\pipe\")
+        || control_pipe.contains(['\0', '\r', '\n', '*', '?'])
+    {
+        return Err(service_error("sidecar control pipe is invalid"));
+    }
+    let config = crate::service_config::ProvisioningConfig::load(config_path)?;
+    let allowed_sid = config
+        .control_user_sid
+        .clone()
+        .ok_or_else(|| service_error("sidecar provisioning must specify control_user_sid"))?;
+    let application = Arc::new(Mutex::new(
+        crate::windows_backend::ProvisionedServiceApplication::from_config(config.clone())?,
+    ));
+    application
+        .lock()
+        .map_err(|_| service_error("sidecar application lock poisoned"))?
+        .start()?;
+    let server = ControlPipeServer::create(
+        control_pipe,
+        allowed_sid,
+        config.control_min_integrity_level,
+    )?;
+    let application_for_dispatch = Arc::clone(&application);
+    let mut listener = ServiceControlListener::prepare(server, move |peer, frame| {
+        application_for_dispatch
+            .lock()
+            .map_err(|_| service_error("sidecar application lock poisoned"))?
+            .handle_control(peer, frame)
+    })?;
+    listener.activate()?;
+    while !listener.is_finished() && parent_is_alive(parent_pid) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let listener_error = listener.stop().err();
+    let stop_error = application
+        .lock()
+        .map_err(|_| service_error("sidecar application lock poisoned"))?
+        .stop()
+        .err();
+    match (listener_error, stop_error) {
+        (None, None) => Ok(()),
+        (Some(error), None) | (None, Some(error)) => Err(error),
+        (Some(error), Some(_cleanup)) => Err(error),
+    }
+}
+
+fn parent_is_alive(pid: u32) -> bool {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let alive = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
+    unsafe { CloseHandle(handle) };
+    alive
 }
 
 pub const DEFAULT_SERVICE_NAME: &str = "WindowsAgentSandboxBroker";
@@ -914,6 +986,17 @@ mod tests {
         )
         .expect_err("relative binary must be rejected before SCM");
         assert!(error.message.contains("absolute"));
+    }
+
+    #[test]
+    fn sidecar_rejects_invalid_parent_and_pipe_before_loading_config() {
+        let error = run_sidecar(
+            std::path::Path::new("relative-config.json"),
+            "not-a-pipe",
+            0,
+        )
+        .expect_err("invalid sidecar inputs must fail closed");
+        assert!(error.message.contains("parent PID"));
     }
 
     #[test]

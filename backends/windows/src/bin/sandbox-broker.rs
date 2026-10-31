@@ -37,6 +37,36 @@ fn main() {
     use std::path::PathBuf;
 
     let args = std::env::args().collect::<Vec<_>>();
+    if args.iter().any(|argument| argument == "--sidecar") {
+        let value = |name: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].clone())
+        };
+        let config = value("--config").unwrap_or_else(|| {
+            eprintln!("sandbox-broker: --sidecar requires --config");
+            std::process::exit(78);
+        });
+        let pipe = value("--control-pipe").unwrap_or_else(|| {
+            eprintln!("sandbox-broker: --sidecar requires --control-pipe");
+            std::process::exit(78);
+        });
+        let parent_pid = value("--parent-pid")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                eprintln!("sandbox-broker: --sidecar requires a numeric --parent-pid");
+                std::process::exit(78);
+            });
+        if let Err(error) = agent_sandbox::service_host::run_sidecar(
+            std::path::Path::new(&config),
+            &pipe,
+            parent_pid,
+        ) {
+            eprintln!("sandbox-broker sidecar: {error:?}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let names = args
         .iter()
         .enumerate()
