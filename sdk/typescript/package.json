@@ -1,9 +1,0 @@
-{
-  "name": "@agent-sandbox/client",
-  "version": "1.0.0",
-  "description": "Stable fetch-based client for the Agent Sandbox v1 contract",
-  "type": "module",
-  "exports": "./index.ts",
-  "engines": { "node": ">=18" },
-  "license": "MIT"
-}

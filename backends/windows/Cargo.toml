@@ -18,10 +18,6 @@ path = "src/bin/sandbox-broker.rs"
 name = "sandbox-runner"
 path = "src/bin/sandbox-runner.rs"
 
-[[bin]]
-name = "sandbox-frontend-server"
-path = "src/bin/sandbox-frontend-server.rs"
-
 [[example]]
 name = "scm-lifecycle-fixture"
 path = "tests/fixtures/scm_lifecycle.rs"

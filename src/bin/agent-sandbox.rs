@@ -6,15 +6,13 @@ fn main() {
         let value = serde_json::json!({
             "schema_version": 1,
             "frontend": "agent-sandbox",
-            "backend_selection": "external",
+            "backend_selection": "host-client",
             "supported_backends": ["windows", "linux", "macos", "other"],
             "capability_protocol_version": BackendCapabilities::PROTOCOL_VERSION,
-            "service_protocol": {
-                "api_version": "v1",
-                "http": ["GET /v1/capabilities", "POST /v1/sessions", "POST /v1/sessions/{id}/workloads", "GET /v1/sessions/{id}/events", "POST /v1/sessions/{id}/stdin", "POST /v1/sessions/{id}/terminate", "DELETE /v1/sessions/{id}"],
-                "websocket": "GET /v1/stream",
-                "grpc": "agent.sandbox.v1.AgentSandbox",
-                "authentication": "bearer-required"
+            "host_client": {
+                "protocol_version": agent_sandbox::host_client::HOST_CLIENT_PROTOCOL_VERSION,
+                "transports": ["authenticated-windows-service-pipe", "authenticated-sidecar-pipe"],
+                "authority": "broker-or-windows-service"
             },
             "default": BackendCapabilities::unavailable(
                 BackendKind::Other,
