@@ -86,7 +86,9 @@ service 现加载专用账户 user profile，在该账户 context 创建/删除 
 broker 操作前恢复；子进程 User/package SID 仍在 Resume 前严格验证。
 
 真实 SYSTEM service/session 0 中的 AppContainer runner、顺序/并行 session、ConPTY
-六类兼容矩阵、连续强杀后的 workload 终止、自动重启和恢复后 workload 都已通过。
+十三类兼容矩阵均已执行，其中可用工具的 pipe smoke 通过，缺少宿主工具或不适用
+ConPTY 的行明确记录为 skip；连续强杀后的 workload 终止、自动重启和恢复后 workload
+也已通过。非交互开发/归档工具的 ConPTY 行按设计记录为 skipped-conpty。
 profile 引用由受保护 guardian 配对卸载，完整 SCM 测试资源清理通过，历史遗留也已
 回收。MXC、LPAC runtime staging、外部 NIC/GPO 组合和完整对象级读取隔离仍保留，
 详细证据及 guardian 自身失败的边界见 SCM_LIFECYCLE.md。

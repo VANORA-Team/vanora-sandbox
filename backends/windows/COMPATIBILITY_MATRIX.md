@@ -13,6 +13,13 @@ policy hash and session lifecycle are recorded.
 | `powershell-basic` | Windows PowerShell | `-NoLogo -NoProfile -NonInteractive` | no profile prompt, Unicode stdout, exit 0 |
 | `python-basic` | Python | `-c ...` | interpreter available or explicit skip, isolated `PATH`, exit 0 |
 | `node-basic` | Node | `-e ...` | interpreter available or explicit skip, stdout, exit 0 |
+| `npm-basic` | npm | staged `npm-cli.js --version` through `node.exe` | npm CLI loads without shell PATH lookup, isolated cache/config, exit 0 |
+| `npm-local-install` | npm | dependency-free offline install | package.json/lockfile writes stay in the workspace-scoped prefix, no lifecycle scripts or network |
+| `git-basic` | Git | `git --version` | staged Git runtime, version output, exit 0 |
+| `ripgrep-basic` | ripgrep | `rg --version` | staged search tool or explicit skip, version output, exit 0 |
+| `gcc-basic` | GCC | `gcc --version` | staged compiler frontend, version output, exit 0 |
+| `tar-basic` | tar | `tar --version` | inbox archive tool, version output, exit 0 |
+| `sevenzip-basic` | 7-Zip | `7z i` | staged archive tool or explicit skip, info output, exit 0 |
 | `cng-bcrypt-provider` | CNG | P/Invoke `bcrypt.dll`, open/close SHA-256 provider | DLL load, CNG status 0, no persisted key |
 | `dll-kernel32-init` | DLL initialization | P/Invoke `kernel32.dll` and call `GetCurrentProcessId` | native loader success, non-zero result |
 
@@ -55,14 +62,22 @@ authenticated service pipe:
   -ReportPath .\target\windows-compatibility-service.json
 ```
 
-The isolated SCM harness stages Python and Node under administrator-owned
-tooling roots and includes those roots in the catalog read grant. The latest
-administrator run passed all six cases through the provisioned AppContainer
-workload in both pipe and ConPTY modes: cmd, Windows PowerShell, Python, Node,
-CNG `bcrypt.dll`, and the kernel32 DLL loader. Results are recorded as
+The isolated SCM harness stages Python, Node, Git, GCC and 7-Zip under
+administrator-owned tooling roots and includes those roots in the catalog read
+grant. The latest administrator run executed all thirteen cases through the
+provisioned AppContainer workload: shell/runtime cases ran in both pipe and
+ConPTY modes, while non-interactive tools ran in pipe mode with explicit
+ConPTY skips. The cases are cmd, Windows PowerShell, Python, Node, npm, Git,
+ripgrep, GCC, tar, 7-Zip, CNG `bcrypt.dll`, and the kernel32 DLL loader. The npm case invokes the
+staged CLI in-process with `node --preserve-symlinks` and redirects cache,
+user/global config, prefix, update checks, fund, audit, and log level to
+workspace-scoped environment values. Results are recorded as
 `scope=provisioned-service-control-pipe` with `isolation_verified=true`; each
-case includes a `tty` flag, and ConPTY output may contain terminal escape
-sequences. A
+case includes a `tty` flag. Developer and file tools are intentionally
+pipe-only because they are non-interactive; the harness records their ConPTY
+row as `skipped-conpty` instead of treating a terminal initialization failure
+as a tool failure. Shell/runtime cases run in both pipe and ConPTY modes, and
+ConPTY output may contain terminal escape sequences. A
 missing host tool or an installed tool that cannot be staged is recorded as an
 explicit skip rather than a compatibility pass.
 
@@ -116,7 +131,7 @@ is actually invoked by the parent tests; it is not a skipped workload test.
 `scripts/windows-wfp-e2e.ps1` requires administrator rights and runs persistent
 metadata/stale reconciliation, 28 temporary-standard-account traffic observations,
 and owned AppContainer outbound-exemption roundtrip. All passed on the current host.
-These results do not upgrade the current-user six-tool matrix to provisioned
+These results do not upgrade the current-user seven-tool matrix to provisioned
 AppContainer/service compatibility. Scope and reports: NETWORK_ISOLATION.md.
 
 ## Provisioned SCM/session-0 observations

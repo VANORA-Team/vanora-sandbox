@@ -128,12 +128,33 @@ try {
             $results.Add(@{case=$case.id;family=$case.family;status=$status})
             continue
         }
-        foreach ($tty in $ttyModes) {
+        $interactiveTool = [string]$case.family -in @('developer','file-tool')
+        if ($IncludeConPty -and $interactiveTool) {
+            $results.Add(@{case=[string]$case.id;tty=$true;family=$case.family;status='skipped-conpty';reason='non-interactive developer/file tool; pipe mode is authoritative'})
+        }
+        foreach ($tty in $ttyModes | Where-Object { -not $_ -or -not $interactiveTool }) {
             $label = "{0}/tty={1}" -f [string]$case.id, [bool]$tty
             $argv = @($executable) + @($case.args | ForEach-Object {[string]$_})
             $spawnEnvironment=@{
                 PATH=[Environment]::GetEnvironmentVariable('PATH')
                 PATHEXT=[Environment]::GetEnvironmentVariable('PATHEXT')
+            }
+            if ([string]$case.id -in @('npm-basic','npm-local-install')) {
+                # npm must not inherit the service account's profile probing
+                # paths. Keep its mutable state in the policy workspace; the
+                # compatibility case itself invokes the staged npm CLI
+                # in-process via node.exe and therefore does not depend on
+                # npm.cmd lookup or nested child-process handle inheritance.
+                $npmRoot = Join-Path $workspacePath '.npm-sandbox'
+                New-Item -ItemType Directory -Path $npmRoot -Force | Out-Null
+                $spawnEnvironment['NPM_CONFIG_CACHE'] = Join-Path $npmRoot 'cache'
+                $spawnEnvironment['NPM_CONFIG_USERCONFIG'] = Join-Path $npmRoot 'user.npmrc'
+                $spawnEnvironment['NPM_CONFIG_GLOBALCONFIG'] = Join-Path $npmRoot 'global.npmrc'
+                $spawnEnvironment['NPM_CONFIG_PREFIX'] = Join-Path $npmRoot 'prefix'
+                $spawnEnvironment['NPM_CONFIG_UPDATE_NOTIFIER'] = 'false'
+                $spawnEnvironment['NPM_CONFIG_FUND'] = 'false'
+                $spawnEnvironment['NPM_CONFIG_AUDIT'] = 'false'
+                $spawnEnvironment['NPM_CONFIG_LOGLEVEL'] = 'error'
             }
             $spawn = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
                 type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=$spawnEnvironment;tty=[bool]$tty}

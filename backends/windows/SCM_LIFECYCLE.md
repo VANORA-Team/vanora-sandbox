@@ -117,9 +117,9 @@ Loaded true→false，随后账户、profile、目录全部删除；记录保存
 和 `target/legacy-profile-reclaim.json`。此补偿依据是该账户全部引用均由测试持有；
 生产共享账户使用 guardian 的原始句柄来配对卸载。
 
-当前 Rust 全量回归为 93 个通过、1 个显式 ignored，Windows 集成测试与 clippy/fmt
+当前 Rust 全量回归为 Windows backend 109 个通过、1 个显式 ignored，Windows 集成测试与 clippy/fmt
 通过。真实 SCM 的长启动、失败日志、两轮自动恢复、多 workload、profile、策略
-catalog、六项 service-pipe 兼容矩阵及资源回收已有证据。temp、writable root、
+catalog、十三项 service-pipe 兼容矩阵及资源回收已有证据。temp、writable root、
 deny-read/deny-write 和动态 AppContainer deny 的 ACL mutation 都在执行前写入
 `pending_acl_snapshots`，成功后才并入正式 lease。AppContainer profile 名称也会先写入
 `pending_app_container_name`；启动恢复或当前 cleanup 会删除半创建 profile、恢复
