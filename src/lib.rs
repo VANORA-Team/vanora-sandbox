@@ -12,6 +12,7 @@ use std::fmt;
 use uuid::Uuid;
 
 pub mod host_client;
+pub mod host_client_ffi;
 
 pub use host_client::{
     BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions,
