@@ -121,6 +121,8 @@ pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, Str
             for (command, executable) in launchers {
                 let prefix_args = if bundle == "node" && command == "npm" {
                     vec![
+                        "-e".into(),
+                        "const cli=process.argv[1];process.argv=['node','npm',...process.argv.slice(2)];require(cli)".into(),
                         runtime_root
                             .join(r"node_modules\npm\bin\npm-cli.js")
                             .to_string_lossy()
@@ -488,7 +490,7 @@ mod tests {
             launch.executable,
             PathBuf::from(r"C:\managed-runtimes\node\node.exe")
         );
-        assert_eq!(launch.prefix_args.len(), 1);
+        assert_eq!(launch.prefix_args.len(), 3);
     }
 
     #[test]
