@@ -5,7 +5,10 @@
 //! supplied by the broker adapter.  This keeps SID, ACL, token, WFP, runner
 //! pipe and recovery details outside the stable API.
 
-use crate::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
+use crate::{
+    BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, SandboxEvent, SessionId,
+    WorkloadId,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -721,66 +724,52 @@ fn build_environment(
     profile: &ResolvedProfile,
     options: &RunOptions,
 ) -> Result<BTreeMap<String, String>, HostError> {
-    let mut result = BTreeMap::new();
-    for (name, value) in &options.environment {
-        let normalized = name.to_ascii_uppercase();
-        if !profile.allowed_environment.contains(&normalized) {
+    let policy = EnvironmentPolicy::new(
+        profile.allowed_environment.iter().map(String::as_str),
+        [
+            "PASSWORD",
+            "SECRET",
+            "TOKEN",
+            "PRIVATE_KEY",
+            "CREDENTIAL",
+            "API_KEY",
+        ],
+    );
+    for name in options.environment.keys() {
+        if !policy.allows(name) {
             return Err(HostError::new(
                 HostErrorStage::PolicyDenied,
                 format!("environment variable is not allowed: {name}"),
             ));
         }
-        validate_text(name)?;
-        validate_text(value)?;
-        result.insert(normalized, value.clone());
     }
-    let runtime_path = profile
+    let shell = EnvironmentSnapshot::capture(&policy);
+    let mut private = crate::environment::private_session_paths(&options.cwd);
+    private.extend([
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GIT_PAGER".into(), "cat".into()),
+        ("PAGER".into(), "cat".into()),
+        ("CI".into(), "1".into()),
+    ]);
+    if matches!(options.network, Some(crate::NetworkMode::Offline)) {
+        private.insert("CARGO_NET_OFFLINE".into(), "true".into());
+        private.insert("NPM_CONFIG_OFFLINE".into(), "true".into());
+    }
+    let path_entries = profile
         .runtime_path
         .iter()
-        .map(|p| p.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(";");
-    let path = result
-        .remove("PATH")
-        .map_or(runtime_path.clone(), |override_path| {
-            if runtime_path.is_empty() {
-                override_path
-            } else if override_path.is_empty() {
-                runtime_path.clone()
-            } else {
-                format!("{runtime_path};{override_path}")
-            }
-        });
-    result.insert("PATH".into(), path);
-    let workspace_temp = options.cwd.join(".sandbox-session-temp");
-    result.insert("TEMP".into(), workspace_temp.to_string_lossy().into_owned());
-    result.insert("TMP".into(), workspace_temp.to_string_lossy().into_owned());
-    for key in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
-        result.entry(key.into()).or_insert_with(String::new);
-    }
-    // npm is kept inside the registered workspace. These values are generated
-    // by the client and cannot be overridden through the environment map.
-    result.insert(
-        "NPM_CONFIG_CACHE".into(),
-        options
-            .cwd
-            .join(".npm-cache")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    result.insert(
-        "NPM_CONFIG_USERCONFIG".into(),
-        options.cwd.join(".npmrc").to_string_lossy().into_owned(),
-    );
-    result.insert(
-        "NPM_CONFIG_PREFIX".into(),
-        options
-            .cwd
-            .join(".npm-prefix")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    Ok(result)
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    EnvironmentSnapshot::compose(
+        &policy,
+        &BTreeMap::new(),
+        &shell,
+        &options.environment,
+        &private,
+        &path_entries,
+    )
+    .map(EnvironmentSnapshot::into_values)
+    .map_err(|message| HostError::new(HostErrorStage::PolicyDenied, message))
 }
 
 fn validate_profile(profile: String) -> Result<String, HostError> {

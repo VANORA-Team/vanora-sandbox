@@ -193,10 +193,18 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 "NPM_CONFIG_UPDATE_NOTIFIER",
                 "NPM_CONFIG_FUND",
                 "NPM_CONFIG_AUDIT",
+                "NPM_CONFIG_OFFLINE",
                 "NPM_CONFIG_LOGLEVEL",
                 "CARGO_HOME",
                 "RUSTUP_HOME",
+                "CARGO_TARGET_DIR",
                 "CARGO_NET_OFFLINE",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_TERMINAL_PROMPT",
+                "GIT_PAGER",
+                "PAGER",
+                "CI",
             ]
             .into_iter()
             .map(str::to_owned)

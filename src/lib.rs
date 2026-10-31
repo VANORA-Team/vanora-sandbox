@@ -11,10 +11,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
 
+pub mod environment;
 pub mod host_client;
 pub mod host_client_ffi;
 pub mod runtime;
 
+pub use environment::{EnvironmentPolicy, EnvironmentSnapshot};
 pub use host_client::{
     BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, RegisteredToolRegistry,
     ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
