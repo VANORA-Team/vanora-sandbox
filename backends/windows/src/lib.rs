@@ -37,6 +37,8 @@ pub mod windows_backend;
 
 #[cfg(windows)]
 pub mod frontend_adapter;
+#[cfg(windows)]
+pub mod host_client;
 
 pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
 pub use control::{
@@ -50,3 +52,5 @@ pub use policy::{Policy, PolicySnapshot};
 pub use frontend_adapter::{
     WindowsControlPipeTransport, WindowsControlTransport, WindowsFrontendBackend,
 };
+#[cfg(windows)]
+pub use host_client::WindowsHostTransport;

@@ -1,0 +1,335 @@
+//! Windows adapter for the stable host client.
+//!
+//! This module only translates high-level requests to the existing
+//! authenticated control-pipe messages.  Token, ACL, WFP, desktop and runner
+//! authority remain in the broker/service.
+
+use agent_sandbox_frontend::host_client::{
+    HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, ToolDescriptor,
+};
+use agent_sandbox_frontend::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::api::{Environment, SpawnRequest};
+use crate::control::{ControlMessage, ControlReply};
+use crate::frontend_adapter::{WindowsControlPipeTransport, WindowsControlTransport};
+use crate::ipc::{IpcFrame, IpcMessage};
+use crate::policy_catalog::{PolicyReference, SessionConstraints};
+
+#[derive(Debug)]
+pub struct WindowsHostTransport<T> {
+    transport: T,
+    active: BTreeMap<SessionId, WorkloadId>,
+    profile_cache: BTreeMap<String, ResolvedProfile>,
+}
+
+impl WindowsHostTransport<WindowsControlPipeTransport> {
+    pub fn connect_service(pipe_name: &str) -> Result<Self, HostError> {
+        let transport = WindowsControlPipeTransport::connect(pipe_name).map_err(map_error)?;
+        Ok(Self::new(transport))
+    }
+}
+
+impl<T> WindowsHostTransport<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            active: BTreeMap::new(),
+            profile_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T> {
+    fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+        Ok(BackendCapabilities {
+            backend: agent_sandbox_frontend::BackendKind::Windows,
+            enforcement: agent_sandbox_frontend::Enforcement::Strong,
+            capabilities: vec![
+                agent_sandbox_frontend::Capability::FilesystemWriteIsolation,
+                agent_sandbox_frontend::Capability::ReadIsolation,
+                agent_sandbox_frontend::Capability::NetworkIsolation,
+                agent_sandbox_frontend::Capability::ProcessTreeIsolation,
+                agent_sandbox_frontend::Capability::InteractiveDesktop,
+                agent_sandbox_frontend::Capability::Pseudoconsole,
+                agent_sandbox_frontend::Capability::AuthenticatedControl,
+                agent_sandbox_frontend::Capability::CrashRecovery,
+            ],
+            limitations: vec![],
+            protocol_version: agent_sandbox_frontend::host_client::HOST_CLIENT_PROTOCOL_VERSION,
+            security: agent_sandbox_frontend::SecurityModel::unavailable(
+                "broker supplied security details are intentionally opaque",
+            ),
+        })
+    }
+
+    fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+        if let Some(value) = self.profile_cache.get(profile) {
+            return Ok(value.clone());
+        }
+        let reply = self.request(ControlMessage::ListPolicies)?;
+        let policies = match reply {
+            ControlReply::Policies(values) => values,
+            other => {
+                return Err(protocol_error(format!(
+                    "expected policy list, received {other:?}"
+                )));
+            }
+        };
+        let policy = policies
+            .into_iter()
+            .find(|value| value.id == profile)
+            .ok_or_else(|| {
+                HostError::new(
+                    HostErrorStage::Authorization,
+                    "profile is not registered for this caller",
+                )
+            })?;
+        let resolved = ResolvedProfile {
+            profile: profile.into(),
+            policy_id: policy.id,
+            policy_hash: policy.hash,
+            allowed_environment: BTreeSet::new(),
+            runtime_path: vec![PathBuf::from(r"C:\Windows\System32")],
+        };
+        self.profile_cache.insert(profile.into(), resolved.clone());
+        Ok(resolved)
+    }
+
+    fn resolve_tool(
+        &mut self,
+        _profile: &str,
+        command_name: &str,
+    ) -> Result<ToolDescriptor, HostError> {
+        let path = PathBuf::from(command_name);
+        if !path.is_absolute() {
+            return Err(HostError::new(
+                HostErrorStage::ToolNotFound,
+                "this adapter requires an absolute registered executable until broker tool registry is enabled",
+            ));
+        }
+        if command_name.contains(['\0', '\r', '\n']) {
+            return Err(HostError::configuration(
+                "tool path contains NUL or newline",
+            ));
+        }
+        Ok(ToolDescriptor {
+            tool_id: command_name.into(),
+            command_name: command_name.into(),
+            absolute_executable: path,
+            version: None,
+            runtime_roots: vec![],
+            policy_compatible: true,
+        })
+    }
+
+    fn create_session(
+        &mut self,
+        profile: &ResolvedProfile,
+        options: &RunOptions,
+    ) -> Result<SessionId, HostError> {
+        let reply = self.request(ControlMessage::CreateSession {
+            agent_id: "host-client".into(),
+            policy_ref: PolicyReference {
+                id: profile.policy_id.clone(),
+                hash: profile.policy_hash.clone(),
+            },
+            constraints: SessionConstraints {
+                max_processes: None,
+                max_output_bytes: None,
+                timeout_ms: options
+                    .timeout
+                    .map(|value| value.as_millis().min(u64::MAX as u128) as u64),
+                offline: matches!(
+                    options.network,
+                    Some(agent_sandbox_frontend::NetworkMode::Offline)
+                ),
+                disable_local_binding: false,
+                read_roots: None,
+                write_roots: None,
+                environment_allow: None,
+            },
+        })?;
+        match reply {
+            ControlReply::Session(session) => Ok(session.session_id),
+            other => Err(protocol_error(format!(
+                "expected session reply, received {other:?}"
+            ))),
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        session_id: SessionId,
+        executable: &ToolDescriptor,
+        argv: &[String],
+        cwd: &Path,
+        environment: &BTreeMap<String, String>,
+        tty: bool,
+    ) -> Result<WorkloadId, HostError> {
+        let workload_id = WorkloadId::new_v4();
+        let reply = self.request(ControlMessage::Spawn(SpawnRequest {
+            session_id,
+            argv: argv.to_vec(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            env: Environment {
+                values: environment.clone(),
+            },
+            tty,
+        }))?;
+        if !matches!(reply, ControlReply::Accepted) {
+            return Err(protocol_error(format!(
+                "expected spawn acceptance, received {reply:?}"
+            )));
+        }
+        let _ = executable;
+        self.active.insert(session_id, workload_id);
+        Ok(workload_id)
+    }
+
+    fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError> {
+        let reply = self.request(ControlMessage::ReadEvent { session_id })?;
+        match reply {
+            ControlReply::NoEvent => Ok(SandboxEvent::NoEvent),
+            ControlReply::Event(frame) => self.map_event(session_id, frame),
+            other => Err(protocol_error(format!(
+                "expected event reply, received {other:?}"
+            ))),
+        }
+    }
+
+    fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError> {
+        expect_accepted(self.request(ControlMessage::WriteStdin {
+            session_id,
+            bytes: bytes.to_vec(),
+        })?)
+    }
+
+    fn close_stdin(&mut self, session_id: SessionId) -> Result<(), HostError> {
+        expect_accepted(self.request(ControlMessage::CloseStdin { session_id })?)
+    }
+
+    fn resize(&mut self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), HostError> {
+        expect_accepted(self.request(ControlMessage::Resize {
+            session_id,
+            rows,
+            cols,
+        })?)
+    }
+
+    fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), HostError> {
+        expect_accepted(self.request(ControlMessage::Terminate {
+            session_id,
+            reason: reason.into(),
+        })?)
+    }
+
+    fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
+        let result = expect_accepted(self.request(ControlMessage::ReleaseSession { session_id })?);
+        self.active.remove(&session_id);
+        result
+    }
+
+    fn close(&mut self) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
+    fn request(&mut self, message: ControlMessage) -> Result<ControlReply, HostError> {
+        self.transport
+            .request(message)
+            .map_err(map_error)
+            .and_then(|reply| {
+                if let ControlReply::Error(error) = reply {
+                    Err(map_error(error))
+                } else {
+                    Ok(reply)
+                }
+            })
+    }
+
+    fn map_event(
+        &mut self,
+        session_id: SessionId,
+        frame: IpcFrame,
+    ) -> Result<SandboxEvent, HostError> {
+        if frame.session_id != session_id {
+            return Err(protocol_error("runner event session id mismatch"));
+        }
+        let workload_id = *self
+            .active
+            .get(&session_id)
+            .ok_or_else(|| protocol_error("runner event arrived without an active workload"))?;
+        let event = match frame.message {
+            IpcMessage::SpawnStarted { process_id } => SandboxEvent::Started {
+                workload_id,
+                process_id,
+            },
+            IpcMessage::Stdout(bytes) => SandboxEvent::Stdout { workload_id, bytes },
+            IpcMessage::Stderr(bytes) => SandboxEvent::Stderr { workload_id, bytes },
+            IpcMessage::Exit { code } => {
+                self.active.remove(&session_id);
+                SandboxEvent::Exited {
+                    workload_id,
+                    code: code.and_then(|value| u32::try_from(value).ok()),
+                }
+            }
+            IpcMessage::Error(error) => {
+                self.active.remove(&session_id);
+                SandboxEvent::Failed {
+                    workload_id,
+                    error: agent_sandbox_frontend::SandboxError {
+                        stage: agent_sandbox_frontend::ErrorStage::Workload,
+                        message: error.message,
+                        backend: Some(agent_sandbox_frontend::BackendKind::Windows),
+                        retryable: false,
+                    },
+                }
+            }
+            other => {
+                return Err(protocol_error(format!(
+                    "unexpected runner event: {other:?}"
+                )));
+            }
+        };
+        Ok(event)
+    }
+}
+
+fn expect_accepted(reply: ControlReply) -> Result<(), HostError> {
+    match reply {
+        ControlReply::Accepted => Ok(()),
+        other => Err(protocol_error(format!(
+            "expected accepted reply, received {other:?}"
+        ))),
+    }
+}
+
+fn protocol_error(message: impl Into<String>) -> HostError {
+    HostError::new(HostErrorStage::Protocol, message)
+}
+
+fn map_error(error: crate::error::SandboxError) -> HostError {
+    HostError {
+        stage: match error.stage {
+            crate::error::ErrorStage::PolicyAuthorize | crate::error::ErrorStage::PolicyResolve => {
+                HostErrorStage::Authorization
+            }
+            crate::error::ErrorStage::SessionCreate => HostErrorStage::Configuration,
+            crate::error::ErrorStage::Ipc => HostErrorStage::Transport,
+            crate::error::ErrorStage::Terminate => HostErrorStage::Terminated,
+            crate::error::ErrorStage::ProcessCreate => HostErrorStage::WorkloadStartFailed,
+            _ => HostErrorStage::BrokerUnavailable,
+        },
+        message: "broker operation failed".into(),
+        retryable: matches!(error.stage, crate::error::ErrorStage::Ipc),
+        backend: Some("windows".into()),
+        cleanup_error: None,
+    }
+}
