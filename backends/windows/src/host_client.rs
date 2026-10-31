@@ -161,6 +161,16 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                     "profile is not registered for this caller",
                 )
             })?;
+        let mut runtime_path = vec![PathBuf::from(r"C:\Windows\System32")];
+        if let ControlReply::Tools(tools) = self.request(ControlMessage::ListTools {
+            profile: profile.into(),
+        })? {
+            for tool in tools {
+                runtime_path.extend(tool.runtime_roots.into_iter().map(PathBuf::from));
+            }
+        }
+        runtime_path.sort();
+        runtime_path.dedup();
         let resolved = ResolvedProfile {
             profile: profile.into(),
             policy_id: policy.id,
@@ -191,7 +201,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
             .into_iter()
             .map(str::to_owned)
             .collect(),
-            runtime_path: vec![PathBuf::from(r"C:\Windows\System32")],
+            runtime_path,
         };
         self.profile_cache.insert(profile.into(), resolved.clone());
         Ok(resolved)
