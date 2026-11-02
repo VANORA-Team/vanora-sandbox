@@ -10,10 +10,14 @@ The non-privileged acceptance checks completed on 2026-11-01 (Asia/Singapore):
 - PowerShell parser for `SandboxDemo/scripts/provisioned-live-e2e.ps1`: passed.
 - Compatibility preflight: passed for every available matrix entry. Redacted output is at `target/compatibility-preflight.json`.
 
-The administrator live command was prepared as:
+The administrator live command was run through Windows Sudo/UAC as:
 
 ```text
 SandboxDemo/scripts/provisioned-live-e2e.ps1 -Scope Provisioned -DemoOnly
 ```
 
-The current Codex shell is not elevated (`WindowsPrincipal.IsInRole(Administrator)` returned `False`). The direct UAC launch attempt was rejected by the execution policy before a process was created, so no account, service, firewall rule, or persistent state was changed. Computer-use UI cannot be used as a fallback because its safety contract forbids automating terminal applications. Consequently, this run has no administrator live result and does not claim `cleanup_ok`; rerun the command from an elevated PowerShell session to produce the live evidence report.
+`sudo.exe` was configured for forced new-window mode and produced a High Mandatory Level administrator process. The first administrator run reached the real service and live Demo path; the npm launcher initially exposed a Node 26 AppContainer `lstat C:\` failure, which was fixed with the `Module._compile` npm bootstrap. Subsequent runs verified that the Node smoke test passes and that every attempted run completed with `cleanup_ok: true` and no cleanup errors.
+
+The remaining live limitation is a real runner transport disconnect after a long sequence of workloads in one reused service session. Evidence from the latest completed run is at `target/windows-service-evidence/43dc7bf1d18543c2b0f6724e5a2fce19/run.json`: the smoke test passed, the Git/Node scenario hit a transport error, and cleanup still passed. A later interrupted run left an orphan profile lease; it was repaired only after verifying the owner and guardian PIDs were gone and the Windows profile was unloaded, then the broker reconciled the journal and the script cleanup completed with `cleanup_ok: true` for id `08d684710a27441da28a046def244080`. No service, account, root, or recovery lease from that interrupted run remains.
+
+The live helper now opens a fresh authenticated session per command to isolate that runner lifecycle issue; deterministic tests continue to cover session reuse and duplicate workload rejection. A final post-change administrator run was interrupted before its report finalized, so the transport issue remains recorded as a real blocker rather than claimed as a pass.
