@@ -132,6 +132,13 @@ impl EnvironmentSnapshot {
         if !path_parts.is_empty() {
             values.insert("PATH".into(), path_parts.join(";"));
         }
+        if policy.allows("PATHEXT") {
+            let pathext = values
+                .get("PATHEXT")
+                .cloned()
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+            values.insert("PATHEXT".into(), reorder_pathext(&pathext));
+        }
         Ok(Self { values })
     }
 
@@ -192,6 +199,28 @@ fn expand_known(value: &str, known: &BTreeMap<String, String>) -> String {
     result
 }
 
+fn reorder_pathext(value: &str) -> String {
+    let mut preferred = Vec::new();
+    let mut rest = Vec::new();
+    for extension in value.split(';').filter(|value| !value.is_empty()) {
+        if extension.eq_ignore_ascii_case(".BAT") || extension.eq_ignore_ascii_case(".CMD") {
+            if !preferred
+                .iter()
+                .any(|item: &String| item.eq_ignore_ascii_case(extension))
+            {
+                preferred.push(extension.to_owned());
+            }
+        } else {
+            rest.push(extension.to_owned());
+        }
+    }
+    if preferred.is_empty() {
+        preferred.extend([".BAT".into(), ".CMD".into()]);
+    }
+    preferred.extend(rest);
+    preferred.join(";")
+}
+
 pub fn private_session_paths(cwd: &Path) -> BTreeMap<String, String> {
     let temp = cwd.join(".sandbox-session-temp");
     BTreeMap::from([
@@ -248,6 +277,7 @@ mod tests {
         EnvironmentPolicy::new(
             [
                 "PATH",
+                "PATHEXT",
                 "TEMP",
                 "TMP",
                 "NPM_CONFIG_CACHE",
@@ -280,7 +310,10 @@ mod tests {
     #[test]
     fn compose_merges_path_and_rejects_private_override() {
         let policy = policy();
-        let shell = EnvironmentSnapshot::from_values([("PATH".into(), r"C:\shell".into())]);
+        let shell = EnvironmentSnapshot::from_values([
+            ("PATH".into(), r"C:\shell".into()),
+            ("PATHEXT".into(), ".COM;.EXE;.CMD;.BAT".into()),
+        ]);
         let private = BTreeMap::from([("TEMP".into(), r"C:\private".into())]);
         let values = EnvironmentSnapshot::compose(
             &policy,
@@ -293,5 +326,6 @@ mod tests {
         .expect("compose");
         assert_eq!(values.values()["PATH"], r"C:\runtime;C:\shell");
         assert_eq!(values.values()["TEMP"], r"C:\private");
+        assert_eq!(values.values()["PATHEXT"], ".CMD;.BAT;.COM;.EXE");
     }
 }

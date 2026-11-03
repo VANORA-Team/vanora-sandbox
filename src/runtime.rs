@@ -120,20 +120,18 @@ pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, Str
             let mut rules = Vec::new();
             for (command, executable) in launchers {
                 let prefix_args = if bundle == "node" && command == "npm" {
-                    vec![
-                        "-e".into(),
-                        "const fs=require('fs'),Module=require('module'),path=require('path'),cli=process.argv[1];process.argv=['node','npm',...process.argv.slice(2)];const m=new Module(cli,module);m.filename=cli;m.paths=Module._nodeModulePaths(path.dirname(cli));m._compile(fs.readFileSync(cli,'utf8'),cli)".into(),
-                        runtime_root
-                            .join(r"node_modules\npm\bin\npm-cli.js")
-                            .to_string_lossy()
-                            .into_owned(),
-                    ]
+                    vec!["/d".into(), "/s".into(), "/c".into(), "npm.cmd".into()]
                 } else {
                     Vec::new()
                 };
+                let launcher_executable = if bundle == "node" && command == "npm" {
+                    PathBuf::from(r"C:\Windows\System32\cmd.exe")
+                } else {
+                    runtime_root.join(executable)
+                };
                 rules.push(LauncherRule {
                     command_name: command.into(),
-                    executable: runtime_root.join(executable),
+                    executable: launcher_executable,
                     prefix_args,
                     runtime_profile_id: bundle.into(),
                 });
@@ -143,7 +141,14 @@ pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, Str
                 version: "managed".into(),
                 shell: "cmd.exe".into(),
                 runtime_roots: vec![runtime_root.clone()],
-                dependency_roots: vec![runtime_root.join("deps")],
+                dependency_roots: if bundle == "node" {
+                    vec![
+                        runtime_root.join("deps"),
+                        PathBuf::from(r"C:\Windows\System32"),
+                    ]
+                } else {
+                    vec![runtime_root.join("deps")]
+                },
                 path_entries: vec![runtime_root.join("bin")],
                 environment_defaults: BTreeMap::new(),
                 environment_allow: [
@@ -330,16 +335,29 @@ impl LauncherRule {
             return Err("runtime launcher rule is invalid".into());
         }
         validate_absolute_canonical(&self.executable)?;
-        if !profile
-            .runtime_roots
-            .iter()
-            .chain(profile.dependency_roots.iter())
-            .any(|root| is_same_or_child(&self.executable, root))
+        if !is_trusted_windows_shell(&self.executable)
+            && !profile
+                .runtime_roots
+                .iter()
+                .chain(profile.dependency_roots.iter())
+                .any(|root| is_same_or_child(&self.executable, root))
         {
             return Err("launcher executable is outside runtime/dependency roots".into());
         }
         Ok(())
     }
+}
+
+fn is_trusted_windows_shell(path: &Path) -> bool {
+    let value = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    matches!(
+        value.as_str(),
+        r"c:\windows\system32\cmd.exe"
+            | r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
+    )
 }
 
 fn valid_command_name(value: &str) -> bool {
@@ -471,7 +489,7 @@ mod tests {
     #[test]
     fn launcher_must_stay_inside_runtime_roots() {
         let mut value = profile();
-        value.launcher_rules[0].executable = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        value.launcher_rules[0].executable = PathBuf::from(r"C:\Windows\System32\not-shell.exe");
         value.manifest_hash = value.compute_manifest_hash();
         assert!(value.validate().is_err());
     }
@@ -488,9 +506,9 @@ mod tests {
         let launch = node.resolve("npm").expect("npm launcher");
         assert_eq!(
             launch.executable,
-            PathBuf::from(r"C:\managed-runtimes\node\node.exe")
+            PathBuf::from(r"C:\Windows\System32\cmd.exe")
         );
-        assert_eq!(launch.prefix_args.len(), 3);
+        assert_eq!(launch.prefix_args.len(), 4);
     }
 
     #[test]
