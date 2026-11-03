@@ -23,7 +23,8 @@ pub use host_client::{
     TransportMode, WorkloadEvents, WorkloadHandle, run_command, run_command_with_transport,
 };
 pub use runtime::{
-    LauncherRule, ResolvedLaunch, RuntimeBundleManifest, RuntimeProfile, standard_runtime_profiles,
+    LauncherKind, LauncherRule, ResolvedLaunch, RuntimeBundleManifest, RuntimeProfile,
+    standard_runtime_profiles,
 };
 
 pub type SessionId = Uuid;

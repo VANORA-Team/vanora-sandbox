@@ -79,6 +79,8 @@ pub struct RegisteredTool {
     pub prefix_args: Vec<String>,
     #[serde(default)]
     pub runtime_profile_id: Option<String>,
+    #[serde(default)]
+    pub launcher_kind: agent_sandbox_frontend::LauncherKind,
 }
 
 /// Stable, redacted runtime projection exposed through the authenticated
@@ -91,6 +93,8 @@ pub struct RuntimeLauncherProjection {
     pub executable_name: String,
     #[serde(default)]
     pub prefix_args: Vec<String>,
+    #[serde(default)]
+    pub kind: agent_sandbox_frontend::LauncherKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +140,13 @@ impl RegisteredTool {
         if self.prefix_args.iter().any(|arg| !valid_text(arg)) {
             return Err(denied("registered tool launcher prefix is invalid"));
         }
+        self.launcher_kind
+            .prepare_argv(
+                std::path::Path::new(&self.absolute_executable),
+                &self.prefix_args,
+                std::slice::from_ref(&self.command_name),
+            )
+            .map_err(|_| denied("invalid registered command launcher"))?;
         if self
             .runtime_profile_id
             .as_deref()
@@ -172,6 +183,7 @@ impl RuntimeProfileDescriptor {
                     .unwrap_or("<invalid>")
                     .to_owned(),
                 prefix_args: rule.prefix_args.clone(),
+                kind: rule.kind,
             })
             .collect();
         Ok(Self {

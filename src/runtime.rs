@@ -4,12 +4,86 @@
 //! module resolves that name against an authenticated, hash-bound profile;
 //! absolute executable paths are consequently never an Agent authority.
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 pub const RUNTIME_MANIFEST_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LauncherKind {
+    #[default]
+    Direct,
+    WindowsShell,
+}
+
+impl LauncherKind {
+    /// Compile a literal argv vector for the common Windows shell. Neither
+    /// command names nor arguments are interpreted as PowerShell source.
+    pub fn prepare_argv(
+        self,
+        executable: &Path,
+        prefix_args: &[String],
+        command: &[String],
+    ) -> Result<Vec<String>, String> {
+        let Some(name) = command.first() else {
+            return Err("command argv is empty".into());
+        };
+        if command.iter().any(|value| value.contains('\0')) {
+            return Err("command argv contains NUL".into());
+        }
+        let mut argv = vec![executable.to_string_lossy().into_owned()];
+        match self {
+            Self::Direct => {
+                argv.extend_from_slice(prefix_args);
+                argv.extend(command.iter().skip(1).cloned());
+            }
+            Self::WindowsShell => {
+                if !is_trusted_windows_shell(executable) || !prefix_args.is_empty() {
+                    return Err(
+                        "shell launcher must use the common system shell without prefixes".into(),
+                    );
+                }
+                if !valid_command_name(name) {
+                    return Err("shell command must be a command name".into());
+                }
+                let literal = |value: &str| format!("'{}'", value.replace('\'', "''"));
+                let arguments = command
+                    .iter()
+                    .skip(1)
+                    .map(|value| literal(value))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let script = format!(
+                    "$ErrorActionPreference='Stop';$sandboxArgv=@({0});$resolved=Get-Command -Name ('{1}.cmd') -All -ErrorAction SilentlyContinue | Select-Object -First 1;if($null -eq $resolved){{$resolved=Get-Command -Name '{1}' -All -ErrorAction Stop | Where-Object {{[IO.Path]::GetExtension($_.Source) -in @('.exe','.com','.bat')}} | Select-Object -First 1}};if($null -eq $resolved){{throw 'no native command found'}};$extension=[IO.Path]::GetExtension($resolved.Source);if($extension -in @('.cmd','.bat')){{& $env:ComSpec /d /s /c $resolved.Source @sandboxArgv}}else{{& $resolved.Source @sandboxArgv}};if($null -eq $LASTEXITCODE){{exit 0}};exit $LASTEXITCODE",
+                    arguments, name,
+                );
+                let bytes = script
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>();
+                argv.extend([
+                    "-NoLogo".into(),
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-EncodedCommand".into(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ]);
+            }
+        }
+        Ok(argv)
+    }
+}
+
+pub fn windows_command_shell() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,56 +174,39 @@ pub fn standard_runtime_profiles(root: &Path) -> Result<Vec<RuntimeProfile>, Str
         return Err("runtime bundle root must be absolute".into());
     }
     let specs = [
-        (
-            "node",
-            "node.exe",
-            vec![("node", "node.exe"), ("npm", "node.exe")],
-        ),
-        ("git", "git.exe", vec![("git", "git.exe")]),
-        (
-            "rust",
-            "cargo.exe",
-            vec![("cargo", "cargo.exe"), ("rustc", "rustc.exe")],
-        ),
-        ("python", "python.exe", vec![("python", "python.exe")]),
+        ("node", vec!["node", "npm", "npx"]),
+        ("git", vec!["git"]),
+        ("rust", vec!["cargo", "rustc"]),
+        ("python", vec!["python"]),
     ];
     specs
         .into_iter()
-        .map(|(bundle, _entry, launchers)| {
+        .map(|(bundle, launchers)| {
             let runtime_root = root.join(bundle);
             let mut rules = Vec::new();
-            for (command, executable) in launchers {
-                let prefix_args = if bundle == "node" && command == "npm" {
-                    vec!["/d".into(), "/s".into(), "/c".into(), "npm.cmd".into()]
-                } else {
-                    Vec::new()
-                };
-                let launcher_executable = if bundle == "node" && command == "npm" {
-                    PathBuf::from(r"C:\Windows\System32\cmd.exe")
-                } else {
-                    runtime_root.join(executable)
-                };
+            let launcher_executable = windows_command_shell();
+            for command in launchers {
                 rules.push(LauncherRule {
                     command_name: command.into(),
-                    executable: launcher_executable,
-                    prefix_args,
+                    executable: launcher_executable.clone(),
+                    prefix_args: Vec::new(),
+                    kind: LauncherKind::WindowsShell,
                     runtime_profile_id: bundle.into(),
                 });
             }
             let mut profile = RuntimeProfile {
                 bundle_id: bundle.into(),
                 version: "managed".into(),
-                shell: "cmd.exe".into(),
+                shell: "powershell".into(),
                 runtime_roots: vec![runtime_root.clone()],
-                dependency_roots: if bundle == "node" {
-                    vec![
-                        runtime_root.join("deps"),
-                        PathBuf::from(r"C:\Windows\System32"),
-                    ]
-                } else {
-                    vec![runtime_root.join("deps")]
-                },
-                path_entries: vec![runtime_root.join("bin")],
+                dependency_roots: vec![
+                    runtime_root.join("deps"),
+                    launcher_executable
+                        .parent()
+                        .expect("shell directory")
+                        .to_path_buf(),
+                ],
+                path_entries: vec![runtime_root.clone(), runtime_root.join("bin")],
                 environment_defaults: BTreeMap::new(),
                 environment_allow: [
                     "PATH",
@@ -189,6 +246,8 @@ pub struct LauncherRule {
     pub executable: PathBuf,
     #[serde(default)]
     pub prefix_args: Vec<String>,
+    #[serde(default)]
+    pub kind: LauncherKind,
     pub runtime_profile_id: String,
 }
 
@@ -220,6 +279,7 @@ pub struct ResolvedLaunch {
     pub command_name: String,
     pub executable: PathBuf,
     pub prefix_args: Vec<String>,
+    pub kind: LauncherKind,
 }
 
 impl RuntimeProfile {
@@ -321,6 +381,7 @@ impl RuntimeProfile {
                 command_name: rule.command_name.clone(),
                 executable: rule.executable.clone(),
                 prefix_args: rule.prefix_args.clone(),
+                kind: rule.kind,
             })
             .ok_or_else(|| "runtime command is not registered".into())
     }
@@ -335,12 +396,16 @@ impl LauncherRule {
             return Err("runtime launcher rule is invalid".into());
         }
         validate_absolute_canonical(&self.executable)?;
-        if !is_trusted_windows_shell(&self.executable)
-            && !profile
-                .runtime_roots
-                .iter()
-                .chain(profile.dependency_roots.iter())
-                .any(|root| is_same_or_child(&self.executable, root))
+        if self.kind == LauncherKind::WindowsShell
+            && (!is_trusted_windows_shell(&self.executable) || !self.prefix_args.is_empty())
+        {
+            return Err("Windows shell launcher must use a trusted system shell".into());
+        }
+        if !profile
+            .runtime_roots
+            .iter()
+            .chain(profile.dependency_roots.iter())
+            .any(|root| is_same_or_child(&self.executable, root))
         {
             return Err("launcher executable is outside runtime/dependency roots".into());
         }
@@ -349,21 +414,16 @@ impl LauncherRule {
 }
 
 fn is_trusted_windows_shell(path: &Path) -> bool {
-    let value = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    matches!(
-        value.as_str(),
-        r"c:\windows\system32\cmd.exe"
-            | r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
-    )
+    path.to_string_lossy()
+        .eq_ignore_ascii_case(&windows_command_shell().to_string_lossy())
 }
 
 fn valid_command_name(value: &str) -> bool {
-    !value.trim().is_empty()
-        && !contains_control(value)
-        && !value.contains(['\\', '/', ':'])
+    !value.is_empty()
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         && value != "."
         && value != ".."
 }
@@ -446,10 +506,11 @@ mod tests {
             environment_defaults: BTreeMap::from([("NPM_CONFIG_FUND".into(), "false".into())]),
             environment_allow: BTreeSet::from(["PATH".into(), "TEMP".into()]),
             launcher_rules: vec![LauncherRule {
-                command_name: "npm".into(),
+                command_name: "node".into(),
                 executable: PathBuf::from(r"C:\runtimes\node\node.exe"),
-                prefix_args: vec![r"C:\runtimes\node\node_modules\npm\bin\npm-cli.js".into()],
+                prefix_args: vec!["--version".into()],
                 runtime_profile_id: "node".into(),
+                kind: LauncherKind::Direct,
             }],
             policy_compatible: true,
             manifest_hash: String::new(),
@@ -462,7 +523,7 @@ mod tests {
     fn validates_manifest_and_resolves_launcher() {
         let value = profile();
         value.validate().expect("valid manifest");
-        let launch = value.resolve("NPM").expect("launcher");
+        let launch = value.resolve("NODE").expect("launcher");
         assert_eq!(
             launch.executable,
             PathBuf::from(r"C:\runtimes\node\node.exe")
@@ -504,11 +565,17 @@ mod tests {
             .find(|profile| profile.bundle_id == "node")
             .unwrap();
         let launch = node.resolve("npm").expect("npm launcher");
-        assert_eq!(
-            launch.executable,
-            PathBuf::from(r"C:\Windows\System32\cmd.exe")
-        );
-        assert_eq!(launch.prefix_args.len(), 4);
+        assert_eq!(launch.executable, windows_command_shell());
+        assert_eq!(launch.kind, LauncherKind::WindowsShell);
+        assert!(launch.prefix_args.is_empty());
+        for runtime in &profiles {
+            runtime.validate().unwrap();
+            for rule in &runtime.launcher_rules {
+                assert_eq!(rule.kind, LauncherKind::WindowsShell);
+                assert_eq!(rule.executable, launch.executable);
+                assert!(rule.prefix_args.is_empty());
+            }
+        }
     }
 
     #[test]

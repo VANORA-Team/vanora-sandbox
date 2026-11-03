@@ -293,17 +293,17 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 "registered tool spawn received an empty argv",
             ));
         }
-        let mut resolved_argv = Vec::with_capacity(1 + executable.prefix_args.len() + argv.len());
-        // Agent-facing argv may contain the registered command name. Expand
-        // the administrator-owned launcher prefix, then append user args.
-        resolved_argv.push(
-            executable
-                .absolute_executable
-                .to_string_lossy()
-                .into_owned(),
-        );
-        resolved_argv.extend(executable.prefix_args.iter().cloned());
-        resolved_argv.extend(argv.iter().skip(1).cloned());
+        if !argv[0].eq_ignore_ascii_case(&executable.command_name) {
+            return Err(protocol_error("command does not match resolved tool"));
+        }
+        let resolved_argv = executable
+            .launcher_kind
+            .prepare_argv(
+                &executable.absolute_executable,
+                &executable.prefix_args,
+                argv,
+            )
+            .map_err(HostError::configuration)?;
         let context = SpawnContext {
             command: argv[0].clone(),
             executable: executable.absolute_executable.clone(),
@@ -413,6 +413,7 @@ fn map_registered_tool(tool: RegisteredTool) -> Result<ToolDescriptor, HostError
         policy_compatible: tool.policy_compatible,
         prefix_args: tool.prefix_args,
         runtime_profile_id: tool.runtime_profile_id,
+        launcher_kind: tool.launcher_kind,
     })
 }
 

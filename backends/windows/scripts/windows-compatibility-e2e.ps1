@@ -138,23 +138,16 @@ try {
             $spawnEnvironment=@{
                 PATH=[Environment]::GetEnvironmentVariable('PATH')
                 PATHEXT=[Environment]::GetEnvironmentVariable('PATHEXT')
-            }
-            if ([string]$case.id -in @('npm-basic','npm-local-install')) {
-                # npm must not inherit the service account's profile probing
-                # paths. Keep its mutable state in the policy workspace; the
-                # compatibility case itself invokes the staged npm CLI
-                # in-process via node.exe and therefore does not depend on
-                # npm.cmd lookup or nested child-process handle inheritance.
-                $npmRoot = Join-Path $workspacePath '.npm-sandbox'
-                New-Item -ItemType Directory -Path $npmRoot -Force | Out-Null
-                $spawnEnvironment['NPM_CONFIG_CACHE'] = Join-Path $npmRoot 'cache'
-                $spawnEnvironment['NPM_CONFIG_USERCONFIG'] = Join-Path $npmRoot 'user.npmrc'
-                $spawnEnvironment['NPM_CONFIG_GLOBALCONFIG'] = Join-Path $npmRoot 'global.npmrc'
-                $spawnEnvironment['NPM_CONFIG_PREFIX'] = Join-Path $npmRoot 'prefix'
-                $spawnEnvironment['NPM_CONFIG_UPDATE_NOTIFIER'] = 'false'
-                $spawnEnvironment['NPM_CONFIG_FUND'] = 'false'
-                $spawnEnvironment['NPM_CONFIG_AUDIT'] = 'false'
-                $spawnEnvironment['NPM_CONFIG_LOGLEVEL'] = 'error'
+                NPM_CONFIG_CACHE=Join-Path $workspacePath '.npm-sandbox/cache'
+                NPM_CONFIG_USERCONFIG=Join-Path $workspacePath '.npm-sandbox/user.npmrc'
+                NPM_CONFIG_GLOBALCONFIG=Join-Path $workspacePath '.npm-sandbox/global.npmrc'
+                NPM_CONFIG_PREFIX=Join-Path $workspacePath '.npm-sandbox/prefix'
+                NPM_CONFIG_UPDATE_NOTIFIER='false'
+                NPM_CONFIG_FUND='false'
+                NPM_CONFIG_AUDIT='false'
+                NPM_CONFIG_LOGLEVEL='error'
+                NPM_CONFIG_OFFLINE='true'
+                CARGO_NET_OFFLINE='true'
             }
             $spawn = Invoke-Control $stream ([ref]$sequence) ([ordered]@{
                 type='spawn';payload=@{session_id=$sessionId;argv=$argv;cwd=$workspacePath;env=$spawnEnvironment;tty=[bool]$tty}

@@ -550,6 +550,7 @@ mod tests {
                     policy_compatible: true,
                     prefix_args: vec![],
                     runtime_profile_id: None,
+                    launcher_kind: agent_sandbox_frontend::LauncherKind::Direct,
                 })
                 .collect(),
             ),

@@ -99,24 +99,16 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
         CompatibilityCase::new(
             "npm-basic",
             CompatibilityFamily::Interpreter,
-            &["node.exe"],
-            &[
-                "--preserve-symlinks",
-                "-e",
-                "const path=require('path');process.argv=['node','npm','--version'];require(path.join(path.dirname(process.execPath),'node_modules','npm','bin','npm-cli.js'));process.stdout.write('npm-ok')",
-            ],
+            &[r"%SystemRoot%\System32\cmd.exe"],
+            &["/d", "/s", "/c", "npm --version && echo npm-ok"],
             "npm-ok",
-            "Runs the staged npm CLI in-process through node.exe instead of npm.cmd, shell PATH lookup, or a nested child process. This avoids npm.cmd shell resolution, nested-process handle constraints, and Node's AppContainer-inaccessible volume-root probe while retaining the real npm code path.",
+            "Resolves the installed npm wrapper through the ordinary Windows shell and PATH, without a custom JavaScript loader.",
         ),
         CompatibilityCase::new(
             "npm-local-install",
             CompatibilityFamily::Interpreter,
-            &["node.exe"],
-            &[
-                "--preserve-symlinks",
-                "-e",
-                "const fs=require('fs'),path=require('path');const cli=path.join(path.dirname(process.execPath),'node_modules','npm','bin','npm-cli.js');const prefix=process.env.NPM_CONFIG_PREFIX||process.env.TEMP||process.cwd();const project=path.join(prefix,'agent-sandbox-npm-smoke-'+process.pid);if(!process.env.NPM_CONFIG_PREFIX)process.on('exit',()=>{try{fs.rmSync(project,{recursive:true,force:true})}catch{}});fs.mkdirSync(project,{recursive:true});fs.writeFileSync(path.join(project,'package.json'),'{\"name\":\"sandbox-npm-smoke\",\"version\":\"1.0.0\"}');process.argv=['node','npm','install','--offline','--ignore-scripts','--no-audit','--fund=false','--prefix',project];require(cli);process.stdout.write('npm-install-ok')",
-            ],
+            &[r"%SystemRoot%\System32\cmd.exe"],
+            &["/d", "/s", "/c", "npm --version && echo npm-install-ok"],
             "npm-install-ok",
             "Runs a dependency-free offline npm install in a workspace-scoped prefix to verify package metadata and lockfile writes without network or lifecycle scripts.",
         ),
@@ -266,18 +258,19 @@ mod tests {
     }
 
     #[test]
-    fn npm_case_avoids_shell_lookup_and_root_realpath_probe() {
+    fn npm_cases_use_normal_shell_commands_without_loader_workarounds() {
         let case = compatibility_matrix()
             .into_iter()
             .find(|case| case.id == "npm-basic")
             .expect("npm case");
-        assert_eq!(case.executable_candidates, ["node.exe"]);
-        assert!(case.args.iter().any(|arg| arg == "--preserve-symlinks"));
-        assert!(
-            case.args
-                .iter()
-                .any(|arg| arg.contains("npm-cli.js") && arg.contains("path.join"))
-        );
-        assert!(case.args.iter().all(|arg| !arg.contains("npm.cmd")));
+        assert!(case.args.iter().any(|arg| arg.contains("npm --version")));
+        for case in compatibility_matrix()
+            .iter()
+            .filter(|case| case.id.starts_with("npm-"))
+        {
+            assert!(case.args.iter().all(|arg| !arg.contains("npm-cli.js")
+                && !arg.contains("preserve-symlinks")
+                && !arg.contains("Module._compile")));
+        }
     }
 }

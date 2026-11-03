@@ -6,8 +6,8 @@
 //! pipe and recovery details outside the stable API.
 
 use crate::{
-    BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, SandboxEvent, SessionId,
-    WorkloadId,
+    BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, LauncherKind, SandboxEvent,
+    SessionId, WorkloadId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -111,6 +111,7 @@ pub struct ToolDescriptor {
     pub policy_compatible: bool,
     pub prefix_args: Vec<String>,
     pub runtime_profile_id: Option<String>,
+    pub launcher_kind: LauncherKind,
 }
 
 /// Administrator-owned tool registry. Agent input can only select a command
@@ -913,6 +914,7 @@ mod tests {
                 policy_compatible: true,
                 prefix_args: vec![],
                 runtime_profile_id: None,
+                launcher_kind: LauncherKind::Direct,
             })
         }
 
@@ -1065,6 +1067,7 @@ mod tests {
             policy_compatible: true,
             prefix_args: vec![],
             runtime_profile_id: None,
+            launcher_kind: LauncherKind::Direct,
         };
         registry.add_tool(descriptor).unwrap();
         assert!(registry.resolve("git").is_ok());
