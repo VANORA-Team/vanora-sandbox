@@ -568,7 +568,22 @@ fn semantic_acl_fingerprint(
             aces.push(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), length) }.to_vec());
         }
     }
-    aces.sort();
+    // Normalize only the ordering Windows itself is allowed to canonicalize:
+    // explicit deny, explicit allow, inherited deny, inherited allow. Unknown
+    // ACE types remain in a final bucket and retain their complete payload.
+    // This avoids treating harmless canonicalization as drift without making
+    // arbitrary deny/allow reordering invisible.
+    aces.sort_by_key(|ace| {
+        let ace_type = ace.first().copied().unwrap_or(u8::MAX);
+        let ace_flags = ace.get(1).copied().unwrap_or(0);
+        let inherited = u8::from(ace_flags & 0x10 != 0);
+        let kind = match ace_type {
+            1 => 0u8, // ACCESS_DENIED_ACE_TYPE
+            0 => 1u8, // ACCESS_ALLOWED_ACE_TYPE
+            _ => 2u8,
+        };
+        (inherited, kind, ace.clone())
+    });
     for ace in aces {
         hasher.update((ace.len() as u32).to_le_bytes());
         hasher.update(ace);
