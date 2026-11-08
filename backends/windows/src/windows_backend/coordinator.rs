@@ -434,7 +434,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         session_id: SessionId,
         root: Option<&Path>,
         _capabilities: &CapabilitySet,
-        _bindings: &CapabilityBindings,
+        bindings: &CapabilityBindings,
     ) -> Result<Option<String>, SandboxError> {
         let root = root.ok_or_else(|| {
             backend_error(
@@ -469,7 +469,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|temp| temp.path().to_string_lossy().into_owned())
                 .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
         })?;
-        let grants = match acquire_shared_writable_root(&path, session_id, &_bindings.temp_sid) {
+        let grants = match acquire_shared_writable_root(
+            &path,
+            session_id,
+            &bindings.temp_sid,
+            self.account_token.sid(),
+        ) {
             Ok(grants) => grants,
             Err(error) => {
                 let _ = self.persist_recovery(session_id);
@@ -500,7 +505,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .collect::<Result<Vec<_>, _>>()?;
             self.journal_pending_acl(session_id, &snapshots)?;
             let grants =
-                match acquire_shared_writable_root(root, session_id, &bindings.workspace_sid) {
+                match acquire_shared_writable_root(
+                    root,
+                    session_id,
+                    &bindings.workspace_sid,
+                    self.account_token.sid(),
+                ) {
                     Ok(grants) => grants,
                     Err(error) => {
                         let _ = self.persist_recovery(session_id);

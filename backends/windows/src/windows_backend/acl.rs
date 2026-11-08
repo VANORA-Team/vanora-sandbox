@@ -176,6 +176,7 @@ pub(crate) fn acquire_shared_writable_root(
     root: &str,
     owner: Uuid,
     sid: &str,
+    parent_guard_sid: &str,
 ) -> Result<Vec<SharedAclGrant>, SandboxError> {
     let root = normalize_windows_path(root)?;
     let paths = writable_root_acl_paths(&root)?;
@@ -184,8 +185,8 @@ pub(crate) fn acquire_shared_writable_root(
             apply_writable_root_component(&paths[0], sid, false)
         })?;
     let parent_grant =
-        match acquire_shared_acl(&paths[1], owner, "S-1-1-0", FILE_DELETE_CHILD, || {
-            apply_writable_root_component(&paths[1], "S-1-1-0", true)
+        match acquire_shared_acl(&paths[1], owner, parent_guard_sid, FILE_DELETE_CHILD, || {
+            apply_writable_root_component(&paths[1], parent_guard_sid, true)
         }) {
             Ok(grant) => grant,
             Err(error) => {
@@ -1099,9 +1100,19 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let workspace = workspace.to_string_lossy().into_owned();
-        let first = acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-1")
+        let first = acquire_shared_writable_root(
+            &workspace,
+            Uuid::new_v4(),
+            "S-1-5-21-1",
+            "S-1-5-21-1",
+        )
             .expect("first writable owner");
-        let second = acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-2")
+        let second = acquire_shared_writable_root(
+            &workspace,
+            Uuid::new_v4(),
+            "S-1-5-21-2",
+            "S-1-5-21-2",
+        )
             .expect("second writable owner");
         release_shared_writable_root(&first).expect("first release");
         release_shared_writable_root(&second).expect("last release");
