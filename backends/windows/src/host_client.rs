@@ -382,7 +382,10 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
     }
 
     fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
-        let result = expect_accepted(self.request(ControlMessage::ReleaseSession { session_id })?);
+        let result = expect_accepted(self.request_with_context(
+            ControlMessage::ReleaseSession { session_id },
+            ErrorContext::Cleanup,
+        )?);
         self.active.remove(&session_id);
         self.session_policy_hash.remove(&session_id);
         result
@@ -419,12 +422,20 @@ fn map_registered_tool(tool: RegisteredTool) -> Result<ToolDescriptor, HostError
 
 impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
     fn request(&mut self, message: ControlMessage) -> Result<ControlReply, HostError> {
+        self.request_with_context(message, ErrorContext::Default)
+    }
+
+    fn request_with_context(
+        &mut self,
+        message: ControlMessage,
+        context: ErrorContext,
+    ) -> Result<ControlReply, HostError> {
         self.transport
             .request(message)
-            .map_err(map_error)
+            .map_err(|error| map_error_for_context(error, context))
             .and_then(|reply| {
                 if let ControlReply::Error(error) = reply {
-                    Err(map_error(error))
+                    Err(map_error_for_context(error, context))
                 } else {
                     Ok(reply)
                 }
@@ -492,20 +503,49 @@ fn protocol_error(message: impl Into<String>) -> HostError {
     HostError::new(HostErrorStage::Protocol, message)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ErrorContext {
+    Default,
+    Cleanup,
+}
+
 fn map_error(error: crate::error::SandboxError) -> HostError {
+    map_error_for_context(error, ErrorContext::Default)
+}
+
+fn map_error_for_context(
+    error: crate::error::SandboxError,
+    context: ErrorContext,
+) -> HostError {
+    let cleanup = matches!(context, ErrorContext::Cleanup);
     HostError {
-        stage: match error.stage {
-            crate::error::ErrorStage::PolicyAuthorize | crate::error::ErrorStage::PolicyResolve => {
+        stage: match (cleanup, error.stage) {
+            (true, crate::error::ErrorStage::Acl)
+            | (true, crate::error::ErrorStage::Firewall)
+            | (true, crate::error::ErrorStage::Desktop)
+            | (true, crate::error::ErrorStage::Terminate)
+            | (true, crate::error::ErrorStage::SessionCreate) => HostErrorStage::CleanupFailed,
+            (_, crate::error::ErrorStage::PolicyAuthorize)
+            | (_, crate::error::ErrorStage::PolicyResolve) => {
                 HostErrorStage::Authorization
             }
-            crate::error::ErrorStage::SessionCreate => HostErrorStage::Configuration,
-            crate::error::ErrorStage::Ipc => HostErrorStage::Transport,
-            crate::error::ErrorStage::Terminate => HostErrorStage::Terminated,
-            crate::error::ErrorStage::ProcessCreate => HostErrorStage::WorkloadStartFailed,
+            (_, crate::error::ErrorStage::SessionCreate) => HostErrorStage::Configuration,
+            (_, crate::error::ErrorStage::Ipc) => {
+                if cleanup {
+                    HostErrorStage::CleanupFailed
+                } else {
+                    HostErrorStage::Transport
+                }
+            }
+            (_, crate::error::ErrorStage::Terminate) => HostErrorStage::Terminated,
+            (_, crate::error::ErrorStage::ProcessCreate) => HostErrorStage::WorkloadStartFailed,
+            (_, crate::error::ErrorStage::Acl)
+            | (_, crate::error::ErrorStage::Firewall)
+            | (_, crate::error::ErrorStage::Desktop) => HostErrorStage::WorkloadStartFailed,
             _ => HostErrorStage::BrokerUnavailable,
         },
         message: error.message,
-        retryable: matches!(error.stage, crate::error::ErrorStage::Ipc),
+        retryable: cleanup || matches!(error.stage, crate::error::ErrorStage::Ipc),
         backend: Some("windows".into()),
         cleanup_error: None,
     }
