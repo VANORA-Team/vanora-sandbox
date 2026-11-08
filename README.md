@@ -94,6 +94,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Windows service mode 需要管理员 provisioning：setup marker、runner hash、machine DPAPI credential、专用账户/profile、policy catalog、capability registry、WFP/Firewall 配置和 authenticated control pipe。sidecar mode 还需要 host 侧提供绝对 broker image 和 trusted config 路径。
 
+Vanora 集成应优先使用 `/sandbox upgrade` 更新已安装的 broker、runner 和 bridge；该路径保留现有账户、DPAPI、policy、capability 与 recovery 状态，并在 runner hash 更新后重启服务。`/sandbox reinstall` 仍表示完整重新 provisioning，适合首次安装或需要重建 managed 状态的场景。
+
+正式发布不应依赖开发机绝对路径。Vanora release builder 应从本仓库的固定提交构建 `sandbox-bridge.exe`、`sandbox-broker.exe`、`sandbox-runner.exe` 和 `sandbox-provisioner.exe`，连同 SHA-256/protocol manifest 放入 Vanora 的 `dist/sandbox/win32-x64`。开发机则通过 `VANORA_SANDBOX_SOURCE_ROOT` 指向本地 checkout；该环境变量的值不进入提交或发布包。
+
 管理员脚本位于 [`backends/windows/scripts`](backends/windows/scripts)，覆盖 service/sidecar 生命周期、随机 private pipe、parent death、broker crash recovery、unauthorized peer、policy hash mismatch、registered tool roots、stdin/CloseStdin、ConPTY resize、timeout/cancel、工具兼容性和无 TCP listener 检查。
 
 ## 当前安全边界

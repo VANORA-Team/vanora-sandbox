@@ -37,3 +37,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 管理员 E2E 脚本位于 [`scripts`](scripts)，覆盖 service/sidecar 生命周期、工具兼容性（cmd、PowerShell、Python、Node、npm、Git、GCC、tar、7-Zip）、stdout/stderr/Exit、stdin、resize、timeout/cancel、断开清理、broker crash recovery、policy hash mismatch、unauthorized peer 和无 TCP listener。
 
 所有失败路径都 fail-closed；不会回退到当前用户 token，也不会把任意 PATH、workspace root 或 Agent 提供的 Windows 原语提升为 trusted authority。
+
+Vanora 集成的日常更新通过 `/sandbox upgrade` 调用 `sandbox-provisioner --upgrade`。升级只替换 managed broker/runner、更新 setup marker 中的 runner hash，并在服务启动失败时回滚；账户、DPAPI、policy、capability 和 recovery 状态保持不变。完整重建仍使用 `/sandbox reinstall`。

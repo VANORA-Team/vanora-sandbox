@@ -158,7 +158,10 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
             return Err(SandboxError::new(
                 ErrorStage::Acl,
                 "SharedAclLedger",
-                "shared ACL drifted while the grant was active",
+                format!(
+                    "shared ACL drifted while the grant was active: {}",
+                    grant.path
+                ),
             ));
         }
         entry.snapshot.restore()?;
