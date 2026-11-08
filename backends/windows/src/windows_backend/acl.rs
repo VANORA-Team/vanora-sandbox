@@ -216,6 +216,22 @@ pub(crate) fn acquire_shared_writable_root(
     Ok(vec![root_grant, parent_grant])
 }
 
+/// A broker-owned session temp root does not need a per-session mutation on
+/// its parent directory. The temp base is protected by service provisioning;
+/// keeping only the leaf grant in the session ledger avoids coupling every
+/// workload cleanup to the shared temp parent.
+pub(crate) fn acquire_shared_temp_root(
+    root: &str,
+    owner: Uuid,
+    sid: &str,
+) -> Result<Vec<SharedAclGrant>, SandboxError> {
+    let root = normalize_windows_path(root)?;
+    let grant = acquire_shared_acl(&root, owner, sid, WORKSPACE_WRITE_PERMISSIONS, || {
+        apply_writable_root_component(&root, sid, false)
+    })?;
+    Ok(vec![grant])
+}
+
 pub(crate) fn release_shared_writable_root(grants: &[SharedAclGrant]) -> Result<(), SandboxError> {
     let mut first_error = None;
     for grant in grants.iter().rev() {

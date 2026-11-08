@@ -26,8 +26,8 @@ use crate::service_state::{ServiceLifecycle, ServiceState};
 use super::JobLimits;
 use super::account::AccountToken;
 use super::acl::{
-    AclSnapshot, SharedAclGrant, acquire_shared_writable_root, rehydrate_shared_acl,
-    release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
+    AclSnapshot, SharedAclGrant, acquire_shared_temp_root, acquire_shared_writable_root,
+    rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
     verify_shared_acl_drift, writable_root_acl_paths,
 };
 use super::desktop::PrivateDesktop;
@@ -460,11 +460,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         })?;
         let temp = SessionTemp::create(root, session_id)?;
         let path = temp.path().to_string_lossy().into_owned();
-        let paths = writable_root_acl_paths(&path)?;
-        let snapshots = paths
-            .iter()
-            .map(|item| AclSnapshot::capture(item))
-            .collect::<Result<Vec<_>, _>>()?;
+        let snapshots = vec![AclSnapshot::capture(&path)?];
         self.with_lease_mut(session_id, |lease| {
             lease.temp = Some(temp);
             lease.pending_acl_snapshots = snapshots.clone();
@@ -485,12 +481,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|temp| temp.path().to_string_lossy().into_owned())
                 .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
         })?;
-        let grants = match acquire_shared_writable_root(
-            &path,
-            session_id,
-            &bindings.temp_sid,
-            self.account_token.sid(),
-        ) {
+        let grants = match acquire_shared_temp_root(&path, session_id, &bindings.temp_sid) {
             Ok(grants) => grants,
             Err(error) => {
                 let _ = self.persist_recovery(session_id);
