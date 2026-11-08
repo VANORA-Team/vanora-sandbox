@@ -25,6 +25,22 @@ pub enum ServiceLifecycle {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyGate {
+    Starting,
+    Ready,
+    Degraded,
+    BlockedByRecovery,
+    Stopping,
+    Stopped,
+    StoppedWithRecoveryPending,
+}
+
+fn default_ready_gate() -> ReadyGate {
+    ReadyGate::Starting
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceState {
@@ -32,7 +48,13 @@ pub struct ServiceState {
     pub runtime_version: String,
     pub instance_id: Uuid,
     pub lifecycle: ServiceLifecycle,
+    #[serde(default = "default_ready_gate")]
+    pub ready_gate: ReadyGate,
     pub updated_unix_ms: u128,
+    #[serde(default)]
+    pub recovery_pending_count: usize,
+    #[serde(default)]
+    pub degraded_session_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_stage: Option<ErrorStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +80,16 @@ impl ServiceState {
             runtime_version: runtime_version.into(),
             instance_id: service_instance_id(),
             lifecycle,
+            ready_gate: match lifecycle {
+                ServiceLifecycle::Starting => ReadyGate::Starting,
+                ServiceLifecycle::Ready => ReadyGate::Ready,
+                ServiceLifecycle::Degraded => ReadyGate::Degraded,
+                ServiceLifecycle::Stopping => ReadyGate::Stopping,
+                ServiceLifecycle::Stopped => ReadyGate::Stopped,
+            },
             updated_unix_ms: now_ms(),
+            recovery_pending_count: 0,
+            degraded_session_count: 0,
             error_stage: None,
             error_api: None,
             error_message: None,
@@ -81,7 +112,29 @@ impl ServiceState {
         self.error_policy_hash = summary.policy_hash;
         self.error_backend = Some(summary.backend);
         self.error_resource = summary.resource;
+        self.ready_gate = if matches!(summary.stage, ErrorStage::Acl) {
+            ReadyGate::BlockedByRecovery
+        } else {
+            ReadyGate::Degraded
+        };
         self.updated_unix_ms = now_ms();
+        self
+    }
+
+    pub fn with_recovery_counts(
+        mut self,
+        recovery_pending_count: usize,
+        degraded_session_count: usize,
+    ) -> Self {
+        self.recovery_pending_count = recovery_pending_count;
+        self.degraded_session_count = degraded_session_count;
+        if recovery_pending_count > 0 {
+            self.ready_gate = match self.lifecycle {
+                ServiceLifecycle::Stopped => ReadyGate::StoppedWithRecoveryPending,
+                ServiceLifecycle::Stopping => ReadyGate::Stopping,
+                _ => ReadyGate::BlockedByRecovery,
+            };
+        }
         self
     }
 

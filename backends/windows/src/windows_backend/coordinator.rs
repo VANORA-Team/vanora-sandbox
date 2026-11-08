@@ -325,6 +325,17 @@ impl WindowsCoordinatorBackend {
             return Ok(());
         };
         let mut state = ServiceState::new(&self.config.runtime_version, lifecycle);
+        if let Some(path) = &self.config.recovery_registry {
+            if let Ok(registry) = RecoveryRegistry::load_trusted(path) {
+                let pending = registry.leases.len();
+                let degraded = registry
+                    .leases
+                    .iter()
+                    .filter(|lease| matches!(lease.lifecycle, LeaseLifecycle::Terminating | LeaseLifecycle::Exited))
+                    .count();
+                state = state.with_recovery_counts(pending, degraded);
+            }
+        }
         if let Some(error) = error {
             state = state.with_error(error);
         }
