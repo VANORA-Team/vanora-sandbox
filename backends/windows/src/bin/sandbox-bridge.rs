@@ -164,7 +164,16 @@ fn run(request: Request) -> Result<(), String> {
             SandboxEvent::Started { .. } | SandboxEvent::NoEvent => {}
         }
     }
-    host.close().map_err(|error| error.to_string())
+    match host.close() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Workload output and its exit event have already been emitted.
+            // Cleanup is a separate lifecycle phase and must not be reported
+            // as if the command transport had failed.
+            emit_cleanup_error(&error);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -183,6 +192,23 @@ fn emit(kind: &str, data: Option<&str>, code: Option<i64>) {
 #[cfg(windows)]
 fn emit_error(message: String) {
     emit("error", Some(&message), None);
+}
+
+#[cfg(windows)]
+fn emit_cleanup_error(error: &agent_sandbox_frontend::host_client::HostError) {
+    let value = serde_json::json!({
+        "type": "cleanup",
+        "status": "failed",
+        "stage": format!("{:?}", error.stage),
+        "message": error.message,
+        "recovery_required": matches!(
+            error.stage,
+            agent_sandbox_frontend::host_client::HostErrorStage::CleanupFailed
+                | agent_sandbox_frontend::host_client::HostErrorStage::RecoveryRequired
+        ),
+    });
+    println!("{}", value);
+    let _ = io::stdout().flush();
 }
 
 #[cfg(not(windows))]

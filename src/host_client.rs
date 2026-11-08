@@ -697,12 +697,15 @@ fn run_command_on_host(
         Ok(RunResult {
             workload_id: workload.workload_id,
             events,
+            cleanup_error: None,
         })
     })();
     let cleanup = host.close().err();
     match (result, cleanup) {
-        (Ok(result), None) => Ok(result),
-        (Ok(_), Some(cleanup)) => Err(cleanup),
+        (Ok(mut result), cleanup_error) => {
+            result.cleanup_error = cleanup_error;
+            Ok(result)
+        }
         (Err(error), None) => Err(error),
         (Err(error), Some(cleanup)) => Err(error.with_cleanup(cleanup)),
     }
@@ -712,6 +715,11 @@ fn run_command_on_host(
 pub struct RunResult {
     pub workload_id: WorkloadId,
     pub events: Vec<SandboxEvent>,
+    /// Cleanup is a second lifecycle phase.  A workload may have produced a
+    /// valid terminal event even when releasing the session later failed.
+    /// Keep that failure attached to the result instead of replacing the
+    /// workload's stdout/stderr/exit status.
+    pub cleanup_error: Option<HostError>,
 }
 
 fn cleanup_session(inner: &mut HostInner, session_id: SessionId, error: HostError) -> HostError {
