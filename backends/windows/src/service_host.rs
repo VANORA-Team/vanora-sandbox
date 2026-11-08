@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError, WAIT_TIMEOUT,
@@ -611,6 +612,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             return;
         }
     }
+    let mut last_scoped_health_report: Option<Instant> = None;
     let stop_signal = loop {
         match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(_) => break Ok(()),
@@ -627,6 +629,18 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(application) = APPLICATION.get() {
                     if let Err(error) = poll_application_health(application) {
+                        if error.stage == ErrorStage::Acl && error.resource.is_some() {
+                            let report = last_scoped_health_report
+                                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5));
+                            if report {
+                                diagnostics.report_failure(ServiceEvent::SessionDegraded, &error);
+                                last_scoped_health_report = Some(Instant::now());
+                            }
+                            // The coordinator has quarantined the affected
+                            // leases. Keep the broker alive for unrelated
+                            // sessions and control requests.
+                            continue;
+                        }
                         break Err(error);
                     }
                 }

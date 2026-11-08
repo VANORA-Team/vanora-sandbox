@@ -1104,7 +1104,29 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
     }
     fn health_check(&self) -> Result<(), SandboxError> {
         self.account_token.profile_health()?;
-        verify_shared_acl_drift()?;
+        if let Err(error) = verify_shared_acl_drift() {
+            // A descriptor drift is scoped to the sessions that currently
+            // hold shared grants.  Quarantine those leases and terminate
+            // their runners, while allowing the broker to continue serving
+            // unrelated control traffic.  Global account/profile failures
+            // still propagate and stop the service readiness loop.
+            if error.stage == ErrorStage::Acl && error.resource.is_some() {
+                let ids = self
+                    .leases
+                    .lock()
+                    .map_err(|_| {
+                        backend_error(ErrorStage::Acl, "coordinator lease store poisoned")
+                    })?
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>();
+                for session_id in ids {
+                    let _ = self.terminate_with_grace(session_id, "ACL drift", 1_000);
+                    let _ = self.persist_recovery(session_id);
+                }
+            }
+            return Err(error);
+        }
         let should_verify_firewall = {
             let mut last = self.firewall_health.lock().map_err(|_| {
                 backend_error(ErrorStage::Firewall, "firewall health lock poisoned")

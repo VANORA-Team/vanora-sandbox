@@ -32,6 +32,7 @@ pub enum ServiceEvent {
     ServiceStopped,
     ShutdownFailed,
     CleanupFailed,
+    SessionDegraded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
