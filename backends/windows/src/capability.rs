@@ -78,6 +78,7 @@ impl CapabilitySet {
 pub struct SessionTemp {
     root: PathBuf,
     session_id: Uuid,
+    cleanup_on_drop: bool,
 }
 
 impl SessionTemp {
@@ -105,7 +106,11 @@ impl SessionTemp {
             let _ = fs::remove_dir(&root);
             return Err(temp_error("created session temp is a symlink"));
         }
-        Ok(Self { root, session_id })
+        Ok(Self {
+            root,
+            session_id,
+            cleanup_on_drop: true,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -121,14 +126,26 @@ impl SessionTemp {
         BTreeMap::from([("TEMP".into(), value.clone()), ("TMP".into(), value)])
     }
 
-    pub fn cleanup(self) -> Result<(), SandboxError> {
+    /// Remove the directory explicitly.  Once cleanup has started, a failed
+    /// remove must leave the path available to recovery rather than allowing
+    /// `Drop` to make the journal point at a path that no longer exists.
+    pub fn cleanup(&mut self) -> Result<(), SandboxError> {
+        self.cleanup_on_drop = false;
         fs::remove_dir_all(&self.root).map_err(|error| io_error("remove session temp", error))
+    }
+
+    /// Keep the directory and let the recovery journal own the next cleanup
+    /// attempt.  This is used when an earlier resource cleanup step failed.
+    pub fn retain_on_drop(&mut self) {
+        self.cleanup_on_drop = false;
     }
 }
 
 impl Drop for SessionTemp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if self.cleanup_on_drop {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -174,7 +191,7 @@ mod tests {
     fn session_temp_is_private_and_cleaned() {
         let base = std::env::temp_dir().join(format!("agent-temp-{}", Uuid::new_v4()));
         let session = Uuid::new_v4();
-        let temp = SessionTemp::create(&base, session).expect("temp");
+        let mut temp = SessionTemp::create(&base, session).expect("temp");
         assert_eq!(
             temp.path().file_name().unwrap().to_string_lossy(),
             session.to_string()

@@ -921,6 +921,18 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             .lock()
             .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
         let id = lease.session_id.unwrap_or(SessionId::nil());
+        if let Some(current) = state.get_mut(&id) {
+            current.lifecycle = LeaseLifecycle::Terminating;
+        }
+        // Make the terminating state durable before touching the runner or
+        // any ACL.  A broker crash during cleanup must be recoverable as a
+        // termination, rather than looking like a still-ready session.
+        drop(state);
+        let _ = self.persist_recovery(id);
+        let mut state = self
+            .leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
         if let Some(runner) = state.get(&id).and_then(|lease| lease.runner.as_ref()) {
             // Keep every grant/deny and the lease alive if quiescence fails.
             runner.terminate_tree_and_wait(10_000)?;
@@ -992,44 +1004,87 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 }
             }
         }
-        if let Err(error) = release_shared_writable_root(&owned.shared_acl_grants) {
-            first_error.get_or_insert(error);
+        let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
+            Ok(()) => true,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                false
+            }
+        };
+        // Keep the grant records when any release failed.  The in-memory
+        // ledger and the durable journal must describe the same retryable
+        // authority; clearing this vector would strand a live grant until a
+        // broker restart.
+        if shared_acl_ok {
+            owned.shared_acl_grants.clear();
         }
-        owned.shared_acl_grants.clear();
+        let mut pending_acl_ok = true;
         for snapshot in owned.pending_acl_snapshots.iter().rev() {
             if let Err(error) = snapshot.restore() {
                 first_error.get_or_insert(error);
+                pending_acl_ok = false;
             }
         }
+        if pending_acl_ok {
+            owned.pending_acl_snapshots.clear();
+        }
+        let mut acl_ok = pending_acl_ok;
+        let mut committed_acl_ok = true;
         for snapshot in owned.acl_snapshots.iter().rev() {
             if let Err(error) = snapshot.restore() {
                 first_error.get_or_insert(error);
+                committed_acl_ok = false;
             }
         }
-        if let Some(temp) = owned.temp.take() {
+        if committed_acl_ok {
+            owned.acl_snapshots.clear();
+        }
+        acl_ok &= committed_acl_ok && shared_acl_ok;
+        if let Some(mut temp) = owned.temp.take() {
             // Never delete a temp path after an ACL identity/reparse restore
             // failure. The path may have been replaced by a different object
             // or junction; retain it with the recovery record for inspection.
-            if first_error.is_none() {
+            if first_error.is_none() && acl_ok {
                 if let Err(error) = temp.cleanup() {
+                    first_error.get_or_insert(error);
+                    temp.retain_on_drop();
+                    owned.temp = Some(temp);
+                }
+            } else {
+                temp.retain_on_drop();
+                owned.temp = Some(temp);
+            }
+        }
+        // Capability revocation is deliberately last.  If an earlier
+        // resource is still pending, retain the capability identity so a
+        // later recovery attempt can still validate and restore its ACL.
+        if first_error.is_none() {
+            if let Some(desktop) = owned.desktop.take() {
+                if let Err(error) = self.capabilities.revoke_desktop(
+                    &desktop,
+                    self.account_token.sid(),
+                    &owned.bindings.session_sid,
+                ) {
+                    first_error.get_or_insert(error);
+                    owned.desktop = Some(desktop);
+                }
+            }
+            if first_error.is_none() {
+                if let Err(error) = self.capabilities.revoke(&owned.bindings) {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        if let Some(desktop) = owned.desktop.take() {
-            if let Err(error) = self.capabilities.revoke_desktop(
-                &desktop,
-                self.account_token.sid(),
-                &owned.bindings.session_sid,
-            ) {
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Err(error) = self.capabilities.revoke(&owned.bindings) {
-            first_error.get_or_insert(error);
-        }
         if first_error.is_none() {
             let _ = self.remove_recovery_record(lease.session_id.unwrap_or(SessionId::nil()));
+        } else {
+            // Keep a retryable lease in the broker as well as in the journal.
+            // This prevents a failed release from becoming an orphaned
+            // shared-ledger entry while the service remains alive.
+            owned.lifecycle = LeaseLifecycle::Exited;
+            state.insert(id, owned);
+            drop(state);
+            let _ = self.persist_recovery(id);
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -1499,6 +1554,12 @@ impl WindowsCoordinatorBackend {
         let mut dynamic_policy = None;
         let mut restart_read_monitor = false;
         let result = self.with_lease_mut(session_id, |lease| {
+            if lease.lifecycle != LeaseLifecycle::Ready {
+                return Err(backend_error(
+                    ErrorStage::SessionCreate,
+                    "session is terminating or requires recovery",
+                ));
+            }
             lease.event_validator.as_ref()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .ensure_idle()?;
