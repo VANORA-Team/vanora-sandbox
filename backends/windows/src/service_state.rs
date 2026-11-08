@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-use crate::error::{ErrorStage, SandboxError};
+use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
 
 pub const SERVICE_STATE_SCHEMA: u32 = 1;
 
@@ -47,6 +47,8 @@ pub struct ServiceState {
     pub error_policy_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_resource: Option<ResourceDiagnostic>,
 }
 
 impl ServiceState {
@@ -64,6 +66,7 @@ impl ServiceState {
             error_session_id: None,
             error_policy_hash: None,
             error_backend: None,
+            error_resource: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl ServiceState {
         self.error_session_id = summary.session_id;
         self.error_policy_hash = summary.policy_hash;
         self.error_backend = Some(summary.backend);
+        self.error_resource = summary.resource;
         self.updated_unix_ms = now_ms();
         self
     }

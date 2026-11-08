@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
@@ -11,7 +12,8 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+    GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACE_HEADER, ACL,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, READ_CONTROL,
 };
 
-use crate::error::{ErrorStage, SandboxError};
+use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
 use crate::policy::{PolicySnapshot, normalize_windows_path};
 use crate::read_isolation::{ReadMaterialization, ReadMaterializerConfig, materialize_deny_read};
 
@@ -51,6 +53,13 @@ pub struct AclSnapshot {
     identity: Option<AclObjectIdentity>,
     #[serde(default)]
     expected_descriptor: Option<Vec<u8>>,
+    /// Canonical DACL fingerprint used for drift detection.  The raw
+    /// descriptor remains the restore payload; the fingerprint deliberately
+    /// excludes self-relative descriptor offsets and ACE ordering.
+    #[serde(default)]
+    semantic_fingerprint: Option<String>,
+    #[serde(default)]
+    expected_semantic_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +163,7 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
     }
     if entry.grants.len() == 1 {
         let current = AclSnapshot::capture(&grant.path)?;
-        if current.descriptor != entry.expected.descriptor {
+        if !same_expected_descriptor(&current, &entry.expected) {
             return Err(SandboxError::new(
                 ErrorStage::Acl,
                 "SharedAclLedger",
@@ -162,7 +171,13 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
                     "shared ACL drifted while the grant was active: {}",
                     grant.path
                 ),
-            ));
+            )
+            .with_resource(resource_diagnostic(
+                "shared_acl",
+                &grant.path,
+                &entry.expected,
+                &current,
+            )));
         }
         entry.snapshot.restore()?;
         ledger.remove(&grant.path);
@@ -375,12 +390,15 @@ impl AclSnapshot {
         }
         let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
         let bytes = unsafe { std::slice::from_raw_parts(descriptor as *const u8, length) }.to_vec();
+        let semantic_fingerprint = semantic_acl_fingerprint(descriptor)?;
         free_local(descriptor);
         Ok(Self {
             path,
             descriptor: bytes,
             identity: Some(identity),
             expected_descriptor: None,
+            semantic_fingerprint: Some(semantic_fingerprint),
+            expected_semantic_fingerprint: None,
         })
     }
 
@@ -388,18 +406,30 @@ impl AclSnapshot {
         self.verify_current_identity()?;
         let current = Self::capture(&self.path)?;
         self.expected_descriptor = Some(current.descriptor);
+        self.expected_semantic_fingerprint = current.semantic_fingerprint;
         Ok(())
     }
 
     pub(crate) fn verify_current_descriptor(&self) -> Result<(), SandboxError> {
         self.verify_current_identity()?;
         let current = Self::capture(&self.path)?;
-        if current.descriptor != self.descriptor {
+        let matches = if let Some(expected) = &self.expected_semantic_fingerprint {
+            current.semantic_fingerprint.as_ref() == Some(expected)
+        } else {
+            current.descriptor == self.descriptor
+        };
+        if !matches {
             return Err(SandboxError::new(
                 ErrorStage::Acl,
                 "AclSnapshot::verify_current_descriptor",
                 "ACL target DACL differs from the persisted expected descriptor",
-            ));
+            )
+            .with_resource(resource_diagnostic(
+                "acl_snapshot",
+                &self.path,
+                self,
+                &current,
+            )));
         }
         Ok(())
     }
@@ -408,12 +438,24 @@ impl AclSnapshot {
         self.verify_current_identity()?;
         if let Some(expected) = &self.expected_descriptor {
             let current = Self::capture(&self.path)?;
-            if &current.descriptor != expected {
+            let matches = if let Some(expected_fingerprint) = &self.expected_semantic_fingerprint
+            {
+                current.semantic_fingerprint.as_ref() == Some(expected_fingerprint)
+            } else {
+                &current.descriptor == expected
+            };
+            if !matches {
                 return Err(SandboxError::new(
                     ErrorStage::Acl,
                     "AclSnapshot::restore",
                     "ACL target DACL drifted while the mutation was active",
-                ));
+                )
+                .with_resource(resource_diagnostic(
+                    "acl_snapshot",
+                    &self.path,
+                    self,
+                    &current,
+                )));
             }
         }
         let wide_path = wide(&self.path);
@@ -429,6 +471,113 @@ impl AclSnapshot {
         }
         Ok(())
     }
+}
+
+fn same_expected_descriptor(current: &AclSnapshot, expected: &AclSnapshot) -> bool {
+    match (
+        current.semantic_fingerprint.as_ref(),
+        expected.semantic_fingerprint.as_ref(),
+    ) {
+        (Some(current), Some(expected)) => current == expected,
+        _ => current.descriptor == expected.descriptor,
+    }
+}
+
+fn resource_diagnostic(
+    kind: &str,
+    path: &str,
+    expected: &AclSnapshot,
+    current: &AclSnapshot,
+) -> ResourceDiagnostic {
+    ResourceDiagnostic {
+        kind: kind.to_owned(),
+        path: path.to_owned(),
+        expected_descriptor_hash: Some(descriptor_hash(
+            expected.expected_descriptor.as_deref().unwrap_or(&expected.descriptor),
+        )),
+        current_descriptor_hash: Some(descriptor_hash(&current.descriptor)),
+        expected_semantic_hash: expected
+            .expected_semantic_fingerprint
+            .clone()
+            .or_else(|| expected.semantic_fingerprint.clone()),
+        current_semantic_hash: current.semantic_fingerprint.clone(),
+    }
+}
+
+fn descriptor_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Produce a stable fingerprint from the DACL's semantic ACE payloads. The
+/// original self-relative descriptor remains the exact restore payload, while
+/// descriptor offsets and ACE order are excluded from drift detection.
+fn semantic_acl_fingerprint(
+    descriptor: *mut core::ffi::c_void,
+) -> Result<String, SandboxError> {
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+        return Err(win32_error(
+            ErrorStage::Acl,
+            "GetSecurityDescriptorControl",
+        ));
+    }
+    let mut present = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut defaulted = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+    } == 0
+    {
+        return Err(win32_error(
+            ErrorStage::Acl,
+            "GetSecurityDescriptorDacl",
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(control.to_le_bytes());
+    hasher.update(revision.to_le_bytes());
+    hasher.update([present as u8, defaulted as u8]);
+    let mut aces = Vec::new();
+    if present != 0 && !dacl.is_null() {
+        let header = unsafe { *dacl };
+        hasher.update([
+            header.AclRevision,
+            header.Sbz1,
+            (header.AceCount & 0xff) as u8,
+            (header.AceCount >> 8) as u8,
+        ]);
+        for index in 0..u32::from(header.AceCount) {
+            let mut raw = null_mut();
+            if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(win32_error(ErrorStage::Acl, "GetAce(ACL fingerprint)"));
+            }
+            let ace_header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            let length = usize::from(ace_header.AceSize);
+            if length < core::mem::size_of::<ACE_HEADER>() {
+                return Err(SandboxError::new(
+                    ErrorStage::Acl,
+                    "AclSnapshot::semantic_fingerprint",
+                    "ACL ACE has an invalid size",
+                ));
+            }
+            aces.push(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), length) }.to_vec());
+        }
+    }
+    aces.sort();
+    for ace in aces {
+        hasher.update((ace.len() as u32).to_le_bytes());
+        hasher.update(ace);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn capture_acl_identity(path: &str) -> Result<AclObjectIdentity, SandboxError> {

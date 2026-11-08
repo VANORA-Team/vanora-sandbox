@@ -40,6 +40,22 @@ pub struct SandboxError {
     pub policy_hash: Option<String>,
     pub backend: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<ResourceDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceDiagnostic {
+    pub kind: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_descriptor_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_descriptor_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_semantic_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_semantic_hash: Option<String>,
 }
 
 impl SandboxError {
@@ -52,6 +68,7 @@ impl SandboxError {
             policy_hash: None,
             backend: "windows-elevated".to_owned(),
             message: message.into(),
+            resource: None,
         }
     }
 
@@ -72,6 +89,11 @@ impl SandboxError {
 
     pub fn with_backend(mut self, backend: impl Into<String>) -> Self {
         self.backend = backend.into();
+        self
+    }
+
+    pub fn with_resource(mut self, resource: ResourceDiagnostic) -> Self {
+        self.resource = Some(resource);
         self
     }
 }

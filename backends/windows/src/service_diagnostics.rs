@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-use crate::error::{ErrorStage, SandboxError};
+use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
 use crate::service_state::{ServiceLifecycle, ServiceState, service_instance_id};
 
 static PERSISTENCE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -45,6 +45,8 @@ pub struct FailureSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_hash: Option<String>,
     pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<ResourceDiagnostic>,
 }
 
 impl From<&SandboxError> for FailureSummary {
@@ -64,6 +66,7 @@ impl From<&SandboxError> for FailureSummary {
             } else {
                 "unknown".into()
             },
+            resource: error.resource.clone(),
         }
     }
 }
