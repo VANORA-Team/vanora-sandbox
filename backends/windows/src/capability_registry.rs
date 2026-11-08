@@ -20,6 +20,23 @@ pub struct CapabilityLeaseRecord {
     pub created_unix_ms: u128,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityAuditSummary {
+    pub schema_version: u32,
+    pub lease_count: usize,
+    pub standing_workspace_groups: Vec<String>,
+    pub temporary_group_count: usize,
+    pub leases: Vec<CapabilityAuditLease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityAuditLease {
+    pub session_id: Uuid,
+    pub workspace_group: String,
+    pub temporary_groups: Vec<String>,
+    pub created_unix_ms: u128,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityRegistry {
@@ -92,6 +109,39 @@ impl CapabilityRegistry {
             .filter(|lease| !active_sessions.contains(&lease.session_id))
             .cloned()
             .collect()
+    }
+
+    /// Produce a read-only inventory that makes the standing workspace group
+    /// explicit. Workspace groups are intentionally retained across sessions;
+    /// only the temporary groups in each lease are eligible for stale cleanup.
+    pub fn audit_summary(&self) -> CapabilityAuditSummary {
+        let mut standing_workspace_groups = self
+            .leases
+            .iter()
+            .map(|lease| lease.workspace_group.clone())
+            .collect::<Vec<_>>();
+        standing_workspace_groups.sort_unstable();
+        standing_workspace_groups.dedup();
+        CapabilityAuditSummary {
+            schema_version: self.schema_version,
+            lease_count: self.leases.len(),
+            standing_workspace_groups,
+            temporary_group_count: self
+                .leases
+                .iter()
+                .map(|lease| lease.temporary_groups.len())
+                .sum(),
+            leases: self
+                .leases
+                .iter()
+                .map(|lease| CapabilityAuditLease {
+                    session_id: lease.session_id,
+                    workspace_group: lease.workspace_group.clone(),
+                    temporary_groups: lease.temporary_groups.clone(),
+                    created_unix_ms: lease.created_unix_ms,
+                })
+                .collect(),
+        }
     }
 
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), SandboxError> {

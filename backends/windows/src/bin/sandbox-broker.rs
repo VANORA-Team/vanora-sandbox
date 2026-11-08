@@ -126,6 +126,30 @@ fn main() {
         );
         return;
     }
+    if args.iter().any(|argument| argument == "--audit-capabilities") {
+        let config_path = argument("--config").unwrap_or_else(default_config);
+        let config = match ProvisioningConfig::load(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("sandbox-broker capability audit: {error}");
+                std::process::exit(78);
+            }
+        };
+        let registry = match agent_sandbox::capability_registry::CapabilityRegistry::load_trusted(
+            &config.capability_registry,
+        ) {
+            Ok(registry) => registry,
+            Err(error) => {
+                eprintln!("sandbox-broker capability audit: {error}");
+                std::process::exit(78);
+            }
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&registry.audit_summary()).expect("serialize audit")
+        );
+        return;
+    }
     if args
         .iter()
         .any(|argument| argument == "--print-security-posture")
