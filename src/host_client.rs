@@ -860,6 +860,7 @@ mod tests {
         spawns: usize,
         releases: usize,
         terminated: usize,
+        release_error: Option<HostError>,
         last_environment: BTreeMap<String, String>,
     }
 
@@ -874,6 +875,7 @@ mod tests {
                 spawns: 0,
                 releases: 0,
                 terminated: 0,
+                release_error: None,
                 last_environment: BTreeMap::new(),
             }
         }
@@ -975,7 +977,7 @@ mod tests {
 
         fn release_session(&mut self, _session_id: SessionId) -> Result<(), HostError> {
             self.releases += 1;
-            Ok(())
+            self.release_error.take().map_or(Ok(()), Err)
         }
 
         fn close(&mut self) -> Result<(), HostError> {
@@ -1046,6 +1048,26 @@ mod tests {
         let second = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
         assert!(second.is_ok());
         host.close().unwrap();
+    }
+
+    #[test]
+    fn completed_workload_preserves_cleanup_error_separately() {
+        let mut transport = MockTransport::new();
+        transport.release_error = Some(HostError::new(
+            HostErrorStage::CleanupFailed,
+            "ACL cleanup failed",
+        ));
+        let host = host(transport);
+        let result = run_command_on_host(host, &["tool".into()], RunOptions::new(r"C:\workspace"))
+            .expect("workload result must remain available");
+        assert!(result
+            .events
+            .iter()
+            .any(|event| matches!(event, SandboxEvent::Exited { code: Some(0), .. })));
+        assert_eq!(
+            result.cleanup_error.as_ref().map(|error| error.stage),
+            Some(HostErrorStage::CleanupFailed)
+        );
     }
 
     #[test]
