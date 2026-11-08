@@ -630,8 +630,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 if let Some(application) = APPLICATION.get() {
                     if let Err(error) = poll_application_health(application) {
                         if error.stage == ErrorStage::Acl && error.resource.is_some() {
-                            let report = last_scoped_health_report
-                                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5));
+                            let report = last_scoped_health_report.is_none_or(|last| {
+                                last.elapsed() >= std::time::Duration::from_secs(5)
+                            });
                             if report {
                                 diagnostics.report_failure(ServiceEvent::SessionDegraded, &error);
                                 last_scoped_health_report = Some(Instant::now());

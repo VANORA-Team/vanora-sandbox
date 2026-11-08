@@ -1060,10 +1060,12 @@ mod tests {
         let host = host(transport);
         let result = run_command_on_host(host, &["tool".into()], RunOptions::new(r"C:\workspace"))
             .expect("workload result must remain available");
-        assert!(result
-            .events
-            .iter()
-            .any(|event| matches!(event, SandboxEvent::Exited { code: Some(0), .. })));
+        assert!(
+            result
+                .events
+                .iter()
+                .any(|event| matches!(event, SandboxEvent::Exited { code: Some(0), .. }))
+        );
         assert_eq!(
             result.cleanup_error.as_ref().map(|error| error.stage),
             Some(HostErrorStage::CleanupFailed)

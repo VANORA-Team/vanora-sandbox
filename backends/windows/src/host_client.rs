@@ -513,10 +513,7 @@ fn map_error(error: crate::error::SandboxError) -> HostError {
     map_error_for_context(error, ErrorContext::Default)
 }
 
-fn map_error_for_context(
-    error: crate::error::SandboxError,
-    context: ErrorContext,
-) -> HostError {
+fn map_error_for_context(error: crate::error::SandboxError, context: ErrorContext) -> HostError {
     let cleanup = matches!(context, ErrorContext::Cleanup);
     HostError {
         stage: match (cleanup, error.stage) {
@@ -526,9 +523,7 @@ fn map_error_for_context(
             | (true, crate::error::ErrorStage::Terminate)
             | (true, crate::error::ErrorStage::SessionCreate) => HostErrorStage::CleanupFailed,
             (_, crate::error::ErrorStage::PolicyAuthorize)
-            | (_, crate::error::ErrorStage::PolicyResolve) => {
-                HostErrorStage::Authorization
-            }
+            | (_, crate::error::ErrorStage::PolicyResolve) => HostErrorStage::Authorization,
             (_, crate::error::ErrorStage::SessionCreate) => HostErrorStage::Configuration,
             (_, crate::error::ErrorStage::Ipc) => {
                 if cleanup {

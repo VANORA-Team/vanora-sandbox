@@ -126,7 +126,10 @@ fn main() {
         );
         return;
     }
-    if args.iter().any(|argument| argument == "--audit-capabilities") {
+    if args
+        .iter()
+        .any(|argument| argument == "--audit-capabilities")
+    {
         let config_path = argument("--config").unwrap_or_else(default_config);
         let config = match ProvisioningConfig::load(&config_path) {
             Ok(config) => config,

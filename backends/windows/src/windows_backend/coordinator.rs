@@ -331,7 +331,12 @@ impl WindowsCoordinatorBackend {
                 let degraded = registry
                     .leases
                     .iter()
-                    .filter(|lease| matches!(lease.lifecycle, LeaseLifecycle::Terminating | LeaseLifecycle::Exited))
+                    .filter(|lease| {
+                        matches!(
+                            lease.lifecycle,
+                            LeaseLifecycle::Terminating | LeaseLifecycle::Exited
+                        )
+                    })
                     .count();
                 state = state.with_recovery_counts(pending, degraded);
             }
@@ -515,19 +520,18 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|path| AclSnapshot::capture(path))
                 .collect::<Result<Vec<_>, _>>()?;
             self.journal_pending_acl(session_id, &snapshots)?;
-            let grants =
-                match acquire_shared_writable_root(
-                    root,
-                    session_id,
-                    &bindings.workspace_sid,
-                    self.account_token.sid(),
-                ) {
-                    Ok(grants) => grants,
-                    Err(error) => {
-                        let _ = self.persist_recovery(session_id);
-                        return Err(error);
-                    }
-                };
+            let grants = match acquire_shared_writable_root(
+                root,
+                session_id,
+                &bindings.workspace_sid,
+                self.account_token.sid(),
+            ) {
+                Ok(grants) => grants,
+                Err(error) => {
+                    let _ = self.persist_recovery(session_id);
+                    return Err(error);
+                }
+            };
             self.with_lease_mut(session_id, |lease| {
                 lease.shared_acl_grants.extend(grants);
                 lease.pending_acl_snapshots.clear();

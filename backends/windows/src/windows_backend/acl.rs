@@ -12,8 +12,9 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACE_HEADER, ACL,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+    ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PSID,
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -199,16 +200,19 @@ pub(crate) fn acquire_shared_writable_root(
         acquire_shared_acl(&paths[0], owner, sid, WORKSPACE_WRITE_PERMISSIONS, || {
             apply_writable_root_component(&paths[0], sid, false)
         })?;
-    let parent_grant =
-        match acquire_shared_acl(&paths[1], owner, parent_guard_sid, FILE_DELETE_CHILD, || {
-            apply_writable_root_component(&paths[1], parent_guard_sid, true)
-        }) {
-            Ok(grant) => grant,
-            Err(error) => {
-                let _ = release_shared_acl(&root_grant);
-                return Err(error);
-            }
-        };
+    let parent_grant = match acquire_shared_acl(
+        &paths[1],
+        owner,
+        parent_guard_sid,
+        FILE_DELETE_CHILD,
+        || apply_writable_root_component(&paths[1], parent_guard_sid, true),
+    ) {
+        Ok(grant) => grant,
+        Err(error) => {
+            let _ = release_shared_acl(&root_grant);
+            return Err(error);
+        }
+    };
     Ok(vec![root_grant, parent_grant])
 }
 
@@ -438,8 +442,7 @@ impl AclSnapshot {
         self.verify_current_identity()?;
         if let Some(expected) = &self.expected_descriptor {
             let current = Self::capture(&self.path)?;
-            let matches = if let Some(expected_fingerprint) = &self.expected_semantic_fingerprint
-            {
+            let matches = if let Some(expected_fingerprint) = &self.expected_semantic_fingerprint {
                 current.semantic_fingerprint.as_ref() == Some(expected_fingerprint)
             } else {
                 &current.descriptor == expected
@@ -493,7 +496,10 @@ fn resource_diagnostic(
         kind: kind.to_owned(),
         path: path.to_owned(),
         expected_descriptor_hash: Some(descriptor_hash(
-            expected.expected_descriptor.as_deref().unwrap_or(&expected.descriptor),
+            expected
+                .expected_descriptor
+                .as_deref()
+                .unwrap_or(&expected.descriptor),
         )),
         current_descriptor_hash: Some(descriptor_hash(&current.descriptor)),
         expected_semantic_hash: expected
@@ -514,28 +520,19 @@ fn descriptor_hash(bytes: &[u8]) -> String {
 /// Produce a stable fingerprint from the DACL's semantic ACE payloads. The
 /// original self-relative descriptor remains the exact restore payload, while
 /// descriptor offsets and ACE order are excluded from drift detection.
-fn semantic_acl_fingerprint(
-    descriptor: *mut core::ffi::c_void,
-) -> Result<String, SandboxError> {
+fn semantic_acl_fingerprint(descriptor: *mut core::ffi::c_void) -> Result<String, SandboxError> {
     let mut control = 0u16;
     let mut revision = 0u32;
     if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
-        return Err(win32_error(
-            ErrorStage::Acl,
-            "GetSecurityDescriptorControl",
-        ));
+        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorControl"));
     }
     let mut present = 0;
     let mut dacl: *mut ACL = null_mut();
     let mut defaulted = 0;
-    if unsafe {
-        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
-    } == 0
+    if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }
+        == 0
     {
-        return Err(win32_error(
-            ErrorStage::Acl,
-            "GetSecurityDescriptorDacl",
-        ));
+        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorDacl"));
     }
 
     let mut hasher = Sha256::new();
@@ -1264,20 +1261,12 @@ mod tests {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let workspace = workspace.to_string_lossy().into_owned();
-        let first = acquire_shared_writable_root(
-            &workspace,
-            Uuid::new_v4(),
-            "S-1-5-21-1",
-            "S-1-5-21-1",
-        )
-            .expect("first writable owner");
-        let second = acquire_shared_writable_root(
-            &workspace,
-            Uuid::new_v4(),
-            "S-1-5-21-2",
-            "S-1-5-21-2",
-        )
-            .expect("second writable owner");
+        let first =
+            acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-1", "S-1-5-21-1")
+                .expect("first writable owner");
+        let second =
+            acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-2", "S-1-5-21-2")
+                .expect("second writable owner");
         release_shared_writable_root(&first).expect("first release");
         release_shared_writable_root(&second).expect("last release");
         std::fs::remove_dir_all(root).unwrap();
