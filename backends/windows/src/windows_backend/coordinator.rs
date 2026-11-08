@@ -977,18 +977,16 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             }
         }
         if let Some(isolation) = owned.app_container.take() {
-            match isolation.lock() {
-                Ok(mut isolation) => {
-                    if let Err(error) = isolation.release() {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                Err(_) => {
-                    first_error.get_or_insert(backend_error(
-                        ErrorStage::Acl,
-                        "AppContainer read-isolation lease is poisoned",
-                    ));
-                }
+            let release_result = match isolation.lock() {
+                Ok(mut isolation) => isolation.release(),
+                Err(_) => Err(backend_error(
+                    ErrorStage::Acl,
+                    "AppContainer read-isolation lease is poisoned",
+                )),
+            };
+            if let Err(error) = release_result {
+                first_error.get_or_insert(error);
+                owned.app_container = Some(isolation);
             }
         }
         if let Some(profile_name) = owned.pending_app_container_name.take() {
@@ -996,6 +994,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 AppContainerReadIsolation::delete_profile(&profile_name, &self.account_token)
             {
                 first_error.get_or_insert(error);
+                owned.pending_app_container_name = Some(profile_name);
             }
         }
         if let Some(plan) = owned.firewall_plan.take() {
@@ -1008,10 +1007,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     .as_ref()
                     .is_some_and(|candidate| candidate.rule_prefix == plan.rule_prefix)
             });
-            if !still_in_use {
-                if let Err(error) = self.firewall.remove(&plan) {
-                    first_error.get_or_insert(error);
-                }
+            if still_in_use {
+                owned.firewall_plan = Some(plan);
+            } else if let Err(error) = self.firewall.remove(&plan) {
+                first_error.get_or_insert(error);
+                owned.firewall_plan = Some(plan);
             }
         }
         let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
