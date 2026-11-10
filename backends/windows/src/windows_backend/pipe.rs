@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, LocalFree, WAIT_TIMEOUT,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    ERROR_SEM_TIMEOUT, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -13,7 +13,7 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -87,6 +87,23 @@ impl NamedPipeServer {
         for sid in &spec.allowed_sids {
             parse_broker_sid(sid)?;
         }
+        let mut sddl = build_pipe_sddl(&spec.allowed_sids);
+        if low {
+            sddl.push_str("S:(ML;;NW;;;LW)");
+        }
+        Self::create_instance(name, &sddl, true, 1)
+    }
+
+    /// Creates one server instance of `name`. The first instance of a pipe
+    /// passes `first_instance`, so creation fails when another process already
+    /// owns the name. Every instance of one pipe must use the same
+    /// `max_instances`.
+    pub(crate) fn create_instance(
+        name: &str,
+        sddl: &str,
+        first_instance: bool,
+        max_instances: u32,
+    ) -> Result<Self, SandboxError> {
         if !name.starts_with(r"\\.\pipe\") || name.contains('\0') {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -95,11 +112,7 @@ impl NamedPipeServer {
             ));
         }
         let name = name.to_owned();
-        let mut sddl = build_pipe_sddl(&spec.allowed_sids);
-        if low {
-            sddl.push_str("S:(ML;;NW;;;LW)");
-        }
-        let sddl_wide = wide(&sddl);
+        let sddl_wide = wide(sddl);
         let mut descriptor = null_mut();
         let mut descriptor_size = 0u32;
         let ok = unsafe {
@@ -121,12 +134,19 @@ impl NamedPipeServer {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | FILE_FLAG_OVERLAPPED
+            | if first_instance {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
         let handle = unsafe {
             CreateNamedPipeW(
                 wide(&name).as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                open_mode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                max_instances,
                 PIPE_BUFFER_SIZE,
                 PIPE_BUFFER_SIZE,
                 PIPE_CONNECT_TIMEOUT_MS,
@@ -355,8 +375,14 @@ impl NamedPipeServer {
     }
 
     pub(crate) fn read_message(&self) -> Result<Vec<u8>, SandboxError> {
+        self.read_message_waiting(PIPE_CONNECT_TIMEOUT_MS)
+    }
+
+    /// Reads one message, waiting at most `wait_ms` (`INFINITE` waits until
+    /// the message arrives, the peer disconnects or `cancel_io` is called).
+    pub(crate) fn read_message_waiting(&self, wait_ms: u32) -> Result<Vec<u8>, SandboxError> {
         let mut bytes = vec![0u8; MAX_FRAME_LEN + 4];
-        let read = self.overlapped_read(&mut bytes)? as usize;
+        let read = self.overlapped_read(&mut bytes, wait_ms)? as usize;
         if read == 0 {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -369,7 +395,7 @@ impl NamedPipeServer {
         Ok(bytes)
     }
 
-    fn overlapped_read(&self, buffer: &mut [u8]) -> Result<u32, SandboxError> {
+    fn overlapped_read(&self, buffer: &mut [u8], wait_ms: u32) -> Result<u32, SandboxError> {
         self.check_cancelled()?;
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let event = unsafe { OwnedHandle::from_raw(event, "CreateEventW")? };
@@ -405,7 +431,7 @@ impl NamedPipeServer {
                 .with_win32_error(error));
             }
         }
-        self.finish_overlapped(&event, &overlapped)
+        self.finish_overlapped(&event, &overlapped, wait_ms)
     }
 
     fn overlapped_write(&self, buffer: &[u8]) -> Result<u32, SandboxError> {
@@ -436,13 +462,14 @@ impl NamedPipeServer {
                 .with_win32_error(error));
             }
         }
-        self.finish_overlapped(&event, &overlapped)
+        self.finish_overlapped(&event, &overlapped, PIPE_CONNECT_TIMEOUT_MS)
     }
 
     fn finish_overlapped(
         &self,
         event: &OwnedHandle,
         overlapped: &OVERLAPPED,
+        wait_ms: u32,
     ) -> Result<u32, SandboxError> {
         if self.is_cancelled() {
             unsafe {
@@ -450,7 +477,7 @@ impl NamedPipeServer {
             }
             return Err(pipe_cancelled());
         }
-        let wait = unsafe { WaitForSingleObject(event.raw(), PIPE_CONNECT_TIMEOUT_MS) };
+        let wait = unsafe { WaitForSingleObject(event.raw(), wait_ms) };
         if wait == WAIT_TIMEOUT {
             unsafe {
                 cancel_and_drain(self.handle.raw(), overlapped);
@@ -483,32 +510,62 @@ impl NamedPipeServer {
 }
 
 impl NamedPipeClient {
+    /// Connects to a listening server instance. While every instance is busy
+    /// the client waits for one, up to `PIPE_CONNECT_TIMEOUT_MS`; several
+    /// clients can be woken for the same instance, so a lost race retries
+    /// instead of failing. The client asks only for read and write-data
+    /// access: `GENERIC_WRITE` would also request `FILE_CREATE_PIPE_INSTANCE`
+    /// (the `FILE_APPEND_DATA` bit), which the broker control pipe withholds
+    /// from clients so they cannot add server instances of its name.
     pub fn connect(name: &str) -> Result<Self, SandboxError> {
         let name = wide(name);
-        if unsafe {
-            windows_sys::Win32::System::Pipes::WaitNamedPipeW(
-                name.as_ptr(),
-                PIPE_CONNECT_TIMEOUT_MS,
-            )
-        } == 0
-        {
-            return Err(win32_error(ErrorStage::Ipc, "WaitNamedPipeW"));
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(PIPE_CONNECT_TIMEOUT_MS));
+        loop {
+            let raw = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | FILE_WRITE_DATA,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            if raw != INVALID_HANDLE_VALUE {
+                return Ok(Self {
+                    handle: unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? },
+                    canceled: AtomicBool::new(false),
+                });
+            }
+            let error = unsafe { GetLastError() };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if error != ERROR_PIPE_BUSY || remaining.is_zero() {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "CreateFileW(named pipe)",
+                    "cannot connect to the named pipe",
+                )
+                .with_win32_error(error));
+            }
+            let wait_ms = u32::try_from(remaining.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            if unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(name.as_ptr(), wait_ms) }
+                == 0
+            {
+                let error = unsafe { GetLastError() };
+                if error != ERROR_SEM_TIMEOUT {
+                    return Err(SandboxError::new(
+                        ErrorStage::Ipc,
+                        "WaitNamedPipeW",
+                        "named pipe server is unavailable",
+                    )
+                    .with_win32_error(error));
+                }
+            }
         }
-        let raw = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                null_mut(),
-            )
-        };
-        Ok(Self {
-            handle: unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? },
-            canceled: AtomicBool::new(false),
-        })
     }
 
     pub fn cancel_io(&self) {

@@ -204,6 +204,12 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 "CARGO_NET_OFFLINE",
                 "GIT_CONFIG_NOSYSTEM",
                 "GIT_CONFIG_GLOBAL",
+                // `safe.directory` for folders the user trusted; see sandbox-bridge.
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_KEY_1",
+                "GIT_CONFIG_VALUE_1",
                 "GIT_TERMINAL_PROMPT",
                 "GIT_PAGER",
                 "PAGER",
@@ -465,7 +471,9 @@ impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
                 self.active.remove(&session_id);
                 SandboxEvent::Exited {
                     workload_id,
-                    code: code.and_then(|value| u32::try_from(value).ok()),
+                    // The runner carries the DWORD exit code as i32; reinterpret the bits
+                    // so NTSTATUS failures such as 0xC0000142 stay visible.
+                    code: code.map(|value| value as u32),
                 }
             }
             IpcMessage::Error(error) => {

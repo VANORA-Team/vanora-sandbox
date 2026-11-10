@@ -1,17 +1,21 @@
+use std::collections::BTreeMap;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-    TOKEN_USER, TokenIntegrityLevel, TokenUser,
+    TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, INFINITE, OpenProcessToken};
 
 use crate::control::ControlPeerIdentity;
 use crate::control::{ControlFrame, ControlReply, ControlReplyFrame};
 use crate::error::{ErrorStage, SandboxError};
 
-use super::pipe::{NamedPipeServer, NamedPipeSpec};
+use super::pipe::NamedPipeServer;
 use super::win32_error;
 
 /// Authenticates the OS peer behind a broker control named pipe.
@@ -26,13 +30,43 @@ pub struct ControlPeerAuthenticator {
     minimum_integrity_level: u32,
 }
 
-/// Fixed-name control transport wrapper. It only owns named-pipe creation,
-/// peer authentication and bounded frame I/O; dispatching messages remains in
-/// the service application layer.
+/// Upper bound on simultaneous control connections, and so on pipe instances
+/// and connection threads. Clients beyond it wait in `WaitNamedPipeW`.
+pub const MAX_CONTROL_CONNECTIONS: u32 = 64;
+
+/// Access granted to the allowlisted control user: read, write data and
+/// write attributes. It deliberately excludes `FILE_APPEND_DATA`, which on a
+/// pipe is `FILE_CREATE_PIPE_INSTANCE`: with several instances allowed, a
+/// client holding it could add its own server instance of the broker's name
+/// and receive other clients' connections.
+const CONTROL_CLIENT_ACCESS: u32 = 0x0012_018B;
+
+/// Fixed-name control endpoint serving many clients at once. It owns a pool
+/// of pipe instances: one waits for the next client, the others each serve a
+/// [`ControlConnection`]. Instances are reused after their client leaves and
+/// are closed only when the server stops, so the pipe name stays owned by the
+/// broker for its whole lifetime. Peer authentication and bounded frame I/O
+/// live here; message dispatch remains in the service application layer.
 #[derive(Debug)]
 pub struct ControlPipeServer {
-    pipe: NamedPipeServer,
+    name: String,
+    sddl: String,
     authenticator: ControlPeerAuthenticator,
+    canceled: AtomicBool,
+    pool: Mutex<InstancePool>,
+    released: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct InstancePool {
+    /// Disconnected instances ready for the next client.
+    idle: Vec<Arc<NamedPipeServer>>,
+    /// The instance currently waiting in `ConnectNamedPipe`.
+    listening: Option<Arc<NamedPipeServer>>,
+    /// Instances serving a connection, keyed by connection id.
+    connected: BTreeMap<u64, Arc<NamedPipeServer>>,
+    created: u32,
+    next_connection: u64,
 }
 
 impl ControlPipeServer {
@@ -44,57 +78,183 @@ impl ControlPipeServer {
         let allowed_user_sid = allowed_user_sid.into();
         let authenticator =
             ControlPeerAuthenticator::new(allowed_user_sid.clone(), minimum_integrity_level)?;
-        let pipe = NamedPipeServer::create_named(
-            pipe_name,
-            &NamedPipeSpec {
-                allowed_sids: vec![allowed_user_sid],
-            },
-        )?;
+        super::token::parse_broker_sid(&allowed_user_sid)?;
+        // The broker's own identity (SYSTEM for the service, the user for a
+        // sidecar) needs FILE_CREATE_PIPE_INSTANCE to add instances.
+        let broker_sid = current_process_sid()?;
+        let sddl = format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;{broker_sid})(A;;0x{CONTROL_CLIENT_ACCESS:x};;;{allowed_user_sid})"
+        );
+        // The first instance fails if another process already owns the name.
+        let first =
+            NamedPipeServer::create_instance(pipe_name, &sddl, true, MAX_CONTROL_CONNECTIONS)?;
         Ok(Self {
-            pipe,
+            name: pipe_name.to_owned(),
+            sddl,
             authenticator,
+            canceled: AtomicBool::new(false),
+            pool: Mutex::new(InstancePool {
+                idle: vec![Arc::new(first)],
+                created: 1,
+                ..InstancePool::default()
+            }),
+            released: Condvar::new(),
         })
     }
 
     pub fn name(&self) -> &str {
-        self.pipe.name()
+        &self.name
     }
 
+    /// Permanent shutdown: cancels the pending accept and the I/O of every
+    /// live connection. Connection owners observe the cancellation and end.
     pub fn cancel_io(&self) {
-        self.pipe.cancel_io();
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.pipe.is_cancelled()
+        self.canceled.store(true, Ordering::Release);
+        let pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for instance in pool
+            .idle
+            .iter()
+            .chain(pool.listening.iter())
+            .chain(pool.connected.values())
+        {
+            instance.cancel_io();
+        }
+        self.released.notify_all();
     }
 
-    pub fn accept_peer_pid(&self) -> Result<Option<u32>, SandboxError> {
-        let connection = match self.pipe.accept(None) {
-            Ok(connection) => connection,
-            Err(error) => {
+    pub fn is_cancelled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    /// Waits for the next client. `Ok(None)` means no client arrived in this
+    /// round (timeout, or the client left before it was served).
+    pub fn accept(self: &Arc<Self>) -> Result<Option<ControlConnection>, SandboxError> {
+        let instance = self.listening_instance()?;
+        let accepted = instance.accept(None);
+        let mut pool = self.lock_pool()?;
+        pool.listening = None;
+        match accepted {
+            Ok(connection) => {
                 if self.is_cancelled() {
-                    return Err(error);
+                    instance.cancel_io();
                 }
-                if error.win32_error.is_some_and(|code| {
-                    code == windows_sys::Win32::Foundation::WAIT_TIMEOUT
-                        || super::pipe::is_pipe_disconnect_code(code)
-                }) {
-                    self.pipe.disconnect()?;
+                let id = pool.next_connection;
+                pool.next_connection += 1;
+                pool.connected.insert(id, Arc::clone(&instance));
+                Ok(Some(ControlConnection {
+                    server: Arc::clone(self),
+                    id,
+                    pipe: instance,
+                    client_pid: connection.client_pid,
+                }))
+            }
+            Err(error) => {
+                let retryable = !self.is_cancelled()
+                    && error.win32_error.is_some_and(|code| {
+                        code == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                            || super::pipe::is_pipe_disconnect_code(code)
+                    });
+                if retryable && instance.disconnect().is_ok() {
+                    pool.idle.push(instance);
                     return Ok(None);
                 }
-                return Err(error);
+                // The instance is closed when dropped here; free its slot.
+                pool.created -= 1;
+                if retryable { Ok(None) } else { Err(error) }
             }
-        };
-        Ok(Some(connection.client_pid))
+        }
     }
-    pub fn authenticate_read_peer(&self, pid: u32) -> Result<ControlPeerIdentity, SandboxError> {
+
+    /// Takes an idle instance, or creates one while under the cap, and
+    /// records it as the listening instance so `cancel_io` can reach it.
+    fn listening_instance(&self) -> Result<Arc<NamedPipeServer>, SandboxError> {
+        let mut pool = self.lock_pool()?;
+        loop {
+            if self.is_cancelled() {
+                return Err(SandboxError::new(
+                    ErrorStage::Ipc,
+                    "ControlPipeServer",
+                    "control pipe is shutting down",
+                )
+                .with_win32_error(windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED));
+            }
+            if let Some(instance) = pool.idle.pop() {
+                pool.listening = Some(Arc::clone(&instance));
+                return Ok(instance);
+            }
+            if pool.created < MAX_CONTROL_CONNECTIONS {
+                let instance = Arc::new(NamedPipeServer::create_instance(
+                    &self.name,
+                    &self.sddl,
+                    false,
+                    MAX_CONTROL_CONNECTIONS,
+                )?);
+                pool.created += 1;
+                pool.listening = Some(Arc::clone(&instance));
+                return Ok(instance);
+            }
+            // Every instance serves a client. Wait for one to be returned.
+            pool = self
+                .released
+                .wait(pool)
+                .map_err(|_| control_pool_poisoned())?;
+        }
+    }
+
+    fn lock_pool(&self) -> Result<std::sync::MutexGuard<'_, InstancePool>, SandboxError> {
+        self.pool.lock().map_err(|_| control_pool_poisoned())
+    }
+
+    fn release(&self, id: u64) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(instance) = pool.connected.remove(&id) {
+            if !self.is_cancelled() && instance.disconnect().is_ok() {
+                pool.idle.push(instance);
+            } else {
+                // A failed disconnect leaves the instance unusable; free its
+                // slot. Other instances keep the pipe name owned.
+                pool.created -= 1;
+            }
+        }
+        self.released.notify_all();
+    }
+}
+
+/// One authenticated client connection. Its pipe instance returns to the
+/// server's pool when the connection is dropped.
+#[derive(Debug)]
+pub struct ControlConnection {
+    server: Arc<ControlPipeServer>,
+    id: u64,
+    pipe: Arc<NamedPipeServer>,
+    client_pid: u32,
+}
+
+impl ControlConnection {
+    pub fn client_pid(&self) -> u32 {
+        self.client_pid
+    }
+
+    pub fn authenticate_read_peer(&self) -> Result<ControlPeerIdentity, SandboxError> {
         // Capture the effective security context attached to the last message,
         // then restore broker identity before authorization or dispatch.
         let token = super::impersonation::capture_pipe_client(self.pipe.raw())?;
-        self.authenticator.authenticate_token(pid, token.raw())
+        self.server
+            .authenticator
+            .authenticate_token(self.client_pid, token.raw())
     }
 
+    /// Waits for the next request without a deadline: a connection ends when
+    /// the client closes its handle (including process exit) or the server
+    /// stops, not because the client is idle.
     pub fn read_frame(&self) -> Result<ControlFrame, SandboxError> {
-        let encoded = self.pipe.read_message()?;
+        let encoded = self.pipe.read_message_waiting(INFINITE)?;
         ControlFrame::decode(&encoded)
     }
 
@@ -107,10 +267,32 @@ impl ControlPipeServer {
         self.pipe
             .write_message(&ControlReplyFrame::new(sequence, request_id, reply).encode()?)
     }
+}
 
-    pub fn disconnect(&self) -> Result<(), SandboxError> {
-        self.pipe.disconnect()
+impl Drop for ControlConnection {
+    fn drop(&mut self) {
+        self.server.release(self.id);
     }
+}
+
+fn control_pool_poisoned() -> SandboxError {
+    SandboxError::new(
+        ErrorStage::Ipc,
+        "ControlPipeServer",
+        "control pipe pool is poisoned",
+    )
+}
+
+fn current_process_sid() -> Result<String, SandboxError> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(win32_error(
+            ErrorStage::Ipc,
+            "OpenProcessToken(control owner)",
+        ));
+    }
+    let token = unsafe { super::handles::OwnedHandle::from_raw(raw, "OpenProcessToken")? };
+    token_user_sid(token.raw())
 }
 
 impl ControlPeerAuthenticator {
@@ -172,6 +354,18 @@ pub(crate) fn token_user_sid(
     let bytes = token_information(token, TokenUser)?;
     let value = unsafe { &*(bytes.as_ptr() as *const TOKEN_USER) };
     sid_to_string(value.User.Sid)
+}
+
+/// The logon SID (`S-1-5-5-x-y`) of the token's logon session.
+pub(crate) fn token_logon_sid(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<String, SandboxError> {
+    let bytes = token_information(token, windows_sys::Win32::Security::TokenLogonSid)?;
+    let groups = unsafe { &*(bytes.as_ptr() as *const windows_sys::Win32::Security::TOKEN_GROUPS) };
+    if groups.GroupCount == 0 {
+        return Err(control_auth_error("token has no logon SID"));
+    }
+    sid_to_string(groups.Groups[0].Sid)
 }
 
 fn token_integrity_level(

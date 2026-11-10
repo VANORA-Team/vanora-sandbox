@@ -38,6 +38,9 @@ pub struct LocalGroupCapabilityProvisioner {
     account_sid: String,
     registry_path: Option<PathBuf>,
     leases: Mutex<BTreeMap<SessionId, GroupLease>>,
+    /// Serializes read-modify-write of the registry file by concurrent binds
+    /// and revokes.
+    registry_io: Mutex<()>,
 }
 
 impl LocalGroupCapabilityProvisioner {
@@ -57,6 +60,7 @@ impl LocalGroupCapabilityProvisioner {
             account_sid,
             registry_path: None,
             leases: Mutex::new(BTreeMap::new()),
+            registry_io: Mutex::new(()),
         })
     }
 
@@ -68,6 +72,12 @@ impl LocalGroupCapabilityProvisioner {
         let mut provider = Self::new(account_name, account_sid)?;
         provider.registry_path = Some(registry_path.as_ref().to_owned());
         Ok(provider)
+    }
+
+    fn lock_registry(&self) -> Result<std::sync::MutexGuard<'_, ()>, SandboxError> {
+        self.registry_io
+            .lock()
+            .map_err(|_| group_error("capability registry lock poisoned"))
     }
 }
 
@@ -83,13 +93,10 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
         let network_name = group_name(&keys.network_key);
 
         let mut created = Vec::new();
-        let workspace_sid = match ensure_group(&workspace_name) {
-            Ok((sid, was_created)) => {
-                created.push((workspace_name.clone(), was_created));
-                sid
-            }
-            Err(error) => return Err(error),
-        };
+        // The workspace group is a standing grant shared by every session of
+        // the workspace: a failed bind never deletes it, even if this call
+        // created it, because a concurrent bind may already be using it.
+        let workspace_sid = ensure_group(&workspace_name)?.0;
         let session_sid = match ensure_group(&session_name) {
             Ok((sid, was_created)) => {
                 created.push((session_name.clone(), was_created));
@@ -281,6 +288,7 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(Vec::new());
         };
+        let registry_guard = self.lock_registry()?;
         let mut registry = CapabilityRegistry::load_trusted(path)?;
         let stale = registry.stale(active_sessions);
         let stale_ids = stale
@@ -294,6 +302,8 @@ impl LocalGroupCapabilityProvisioner {
             registry.remove(record.session_id);
         }
         registry.write_atomic(path)?;
+        // Never hold the registry lock while taking the lease store.
+        drop(registry_guard);
         if !stale_ids.is_empty() {
             if let Ok(mut leases) = self.leases.lock() {
                 for session_id in &stale_ids {
@@ -318,7 +328,8 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(());
         };
-        let mut registry = CapabilityRegistry::load_trusted(path)?;
+        // Read the lease before taking the registry lock: `revoke` holds the
+        // lease store while it takes the registry lock.
         let bindings = self
             .leases
             .lock()
@@ -326,6 +337,8 @@ impl LocalGroupCapabilityProvisioner {
             .get(&session_id)
             .map(|lease| lease.bindings.clone())
             .ok_or_else(|| group_error("capability lease missing while persisting registry"))?;
+        let _registry = self.lock_registry()?;
+        let mut registry = CapabilityRegistry::load_trusted(path)?;
         let created_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| group_error("system clock is before UNIX epoch"))?
@@ -348,6 +361,7 @@ impl LocalGroupCapabilityProvisioner {
         let Some(path) = &self.registry_path else {
             return Ok(());
         };
+        let _registry = self.lock_registry()?;
         let mut registry = CapabilityRegistry::load_trusted(path)?;
         if let Some(record) = registry
             .leases
@@ -458,6 +472,16 @@ fn delete_group(group: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Resolves an account name to its SID string, or `None` when no account has
+/// that name. Unlike the provisioning helpers, this needs no elevation.
+pub fn lookup_local_account_sid(name: &str) -> Result<Option<String>, SandboxError> {
+    // ERROR_NONE_MAPPED: no account with this name.
+    match lookup_account_sid(name) {
+        Err(error) if error.win32_error == Some(1332) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 fn lookup_account_sid(name: &str) -> Result<String, SandboxError> {
     let name_wide = wide(name);
     let mut sid_size = 0u32;
@@ -475,7 +499,8 @@ fn lookup_account_sid(name: &str) -> Result<String, SandboxError> {
         );
     }
     if sid_size == 0 {
-        return Err(group_error("LookupAccountNameW returned no SID size"));
+        return Err(group_error("LookupAccountNameW returned no SID size")
+            .with_win32_error(unsafe { GetLastError() }));
     }
     let mut sid = vec![0u8; sid_size as usize];
     let mut domain = vec![0u16; domain_size as usize + 1];

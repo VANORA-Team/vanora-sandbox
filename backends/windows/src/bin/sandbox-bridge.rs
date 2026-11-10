@@ -32,11 +32,53 @@ struct Request {
     trusted_config: Option<String>,
     #[serde(default = "default_shell")]
     shell: String,
+    /// `safe.directory` values for sandboxed git. The host sends them only for
+    /// folders the user trusted.
+    #[serde(default)]
+    git_safe_directories: Vec<String>,
 }
 
 #[cfg(windows)]
 fn default_shell() -> String {
     "powershell".into()
+}
+
+/// The broker policy allows `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` only
+/// for `n` below this limit: a repository root and the repositories under it.
+#[cfg(windows)]
+const MAX_GIT_SAFE_DIRECTORIES: usize = 2;
+
+/// Returns git's command-scope configuration that marks `values` as
+/// `safe.directory`.
+///
+/// Sandboxed commands run as the sandbox account, so git refuses a repository
+/// that the user owns ("dubious ownership"). Git reads `safe.directory` only
+/// from protected configuration, which includes `GIT_CONFIG_COUNT`,
+/// `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`, and never from the
+/// repository's own config. `GIT_CONFIG_COUNT` is always set, so entries
+/// inherited from the host environment are ignored.
+#[cfg(windows)]
+fn git_safe_directory_environment(
+    values: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if values.len() > MAX_GIT_SAFE_DIRECTORIES {
+        return Err(format!(
+            "at most {MAX_GIT_SAFE_DIRECTORIES} git safe directories are supported"
+        ));
+    }
+    let mut environment = std::collections::BTreeMap::new();
+    for (index, value) in values.iter().enumerate() {
+        let path = value.strip_suffix("/*").unwrap_or(value);
+        if value.contains(['\0', '\r', '\n']) || !std::path::Path::new(path).is_absolute() {
+            return Err(format!(
+                "git safe directory must be an absolute path: {value}"
+            ));
+        }
+        environment.insert(format!("GIT_CONFIG_KEY_{index}"), "safe.directory".into());
+        environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.clone());
+    }
+    environment.insert("GIT_CONFIG_COUNT".into(), values.len().to_string());
+    Ok(environment)
 }
 
 #[cfg(windows)]
@@ -92,7 +134,7 @@ fn run(request: Request) -> Result<(), String> {
         .get("VANORA_SANDBOX_SHELL")
         .cloned()
         .unwrap_or(request.shell);
-    const ALLOWED_ENVIRONMENT: [&str; 7] = [
+    const ALLOWED_ENVIRONMENT: [&str; 8] = [
         "PATH",
         "PATHEXT",
         "SYSTEMROOT",
@@ -100,6 +142,8 @@ fn run(request: Request) -> Result<(), String> {
         "TEMP",
         "TMP",
         "CI",
+        // Set by the host only when its rustup home is a granted tool root.
+        "RUSTUP_HOME",
     ];
     options.environment = request
         .env
@@ -111,6 +155,9 @@ fn run(request: Request) -> Result<(), String> {
                     .any(|allowed| allowed.eq_ignore_ascii_case(name))
         })
         .collect();
+    options.environment.extend(git_safe_directory_environment(
+        &request.git_safe_directories,
+    )?);
     let shell_name = std::path::Path::new(&shell)
         .file_stem()
         .and_then(|value| value.to_str())
@@ -215,4 +262,38 @@ fn emit_cleanup_error(error: &agent_sandbox_frontend::host_client::HostError) {
 fn main() {
     eprintln!("sandbox-bridge is only available on Windows");
     std::process::exit(78);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::git_safe_directory_environment;
+
+    #[test]
+    fn git_safe_directories_become_command_scope_config() {
+        let environment =
+            git_safe_directory_environment(&["C:/Data/repo".into(), "C:/Data/repo/*".into()])
+                .unwrap();
+        assert_eq!(environment["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(environment["GIT_CONFIG_KEY_0"], "safe.directory");
+        assert_eq!(environment["GIT_CONFIG_VALUE_0"], "C:/Data/repo");
+        assert_eq!(environment["GIT_CONFIG_KEY_1"], "safe.directory");
+        assert_eq!(environment["GIT_CONFIG_VALUE_1"], "C:/Data/repo/*");
+    }
+
+    #[test]
+    fn untrusted_folders_reset_inherited_git_config() {
+        let environment = git_safe_directory_environment(&[]).unwrap();
+        assert_eq!(environment.len(), 1);
+        assert_eq!(environment["GIT_CONFIG_COUNT"], "0");
+    }
+
+    #[test]
+    fn git_safe_directories_are_absolute_and_bounded() {
+        assert!(git_safe_directory_environment(&["repo".into()]).is_err());
+        assert!(git_safe_directory_environment(&["*".into()]).is_err());
+        assert!(git_safe_directory_environment(&["C:/repo\n".into()]).is_err());
+        assert!(
+            git_safe_directory_environment(&["C:/a".into(), "C:/b".into(), "C:/c".into()]).is_err()
+        );
+    }
 }

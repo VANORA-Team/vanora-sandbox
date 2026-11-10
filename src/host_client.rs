@@ -757,6 +757,17 @@ fn build_environment(
     }
     let shell = EnvironmentSnapshot::capture(&policy);
     let mut private = crate::environment::private_session_paths(&options.cwd);
+    // rustup proxies such as `cargo.exe` only find toolchains through
+    // RUSTUP_HOME. A host may point it at a toolchain root that provisioning
+    // granted read access to; the OS ACL, not this value, decides access.
+    // Without an explicit override the workspace-local home stays in force.
+    if let Some(home) = options
+        .environment
+        .iter()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case("RUSTUP_HOME").then_some(value))
+    {
+        private.insert("RUSTUP_HOME".into(), home.clone());
+    }
     private.extend([
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -1031,6 +1042,33 @@ mod tests {
                 .stage,
             HostErrorStage::ToolNotFound
         );
+    }
+
+    #[test]
+    fn explicit_rustup_home_replaces_workspace_default_but_cargo_home_does_not() {
+        let profile = ResolvedProfile {
+            profile: "workspace".into(),
+            policy_id: "workspace-policy".into(),
+            policy_hash: "hash".into(),
+            allowed_environment: ["RUSTUP_HOME".into(), "CARGO_HOME".into()]
+                .into_iter()
+                .collect(),
+            environment_defaults: BTreeMap::new(),
+            runtime_path: vec![],
+        };
+        let mut options = RunOptions::new(r"C:\workspace");
+        let defaults = build_environment(&profile, &options).unwrap();
+        assert_eq!(defaults["RUSTUP_HOME"], r"C:\workspace\.rustup-home");
+        options
+            .environment
+            .insert("RUSTUP_HOME".into(), r"C:\Users\a\.rustup".into());
+        options
+            .environment
+            .insert("CARGO_HOME".into(), r"C:\Users\a\.cargo".into());
+        let overridden = build_environment(&profile, &options).unwrap();
+        assert_eq!(overridden["RUSTUP_HOME"], r"C:\Users\a\.rustup");
+        // Cargo writes its registry cache and lock under CARGO_HOME.
+        assert_eq!(overridden["CARGO_HOME"], r"C:\workspace\.cargo-home");
     }
 
     #[test]

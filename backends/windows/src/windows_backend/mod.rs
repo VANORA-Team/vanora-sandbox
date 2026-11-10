@@ -10,6 +10,7 @@ mod acl;
 mod app_container;
 mod control;
 mod coordinator;
+mod deny_write;
 mod desktop;
 mod firewall;
 mod handles;
@@ -31,12 +32,17 @@ mod wfp;
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
     AclSnapshot, AclTransaction, DENY_WRITE_PERMISSIONS, READ_ROOT_PERMISSIONS,
-    WORKSPACE_WRITE_PERMISSIONS, apply_app_container_write_root, apply_materialized_deny_read,
-    apply_materialized_deny_write, apply_read_root, apply_writable_root,
-    materialize_and_apply_deny_read, materialize_and_apply_deny_write, writable_root_acl_paths,
+    WORKSPACE_CHILD_PERMISSIONS, WORKSPACE_ROOT_PERMISSIONS, WORKSPACE_WRITE_PERMISSIONS,
+    apply_app_container_write_root, apply_materialized_deny_read, apply_materialized_deny_write,
+    apply_read_root, apply_writable_root, ensure_git_metadata_guard, ensure_parent_delete_guard,
+    ensure_persistent_workspace_grant, has_inheritable_allow_ace, materialize_and_apply_deny_read,
+    materialize_and_apply_deny_write, parent_delete_guard_is_current, workspace_grant_is_current,
+    writable_root_acl_paths,
 };
 pub use app_container::{AppContainerIdentity, AppContainerProcessSpec, AppContainerProfile};
-pub use control::{ControlPeerAuthenticator, ControlPipeServer};
+pub use control::{
+    ControlConnection, ControlPeerAuthenticator, ControlPipeServer, MAX_CONTROL_CONNECTIONS,
+};
 pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
     WindowsCoordinatorConfig,
@@ -45,7 +51,7 @@ pub use desktop::PrivateDesktop;
 pub use firewall::{FirewallRuleInventory, NetFwBackend};
 pub use handles::{OwnedHandle, OwnedSid};
 pub use job::{JobLimits, JobObject};
-pub use local_group::LocalGroupCapabilityProvisioner;
+pub use local_group::{LocalGroupCapabilityProvisioner, lookup_local_account_sid};
 pub use pipe::{NamedPipeClient, NamedPipeServer, NamedPipeSpec, PipeConnection};
 pub use process::{ProcessSpec, SpawnedProcess, reap_recorded_process};
 pub use profile::run_profile_guardian;

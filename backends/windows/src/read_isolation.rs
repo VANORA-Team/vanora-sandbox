@@ -74,7 +74,9 @@ pub struct ReadMaterialization {
 
 #[derive(Debug)]
 pub struct ReadIsolationMonitor {
-    stop: Arc<AtomicBool>,
+    /// Dropping the sender wakes the worker at once, so releasing a session
+    /// does not wait out the rest of a polling interval.
+    stop: Option<std::sync::mpsc::Sender<()>>,
     changed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -91,16 +93,14 @@ impl ReadIsolationMonitor {
             ));
         }
         let baseline = materialize_deny_read(&snapshot, &config)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let changed = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
         let worker_changed = Arc::clone(&changed);
         let worker = thread::spawn(move || {
-            while !worker_stop.load(Ordering::Acquire) {
-                thread::sleep(interval);
-                if worker_stop.load(Ordering::Acquire) {
-                    break;
-                }
+            // Any message or a dropped sender means stop.
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(interval)
+            {
                 match materialize_deny_read(&snapshot, &config) {
                     Ok(current) if current.deny_paths == baseline.deny_paths => {}
                     Ok(_) | Err(_) => {
@@ -111,7 +111,7 @@ impl ReadIsolationMonitor {
             }
         });
         Ok(Self {
-            stop,
+            stop: Some(stop),
             changed,
             worker: Some(worker),
         })
@@ -124,7 +124,7 @@ impl ReadIsolationMonitor {
 
 impl Drop for ReadIsolationMonitor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        drop(self.stop.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -135,28 +135,41 @@ pub fn materialize_deny_read(
     snapshot: &PolicySnapshot,
     config: &ReadMaterializerConfig,
 ) -> Result<ReadMaterialization, SandboxError> {
-    materialize_patterns(snapshot, &snapshot.policy.deny_read, config)
+    materialize_patterns(
+        snapshot,
+        &snapshot.policy.deny_read,
+        &snapshot.policy.read_roots,
+        config,
+    )
 }
 
 /// Materialize deny-write paths using the same bounded object scan as
 /// deny-read. Keeping one scanner prevents the two policy dimensions from
-/// disagreeing about reparse, hard-link and depth handling.
+/// disagreeing about reparse, hard-link and depth handling. Globs are expanded
+/// under the write roots only: elsewhere the sandbox cannot write anyway, and
+/// read roots such as the Windows directory are large.
 pub fn materialize_deny_write(
     snapshot: &PolicySnapshot,
     config: &ReadMaterializerConfig,
 ) -> Result<ReadMaterialization, SandboxError> {
-    materialize_patterns(snapshot, &snapshot.policy.deny_write, config)
+    materialize_patterns(
+        snapshot,
+        &snapshot.policy.deny_write,
+        &snapshot.policy.write_roots,
+        config,
+    )
 }
 
 fn materialize_patterns(
     snapshot: &PolicySnapshot,
     patterns: &[String],
+    scan_roots: &[String],
     config: &ReadMaterializerConfig,
 ) -> Result<ReadMaterialization, SandboxError> {
     if config.max_depth == 0 || config.max_entries == 0 {
         return Err(read_error("read materializer bounds must be non-zero"));
     }
-    let scan_roots = snapshot.policy.read_roots.clone();
+    let scan_roots = scan_roots.to_vec();
     let mut materialized = BTreeSet::new();
     for raw_pattern in patterns {
         let pattern = normalize_windows_path(raw_pattern)?;
@@ -217,7 +230,7 @@ fn scan_root(
     Ok(())
 }
 
-fn validate_object(path: &Path) -> Result<(), SandboxError> {
+pub(crate) fn validate_object(path: &Path) -> Result<(), SandboxError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| read_io_error("inspect deny-read object", error))?;
     if metadata.file_type().is_symlink() {

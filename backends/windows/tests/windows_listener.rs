@@ -285,10 +285,12 @@ fn listener_shutdown_waits_for_inflight_dispatch_before_releasing_handle() {
     let name = format!(r"\\.\pipe\sandbox-inflight-test-{}", Uuid::new_v4());
     let server = ControlPipeServer::create(&name, own_sid(), 1).unwrap();
     let (entered, in_dispatch) = mpsc::channel();
-    let (release, released) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    // Dispatch runs on connection threads, so its state must be shareable.
+    let released = std::sync::Mutex::new(released);
     let mut listener = ServiceControlListener::prepare(server, move |_, _| {
         entered.send(()).unwrap();
-        released.recv().unwrap();
+        released.lock().unwrap().recv().unwrap();
         Ok(ControlReply::Accepted)
     })
     .unwrap();

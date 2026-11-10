@@ -29,8 +29,13 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 static STATION_CONTEXT: Mutex<()> = Mutex::new(());
 static CONTEXT_VALID: AtomicBool = AtomicBool::new(true);
 const WINSTA_ALL_ACCESS: u32 = 0x000f_037f;
-// Winuser.h: read attributes, enumerate, private clipboard and global atoms.
-const WINSTA_PARTICIPANT: u32 = READ_CONTROL | 0x0127;
+// Winuser.h: read attributes, enumerate, private clipboard, global atoms and
+// WINSTA_EXITWINDOWS (0x40). user32 initialization fails with
+// STATUS_DLL_INIT_FAILED without exit-windows access to the process's window
+// station (verified with a restricted token on a private station). It only
+// concerns this session's private, noninteractive station, and the sandbox
+// token holds no shutdown privilege.
+const WINSTA_PARTICIPANT: u32 = READ_CONTROL | 0x0167;
 // Read/write objects, windows/menus, enumeration and hooks on this desktop only.
 // No journaling, desktop switching, deletion or ACL/owner management.
 const DESKTOP_PARTICIPANT: u32 = READ_CONTROL | 0x00cf;

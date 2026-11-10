@@ -163,6 +163,14 @@ pub trait CoordinatorBackend: Send + Sync {
             "backend does not support event polling",
         ))
     }
+    /// Waits up to `wait` for the next event; `Ok(None)` when none arrived.
+    fn wait_event(
+        &self,
+        session_id: SessionId,
+        _wait: std::time::Duration,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        self.poll_event(session_id)
+    }
     fn write_stdin(&self, _session_id: SessionId, _bytes: Vec<u8>) -> Result<(), SandboxError> {
         Err(SandboxError::new(
             ErrorStage::Ipc,
@@ -314,6 +322,14 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
 
     pub fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
         self.backend.poll_event(session_id)
+    }
+
+    pub fn wait_event(
+        &self,
+        session_id: SessionId,
+        wait: std::time::Duration,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        self.backend.wait_event(session_id, wait)
     }
 
     pub fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {

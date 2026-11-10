@@ -156,28 +156,39 @@ read_isolation_interval_ms
 - `START_PENDING`/`STOP_PENDING` 心跳线程，每秒递增 checkpoint；心跳在状态切换前显式 join，避免旧线程覆盖 Running/Stopped；
 - STOP/SHUTDOWN handler；
 - stop 时先停止 listener，再 grace terminate 所有 session，之后回收 coordinator、profile 和 persistent resources；
-- `health_check()` 轮询 profile guardian，且不会让健康检查阻塞已经获准的 control dispatch；
+- `health_check()` 轮询 profile guardian；它与 control dispatch 并发运行，只在 start/stop 持有 application 写锁时跳过；
 - 失败时保留启动失败、清理失败、SCM 状态失败等多个诊断事件。
 
 ### 4.4 认证控制管道
 
-控制管道由 `ControlPipeServer` 和 `ServiceControlListener` 组成。transport 层负责：
+控制管道由 `ControlPipeServer` 和 `ServiceControlListener` 组成，同时服务多个客户端（最多 `MAX_CONTROL_CONNECTIONS` = 64 条连接；超出的客户端在 `WaitNamedPipeW` 中等待）。transport 层负责：
 
-- 固定的 `\\.\pipe\...` 名称；
-- broker-owned SDDL；
-- message mode、overlapped I/O、1 MiB frame 上限、取消和断开处理；
+- 固定的 `\\.\pipe\...` 名称，由一个 pipe instance 池持有：第一个 instance 以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建；连接结束后 instance 断开并放回池中复用，直到 broker 停止才关闭，因此名称在 broker 运行期间始终归 broker 所有，其他进程无法抢注；
+- broker-owned SDDL：SYSTEM 和 broker 自身 SID 拥有完全访问（含创建 instance）；caller SID 只得到读、写数据和写属性（`0x0012018B`），不含 `FILE_APPEND_DATA`（即 `FILE_CREATE_PIPE_INSTANCE`），客户端不能给同名管道添加自己的 server instance 来截获其他客户端；客户端也只请求 `GENERIC_READ | FILE_WRITE_DATA`；
+- message mode、overlapped I/O、1 MiB frame 上限、取消和断开处理；读请求不设超时，连接只在客户端关闭句柄（包括进程退出）或 broker 停止时结束；
 - 从 named pipe 获取 client PID；
 - 根据 live token 读取 user SID 和 integrity level；
 - 只允许 provisioning 配置的 caller SID 和最低 integrity。
 
 listener 层负责：
 
+- accept 线程接受连接，每条连接在自己的线程上处理，一个慢请求或长轮询只占用它自己的连接；
 - 每条连接先要求 `Hello`；
 - client request sequence 严格递增；
-- `request_id` 不能重复，单连接最多保留 4096 个 request id；
+- `request_id` 在最近 1024 个请求内不能重复；sequence 已经拒绝重放，窗口只发现客户端复用 id，长时间运行的连接不会因请求数量被断开；
 - 同一连接中 peer SID/integrity 不能变化；
 - dispatch 错误封装为 `ControlReply::Error`，传输错误则断开连接；
-- service stop 时先取消 I/O，再等待 listener thread 退出。
+- 连接创建的 session 归该连接所有：连接因任何原因结束（客户端崩溃、被杀、断开或 broker 停止）时，未释放的 session 由 broker 释放，runner 进程树先被终止再回收 ACL、网络规则和 capability；
+- service stop 时先取消所有 I/O，释放各连接的 session，再等待所有连接线程和 accept 线程退出。
+
+application 以读写锁持有：control dispatch 在读锁下并发执行，start/stop 在 listener 停止后取写锁。coordinator 的锁划分如下：lease map 只在查找、插入、删除时持有；每个 session 有自己的锁，runner 启动、终止和 cleanup 只阻塞该 session；共享主机状态各有短锁：recovery journal、账户级 WFP filter 引用计数、ACL ledger、capability registry 文件和 window station 选择。持有这些短锁的代码不获取 session 锁。
+
+共享状态的开销按以下方式压缩，durability 和安全检查不变：
+
+- **recovery journal 采用 group commit。** coordinator 在启动恢复之后把 registry 保留在内存中（broker 是唯一写入者），锁只保护内存修改；文件写入（数据 flush 和 write-through rename）在锁外进行。写入进行中到达的修改由下一次写入一起落盘，每个调用者仍然等到包含自己修改的写入完成才返回；写入失败时，该次写入所含修改的调用者得到错误，修改留在内存中由下一次写入重试。
+- **WFP filter 在空闲时保留。** filter 只限制 sandbox 账户，而账户在 session 之间不运行任何进程，所以最后一个 session 结束后 plan 保持安装，下一个同 plan 的 session 无需 WFP 事务。需要不同 plan 的 session 先移除空闲 plan；service 停止时移除空闲 plan；崩溃后启动恢复移除所有残留 filter。
+- **每次 Spawn 的 filter 校验可以共享。** 每个 Spawn 仍然依赖一次在其请求到达之后才开始的校验；并发的 Spawn 复用同一次校验，一批并发 Spawn 最多两次 WFP 枚举。
+- **read-isolation monitor 停止时立即唤醒**，释放 session 不再等待剩余的轮询间隔（原先平均 0.5 秒）。
 
 ## 5. 控制协议与策略授权
 
@@ -216,7 +227,7 @@ JSON(ControlFrame)
 | `Resize` | 调整 ConPTY 尺寸 |
 | `Terminate` | 终止当前 workload |
 | `GetStatus` | 获取 session 状态 |
-| `ReadEvent` | 非阻塞拉取 runner event |
+| `ReadEvent` | 等待下一个 runner event，最多 500 ms；无事件时回复 `NoEvent`，客户端可立即再次请求而不空转 |
 | `ReleaseSession` | 释放 session 资源 |
 
 ### 5.2 Policy Catalog
@@ -314,7 +325,7 @@ verify_host
 - `read-roots-not-confined`；
 - `app-container-platform-read-grants`；
 - `mxc-provider-required`；
-- `strict-token-user32-compatibility-unverified`；
+- `world-writable-objects-writable`；
 - `shared-account-is-not-mutual-isolation`。
 
 ### 7.2 Bounded materialization
@@ -346,7 +357,16 @@ verify_host
 - 需要恢复的 legacy snapshot 没有 identity；
 - external administrator/GPO 修改了期望 DACL。
 
-writable root、parent delete guard、temp、AppContainer read/write grant 使用 shared ACL ledger：
+writable root 和父目录 delete guard 不进入 ledger，而是持久、先检查的 ACE：
+
+- writable root：workspace capability 组的两条显式允许 ACE，一条只作用于根本身（`READ | WRITE | EXECUTE`），一条 inherit-only（`READ | WRITE | EXECUTE | DELETE`）。根本身没有 `DELETE`，所有层级都没有 `FILE_DELETE_CHILD`。
+- 父目录：runtime 账户 SID 的非继承 `FILE_DELETE_CHILD` deny ACE，用不传播的 `SetFileSecurityW` 写入。
+- git 元数据：write root 下的 `.git` 目录（及 `.git` 文件指向、且位于 write root 内的 git 目录）得到 runtime 账户 SID 的可继承 deny-write ACE（与 denyWrite 同一掩码），`.git` 文件本身得到非继承 deny。沙箱内 git 仍可 `status`、`diff`、`log`；`add`、`commit` 等写 `.git` 的命令失败，由前端经用户批准在沙箱外运行。不能只保护 `config` 和 `hooks`：`add` 需要在 `.git` 顶层创建 `index.lock`，NTFS 上同一权限也允许创建 `commondir`，它把用户自己的 git 重定向到沙箱控制的 config。实测沙箱写入 `commondir` 后，用户的 `git status` 执行了沙箱设置的 `core.fsmonitor`。`.git` 是 reparse point 时拒绝 session。
+- session 创建时三者都已存在就不写 ACL。缺失或形状不符时，在进程内锁下一次写入（workspace 只传播一次）并回读验证。session release 和 recovery 不恢复它们；provisioner 在卸载或更换 workspace 时撤销。
+
+这样每条命令不再把继承 ACE 重新传播到 workspace 和父目录的整个子树。不授予 `FILE_DELETE_CHILD` 并保留父目录 guard 的原因：write-restricted token 检查 `DELETE` 和写权限时普通 SID 与 restricting SID 两遍都要通过，但 `FILE_DELETE_CHILD` 只检查普通 SID。runtime 账户是 workspace 组的常驻成员，workspace 组 SID 因此也是普通 SID。workspace 授权若含 `FILE_DELETE_CHILD`，沙箱可以删除带 deny-write 的子项；父目录上普通 SID（如 Authenticated Users 的完全控制）若含 `FILE_DELETE_CHILD`，沙箱可以删除或重命名 workspace 根。[`tests/windows_workspace_grant.rs`](tests/windows_workspace_grant.rs) 用真实 restricted token 覆盖这两种情况和跨 workspace 隔离。
+
+temp、AppContainer read/write grant，以及 SnapshotAcl 下的 denyRead/denyWrite ACE 使用 shared ACL ledger：
 
 ```text
 (path, capability/SID, permission) -> owner/refcount + original baseline + expected DACL
@@ -360,13 +380,20 @@ writable root、parent delete guard、temp、AppContainer read/write grant 使�
 
 `denyWrite` 已经接入实际执行：
 
-1. bounded materialize concrete paths；
-2. 捕获 object identity 和原始 DACL；
-3. 写 account SID 的 Deny Write/Delete ACE；
-4. 写入 recovery journal；
-5. 每次 Spawn 检测 concrete path 集合漂移；
-6. release/recovery 时逆序恢复；
-7. external ACL drift 或 object identity 不匹配时 fail-closed。
+1. 不存在的精确路径先建占位文件（见下文），再 materialize concrete paths；glob 只在 write roots 下展开，由 `DenyWriteIndex` 回答；
+2. 先把当前 DACL 写入 recovery journal（write-ahead），再通过 shared ACL ledger 写 account SID 的 deny ACE。掩码是 `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER`，不用 `FILE_GENERIC_WRITE`：后者含 `SYNCHRONIZE` 和 `READ_CONTROL`，几乎每次打开都请求 `SYNCHRONIZE`，拒绝它会让沙箱连读都读不了；
+3. 每次 Spawn 检测 concrete path 集合漂移；
+4. release/recovery 时由 ledger 计数，最后一个 session 才恢复。
+
+deny ACE 需要对象存在，所以 session 开始时不存在的路径原本不受保护：沙箱可以新建一个被拒绝的 `.env`，之后被用户的工具加载。`windows_backend/deny_write.rs` 补上这个缺口：
+
+- **精确路径的占位文件**：父目录存在、路径在 write root 内但对象不存在时，broker 在 session 开始前建一个空的隐藏文件（带 `:vanora-sandbox-sentinel` 流作标记），它随后像普通 deny 路径一样拿到 deny ACE，沙箱无法新建、覆盖、改名覆盖或删除它。占位文件按 session 计数共享，最后一个 session 结束且 deny ACE 释放后删除；有人写入过内容则保留内容，只去掉标记和隐藏属性。broker 崩溃留下的占位文件由下一个 session 按标记认领后删除。文件名按小写创建（policy 路径是大写）。
+- **glob 索引**：每个 (write root, glob 集合) 保留匹配集合，由 `ReadDirectoryChangesW` 目录监视器维护。首次使用全量扫描一次（实测 vanora workspace 705k 项约 8 s）；之后每个 session 只复查已知匹配是否还在、扫描新增或移入的名字（实测每条命令 0.56–1.0 s，无 glob 时 0.55 s）。缓冲区溢出或监视结束时回到全量扫描。reparse point 既不匹配也不跟随。
+- **隔离区**：进程树结束后，session 期间新出现的匹配（glob 匹配，以及父目录不存在、无法建占位的精确路径）移到 `state\quarantine\<session>\`，并在 `manifest.tsv` 记录原路径；无法移动时删除。按“session 期间新出现”判断，不按 owner：沙箱可以把用户拥有的文件改名到被拒绝的名字上。失败只写日志，不阻止其他资源释放。
+
+同一 policy 的并发 session 拒绝相同的路径，而 deny ACE 只针对共享的 sandbox 账户 SID。若每个 session 各自快照、各自恢复，先结束的 session 会恢复原始 DACL，去掉另一个仍在运行的 session 依赖的 deny。ledger 计数避免这一点。
+
+deny 条目落在用户持续编辑的文件上（编辑器经临时文件保存会替换对象），所以与 broker 自有 grant 不同：health check 不监视它们的 drift；最后一次释放只在对象和 DACL 仍与 broker 写入后完全一致时恢复 baseline，否则保持原样，最多留下针对 sandbox 账户自身的 deny，而不会覆盖用户自己的修改或让 lease 卡在 recovery。下一个 session 发现文件被替换时，会为新对象重新取 baseline 并重新写 deny。denyRead 走同一路径。
 
 ## 8. Windows 身份、profile 和进程
 
@@ -382,6 +409,7 @@ service 使用单独 sandbox 账户，不使用 ambient user fallback。账户�
 - broker 正常 stop 时配对 unload；
 - broker 被强杀时继续完成 unload；
 - 新 broker 启动时等待旧 guardian 退出并核对 lease 终态；
+- 旧 lease 未记录 unload 确认（例如关机时 guardian 被终止）但 owner 和 guardian 都已退出时，只在 `HKEY_USERS\<sid>` 仍加载时拒绝；hive 已卸载说明 unload 实际完成，lease 按已卸载处理；
 - guardian 健康丢失、profile lease 不可解释或 DACL drift 时阻止 readiness。
 
 ### 8.2 Restricted Token 和 AppContainer Token
@@ -391,10 +419,18 @@ Snapshot ACL 模式使用：
 ```text
 AccountToken
   -> CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)
-  -> account/workspace/session/temp/network restricting SIDs
+  -> account/workspace/session/temp/network/RESTRICTED(S-1-5-12)/Everyone(S-1-1-0) restricting SIDs
   -> token default DACL
   -> CreateProcessAsUserW
 ```
+
+write-restricted token 的写检查要求普通 SID 和 restricting SID 两遍都通过。Windows 把一些几乎所有程序都需要的写权限只授予 `Everyone`（或 `RESTRICTED`），所以没有它们时 `user32`、.NET、MSYS2 等无法启动。例如 session 0 的 `\BaseNamedObjects` 只允许 `Everyone` 创建对象，`KsecDD`、`CNG`、`Afd`、`NamedPipe` 等设备给 `Everyone` 读写、给 `RESTRICTED` 只读，MSYS2 自己创建的共享目录对象只授予 `Everyone`。因此：
+
+- `RESTRICTED` 和 `Everyone` 都加入 restricting SID（与 Codex 的 Windows sandbox 相同）。这是必要条件，不是可选放宽：按对象逐个给账户 SID 授予 `Everyone` 级访问需要修改系统设备 DACL，且仍无法覆盖 MSYS2 运行时创建的对象。
+- 代价（`world-writable-objects-writable` limitation）：沙箱可以写入任何已授予 `Everyone` 写权限的文件、注册表项和内核对象，与同一台机器上的普通进程相同。Windows 默认安装中这类位置很少；第三方软件可能添加。policy 的 `denyWrite` 可以覆盖已知的此类路径。
+- 未改变的部分：用户 profile、项目目录、系统目录等不授予 `Everyone` 写权限的位置仍然只读或不可见；`.env` 等 deny 条目仍有效；其他 session 的 workspace、session 和 temp SID 不在本 token 中。
+- window station participant 加入 `WINSTA_EXITWINDOWS`（见 8.3）。
+- session temp 目录授予 temp SID（restricting）和 broker 登录会话的 logon SID（只是普通 SID）。不能用账户 SID：它也是 restricting SID，会让一个 session 写入另一个 session 的 temp。
 
 专用账户通过 `LogonUserW(LOGON32_LOGON_BATCH)` 得到的句柄在进入 session
 provisioning 前读取 `TokenType` 并必须等于 `TokenPrimary`。Restricted Token 和
@@ -414,7 +450,7 @@ AppContainer 模式使用不带 legacy restricting SID 的 privilege-reduced sou
 
 每个 service session 创建独立、非交互的 Window Station 和 private Desktop，不修改 WinSta0，不调用 SwitchDesktop。station 和 desktop 都保存原始 DACL，并在 recovery/release 时恢复。
 
-Desktop participant ACL 只授予必要的窗口、菜单、消息、clipboard/global atom 权限，不授予 screen-read、desktop switching、DELETE、WRITE_DAC 或 WRITE_OWNER。AppContainer package SID 需要时额外加入 participant ACL。
+Desktop participant ACL 只授予必要的窗口、菜单、消息、clipboard/global atom 权限，不授予 screen-read、desktop switching、DELETE、WRITE_DAC 或 WRITE_OWNER。window station participant 另含 `WINSTA_EXITWINDOWS`：没有它 `user32` 初始化以 `STATUS_DLL_INIT_FAILED` 失败（已用 restricted token 在 private station 上验证）；它只作用于该 session 自己的非交互 station，且 sandbox token 没有关机特权。AppContainer package SID 需要时额外加入 participant ACL。
 
 ### 8.4 Job、stdio 和 ConPTY
 
@@ -462,7 +498,7 @@ plan version + account SID + network mode + loopback ports + allow_local_binding
 - verify 覆盖 provider、layer、sublayer、SID、action、weight、条件和 flags；
 - WFP 使用 non-dynamic engine，broker crash 不会在 Job descendants 退出前自动撤销 deny。
 
-同一账户同一计划可以共享 prefix；同一账户的冲突网络计划并发时拒绝。release 只在最后一个引用消失后删除 prefix。startup 会按 provider namespace 枚举并清理 stale filters/sublayers，保留 active prefix 和其他 provider 的对象。
+同一账户同一计划可以共享 prefix；同一账户的冲突网络计划并发时拒绝。coordinator 对每个 prefix 计数使用者；最后一个引用消失后 prefix 保持安装（只限制空闲的 sandbox 账户），直到另一个 plan 需要应用或 service 停止时才删除。startup 会按 provider namespace 枚举并清理 stale filters/sublayers，保留 active prefix 和其他 provider 的对象。
 
 `NetFwBackend` 保留 profile 检查、旧 Defender group/name 枚举和 legacy cleanup，不再作为新网络 enforcement 的主路径。
 
@@ -615,10 +651,12 @@ JSON(IpcFrame)
 1. **默认严格读取隔离未完成**：Snapshot ACL 不把所有 read roots 变成 object-level confinement；deny glob 和动态对象仍然是 bounded snapshot 语义。
 2. **AppContainer 仍是 partial**：平台默认 read grants 可能超过 policy；最小 staged LPAC child 已验证，但 `cmd.exe` 等系统依赖必须显式 stage；MXC provider 未安装时只能拒绝。
 3. **同一专用账户不是互不信任隔离**：同账户的多个 session 共享账户身份，capability/ACL/Job 可以隔离资源，但不能把同一账户下的主体当成相互不信任的安全域。
-4. **严格 token GUI 兼容性仍有限**：普通 AppContainer GUI/CNG 路径已有证据，Restricted Token 的完整 session 0 GUI compatibility 仍标记为 unsupported/未验证。
+4. **Everyone 可写的位置对沙箱可写**：Restricted Token 把 `Everyone` 列为 restricting SID，以便 `user32`、PowerShell 和 Git Bash 启动；授予 `Everyone` 写权限的文件、注册表项和对象对沙箱可写，需要用 `denyWrite` 覆盖。
 5. **网络仍受主机策略影响**：企业 GPO、其他 provider 的 hard permit、IPv6 host policy、外部 NIC 和低盒代理流量组合必须在目标主机单独验收。
 6. **provisioning 不是安装器**：账户创建、密码轮换、profile/目录初始 ACL、WFP BFE 环境、catalog 发布和管理员权限仍需要受保护的部署流程。
 7. **跨进程并发和外部修改仍需运行态策略**：control client 断开、长时间未消费 ReadEvent、外部管理员同时修改 ACL/WFP/loopback 列表时，需要监控和告警配套。
+8. **新出现的 glob 匹配在命令结束前存在**：它们在进程树结束后才被移到隔离区，期间用户自己的工具（IDE、带 watch 的 dev server）可能读到；同一时间由用户新建的匹配也会被移走。精确路径用占位文件阻止创建，没有这个窗口。
+9. **写 `.git` 的 git 命令需要在沙箱外运行**：沙箱外批准执行的 `git commit` 会运行位于工作区内、沙箱可写的 hook（例如 husky 的 `.husky/`）。
 
 ## 14. 验证和证据
 

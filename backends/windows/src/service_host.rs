@@ -1,8 +1,9 @@
 //! Windows Service Control Manager lifecycle host.
 
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
@@ -22,13 +23,16 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
+use crate::api::SessionId;
 use crate::control::{ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply};
 use crate::error::{ErrorStage, SandboxError};
 use crate::service_diagnostics::{ServiceDiagnostics, ServiceEvent};
 use crate::service_state::ServiceLifecycle;
-use crate::windows_backend::ControlPipeServer;
+use crate::windows_backend::{ControlConnection, ControlPipeServer};
 
-static APPLICATION: OnceLock<Mutex<Option<Box<dyn ServiceApplication>>>> = OnceLock::new();
+/// Control connections dispatch concurrently under the read side; only
+/// start/stop take the write side, after the listener has been joined.
+static APPLICATION: OnceLock<RwLock<Option<Box<dyn ServiceApplication>>>> = OnceLock::new();
 static CONTROL: OnceLock<Mutex<Option<Sender<ServiceControl>>>> = OnceLock::new();
 static CONFIG: OnceLock<ServiceHostConfig> = OnceLock::new();
 
@@ -42,19 +46,113 @@ pub struct ServiceHostConfig {
     pub control_min_integrity_level: u32,
 }
 
-pub trait ServiceApplication: Send {
+/// `handle_control` and `release_abandoned_session` run concurrently on
+/// connection threads; implementations synchronize their own shared state.
+pub trait ServiceApplication: Send + Sync {
     fn start(&mut self) -> Result<(), SandboxError>;
     fn stop(&mut self) -> Result<(), SandboxError>;
     fn health_check(&self) -> Result<(), SandboxError> {
         Ok(())
     }
     fn handle_control(
-        &mut self,
+        &self,
         _peer: &ControlPeerIdentity,
         _frame: ControlFrame,
     ) -> Result<ControlReply, SandboxError> {
         Err(service_error("service application has no control adapter"))
     }
+    /// Releases a session whose creating connection ended without releasing
+    /// it, so a crashed or killed client leaves no runner behind.
+    fn release_abandoned_session(
+        &self,
+        _peer: &ControlPeerIdentity,
+        _session_id: SessionId,
+    ) -> Result<(), SandboxError> {
+        Ok(())
+    }
+}
+
+/// Request handling shared by all control connections.
+pub trait ControlDispatch: Send + Sync + 'static {
+    fn dispatch(
+        &self,
+        peer: &ControlPeerIdentity,
+        frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError>;
+    /// Called after a connection ends, once per session it created and did
+    /// not release.
+    fn release_abandoned(&self, _peer: &ControlPeerIdentity, _session_id: SessionId) {}
+}
+
+impl<F> ControlDispatch for F
+where
+    F: Fn(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn dispatch(
+        &self,
+        peer: &ControlPeerIdentity,
+        frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError> {
+        self(peer, frame)
+    }
+}
+
+/// Dispatch into an application owned by a sidecar.
+struct SidecarDispatch(Arc<RwLock<crate::windows_backend::ProvisionedServiceApplication>>);
+
+impl ControlDispatch for SidecarDispatch {
+    fn dispatch(
+        &self,
+        peer: &ControlPeerIdentity,
+        frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError> {
+        self.0
+            .read()
+            .map_err(|_| service_error("sidecar application lock poisoned"))?
+            .handle_control(peer, frame)
+    }
+
+    fn release_abandoned(&self, peer: &ControlPeerIdentity, session_id: SessionId) {
+        if let Ok(application) = self.0.read() {
+            let _ = application.release_abandoned_session(peer, session_id);
+        }
+    }
+}
+
+/// Dispatch into the SCM-hosted application.
+struct ServiceDispatch;
+
+impl ControlDispatch for ServiceDispatch {
+    fn dispatch(
+        &self,
+        peer: &ControlPeerIdentity,
+        frame: ControlFrame,
+    ) -> Result<ControlReply, SandboxError> {
+        with_application(|application| application.handle_control(peer, frame))
+    }
+
+    fn release_abandoned(&self, peer: &ControlPeerIdentity, session_id: SessionId) {
+        let _ =
+            with_application(|application| application.release_abandoned_session(peer, session_id));
+    }
+}
+
+fn with_application<T>(
+    operation: impl FnOnce(&dyn ServiceApplication) -> Result<T, SandboxError>,
+) -> Result<T, SandboxError> {
+    let application = APPLICATION
+        .get()
+        .ok_or_else(|| service_error("service application missing"))?
+        .read()
+        .map_err(|_| service_error("service application lock poisoned"))?;
+    operation(
+        application
+            .as_deref()
+            .ok_or_else(|| service_error("service application missing"))?,
+    )
 }
 
 /// Run the provisioned broker as a sidecar bound to a private pipe. The
@@ -78,11 +176,11 @@ pub fn run_sidecar(
         .control_user_sid
         .clone()
         .ok_or_else(|| service_error("sidecar provisioning must specify control_user_sid"))?;
-    let application = Arc::new(Mutex::new(
+    let application = Arc::new(RwLock::new(
         crate::windows_backend::ProvisionedServiceApplication::from_config(config.clone())?,
     ));
     application
-        .lock()
+        .write()
         .map_err(|_| service_error("sidecar application lock poisoned"))?
         .start()?;
     let server = ControlPipeServer::create(
@@ -90,20 +188,17 @@ pub fn run_sidecar(
         allowed_sid,
         config.control_min_integrity_level,
     )?;
-    let application_for_dispatch = Arc::clone(&application);
-    let mut listener = ServiceControlListener::prepare(server, move |peer, frame| {
-        application_for_dispatch
-            .lock()
-            .map_err(|_| service_error("sidecar application lock poisoned"))?
-            .handle_control(peer, frame)
-    })?;
+    let mut listener = ServiceControlListener::prepare_dispatch(
+        server,
+        SidecarDispatch(Arc::clone(&application)),
+    )?;
     listener.activate()?;
     while !listener.is_finished() && parent_is_alive(parent_pid) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let listener_error = listener.stop().err();
     let stop_error = application
-        .lock()
+        .write()
         .map_err(|_| service_error("sidecar application lock poisoned"))?
         .stop()
         .err();
@@ -405,7 +500,7 @@ pub fn run_service(
 ) -> Result<(), SandboxError> {
     validate_service_name(&config.service_name)?;
     APPLICATION
-        .set(Mutex::new(Some(application)))
+        .set(RwLock::new(Some(application)))
         .map_err(|_| service_error("service application was already installed"))?;
     CONFIG
         .set(config.clone())
@@ -474,7 +569,7 @@ fn start_application_transaction<T>(
 fn stop_application(diagnostics: &ServiceDiagnostics) -> Result<(), SandboxError> {
     let result = APPLICATION
         .get()
-        .and_then(|application| application.lock().ok())
+        .and_then(|application| application.write().ok())
         .and_then(|mut application| application.as_mut().map(|application| application.stop()))
         .unwrap_or_else(|| Err(service_error("service application missing during cleanup")));
     if let Err(error) = &result {
@@ -532,7 +627,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     let mut start_result = APPLICATION
         .get()
-        .and_then(|application| application.lock().ok())
+        .and_then(|application| application.write().ok())
         .and_then(|mut application| {
             application.as_mut().map(|application| {
                 start_application_transaction(application.as_mut(), &diagnostics, || {
@@ -546,7 +641,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                                 sid,
                                 config.control_min_integrity_level,
                             )?;
-                            ServiceControlListener::prepare(server, dispatch_control_frame)
+                            ServiceControlListener::prepare_dispatch(server, ServiceDispatch)
                                 .map(Some)
                         }
                         (None, None) => Ok(None),
@@ -696,38 +791,25 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
 }
 
-fn dispatch_control_frame(
-    peer: &ControlPeerIdentity,
-    frame: ControlFrame,
-) -> Result<ControlReply, SandboxError> {
-    APPLICATION
-        .get()
-        .and_then(|application| application.lock().ok())
-        .and_then(|mut application| {
-            application
-                .as_mut()
-                .map(|application| application.handle_control(peer, frame))
-        })
-        .unwrap_or_else(|| Err(service_error("service application missing")))
-}
-
 fn poll_application_health(
-    application: &Mutex<Option<Box<dyn ServiceApplication>>>,
+    application: &RwLock<Option<Box<dyn ServiceApplication>>>,
 ) -> Result<(), SandboxError> {
-    match application.try_lock() {
+    match application.try_read() {
         Ok(application) => application
             .as_ref()
             .ok_or_else(|| service_error("service application is missing"))?
             .health_check(),
-        Err(std::sync::TryLockError::WouldBlock) => Ok(()), // An admitted dispatch owns the adapter; never stall STOP polling.
+        // Start or stop owns the application; never stall STOP polling.
+        Err(std::sync::TryLockError::WouldBlock) => Ok(()),
         Err(std::sync::TryLockError::Poisoned(_)) => {
             Err(service_error("service application health lock poisoned"))
         }
     }
 }
 
-/// Owns the listener thread and its handle through shutdown. Prepared listeners
-/// cannot dispatch requests until the host explicitly activates them.
+/// Owns the accept thread, and through it every connection thread, until
+/// shutdown. Prepared listeners cannot dispatch requests until the host
+/// explicitly activates them.
 pub struct ServiceControlListener {
     server: Option<Arc<ControlPipeServer>>,
     worker: Option<std::thread::JoinHandle<Result<(), SandboxError>>>,
@@ -735,14 +817,25 @@ pub struct ServiceControlListener {
 }
 
 impl ServiceControlListener {
+    /// Prepares a listener whose requests are handled by `dispatch`, called
+    /// concurrently from every connection thread.
     pub fn prepare(
         server: ControlPipeServer,
-        dispatch: impl FnMut(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>
+        dispatch: impl Fn(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>
         + Send
+        + Sync
         + 'static,
+    ) -> Result<Self, SandboxError> {
+        Self::prepare_dispatch(server, dispatch)
+    }
+
+    pub fn prepare_dispatch(
+        server: ControlPipeServer,
+        dispatch: impl ControlDispatch,
     ) -> Result<Self, SandboxError> {
         let server = Arc::new(server);
         let worker_server = Arc::clone(&server);
+        let dispatch: Arc<dyn ControlDispatch> = Arc::new(dispatch);
         let (activation, activated) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("sandbox-control".into())
@@ -804,105 +897,151 @@ impl Drop for ServiceControlListener {
     }
 }
 
+/// Accepts clients until the server is cancelled. Each connection is served on
+/// its own thread, so a long-polling or slow client never delays another.
+/// Before returning, cancels every connection and joins its thread, so no
+/// dispatch outlives the listener.
 fn run_control_server(
-    server: &ControlPipeServer,
-    mut dispatch: impl FnMut(&ControlPeerIdentity, ControlFrame) -> Result<ControlReply, SandboxError>,
+    server: &Arc<ControlPipeServer>,
+    dispatch: Arc<dyn ControlDispatch>,
 ) -> Result<(), SandboxError> {
-    while !server.is_cancelled() {
-        let client_pid = match server.accept_peer_pid() {
-            Ok(Some(peer)) => peer,
-            Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-            Err(_) if server.is_cancelled() => break,
-            Err(error) => return Err(error),
-        };
-        let mut last_sequence = 0u64;
-        let mut reply_sequence = 1u64;
-        let mut hello_seen = false;
-        let mut request_ids = std::collections::BTreeSet::new();
-        let mut first_identity: Option<ControlPeerIdentity> = None;
-        while !server.is_cancelled() {
-            let frame = match server.read_frame() {
-                Ok(frame) => frame,
-                Err(_) => break,
-            };
-            let peer = match server.authenticate_read_peer(client_pid) {
-                Ok(peer) => peer,
-                Err(_) => break,
-            };
-            if let Some(first) = &first_identity {
-                if first.user_sid != peer.user_sid || first.integrity_level != peer.integrity_level
-                {
-                    break;
-                }
-            } else {
-                first_identity = Some(peer.clone());
-            }
-            if server.is_cancelled() {
-                break;
-            }
-            let request_id = frame.request_id;
-            let request_budget_exceeded = request_ids.len() >= 4_096;
-            let result = if frame.sequence <= last_sequence {
-                Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ControlServer",
-                    "control sequence is duplicated or out of order",
-                ))
-            } else if request_budget_exceeded {
-                Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ControlServer",
-                    "control connection exceeded the request-id budget",
-                ))
-            } else if !request_ids.insert(request_id) {
-                Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ControlServer",
-                    "control request id was replayed",
-                ))
-            } else if !hello_seen && !matches!(&frame.message, ControlMessage::Hello { .. }) {
-                Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ControlServer",
-                    "control Hello is required before service requests",
-                ))
-            } else if hello_seen && matches!(&frame.message, ControlMessage::Hello { .. }) {
-                Err(SandboxError::new(
-                    ErrorStage::Ipc,
-                    "ControlServer",
-                    "control Hello may only be sent once",
-                ))
-            } else {
-                last_sequence = frame.sequence;
-                if matches!(&frame.message, ControlMessage::Hello { .. }) {
-                    hello_seen = true;
-                }
-                if server.is_cancelled() {
-                    break;
-                }
-                dispatch(&peer, frame)
-            };
-            let reply = match result {
-                Ok(reply) => reply,
-                Err(error) => ControlReply::Error(error),
-            };
-            if server
-                .write_reply(reply_sequence, request_id, reply)
-                .is_err()
-            {
-                break;
-            }
-            if request_budget_exceeded {
-                break;
-            }
-            reply_sequence = reply_sequence.saturating_add(1);
+    let mut connections: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let result = loop {
+        if server.is_cancelled() {
+            break Ok(());
         }
-        server.disconnect()?;
+        let (finished, running): (Vec<_>, Vec<_>) = connections
+            .into_iter()
+            .partition(std::thread::JoinHandle::is_finished);
+        connections = running;
+        for handle in finished {
+            let _ = handle.join();
+        }
+        let connection = match server.accept() {
+            Ok(Some(connection)) => connection,
+            Ok(None) => continue,
+            Err(_) if server.is_cancelled() => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        let dispatch = Arc::clone(&dispatch);
+        match std::thread::Builder::new()
+            .name("sandbox-control-connection".into())
+            .spawn(move || serve_connection(connection, dispatch.as_ref()))
+        {
+            Ok(handle) => connections.push(handle),
+            // The connection was dropped with the closure; its client sees
+            // the pipe close and the instance returns to the pool.
+            Err(_) => continue,
+        }
+    };
+    server.cancel_io();
+    for handle in connections {
+        let _ = handle.join();
     }
-    Ok(())
+    result
+}
+
+/// Sequence numbers already reject replays within a connection; the request
+/// id window only catches a client reusing an id with a fresh sequence. It
+/// is bounded so a long-lived connection never runs out of request ids.
+const REQUEST_ID_WINDOW: usize = 1_024;
+
+fn serve_connection(connection: ControlConnection, dispatch: &dyn ControlDispatch) {
+    let mut last_sequence = 0u64;
+    let mut reply_sequence = 1u64;
+    let mut hello_seen = false;
+    let mut recent_ids = VecDeque::with_capacity(REQUEST_ID_WINDOW);
+    let mut recent_id_set = HashSet::with_capacity(REQUEST_ID_WINDOW);
+    let mut first_identity: Option<ControlPeerIdentity> = None;
+    // Sessions this connection created and has not released. They belong to
+    // the connection: when it ends for any reason, they are released.
+    let mut owned_sessions = BTreeSet::new();
+    // A read error is the end of the connection: the client closed its
+    // handle, its process exited, or the server is stopping.
+    while let Ok(frame) = connection.read_frame() {
+        let peer = match connection.authenticate_read_peer() {
+            Ok(peer) => peer,
+            Err(_) => break,
+        };
+        if let Some(first) = &first_identity {
+            if first.user_sid != peer.user_sid || first.integrity_level != peer.integrity_level {
+                break;
+            }
+        } else {
+            first_identity = Some(peer.clone());
+        }
+        let request_id = frame.request_id;
+        let result = if frame.sequence <= last_sequence {
+            Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ControlServer",
+                "control sequence is duplicated or out of order",
+            ))
+        } else if recent_id_set.contains(&request_id) {
+            Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ControlServer",
+                "control request id was replayed",
+            ))
+        } else if !hello_seen && !matches!(&frame.message, ControlMessage::Hello { .. }) {
+            Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ControlServer",
+                "control Hello is required before service requests",
+            ))
+        } else if hello_seen && matches!(&frame.message, ControlMessage::Hello { .. }) {
+            Err(SandboxError::new(
+                ErrorStage::Ipc,
+                "ControlServer",
+                "control Hello may only be sent once",
+            ))
+        } else {
+            last_sequence = frame.sequence;
+            recent_id_set.insert(request_id);
+            recent_ids.push_back(request_id);
+            if recent_ids.len() > REQUEST_ID_WINDOW {
+                if let Some(oldest) = recent_ids.pop_front() {
+                    recent_id_set.remove(&oldest);
+                }
+            }
+            if matches!(&frame.message, ControlMessage::Hello { .. }) {
+                hello_seen = true;
+            }
+            let creates_session = matches!(&frame.message, ControlMessage::CreateSession { .. });
+            let releases_session = match &frame.message {
+                ControlMessage::ReleaseSession { session_id } => Some(*session_id),
+                _ => None,
+            };
+            let result = dispatch.dispatch(&peer, frame);
+            if let (true, Ok(ControlReply::Session(session))) = (creates_session, &result) {
+                owned_sessions.insert(session.session_id);
+            }
+            // The application forgets a session as soon as release starts,
+            // even if cleanup later fails and leaves recovery to the broker.
+            if let Some(session_id) = releases_session {
+                owned_sessions.remove(&session_id);
+            }
+            result
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => ControlReply::Error(error),
+        };
+        if connection
+            .write_reply(reply_sequence, request_id, reply)
+            .is_err()
+        {
+            break;
+        }
+        reply_sequence = reply_sequence.saturating_add(1);
+    }
+    // Return the pipe instance before the potentially slow session cleanup.
+    drop(connection);
+    if let Some(peer) = first_identity {
+        for session_id in owned_sessions {
+            dispatch.release_abandoned(&peer, session_id);
+        }
+    }
 }
 
 unsafe extern "system" fn service_handler(
@@ -1083,23 +1222,45 @@ mod tests {
             .unwrap();
         assert_eq!(pump.finish().unwrap_err().win32_error, Some(6));
     }
-    #[test]
-    fn health_failure_is_observed_without_waiting_on_an_active_dispatch() {
-        struct BrokenProfile;
-        impl ServiceApplication for BrokenProfile {
-            fn start(&mut self) -> Result<(), SandboxError> {
-                Ok(())
-            }
-            fn stop(&mut self) -> Result<(), SandboxError> {
-                Ok(())
-            }
-            fn health_check(&self) -> Result<(), SandboxError> {
-                Err(service_error("profile guardian lost").with_win32_error(6))
-            }
+    struct BrokenProfile;
+    impl ServiceApplication for BrokenProfile {
+        fn start(&mut self) -> Result<(), SandboxError> {
+            Ok(())
         }
-        let application: Arc<Mutex<Option<Box<dyn ServiceApplication>>>> =
-            Arc::new(Mutex::new(Some(Box::new(BrokenProfile))));
-        let dispatch = application.lock().unwrap();
+        fn stop(&mut self) -> Result<(), SandboxError> {
+            Ok(())
+        }
+        fn health_check(&self) -> Result<(), SandboxError> {
+            Err(service_error("profile guardian lost").with_win32_error(6))
+        }
+    }
+
+    #[test]
+    fn health_failure_is_observed_while_dispatches_hold_the_application() {
+        let application: Arc<RwLock<Option<Box<dyn ServiceApplication>>>> =
+            Arc::new(RwLock::new(Some(Box::new(BrokenProfile))));
+        let dispatch = application.read().unwrap();
+        let copy = Arc::clone(&application);
+        let (sender, receiver) = mpsc::channel();
+        let worker =
+            std::thread::spawn(move || sender.send(poll_application_health(&copy)).unwrap());
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .unwrap_err()
+                .win32_error,
+            Some(6)
+        );
+        drop(dispatch);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn health_poll_never_waits_on_start_or_stop() {
+        let application: Arc<RwLock<Option<Box<dyn ServiceApplication>>>> =
+            Arc::new(RwLock::new(Some(Box::new(BrokenProfile))));
+        let lifecycle = application.write().unwrap();
         let copy = Arc::clone(&application);
         let (sender, receiver) = mpsc::channel();
         let worker =
@@ -1110,7 +1271,7 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
-        drop(dispatch);
+        drop(lifecycle);
         worker.join().unwrap();
         assert_eq!(
             poll_application_health(&application)

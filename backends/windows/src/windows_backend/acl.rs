@@ -7,14 +7,16 @@ use uuid::Uuid;
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+    REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
+    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, NO_INHERITANCE, OBJECT_INHERIT_ACE,
-    PSID,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
+    INHERITED_ACE, InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl,
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -22,8 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
-    OPEN_EXISTING, READ_CONTROL,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileAttributesW,
+    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 
 use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
@@ -41,10 +44,30 @@ pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
     | FILE_DELETE_CHILD
     | DELETE;
 
+/// What a workspace capability may do to the workspace root itself: read, write
+/// and add entries, but not delete the root or delete entries through it.
+pub const WORKSPACE_ROOT_PERMISSIONS: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+/// What a workspace capability inherits on everything below the root. An entry
+/// is deleted through its own DELETE right; FILE_DELETE_CHILD is withheld (see
+/// [`ensure_persistent_workspace_grant`]).
+pub const WORKSPACE_CHILD_PERMISSIONS: u32 = WORKSPACE_ROOT_PERMISSIONS | DELETE;
+
 /// Read-only access inherited by an AppContainer-compatible identity.
 pub const READ_ROOT_PERMISSIONS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 /// Write/delete operations denied to the sandbox account for denyWrite paths.
-pub const DENY_WRITE_PERMISSIONS: u32 = FILE_GENERIC_WRITE | FILE_DELETE_CHILD | DELETE;
+///
+/// Not `FILE_GENERIC_WRITE`: it also carries `SYNCHRONIZE` and `READ_CONTROL`.
+/// Nearly every open requests `SYNCHRONIZE` for synchronous I/O, so denying it
+/// kept the sandbox from even reading a denyWrite file.
+pub const DENY_WRITE_PERMISSIONS: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclSnapshot {
@@ -88,6 +111,56 @@ fn shared_acl_ledger() -> &'static Mutex<BTreeMap<String, SharedAclEntry>> {
     SHARED_ACL_LEDGER.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Ledger keys of account-scoped deny ACEs carry this prefix. Deny entries sit
+/// on user files that the user keeps editing (an editor that saves through a
+/// temporary file replaces the object), so they differ from broker-owned
+/// grants in two ways: the health check does not watch them for drift, and
+/// the last release restores the baseline only when the object and its DACL
+/// are still exactly what the broker left. Otherwise the DACL is left alone:
+/// the worst leftover is a deny for the sandbox account itself, while a
+/// restore could overwrite the user's own change.
+const DENY_GRANT_PREFIX: &str = "deny:";
+
+pub(crate) fn is_deny_grant_key(key: &str) -> bool {
+    key.starts_with(DENY_GRANT_PREFIX)
+}
+
+/// The account-scoped deny ACEs a session places on its policy's deny paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenyKind {
+    Read,
+    Write,
+}
+
+/// Places one deny ACE per path through the shared ledger. Sessions with the
+/// same policy deny the same paths; the ledger counts them so that a session
+/// releasing early cannot strip the deny another live session relies on.
+pub(crate) fn acquire_shared_deny(
+    paths: &[String],
+    owner: Uuid,
+    account_sid: &str,
+    kind: DenyKind,
+) -> Result<Vec<SharedAclGrant>, SandboxError> {
+    let (permissions, label) = match kind {
+        DenyKind::Read => (FILE_GENERIC_READ, "deny-read"),
+        DenyKind::Write => (DENY_WRITE_PERMISSIONS, "deny-write"),
+    };
+    let mut grants = Vec::with_capacity(paths.len());
+    for path in paths {
+        let key = format!("{DENY_GRANT_PREFIX}{owner}:{account_sid}:{permissions:08x}");
+        match acquire_shared_acl_with_key(path, key, || {
+            apply_deny(path, account_sid, permissions, label)
+        }) {
+            Ok(grant) => grants.push(grant),
+            Err(error) => {
+                let _ = release_shared_writable_root(&grants);
+                return Err(error);
+            }
+        }
+    }
+    Ok(grants)
+}
+
 pub(crate) fn acquire_shared_acl(
     path: &str,
     owner: Uuid,
@@ -95,11 +168,32 @@ pub(crate) fn acquire_shared_acl(
     permissions: u32,
     apply: impl FnOnce() -> Result<(), SandboxError>,
 ) -> Result<SharedAclGrant, SandboxError> {
+    acquire_shared_acl_with_key(path, format!("{owner}:{sid}:{permissions:08x}"), apply)
+}
+
+fn acquire_shared_acl_with_key(
+    path: &str,
+    key: String,
+    apply: impl FnOnce() -> Result<(), SandboxError>,
+) -> Result<SharedAclGrant, SandboxError> {
     let path = normalize_windows_path(path)?;
-    let key = format!("{owner}:{sid}:{permissions:08x}");
     let mut ledger = shared_acl_ledger()
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
+    if is_deny_grant_key(&key) {
+        if let Some(entry) = ledger.get_mut(&path) {
+            if entry.expected.verify_current_descriptor().is_ok() {
+                // Another live session already placed this deny, unchanged.
+                *entry.grants.entry(key.clone()).or_default() += 1;
+                return Ok(SharedAclGrant { path, key });
+            }
+            if entry.snapshot.verify_current_identity().is_err() {
+                // The file was replaced since the first deny; the new object
+                // needs its own baseline before the deny is applied again.
+                entry.snapshot = AclSnapshot::capture(&path)?;
+            }
+        }
+    }
     if !ledger.contains_key(&path) {
         let snapshot = AclSnapshot::capture(&path)?;
         ledger.insert(
@@ -162,6 +256,17 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
         *count -= 1;
         return Ok(());
     }
+    if entry.grants.len() == 1 && is_deny_grant_key(&grant.key) {
+        let unchanged = std::fs::symlink_metadata(&grant.path).is_ok()
+            && entry.expected.verify_current_descriptor().is_ok();
+        let result = if unchanged {
+            entry.snapshot.restore()
+        } else {
+            Ok(())
+        };
+        ledger.remove(&grant.path);
+        return result;
+    }
     if entry.grants.len() == 1 {
         let current = AclSnapshot::capture(&grant.path)?;
         if !same_expected_descriptor(&current, &entry.expected) {
@@ -188,46 +293,31 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
     Ok(())
 }
 
-pub(crate) fn acquire_shared_writable_root(
-    root: &str,
-    owner: Uuid,
-    sid: &str,
-    parent_guard_sid: &str,
-) -> Result<Vec<SharedAclGrant>, SandboxError> {
-    let root = normalize_windows_path(root)?;
-    let paths = writable_root_acl_paths(&root)?;
-    let root_grant =
-        acquire_shared_acl(&paths[0], owner, sid, WORKSPACE_WRITE_PERMISSIONS, || {
-            apply_writable_root_component(&paths[0], sid, false)
-        })?;
-    let parent_grant = match acquire_shared_acl(
-        &paths[1],
-        owner,
-        parent_guard_sid,
-        FILE_DELETE_CHILD,
-        || apply_writable_root_component(&paths[1], parent_guard_sid, true),
-    ) {
-        Ok(grant) => grant,
-        Err(error) => {
-            let _ = release_shared_acl(&root_grant);
-            return Err(error);
-        }
-    };
-    Ok(vec![root_grant, parent_grant])
-}
-
 /// A broker-owned session temp root does not need a per-session mutation on
 /// its parent directory. The temp base is protected by service provisioning;
 /// keeping only the leaf grant in the session ledger avoids coupling every
 /// workload cleanup to the shared temp parent.
+///
+/// A write-restricted token passes two access checks, one with its ordinary
+/// SIDs and one with its restricting SIDs. The per-session temp group is
+/// created after the sandbox account logged on, so its SID is only a
+/// restricting SID: it passes the second check. The first check is passed
+/// with `ordinary_sid`, which must be in every sandbox token's ordinary SIDs
+/// but in none's restricting SIDs (the broker passes the account's logon
+/// SID). Never the account SID: it is also a restricting SID, so it would
+/// pass the second check for every session and let one session write
+/// another's temp. Reads use only ordinary SIDs, so sessions of the same
+/// account can read each other's temp; the broker declares that sessions
+/// sharing an account are not mutually isolated.
 pub(crate) fn acquire_shared_temp_root(
     root: &str,
     owner: Uuid,
-    sid: &str,
+    temp_sid: &str,
+    ordinary_sid: &str,
 ) -> Result<Vec<SharedAclGrant>, SandboxError> {
     let root = normalize_windows_path(root)?;
-    let grant = acquire_shared_acl(&root, owner, sid, WORKSPACE_WRITE_PERMISSIONS, || {
-        apply_writable_root_component(&root, sid, false)
+    let grant = acquire_shared_acl(&root, owner, temp_sid, WORKSPACE_WRITE_PERMISSIONS, || {
+        apply_writable_root_component(&root, &[temp_sid, ordinary_sid])
     })?;
     Ok(vec![grant])
 }
@@ -242,14 +332,14 @@ pub(crate) fn release_shared_writable_root(grants: &[SharedAclGrant]) -> Result<
     first_error.map_or(Ok(()), Err)
 }
 
-fn apply_writable_root_component(path: &str, sid: &str, deny: bool) -> Result<(), SandboxError> {
+fn apply_writable_root_component(path: &str, sids: &[&str]) -> Result<(), SandboxError> {
     let path = normalize_windows_path(path)?;
     validate_path_components(&path)?;
     let attributes = unsafe { GetFileAttributesW(wide(&path).as_ptr()) };
     if attributes == INVALID_FILE_ATTRIBUTES {
         return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
     }
-    if !deny && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "apply_writable_root",
@@ -263,13 +353,15 @@ fn apply_writable_root_component(path: &str, sid: &str, deny: bool) -> Result<()
             "refusing to apply ACL to a reparse-point object",
         ));
     }
-    let sid = parse_sid(sid)?;
-    let entry = if deny {
-        deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)
-    } else {
-        grant_entry(sid.as_ptr(), WORKSPACE_WRITE_PERMISSIONS)
-    };
-    update_dacl(&path, &[entry]).and_then(|_| verify_dacl_present(&path))
+    let sids = sids
+        .iter()
+        .map(|sid| parse_sid(sid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let entries = sids
+        .iter()
+        .map(|sid| grant_entry(sid.as_ptr(), WORKSPACE_WRITE_PERMISSIONS))
+        .collect::<Vec<_>>();
+    update_dacl(&path, &entries).and_then(|_| verify_dacl_present(&path))
 }
 
 pub(crate) fn shared_acl_snapshot(path: &str) -> Option<AclSnapshot> {
@@ -293,6 +385,9 @@ pub(crate) fn verify_shared_acl_drift() -> Result<(), SandboxError> {
         .lock()
         .map_err(|_| SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned"))?;
     for entry in ledger.values() {
+        if entry.grants.keys().all(|key| is_deny_grant_key(key)) {
+            continue;
+        }
         entry.expected.verify_current_descriptor()?;
     }
     Ok(())
@@ -452,6 +547,17 @@ impl AclSnapshot {
             )));
         }
         Ok(())
+    }
+
+    /// Restores the snapshot unless its object no longer exists, in which case
+    /// there is no DACL left to restore. Returns whether a restore happened.
+    /// Recovery uses this so a session temp directory that was already
+    /// deleted does not keep its lease from ever being reconciled.
+    pub(crate) fn restore_if_present(&self) -> Result<bool, SandboxError> {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => self.restore().map(|()| true),
+        }
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
@@ -1051,6 +1157,13 @@ fn trustee(sid: PSID) -> TRUSTEE_W {
 }
 
 fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxError> {
+    update_dacl_in_passes(path, &[entries])
+}
+
+/// Applies each pass of entries to the result of the previous pass and writes
+/// the final DACL once, so a revoke followed by a grant propagates to the
+/// descendants a single time.
+fn update_dacl_in_passes(path: &str, passes: &[&[EXPLICIT_ACCESS_W]]) -> Result<(), SandboxError> {
     let path = wide(path);
     let mut old_dacl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
@@ -1075,24 +1188,35 @@ fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxE
         .with_win32_error(status));
     }
 
-    let mut new_dacl: *mut ACL = null_mut();
-    let status = unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            old_dacl,
-            &mut new_dacl,
-        )
-    };
-    if status != 0 {
-        free_local(descriptor);
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "SetEntriesInAclW",
-            "failed to compose the new DACL",
-        )
-        .with_win32_error(status));
+    // `composed` owns the LocalAlloc'd result of the latest pass; the original
+    // DACL belongs to `descriptor`.
+    let mut composed: *mut ACL = null_mut();
+    for entries in passes {
+        let mut next: *mut ACL = null_mut();
+        let source = if composed.is_null() {
+            old_dacl
+        } else {
+            composed
+        };
+        let status =
+            unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), source, &mut next) };
+        free_local(composed as _);
+        if status != 0 {
+            free_local(descriptor);
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "SetEntriesInAclW",
+                "failed to compose the new DACL",
+            )
+            .with_win32_error(status));
+        }
+        composed = next;
     }
+    let new_dacl = if composed.is_null() {
+        old_dacl
+    } else {
+        composed
+    };
     let status = unsafe {
         SetNamedSecurityInfoW(
             path.as_ptr(),
@@ -1104,7 +1228,7 @@ fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxE
             null_mut(),
         )
     };
-    free_local(new_dacl as _);
+    free_local(composed as _);
     free_local(descriptor);
     if status != 0 {
         return Err(SandboxError::new(
@@ -1149,6 +1273,420 @@ fn verify_dacl_present(path: &str) -> Result<(), SandboxError> {
         .with_win32_error(code));
     }
     Ok(())
+}
+
+/// Reports whether `path` itself carries an explicit allow ACE for `sid` that
+/// is inherited by files and subdirectories and grants every bit in `mask`.
+///
+/// Inherited ACEs do not count, so a grant on an ancestor never makes a
+/// directory look as if it owned its own grant.
+pub fn has_inheritable_allow_ace(path: &str, sid: &str, mask: u32) -> Result<bool, SandboxError> {
+    let inheritable = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    Ok(explicit_aces(path, sid, ACCESS_ALLOWED)?
+        .iter()
+        .any(|ace| ace.flags & inheritable == inheritable && ace.mask & mask == mask))
+}
+
+/// One explicit ACE: its inheritance flags (`OBJECT_INHERIT_ACE`,
+/// `CONTAINER_INHERIT_ACE`, `NO_PROPAGATE_INHERIT_ACE`, `INHERIT_ONLY_ACE`)
+/// and its access mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExplicitAce {
+    flags: u32,
+    mask: u32,
+}
+
+const INHERITANCE_FLAGS: u32 = 0x0f;
+// ACCESS_ALLOWED_ACE_TYPE and ACCESS_DENIED_ACE_TYPE; their constants live in
+// a windows-sys feature this crate does not otherwise need.
+const ACCESS_ALLOWED: u8 = 0;
+const ACCESS_DENIED: u8 = 1;
+
+/// Lists the explicit, non-inherited ACEs of `ace_type` that `path` holds for
+/// `sid`. Allowed and denied ACEs share the `ACCESS_ALLOWED_ACE` layout.
+fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>, SandboxError> {
+    let sid = parse_sid(sid)?;
+    let wide_path = wide(path);
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        free_local(descriptor);
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetNamedSecurityInfoW",
+            "failed to read the DACL",
+        )
+        .with_win32_error(status));
+    }
+    let mut aces = Ok(Vec::new());
+    let count = if dacl.is_null() {
+        0
+    } else {
+        unsafe { (*dacl).AceCount }
+    };
+    for index in 0..u32::from(count) {
+        let mut raw = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+            aces = Err(win32_error(ErrorStage::Acl, "GetAce"));
+            break;
+        }
+        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+        let flags = u32::from(header.AceFlags);
+        if header.AceType != ace_type || flags & INHERITED_ACE != 0 {
+            continue;
+        }
+        let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+        let ace_sid: PSID = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
+        if unsafe { EqualSid(ace_sid, sid.as_ptr()) } != 0 {
+            if let Ok(aces) = &mut aces {
+                aces.push(ExplicitAce {
+                    flags: flags & INHERITANCE_FLAGS,
+                    mask: unsafe { (*ace).Mask },
+                });
+            }
+        }
+    }
+    free_local(descriptor);
+    aces
+}
+
+/// Serializes the slow path of [`ensure_persistent_workspace_grant`] inside
+/// the broker, so concurrent sessions never propagate the same grant twice.
+static WORKSPACE_GRANT_UPDATE: Mutex<()> = Mutex::new(());
+
+/// The exact explicit ACEs a workspace capability holds on its root.
+fn workspace_grant_aces() -> [ExplicitAce; 2] {
+    [
+        ExplicitAce {
+            flags: 0,
+            mask: WORKSPACE_ROOT_PERMISSIONS,
+        },
+        ExplicitAce {
+            flags: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
+            mask: WORKSPACE_CHILD_PERMISSIONS,
+        },
+    ]
+}
+
+/// Whether `root` holds exactly the workspace grant for `sid`: the root-only
+/// ACE and the inherit-only ACE, and no other explicit allow for `sid`.
+pub fn workspace_grant_is_current(root: &str, sid: &str) -> Result<bool, SandboxError> {
+    let aces = explicit_aces(root, sid, ACCESS_ALLOWED)?;
+    let expected = workspace_grant_aces();
+    Ok(aces.len() == expected.len() && expected.iter().all(|ace| aces.contains(ace)))
+}
+
+/// Gives the workspace capability `sid` write access below `root` and keeps it
+/// there across sessions. Returns whether the DACL had to change.
+///
+/// Only sandbox tokens for this workspace carry `sid` as a restricting SID, and
+/// a write-restricted token needs a restricting SID granted for every write and
+/// for DELETE, so the grant is usable only by this workspace's sandboxed
+/// processes. Leaving it in place removes the per-session propagation over
+/// every file in the workspace; when it is already present this is one DACL
+/// read.
+///
+/// The root itself gets no DELETE, so a sandboxed process cannot delete it
+/// through its own DACL; [`ensure_parent_delete_guard`] covers deletion through
+/// the parent. FILE_DELETE_CHILD is withheld everywhere: a write-restricted
+/// token's FILE_DELETE_CHILD is checked only against its ordinary SIDs, and the
+/// sandbox account is a standing member of this workspace group, so granting it
+/// would let any session delete entries, including denyWrite carve-outs,
+/// through their directory regardless of restricting SIDs.
+pub fn ensure_persistent_workspace_grant(root: &str, sid: &str) -> Result<bool, SandboxError> {
+    let root = normalize_windows_path(root)?;
+    if is_volume_or_share_root(&root) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_persistent_workspace_grant",
+            "refusing to grant a volume or UNC share root",
+        ));
+    }
+    validate_path_components(&root)?;
+    let attributes = unsafe { GetFileAttributesW(wide(&root).as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_persistent_workspace_grant",
+            "workspace root is not a directory",
+        ));
+    }
+    if workspace_grant_is_current(&root, sid)? {
+        return Ok(false);
+    }
+    let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_persistent_workspace_grant",
+            "workspace grant lock poisoned",
+        )
+    })?;
+    // Another session may have applied the grant while this one waited.
+    if workspace_grant_is_current(&root, sid)? {
+        return Ok(false);
+    }
+    let owned_sid = parse_sid(sid)?;
+    let revoke = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: trustee(owned_sid.as_ptr()),
+    };
+    let grants = workspace_grant_aces().map(|ace| EXPLICIT_ACCESS_W {
+        grfAccessPermissions: ace.mask,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: ace.flags,
+        Trustee: trustee(owned_sid.as_ptr()),
+    });
+    // Replace any older explicit grant for this SID, such as the pre-persistence
+    // root ACE that also carried DELETE and FILE_DELETE_CHILD, then propagate once.
+    update_dacl_in_passes(&root, &[&[revoke], &grants])?;
+    if !workspace_grant_is_current(&root, sid)? {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_persistent_workspace_grant",
+            "workspace grant did not converge to the expected ACEs",
+        ));
+    }
+    Ok(true)
+}
+
+/// Whether `parent` holds an explicit, non-inheritable ACE denying
+/// FILE_DELETE_CHILD to `account_sid`.
+pub fn parent_delete_guard_is_current(
+    parent: &str,
+    account_sid: &str,
+) -> Result<bool, SandboxError> {
+    Ok(explicit_aces(parent, account_sid, ACCESS_DENIED)?
+        .iter()
+        .any(|ace| ace.flags == 0 && ace.mask & FILE_DELETE_CHILD != 0))
+}
+
+/// Keeps the sandbox account from deleting the workspace root through its
+/// parent, and keeps that guard across sessions. Returns whether the parent's
+/// DACL had to change.
+///
+/// A write-restricted token's FILE_DELETE_CHILD is checked only against its
+/// ordinary SIDs, so a parent that grants it to Authenticated Users or Everyone
+/// would let a sandboxed process delete the workspace root. A deny ACE for the
+/// account SID matches every token derived from the account. The ACE is not
+/// inheritable, so it is written without propagation: one DACL write instead
+/// of re-deriving the inherited ACEs of every file under the parent, which
+/// includes unrelated projects.
+pub fn ensure_parent_delete_guard(
+    workspace_root: &str,
+    account_sid: &str,
+) -> Result<bool, SandboxError> {
+    let root = normalize_windows_path(workspace_root)?;
+    let parent = parent_path(&root).ok_or_else(|| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_parent_delete_guard",
+            "workspace root has no parent",
+        )
+    })?;
+    if is_volume_or_share_root(&parent) {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_parent_delete_guard",
+            "refusing to guard a volume or UNC share root; place the workspace in a subdirectory",
+        ));
+    }
+    validate_path_components(&parent)?;
+    if parent_delete_guard_is_current(&parent, account_sid)? {
+        return Ok(false);
+    }
+    let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_parent_delete_guard",
+            "workspace grant lock poisoned",
+        )
+    })?;
+    if parent_delete_guard_is_current(&parent, account_sid)? {
+        return Ok(false);
+    }
+    let sid = parse_sid(account_sid)?;
+    add_entries_without_propagation(&parent, &[deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)])?;
+    if !parent_delete_guard_is_current(&parent, account_sid)? {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_parent_delete_guard",
+            "parent delete guard did not converge",
+        ));
+    }
+    Ok(true)
+}
+
+/// Keeps the git metadata of a writable root read-only for the sandbox
+/// account, across sessions. Returns whether a DACL had to change.
+///
+/// Sandboxed git can still read the repository (`status`, `diff`, `log`);
+/// commands that write `.git`, such as `add` and `commit`, have to run outside
+/// the sandbox after the user approves. See [`crate::git_metadata`] for why
+/// the whole git directory is protected. The ACE is for the account SID, so it
+/// matches every sandbox token, and like the workspace grant it is checked
+/// first and propagated once, not per session.
+pub fn ensure_git_metadata_guard(
+    workspace_root: &str,
+    account_sid: &str,
+) -> Result<bool, SandboxError> {
+    let root = normalize_windows_path(workspace_root)?;
+    let targets = crate::git_metadata::git_metadata(std::path::Path::new(&root))
+        .map_err(|error| SandboxError::new(ErrorStage::Acl, "ensure_git_metadata_guard", error))?;
+    let mut changed = false;
+    for target in targets {
+        let (path, flags) = match &target {
+            crate::git_metadata::GitMetadata::Directory(path) => {
+                (path, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+            }
+            crate::git_metadata::GitMetadata::File(path) => (path, 0),
+        };
+        changed |= ensure_deny_ace(&path.to_string_lossy(), account_sid, flags)?;
+    }
+    Ok(changed)
+}
+
+/// Whether `path` holds an explicit deny ACE for `account_sid` with exactly
+/// `flags` that denies every right in [`DENY_WRITE_PERMISSIONS`].
+fn deny_ace_is_current(path: &str, account_sid: &str, flags: u32) -> Result<bool, SandboxError> {
+    Ok(explicit_aces(path, account_sid, ACCESS_DENIED)?
+        .iter()
+        .any(|ace| {
+            ace.flags == flags && ace.mask & DENY_WRITE_PERMISSIONS == DENY_WRITE_PERMISSIONS
+        }))
+}
+
+fn ensure_deny_ace(path: &str, account_sid: &str, flags: u32) -> Result<bool, SandboxError> {
+    let path = normalize_windows_path(path)?;
+    validate_path_components(&path)?;
+    if deny_ace_is_current(&path, account_sid, flags)? {
+        return Ok(false);
+    }
+    let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
+        SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_git_metadata_guard",
+            "workspace grant lock poisoned",
+        )
+    })?;
+    if deny_ace_is_current(&path, account_sid, flags)? {
+        return Ok(false);
+    }
+    let sid = parse_sid(account_sid)?;
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: DENY_WRITE_PERMISSIONS,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: flags,
+        Trustee: trustee(sid.as_ptr()),
+    };
+    // An inheritable ACE reaches existing descendants only through the
+    // propagating write; a file's ACE needs none.
+    if flags == 0 {
+        add_entries_without_propagation(&path, &[entry])?;
+    } else {
+        update_dacl(&path, &[entry])?;
+    }
+    if !deny_ace_is_current(&path, account_sid, flags)? {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_git_metadata_guard",
+            format!("git metadata guard did not converge: {path}"),
+        ));
+    }
+    Ok(true)
+}
+
+/// Adds non-inheritable `entries` to the DACL of `path` without re-deriving
+/// the inherited ACEs of its descendants. SetFileSecurityW writes only the
+/// object's own descriptor, whereas SetNamedSecurityInfoW walks the subtree.
+/// The descriptor's auto-inherited and protected flags are preserved.
+fn add_entries_without_propagation(
+    path: &str,
+    entries: &[EXPLICIT_ACCESS_W],
+) -> Result<(), SandboxError> {
+    let wide_path = wide(path);
+    let mut old_dacl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "GetNamedSecurityInfoW",
+            "failed to read the existing DACL",
+        )
+        .with_win32_error(status));
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+        free_local(descriptor);
+        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorControl"));
+    }
+    let mut new_dacl: *mut ACL = null_mut();
+    let status = unsafe {
+        SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_ptr(),
+            old_dacl,
+            &mut new_dacl,
+        )
+    };
+    free_local(descriptor);
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetEntriesInAclW",
+            "failed to compose the new DACL",
+        )
+        .with_win32_error(status));
+    }
+    let result = (|| {
+        let mut absolute = SECURITY_DESCRIPTOR::default();
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast();
+        // SECURITY_DESCRIPTOR_REVISION is 1.
+        if unsafe { InitializeSecurityDescriptor(absolute_ptr, 1) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "InitializeSecurityDescriptor"));
+        }
+        if unsafe { SetSecurityDescriptorDacl(absolute_ptr, 1, new_dacl, 0) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorDacl"));
+        }
+        let kept = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+        if unsafe { SetSecurityDescriptorControl(absolute_ptr, kept, control & kept) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorControl"));
+        }
+        if unsafe { SetFileSecurityW(wide_path.as_ptr(), DACL_SECURITY_INFORMATION, absolute_ptr) }
+            == 0
+        {
+            return Err(win32_error(ErrorStage::Acl, "SetFileSecurityW"));
+        }
+        Ok(())
+    })();
+    free_local(new_dacl as _);
+    result
 }
 
 fn parse_sid(value: &str) -> Result<OwnedSid, SandboxError> {
@@ -1271,20 +1809,274 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    const DENIED_SID: &str = "S-1-5-21-1-2-3-4";
+
     #[test]
-    fn shared_writable_root_keeps_parent_delete_guard_until_last_owner() {
-        let root = std::env::temp_dir().join(format!("sandbox-writable-ledger-{}", Uuid::new_v4()));
+    fn git_metadata_guard_is_inherited_and_applied_once() {
+        let root = std::env::temp_dir().join(format!("sandbox-git-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+        std::fs::write(root.join(".git").join("config"), b"[core]\n").unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+        assert!(ensure_git_metadata_guard(&root_text, DENIED_SID).unwrap());
+        let git = root.join(".git").to_string_lossy().into_owned();
+        assert!(
+            deny_ace_is_current(&git, DENIED_SID, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+                .unwrap()
+        );
+        // Existing files carry the deny through inheritance, not their own ACE.
+        let config = root
+            .join(".git")
+            .join("config")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            explicit_aces(&config, DENIED_SID, ACCESS_DENIED)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(inherited_deny_mask(&config, DENIED_SID) & DENY_WRITE_PERMISSIONS != 0);
+        assert!(!ensure_git_metadata_guard(&root_text, DENIED_SID).unwrap());
+        // No git metadata, nothing to guard.
+        let bare = std::env::temp_dir().join(format!("sandbox-no-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!ensure_git_metadata_guard(&bare.to_string_lossy(), DENIED_SID).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(bare).unwrap();
+    }
+
+    /// The combined mask of the inherited deny ACEs `path` holds for `sid`.
+    fn inherited_deny_mask(path: &str, sid: &str) -> u32 {
+        let owned = parse_sid(sid).unwrap();
+        let wide_path = wide(path);
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor = null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, 0);
+        let mut mask = 0;
+        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut raw = null_mut();
+            assert_ne!(unsafe { GetAce(dacl, index, &mut raw) }, 0);
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            if header.AceType != ACCESS_DENIED || u32::from(header.AceFlags) & INHERITED_ACE == 0 {
+                continue;
+            }
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let ace_sid: PSID = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
+            if unsafe { EqualSid(ace_sid, owned.as_ptr()) } != 0 {
+                mask |= unsafe { (*ace).Mask };
+            }
+        }
+        free_local(descriptor);
+        mask
+    }
+
+    #[test]
+    fn deny_write_keeps_reads_working() {
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        // Denying either one fails the synchronous open a reader makes.
+        assert_eq!(DENY_WRITE_PERMISSIONS & (SYNCHRONIZE | READ_CONTROL), 0);
+        assert_eq!(
+            DENY_WRITE_PERMISSIONS & FILE_GENERIC_READ & !SYNCHRONIZE & !READ_CONTROL,
+            0
+        );
+        for right in [
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            DELETE,
+            FILE_DELETE_CHILD,
+            WRITE_DAC,
+        ] {
+            assert_eq!(DENY_WRITE_PERMISSIONS & right, right);
+        }
+    }
+
+    fn deny_fixture(label: &str) -> (std::path::PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("sandbox-deny-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(".env");
+        std::fs::write(&path, b"secret").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        (root, path)
+    }
+
+    fn deny_aces(path: &str) -> usize {
+        explicit_aces(path, DENIED_SID, ACCESS_DENIED)
+            .unwrap()
+            .len()
+    }
+
+    /// The DACL's ACEs in order, without descriptor control bits (a restore
+    /// through SetFileSecurityW keeps SE_DACL_AUTO_INHERITED as it was).
+    fn dacl_aces(path: &str) -> Vec<Vec<u8>> {
+        let snapshot = AclSnapshot::capture(path).unwrap();
+        let descriptor = snapshot.descriptor.as_ptr() as *mut core::ffi::c_void;
+        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut::<ACL>());
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        (0..u32::from(unsafe { (*dacl).AceCount }))
+            .map(|index| {
+                let mut raw = null_mut();
+                assert_ne!(unsafe { GetAce(dacl, index, &mut raw) }, 0);
+                let size = usize::from(unsafe { (*raw.cast::<ACE_HEADER>()).AceSize });
+                unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), size) }.to_vec()
+            })
+            .collect()
+    }
+
+    /// Replaces the file the way an editor saving through a temporary file
+    /// does: the path now names a new object without the deny ACE.
+    fn replace_file(path: &str) {
+        let temporary = format!("{path}.tmp");
+        std::fs::write(&temporary, b"edited").unwrap();
+        std::fs::rename(&temporary, path).unwrap();
+    }
+
+    #[test]
+    fn a_shared_deny_survives_until_the_last_session_releases_it() {
+        let (root, path) = deny_fixture("shared");
+        let baseline = dacl_aces(&path);
+        let paths = [path.clone()];
+        let first =
+            acquire_shared_deny(&paths, Uuid::new_v4(), DENIED_SID, DenyKind::Write).unwrap();
+        let second =
+            acquire_shared_deny(&paths, Uuid::new_v4(), DENIED_SID, DenyKind::Write).unwrap();
+        assert_eq!(deny_aces(&path), 1, "one ACE, counted twice");
+        release_shared_writable_root(&first).unwrap();
+        assert_eq!(deny_aces(&path), 1, "the second session still relies on it");
+        release_shared_writable_root(&second).unwrap();
+        assert_eq!(dacl_aces(&path), baseline);
+        assert!(shared_acl_snapshot(&path).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn releasing_a_deny_leaves_a_replaced_file_alone() {
+        let (root, path) = deny_fixture("replaced");
+        let grants = acquire_shared_deny(
+            std::slice::from_ref(&path),
+            Uuid::new_v4(),
+            DENIED_SID,
+            DenyKind::Write,
+        )
+        .unwrap();
+        replace_file(&path);
+        release_shared_writable_root(&grants).expect("a replaced file is not an error");
+        assert_eq!(deny_aces(&path), 0);
+        assert!(shared_acl_snapshot(&path).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn releasing_a_deny_leaves_a_user_edited_dacl_alone() {
+        let (root, path) = deny_fixture("edited");
+        let grants = acquire_shared_deny(
+            std::slice::from_ref(&path),
+            Uuid::new_v4(),
+            DENIED_SID,
+            DenyKind::Write,
+        )
+        .unwrap();
+        apply_read_root(&path, "S-1-1-0").expect("the user's own ACL change");
+        release_shared_writable_root(&grants).expect("an edited DACL is not an error");
+        assert_eq!(
+            deny_aces(&path),
+            1,
+            "restoring would discard the user's change"
+        );
+        assert_eq!(
+            explicit_aces(&path, "S-1-1-0", ACCESS_ALLOWED)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(shared_acl_snapshot(&path).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_later_session_denies_a_file_replaced_during_an_earlier_one() {
+        let (root, path) = deny_fixture("redeny");
+        let paths = [path.clone()];
+        let first =
+            acquire_shared_deny(&paths, Uuid::new_v4(), DENIED_SID, DenyKind::Write).unwrap();
+        replace_file(&path);
+        assert_eq!(deny_aces(&path), 0);
+        let second =
+            acquire_shared_deny(&paths, Uuid::new_v4(), DENIED_SID, DenyKind::Write).unwrap();
+        assert_eq!(deny_aces(&path), 1, "the new object is denied again");
+        release_shared_writable_root(&first).unwrap();
+        assert_eq!(deny_aces(&path), 1);
+        release_shared_writable_root(&second).unwrap();
+        assert_eq!(
+            deny_aces(&path),
+            0,
+            "the new object's own baseline is restored"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_workspace_grant_converges_once_and_replaces_older_grants() {
+        let root = std::env::temp_dir().join(format!("sandbox-workspace-grant-{}", Uuid::new_v4()));
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("existing.txt"), b"existing").unwrap();
         let workspace = workspace.to_string_lossy().into_owned();
-        let first =
-            acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-1", "S-1-5-21-1")
-                .expect("first writable owner");
-        let second =
-            acquire_shared_writable_root(&workspace, Uuid::new_v4(), "S-1-5-21-2", "S-1-5-21-2")
-                .expect("second writable owner");
-        release_shared_writable_root(&first).expect("first release");
-        release_shared_writable_root(&second).expect("last release");
+        let sid = "S-1-5-21-1-2-3-4";
+        // A pre-persistence grant: one inheritable ACE that also carried
+        // FILE_DELETE_CHILD and DELETE on the root.
+        apply_writable_root(&workspace, sid).unwrap();
+        assert!(!workspace_grant_is_current(&workspace, sid).unwrap());
+
+        assert!(ensure_persistent_workspace_grant(&workspace, sid).unwrap());
+        assert!(workspace_grant_is_current(&workspace, sid).unwrap());
+        assert_eq!(
+            explicit_aces(&workspace, sid, ACCESS_ALLOWED)
+                .unwrap()
+                .len(),
+            2,
+            "the older grant must be replaced, not kept beside the new ACEs"
+        );
+        // Already current: no DACL write and therefore no propagation.
+        assert!(!ensure_persistent_workspace_grant(&workspace, sid).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_workspace_grant_refuses_files_and_volume_roots() {
+        let root = std::env::temp_dir().join(format!("sandbox-workspace-file-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, b"file").unwrap();
+        assert!(ensure_persistent_workspace_grant(&file.to_string_lossy(), "S-1-5-21-1").is_err());
+        assert!(ensure_persistent_workspace_grant(r"C:\", "S-1-5-21-1").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_if_present_skips_deleted_objects() {
+        let root = std::env::temp_dir().join(format!("sandbox-acl-deleted-{}", Uuid::new_v4()));
+        let path = root.join("session-temp");
+        std::fs::create_dir_all(&path).unwrap();
+        let snapshot = AclSnapshot::capture(&path.to_string_lossy()).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert!(snapshot.restore().is_err());
+        assert!(!snapshot.restore_if_present().unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 

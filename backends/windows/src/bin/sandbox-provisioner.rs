@@ -6,11 +6,19 @@
 //! the broker-owned provisioning state.
 
 #[cfg(windows)]
+use agent_sandbox::capability::CapabilitySet;
+#[cfg(windows)]
+use agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
+#[cfg(windows)]
 use agent_sandbox::service_config::ProvisioningConfig;
 #[cfg(windows)]
 use agent_sandbox::setup::{SETUP_SCHEMA_VERSION, SetupMarker, SetupSnapshot};
 #[cfg(windows)]
-use agent_sandbox::windows_backend::protect_machine;
+use agent_sandbox::windows_backend::{
+    READ_ROOT_PERMISSIONS, has_inheritable_allow_ace, lookup_local_account_sid, protect_machine,
+};
+#[cfg(windows)]
+use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use serde_json::{Value, json};
 #[cfg(windows)]
@@ -40,12 +48,91 @@ const SERVICE_NAME: &str = "WindowsAgentSandboxBroker";
 const RUNTIME_ACCOUNT: &str = "VanoraSandboxRuntime";
 #[cfg(windows)]
 const OFFLINE_ACCOUNT: &str = "VanoraSandboxOffline";
+#[cfg(windows)]
+const MANAGED_INSTALL_ROOT: &str = r"C:\ProgramData\Vanora\Sandbox";
+
+/// Environment variables the host client may pass to workloads. `upgrade`
+/// adds names missing from an existing policy catalog, so a new host feature
+/// does not need a reinstall.
+#[cfg(windows)]
+const WORKLOAD_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_UPDATE_NOTIFIER",
+    "NPM_CONFIG_FUND",
+    "NPM_CONFIG_AUDIT",
+    "NPM_CONFIG_OFFLINE",
+    "NPM_CONFIG_LOGLEVEL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_NET_OFFLINE",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_PAGER",
+    "PAGER",
+    "CI",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_KEY_1",
+    "GIT_CONFIG_VALUE_1",
+    "PIP_CACHE_DIR",
+    "PYTHONUSERBASE",
+    "PYTHONNOUSERSITE",
+    "PYTHONUNBUFFERED",
+];
+
+/// Adds missing `WORKLOAD_ENVIRONMENT` names to every policy in a catalog.
+/// Returns whether anything changed. Names an administrator added stay.
+#[cfg(windows)]
+fn extend_policy_environment(catalog: &mut Value) -> Result<bool, String> {
+    let policies = catalog
+        .get_mut("policies")
+        .and_then(Value::as_array_mut)
+        .ok_or("policy catalog has no policies")?;
+    let mut changed = false;
+    for entry in policies {
+        let allow = entry
+            .pointer_mut("/policy/environment/allow")
+            .and_then(Value::as_array_mut)
+            .ok_or("policy has no environment allow list")?;
+        for name in WORKLOAD_ENVIRONMENT {
+            if !allow.iter().any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            }) {
+                allow.push(Value::String((*name).into()));
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
 
 #[cfg(windows)]
 fn argument(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == name)
         .map(|pair| pair[1].clone())
+}
+
+#[cfg(windows)]
+fn arguments(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
+        .collect()
 }
 
 #[cfg(windows)]
@@ -132,6 +219,19 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(PathBuf::from)
+}
+
+/// Git for Windows does not put bash.exe on PATH by default, so `where.exe`
+/// alone misses the most common install. Check its machine-wide locations
+/// first, in the same order Vanora uses for its own bash tool.
+#[cfg(windows)]
+fn find_bash() -> Option<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| PathBuf::from(root).join(r"Git\bin\bash.exe"))
+        .find(|path| path.is_file())
+        .or_else(|| find_tool("bash"))
 }
 
 #[cfg(windows)]
@@ -263,8 +363,12 @@ fn registered_tools(system_root: &Path, root: &Path) -> Vec<Value> {
             "launcher_kind": "direct"
         }),
     ];
-    for name in ["bash", "node", "git"] {
-        if let Some(path) = find_tool(name) {
+    for (name, path) in [
+        ("bash", find_bash()),
+        ("node", find_tool("node")),
+        ("git", find_tool("git")),
+    ] {
+        if let Some(path) = path {
             tools.push(json!({
                 "tool_id": name,
                 "command_name": name,
@@ -277,6 +381,505 @@ fn registered_tools(system_root: &Path, root: &Path) -> Vec<Value> {
         }
     }
     tools
+}
+
+/// One read/execute grant for the runtime account on a user-selected tool
+/// directory, such as `%USERPROFILE%\scoop\apps\git`.
+///
+/// The snapshot-acl backend restricts writes only, so a workload can read what
+/// the runtime account can read. User profiles grant that account nothing,
+/// which hides every tool installed below them. Each root therefore gets one
+/// inheritable ACE for the account. The profile owner holds WRITE_DAC on these
+/// directories, so `--sync-tool-roots` runs without elevation. Its record
+/// lists every root that may hold a grant so later runs can remove it.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolRootGrant {
+    root: PathBuf,
+    account_sid: String,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolRootRecord {
+    schema_version: u32,
+    grants: Vec<ToolRootGrant>,
+}
+
+#[cfg(windows)]
+fn normalize_path(path: &Path) -> Result<String, String> {
+    normalize_windows_path(&path.to_string_lossy()).map_err(|error| error.to_string())
+}
+
+/// What a tool root may not expose: every user profile and its AppData
+/// folders as a whole, the managed install root, and the host's agent
+/// directory, which holds the tool-root record and the host's credentials.
+#[cfg(windows)]
+struct ToolRootScope {
+    profiles: String,
+    protected: Vec<String>,
+}
+
+#[cfg(windows)]
+impl ToolRootScope {
+    fn new(record: &Path) -> Result<Self, String> {
+        let agent_dir = record
+            .parent()
+            .filter(|_| record.is_absolute())
+            .ok_or_else(|| {
+                format!(
+                    "tool-root record must be an absolute file path: {}",
+                    record.display()
+                )
+            })?;
+        let profiles = std::env::var_os("USERPROFILE")
+            .and_then(|profile| PathBuf::from(profile).parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+        Ok(Self {
+            profiles: normalize_path(&profiles)?,
+            protected: vec![
+                normalize_path(Path::new(MANAGED_INSTALL_ROOT))?,
+                normalize_path(agent_dir)?,
+            ],
+        })
+    }
+
+    fn check(&self, root: &str) -> Result<(), String> {
+        check_tool_root_scope(root, &self.profiles, &self.protected)
+    }
+}
+
+/// Rejects roots that would expose a whole profile, its AppData folders, or a
+/// protected directory. All inputs are normalized policy paths.
+#[cfg(windows)]
+fn check_tool_root_scope(root: &str, profiles: &str, protected: &[String]) -> Result<(), String> {
+    if root.len() <= 3 || root.as_bytes().get(1) != Some(&b':') {
+        return Err(format!(
+            "tool root must be a local directory below a drive root: {root}"
+        ));
+    }
+    if let Some(path) = protected
+        .iter()
+        .find(|path| is_same_or_child(root, path) || is_same_or_child(path, root))
+    {
+        return Err(format!("tool root overlaps {path}: {root}"));
+    }
+    if is_same_or_child(profiles, root) {
+        return Err(format!(
+            "tool root contains the user profiles directory: {root}"
+        ));
+    }
+    let profile_parts = root
+        .strip_prefix(profiles)
+        .and_then(|rest| rest.strip_prefix('\\'))
+        .map(|rest| rest.split('\\').collect::<Vec<_>>());
+    if profile_parts.is_some_and(|parts| {
+        matches!(
+            parts.as_slice(),
+            [_] | [_, "APPDATA"] | [_, "APPDATA", "LOCAL" | "LOCALLOW" | "ROAMING"]
+        )
+    }) {
+        return Err(format!(
+            "tool root exposes a whole profile or AppData folder; pass a tool directory inside it: {root}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every requested tool root and returns the resolved directories.
+/// The list is the complete desired set for this run.
+#[cfg(windows)]
+fn resolve_tool_roots(requested: &[String], scope: &ToolRootScope) -> Result<Vec<PathBuf>, String> {
+    use std::os::windows::fs::MetadataExt;
+    let mut roots = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in requested {
+        scope.check(&normalize_path(Path::new(raw))?)?;
+        let metadata = fs::symlink_metadata(raw)
+            .map_err(|error| format!("cannot inspect tool root {raw}: {error}"))?;
+        if !metadata.is_dir() {
+            return Err(format!("tool root is not a directory: {raw}"));
+        }
+        // Scoop's `apps\<app>\current` is a junction that moves on every
+        // update; a grant on its target would silently stop applying.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(format!(
+                "tool root is a reparse point; pass the directory that contains it: {raw}"
+            ));
+        }
+        // A junction in an ancestor can make a narrow-looking path resolve to
+        // a whole profile, so the resolved path must pass the same check.
+        let canonical = fs::canonicalize(raw)
+            .map_err(|error| format!("cannot resolve tool root {raw}: {error}"))?;
+        let canonical = canonical.to_string_lossy();
+        let canonical = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(&canonical));
+        let key = normalize_path(&canonical)?;
+        scope.check(&key)?;
+        if seen.insert(key) {
+            roots.push(canonical);
+        }
+    }
+    Ok(roots)
+}
+
+#[cfg(windows)]
+fn load_tool_root_grants(path: &Path) -> Result<Vec<ToolRootGrant>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let record: ToolRootRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid tool-root record {}: {error}", path.display()))?;
+    if record.schema_version != 1 {
+        return Err(format!(
+            "unsupported tool-root record schema in {}",
+            path.display()
+        ));
+    }
+    Ok(record.grants)
+}
+
+#[cfg(windows)]
+fn write_tool_root_grants(path: &Path, grants: &[ToolRootGrant]) -> Result<(), String> {
+    let record = ToolRootRecord {
+        schema_version: 1,
+        grants: grants.to_vec(),
+    };
+    write_json(
+        path,
+        &serde_json::to_value(record).map_err(|error| error.to_string())?,
+    )
+}
+
+#[cfg(windows)]
+fn icacls(root: &Path, args: &[String]) -> Result<(), String> {
+    let output = Command::new("icacls.exe")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot start icacls: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "icacls {} failed with {}: {} {}",
+        root.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default, Serialize)]
+struct ToolRootSync {
+    granted: Vec<PathBuf>,
+    unchanged: Vec<PathBuf>,
+    revoked: Vec<PathBuf>,
+    failed: Vec<String>,
+}
+
+/// Makes `desired` the complete set of tool-root grants. The record is
+/// written before any ACL change and lists every root that may hold a grant,
+/// so the next sync or uninstall finishes an interrupted run. A root that
+/// already holds its grant is left alone: re-granting would re-propagate
+/// inheritance through every file below it. One root's failure does not stop
+/// the others; failed revocations stay in the record.
+#[cfg(windows)]
+fn reconcile_tool_roots(record: &Path, desired: &[ToolRootGrant]) -> Result<ToolRootSync, String> {
+    let previous = load_tool_root_grants(record)?;
+    let mut sync = ToolRootSync::default();
+    if previous.is_empty() && desired.is_empty() {
+        return Ok(sync);
+    }
+    let mut pending = previous.clone();
+    pending.extend(
+        desired
+            .iter()
+            .filter(|grant| !previous.contains(grant))
+            .cloned(),
+    );
+    write_tool_root_grants(record, &pending)?;
+    let mut kept = Vec::new();
+    for grant in previous.iter().filter(|grant| !desired.contains(grant)) {
+        // A deleted directory holds no grant.
+        if !grant.root.exists() {
+            continue;
+        }
+        match icacls(
+            &grant.root,
+            &["/remove:g".into(), format!("*{}", grant.account_sid)],
+        ) {
+            Ok(()) => sync.revoked.push(grant.root.clone()),
+            Err(error) => {
+                sync.failed.push(error);
+                kept.push(grant.clone());
+            }
+        }
+    }
+    for grant in desired {
+        let root = grant.root.to_string_lossy();
+        match has_inheritable_allow_ace(&root, &grant.account_sid, READ_ROOT_PERMISSIONS) {
+            Ok(true) => {
+                sync.unchanged.push(grant.root.clone());
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                sync.failed
+                    .push(format!("cannot read the DACL of {root}: {error}"));
+                continue;
+            }
+        }
+        match icacls(
+            &grant.root,
+            &[
+                "/grant:r".into(),
+                format!("*{}:(OI)(CI)(RX)", grant.account_sid),
+            ],
+        ) {
+            Ok(()) => sync.granted.push(grant.root.clone()),
+            Err(error) => sync.failed.push(error),
+        }
+    }
+    kept.extend(desired.iter().cloned());
+    write_tool_root_grants(record, &kept)?;
+    Ok(sync)
+}
+
+/// Resolves a local account or group, qualified with the computer name so a
+/// same-named domain principal never matches.
+#[cfg(windows)]
+fn local_principal_sid(name: &str) -> Result<Option<String>, String> {
+    let name = std::env::var("COMPUTERNAME")
+        .map(|computer| format!("{computer}\\{name}"))
+        .unwrap_or_else(|_| name.into());
+    lookup_local_account_sid(&name).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn runtime_account_sid() -> Result<Option<String>, String> {
+    local_principal_sid(RUNTIME_ACCOUNT)
+}
+
+/// The workspace the policy catalog in `state` was provisioned for, if any.
+#[cfg(windows)]
+fn provisioned_workspace(state: &Path) -> Option<PathBuf> {
+    let catalog: Value =
+        serde_json::from_slice(&fs::read(state.join("policies.json")).ok()?).ok()?;
+    catalog
+        .get("policies")?
+        .as_array()?
+        .iter()
+        .find_map(|grant| grant.get("policy")?.get("workspace")?.as_str())
+        .map(PathBuf::from)
+}
+
+/// Removes what the broker keeps on `workspace` across sessions: the workspace
+/// capability group's grant on the workspace and the account's delete guard on
+/// its parent. Sessions no longer remove them, so uninstall and a change of
+/// workspace must. Both removals propagate once through the affected tree.
+#[cfg(windows)]
+fn revoke_workspace_grants(workspace: &Path, account_sid: Option<&str>) -> Result<(), String> {
+    if !workspace.is_dir() {
+        return Ok(());
+    }
+    let key = CapabilitySet::for_workspace(&workspace.to_string_lossy())
+        .map_err(|error| error.to_string())?
+        .workspace_key;
+    if let Some(group_sid) = local_principal_sid(&format!("AgentSandbox-{key}"))? {
+        icacls(workspace, &["/remove:g".into(), format!("*{group_sid}")])?;
+    }
+    if let (Some(account_sid), Some(parent)) = (account_sid, workspace.parent()) {
+        icacls(parent, &["/remove:d".into(), format!("*{account_sid}")])?;
+    }
+    if let Some(account_sid) = account_sid {
+        // The broker's read-only guard on the workspace's git metadata.
+        for target in agent_sandbox::git_metadata::git_metadata(workspace).unwrap_or_default() {
+            let path = match &target {
+                agent_sandbox::git_metadata::GitMetadata::Directory(path)
+                | agent_sandbox::git_metadata::GitMetadata::File(path) => path,
+            };
+            icacls(path, &["/remove:d".into(), format!("*{account_sid}")])?;
+        }
+    }
+    Ok(())
+}
+
+/// Grants the runtime account read/execute on every `--tool-root` and
+/// revokes roots that are no longer listed. Needs no elevation.
+#[cfg(windows)]
+fn sync_tool_roots(args: &[String]) -> Result<(), String> {
+    let record = PathBuf::from(required_argument(args, "--tool-roots-record")?);
+    let scope = ToolRootScope::new(&record)?;
+    let roots = resolve_tool_roots(&arguments(args, "--tool-root"), &scope)?;
+    let account_sid = runtime_account_sid()?.ok_or_else(|| {
+        format!("sandbox account {RUNTIME_ACCOUNT} does not exist; install the sandbox first")
+    })?;
+    let desired = roots
+        .into_iter()
+        .map(|root| ToolRootGrant {
+            root,
+            account_sid: account_sid.clone(),
+        })
+        .collect::<Vec<_>>();
+    let sync = reconcile_tool_roots(&record, &desired)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&sync).map_err(|error| error.to_string())?
+    );
+    if sync.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(sync.failed.join("; "))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Serialize)]
+struct ToolRootSuggestion {
+    root: PathBuf,
+    reason: String,
+}
+
+/// Maps a directory to the root a grant should cover: the directory itself,
+/// or the parent of the first junction below `profile`. Scoop's
+/// `apps\<app>\current` is a junction that moves on every update, so
+/// `apps\<app>` is the stable root. Returns `None` for directories outside
+/// `profile` or with a missing component.
+#[cfg(windows)]
+fn tool_root_for(dir: &Path, profile: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let dir_text = dir.to_string_lossy();
+    let profile_text = profile.to_string_lossy();
+    let profile_text = profile_text.trim_end_matches('\\');
+    let prefix = dir_text.get(..profile_text.len())?;
+    let relative = dir_text.get(profile_text.len()..)?.strip_prefix('\\')?;
+    if !prefix.eq_ignore_ascii_case(profile_text) || relative.is_empty() {
+        return None;
+    }
+    let mut current = profile.to_path_buf();
+    for component in relative.split('\\').filter(|part| !part.is_empty()) {
+        let next = current.join(component);
+        let metadata = fs::symlink_metadata(&next).ok()?;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Some(current);
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+/// Reads the target executable from a Scoop `.shim` file (`path = "..."`).
+#[cfg(windows)]
+fn shim_target(text: &str) -> Option<PathBuf> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "path").then(|| PathBuf::from(value.trim().trim_matches('"')))
+    })
+}
+
+/// Proposes tool roots for the `PATH` directories below `profile`, and for the
+/// targets of Scoop `.shim` files in them. Machine-wide directories are
+/// already readable and are skipped. Candidates that fail the scope check or
+/// sit inside another candidate are dropped.
+#[cfg(windows)]
+fn suggest_tool_roots(
+    path_var: &std::ffi::OsStr,
+    profile: &Path,
+    rustup_home: &Path,
+    scope: &ToolRootScope,
+) -> Vec<ToolRootSuggestion> {
+    let mut candidates = Vec::new();
+    for entry in std::env::split_paths(path_var) {
+        // App execution aliases in WindowsApps run only for the user who
+        // installed the app, so granting them to another account is useless.
+        if !entry.is_absolute()
+            || entry
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+        {
+            continue;
+        }
+        if let Some(root) = tool_root_for(&entry, profile) {
+            candidates.push((root, format!("PATH entry {}", entry.display())));
+        }
+        let Ok(files) = fs::read_dir(&entry) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("shim"))
+            {
+                continue;
+            }
+            let root = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| shim_target(&text))
+                .and_then(|target| target.parent().and_then(|dir| tool_root_for(dir, profile)));
+            if let Some(root) = root {
+                candidates.push((root, format!("shim {}", path.display())));
+            }
+        }
+    }
+    // rustup's proxies in .cargo\bin read their toolchains from RUSTUP_HOME.
+    if rustup_home.is_dir()
+        && candidates
+            .iter()
+            .any(|(root, _)| root.join("rustup.exe").is_file())
+    {
+        candidates.push((
+            rustup_home.to_path_buf(),
+            "toolchains for rustup proxies".into(),
+        ));
+    }
+    let mut keyed = candidates
+        .into_iter()
+        .filter_map(|(root, reason)| {
+            let key = normalize_path(&root).ok()?;
+            scope.check(&key).ok()?;
+            Some((key, root, reason))
+        })
+        .collect::<Vec<_>>();
+    // An ancestor's key is a prefix of its descendants' keys, so it sorts first.
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut kept: Vec<(String, PathBuf, String)> = Vec::new();
+    for candidate in keyed {
+        if !kept
+            .iter()
+            .any(|(key, _, _)| is_same_or_child(&candidate.0, key))
+        {
+            kept.push(candidate);
+        }
+    }
+    kept.into_iter()
+        .map(|(_, root, reason)| ToolRootSuggestion { root, reason })
+        .collect()
+}
+
+#[cfg(windows)]
+fn suggest_tool_roots_command(args: &[String]) -> Result<(), String> {
+    let record = PathBuf::from(required_argument(args, "--tool-roots-record")?);
+    let scope = ToolRootScope::new(&record)?;
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or("USERPROFILE is not set")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| profile.join(".rustup"));
+    let suggestions = suggest_tool_roots(&path, &profile, &rustup_home, &scope);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({ "suggestions": suggestions }))
+            .map_err(|error| error.to_string())?
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -344,17 +947,51 @@ fn stop_service(service_name: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn runner_processes() -> Result<Vec<String>, String> {
+    let output = Command::new("tasklist.exe")
+        .args([
+            "/FI",
+            "IMAGENAME eq sandbox-runner.exe",
+            "/FO",
+            "CSV",
+            "/NH",
+        ])
+        .output()
+        .map_err(|error| format!("cannot enumerate sandbox-runner processes: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "tasklist failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .to_ascii_lowercase()
+                .starts_with("\"sandbox-runner.exe\"")
+        })
+        .map(str::to_owned)
+        .collect())
+}
+
+#[cfg(windows)]
 fn wait_for_runners_to_exit() -> Result<(), String> {
-    run_powershell(
-        concat!(
-            "$ErrorActionPreference='Stop';",
-            "$deadline=(Get-Date).AddSeconds(30);",
-            "do{{if(@(Get-Process sandbox-runner -ErrorAction SilentlyContinue).Count -eq 0){{exit 0}};",
-            "Start-Sleep -Milliseconds 250}}while((Get-Date)-lt $deadline);",
-            "throw 'sandbox-runner processes remained after service stop'"
-        ),
-    )
-    .map(|_| ())
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let processes = runner_processes()?;
+        if processes.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "sandbox-runner processes remained after service stop: {}",
+                processes.join("; ")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 #[cfg(windows)]
@@ -455,6 +1092,8 @@ fn upgrade(args: &[String]) -> Result<(), String> {
     let broker_existed = backup_file(&broker_staged, &backup_dir)?;
     let runner_existed = backup_file(&expected_runner, &backup_dir)?;
     let marker_existed = backup_file(&marker_path, &backup_dir)?;
+    let policy_path = config.policy_catalog_path.clone();
+    let policy_existed = backup_file(&policy_path, &backup_dir)?;
     let mut service_stopped = false;
 
     let result = (|| {
@@ -464,6 +1103,14 @@ fn upgrade(args: &[String]) -> Result<(), String> {
         require_empty_recovery(&config.recovery_registry, "upgrade")?;
         stage_file(&runner_source, &expected_runner)?;
         stage_file(&broker, &broker_staged)?;
+        let mut catalog: Value = serde_json::from_slice(
+            &fs::read(&policy_path)
+                .map_err(|error| format!("cannot read {}: {error}", policy_path.display()))?,
+        )
+        .map_err(|error| format!("invalid policy catalog {}: {error}", policy_path.display()))?;
+        if extend_policy_environment(&mut catalog)? {
+            write_json(&policy_path, &catalog)?;
+        }
         secure_install_root(&install_root)?;
 
         let mut marker = SetupSnapshot::load_trusted(&marker_path)
@@ -499,6 +1146,7 @@ fn upgrade(args: &[String]) -> Result<(), String> {
             restore_file(&broker_staged, &backup_dir, broker_existed)
                 .and_then(|_| restore_file(&expected_runner, &backup_dir, runner_existed))
                 .and_then(|_| restore_file(&marker_path, &backup_dir, marker_existed))
+                .and_then(|_| restore_file(&policy_path, &backup_dir, policy_existed))
         } else {
             Ok(())
         };
@@ -609,17 +1257,17 @@ fn provision(args: &[String]) -> Result<(), String> {
                 "denyWrite": [workspace.join(".env")],
                 "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
                 "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128, "maxOutputBytes": 67108864, "timeoutMs": 1800000},
-                "environment": {"allow": [
-                    "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP",
-                    "NPM_CONFIG_CACHE", "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_GLOBALCONFIG", "NPM_CONFIG_PREFIX",
-                    "NPM_CONFIG_UPDATE_NOTIFIER", "NPM_CONFIG_FUND", "NPM_CONFIG_AUDIT", "NPM_CONFIG_OFFLINE", "NPM_CONFIG_LOGLEVEL",
-                    "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "CARGO_NET_OFFLINE",
-                    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_PAGER", "PAGER", "CI",
-                    "PIP_CACHE_DIR", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "PYTHONUNBUFFERED"
-                ]}
+                "environment": {"allow": WORKLOAD_ENVIRONMENT}
             }
         }]
     });
+    // Moving to another workspace: the old one must not keep the broker's
+    // persistent grant and guard.
+    if let Some(previous) = provisioned_workspace(&state) {
+        if normalize_path(&previous)? != normalize_path(&workspace)? {
+            revoke_workspace_grants(&previous, Some(&runtime_sid))?;
+        }
+    }
     write_json(&state.join("policies.json"), &policy)?;
     let tools = registered_tools(&system_root, &install_root);
     let config = json!({
@@ -690,10 +1338,7 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     let install_root = checked_install_root(args)?;
     let service_name = argument(args, "--service-name").unwrap_or_else(|| SERVICE_NAME.into());
     let force = args.iter().any(|arg| arg == "--force");
-    let sid = run_powershell(&format!(
-        "$u=Get-LocalUser -Name {} -ErrorAction SilentlyContinue;if($null -ne $u){{$u.SID.Value}}",
-        ps_literal(RUNTIME_ACCOUNT)
-    ))?;
+    let sid = runtime_account_sid()?;
     let stop_script = format!(
         "$ErrorActionPreference='Stop';$s=Get-Service -Name {name} -ErrorAction SilentlyContinue;if($null -ne $s -and $s.Status -ne 'Stopped'){{Stop-Service -Name {name} -Force;$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))}}",
         name = ps_literal(&service_name)
@@ -715,15 +1360,26 @@ fn uninstall(args: &[String]) -> Result<(), String> {
             );
         }
         if force {
-            let runners = run_powershell(
-                "Get-Process sandbox-runner -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id",
-            )?;
-            if !runners.trim().is_empty() {
+            if !runner_processes()?.is_empty() {
                 return Err(
                     "cannot force uninstall while sandbox-runner processes are alive".into(),
                 );
             }
         }
+    }
+    // The account is about to be deleted; revoke its tool-root grants first so
+    // no orphaned SID stays in the user's ACLs.
+    if let Some(record) = argument(args, "--tool-roots-record") {
+        let sync = reconcile_tool_roots(Path::new(&record), &[])?;
+        if !sync.failed.is_empty() {
+            return Err(format!(
+                "cannot revoke tool-root grants: {}",
+                sync.failed.join("; ")
+            ));
+        }
+    }
+    if let Some(workspace) = provisioned_workspace(&install_root.join("state")) {
+        revoke_workspace_grants(&workspace, sid.as_deref())?;
     }
     if let Err(error) = agent_sandbox::service_host::uninstall_service(&service_name) {
         if error.win32_error != Some(1060) {
@@ -733,11 +1389,11 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     agent_sandbox::windows_backend::WfpBackend::new("VanoraAgentSandbox")
         .and_then(|firewall| firewall.cleanup_empty_namespace())
         .map_err(|error| error.to_string())?;
-    if sid.starts_with("S-") {
-        update_batch_logon_right(&sid, true)?;
+    if let Some(sid) = &sid {
+        update_batch_logon_right(sid, true)?;
         run_powershell(&format!(
             "$ErrorActionPreference='Stop';$p=Get-CimInstance Win32_UserProfile | Where-Object SID -eq {sid};if($null -ne $p){{if($p.Loaded){{throw 'runtime profile is still loaded'}};$p | Remove-CimInstance}}",
-            sid = ps_literal(&sid)
+            sid = ps_literal(sid)
         ))?;
     }
     let remove_script = format!(
@@ -768,6 +1424,10 @@ fn main() {
             .map_err(|error| error.to_string())
     } else if let Some(sid) = argument(&args, "--revoke-batch-right") {
         update_batch_logon_right(&sid, true)
+    } else if args.iter().any(|arg| arg == "--sync-tool-roots") {
+        sync_tool_roots(&args)
+    } else if args.iter().any(|arg| arg == "--suggest-tool-roots") {
+        suggest_tool_roots_command(&args)
     } else if args.iter().any(|arg| arg == "--upgrade") {
         upgrade(&args)
     } else if args.iter().any(|arg| arg == "--uninstall") {
@@ -785,4 +1445,251 @@ fn main() {
 fn main() {
     eprintln!("sandbox-provisioner is only available on Windows");
     std::process::exit(78);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    const PROFILES: &str = r"C:\USERS";
+    const INSTALL: &str = r"C:\PROGRAMDATA\VANORA\SANDBOX";
+    const AGENT: &str = r"C:\USERS\ALICE\.VANORA\AGENT";
+
+    fn scope(root: &str) -> Result<(), String> {
+        check_tool_root_scope(root, PROFILES, &[INSTALL.into(), AGENT.into()])
+    }
+
+    #[test]
+    fn upgrade_adds_missing_workload_environment_and_keeps_custom_names() {
+        let mut catalog = json!({"schema_version": 1, "policies": [{
+            "id": "workspace",
+            "policy": {"environment": {"allow": ["path", "MY_TOOL_HOME"]}}
+        }]});
+        assert!(extend_policy_environment(&mut catalog).unwrap());
+        let allow = catalog
+            .pointer("/policies/0/policy/environment/allow")
+            .and_then(Value::as_array)
+            .unwrap();
+        let names = allow.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        assert!(names.contains(&"MY_TOOL_HOME"));
+        assert!(names.contains(&"GIT_CONFIG_VALUE_1"));
+        // "path" already covers PATH; no case-variant duplicate is added.
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case("PATH"))
+                .count(),
+            1
+        );
+        assert_eq!(names.len(), WORKLOAD_ENVIRONMENT.len() + 1);
+        assert!(!extend_policy_environment(&mut catalog).unwrap());
+    }
+
+    /// A fresh directory under %TEMP%, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sandbox-provisioner-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {}", link.display());
+    }
+
+    fn test_scope(profiles: &Path) -> ToolRootScope {
+        ToolRootScope {
+            profiles: normalize_path(profiles).unwrap(),
+            protected: vec![INSTALL.into(), AGENT.into()],
+        }
+    }
+
+    #[test]
+    fn tool_roots_accept_tool_directories_inside_a_profile() {
+        for root in [
+            r"C:\USERS\ALICE\SCOOP\APPS",
+            r"C:\USERS\ALICE\SCOOP\SHIMS",
+            r"C:\USERS\ALICE\.CARGO\BIN",
+            r"C:\USERS\ALICE\.RUSTUP",
+            r"C:\USERS\ALICE\APPDATA\LOCAL\PNPM",
+            r"D:\TOOLS",
+        ] {
+            assert_eq!(scope(root), Ok(()), "{root}");
+        }
+    }
+
+    #[test]
+    fn tool_roots_reject_profiles_appdata_drives_and_install_state() {
+        for root in [
+            r"C:\",
+            r"C:\USERS",
+            r"C:\USERS\ALICE",
+            r"C:\USERS\ALICE\APPDATA",
+            r"C:\USERS\ALICE\APPDATA\LOCAL",
+            r"C:\USERS\ALICE\APPDATA\LOCALLOW",
+            r"C:\USERS\ALICE\APPDATA\ROAMING",
+            r"C:\PROGRAMDATA\VANORA",
+            r"C:\PROGRAMDATA\VANORA\SANDBOX\STATE",
+            r"C:\USERS\ALICE\.VANORA",
+            r"C:\USERS\ALICE\.VANORA\AGENT\SESSIONS",
+            r"\\SERVER\SHARE\TOOLS",
+        ] {
+            assert!(scope(root).is_err(), "{root}");
+        }
+    }
+
+    #[test]
+    fn shim_target_reads_the_scoop_path_line() {
+        let text = "path = \"C:\\Users\\a\\scoop\\apps\\git\\current\\cmd\\git.exe\"\nargs = --x\n";
+        assert_eq!(
+            shim_target(text),
+            Some(PathBuf::from(
+                r"C:\Users\a\scoop\apps\git\current\cmd\git.exe"
+            ))
+        );
+        assert_eq!(shim_target("args = --x"), None);
+    }
+
+    #[test]
+    fn tool_root_for_stops_below_the_first_junction() {
+        let temp = TempDir::new();
+        let profile = temp.0.join("alice");
+        let version = profile.join(r"scoop\apps\git\2.0\cmd");
+        fs::create_dir_all(&version).unwrap();
+        junction(
+            &profile.join(r"scoop\apps\git\current"),
+            &profile.join(r"scoop\apps\git\2.0"),
+        );
+        assert_eq!(
+            tool_root_for(&profile.join(r"scoop\apps\git\current\cmd"), &profile),
+            Some(profile.join(r"scoop\apps\git"))
+        );
+        assert_eq!(tool_root_for(&version, &profile), Some(version.clone()));
+        assert_eq!(tool_root_for(&profile.join("missing"), &profile), None);
+        assert_eq!(tool_root_for(Path::new(r"C:\Windows"), &profile), None);
+    }
+
+    #[test]
+    fn suggestions_follow_path_and_shims_and_drop_nested_roots() {
+        let temp = TempDir::new();
+        let profile = temp.0.join("alice");
+        let shims = profile.join(r"scoop\shims");
+        fs::create_dir_all(&shims).unwrap();
+        for app in ["git", "ripgrep"] {
+            fs::create_dir_all(profile.join(format!(r"scoop\apps\{app}\1.0\bin"))).unwrap();
+            junction(
+                &profile.join(format!(r"scoop\apps\{app}\current")),
+                &profile.join(format!(r"scoop\apps\{app}\1.0")),
+            );
+            let target = profile.join(format!(r"scoop\apps\{app}\current\bin\{app}.exe"));
+            fs::write(
+                shims.join(format!("{app}.shim")),
+                format!("path = \"{}\"\n", target.display()),
+            )
+            .unwrap();
+        }
+        let cargo_bin = profile.join(r".cargo\bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        fs::write(cargo_bin.join("rustup.exe"), b"").unwrap();
+        let rustup_home = profile.join(".rustup");
+        fs::create_dir_all(&rustup_home).unwrap();
+        fs::create_dir_all(profile.join(r"AppData\Local\Microsoft\WindowsApps")).unwrap();
+        let path = std::env::join_paths([
+            shims.clone(),
+            profile.join(r"scoop\apps\git\current\bin"),
+            cargo_bin.clone(),
+            profile.join(r"AppData\Local\Microsoft\WindowsApps"),
+            profile.clone(),
+            PathBuf::from(r"C:\Windows\System32"),
+        ])
+        .unwrap();
+        let suggestions = suggest_tool_roots(&path, &profile, &rustup_home, &test_scope(&temp.0));
+        let roots = suggestions
+            .iter()
+            .map(|suggestion| suggestion.root.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roots,
+            [
+                cargo_bin,
+                rustup_home,
+                profile.join(r"scoop\apps\git"),
+                profile.join(r"scoop\apps\ripgrep"),
+                shims,
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_grants_once_and_revokes_removed_roots() {
+        // Authenticated Users stands in for the sandbox account; the test
+        // directories belong to the current user, so no elevation is needed.
+        const SID: &str = "S-1-5-11";
+        let temp = TempDir::new();
+        let (first, second) = (temp.0.join("first"), temp.0.join("second"));
+        fs::create_dir_all(first.join("nested")).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let record = temp.0.join(r"agent\tool-roots.json");
+        let grant = |root: &Path| ToolRootGrant {
+            root: root.to_path_buf(),
+            account_sid: SID.into(),
+        };
+        let has_grant = |root: &Path| {
+            has_inheritable_allow_ace(&root.to_string_lossy(), SID, READ_ROOT_PERMISSIONS).unwrap()
+        };
+        assert!(!has_grant(&first));
+
+        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)]).unwrap();
+        assert_eq!(sync.granted, [first.clone(), second.clone()]);
+        assert!(sync.failed.is_empty(), "{:?}", sync.failed);
+        assert!(has_grant(&first) && has_grant(&second));
+        // Children inherit the grant instead of holding their own.
+        assert!(!has_grant(&first.join("nested")));
+
+        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)]).unwrap();
+        assert!(sync.granted.is_empty());
+        assert_eq!(sync.unchanged, [first.clone(), second.clone()]);
+
+        let sync = reconcile_tool_roots(&record, &[grant(&second)]).unwrap();
+        assert_eq!(sync.revoked, std::slice::from_ref(&first));
+        assert!(!has_grant(&first) && has_grant(&second));
+        assert_eq!(load_tool_root_grants(&record).unwrap(), [grant(&second)]);
+
+        reconcile_tool_roots(&record, &[]).unwrap();
+        assert!(!has_grant(&second));
+        assert!(load_tool_root_grants(&record).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tool_root_arguments_are_repeatable() {
+        let args = [
+            "--tool-root",
+            r"C:\a",
+            "--workspace",
+            r"C:\w",
+            "--tool-root",
+            r"C:\b",
+        ]
+        .map(String::from);
+        assert_eq!(arguments(&args, "--tool-root"), [r"C:\a", r"C:\b"]);
+    }
 }

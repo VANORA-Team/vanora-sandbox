@@ -579,6 +579,12 @@ impl ProfileLease {
                 return Err(error("profile lease owner is still alive"));
             }
         }
+        // Owner and guardian are gone from here on. A lease whose unload was
+        // never confirmed (broker crash, power loss, shutdown before the
+        // guardian finished) is refused only while the account's hive is
+        // still loaded: then a new load could adopt a hive nobody owns. If
+        // the hive is not loaded, as after a reboot, nothing is left to
+        // unload and a new lease is safe.
         if let (Some(pid), Some(created)) =
             (record.guardian_pid, record.guardian_creation_time_100ns)
         {
@@ -587,17 +593,49 @@ impl ProfileLease {
                     return Err(error("prior profile guardian has not completed unload"));
                 }
             }
-            if !matches!(read_authority(path)?.phase, Phase::Unloaded | Phase::Failed) {
+            if !matches!(read_authority(path)?.phase, Phase::Unloaded | Phase::Failed)
+                && profile_hive_loaded(&record.account_sid)?
+            {
                 return Err(error(
-                    "prior profile guardian did not confirm unload; refusing another load",
+                    "prior profile guardian did not confirm unload and the profile hive is still loaded; refusing another load",
                 ));
             }
-        } else if record.phase != Phase::Launching {
-            return Err(error("unbound profile lease cannot be reconciled"));
+        } else if record.phase != Phase::Launching && profile_hive_loaded(&record.account_sid)? {
+            return Err(error(
+                "unbound profile lease cannot be reconciled while the profile hive is loaded",
+            ));
         }
         Ok(())
     }
 }
+
+/// Whether `account_sid`'s registry hive is loaded under `HKEY_USERS`.
+fn profile_hive_loaded(account_sid: &str) -> Result<bool, SandboxError> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_USERS, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
+    };
+    let mut key = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_USERS,
+            wide(account_sid).as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => {
+            unsafe { RegCloseKey(key) };
+            Ok(true)
+        }
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        // The key exists but this identity may not open it: still loaded.
+        ERROR_ACCESS_DENIED => Ok(true),
+        code => Err(error("cannot tell whether the profile hive is loaded").with_win32_error(code)),
+    }
+}
+
 impl Drop for ProfileLease {
     fn drop(&mut self) {
         if self.release_on_start_failure && self.alive().unwrap_or(true) {
@@ -958,11 +996,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn provider_loaded_record_without_a_live_guardian_stays_fail_closed() {
-        let fixture = Fixture::new();
-        let path = fixture.record();
+    /// A lease left in the `Loaded` phase by a broker and guardian that are
+    /// both gone, as after a crash, power loss or shutdown.
+    fn unconfirmed_lease(account_sid: String) -> LeaseRecord {
         let mut record = record();
+        record.account_sid = account_sid;
         record.owner_pid = unsafe { GetCurrentProcessId() };
         record.owner_creation_time_100ns =
             process_creation_time(unsafe { GetCurrentProcess() }).unwrap() + 1;
@@ -970,11 +1008,38 @@ mod tests {
         record.guardian_creation_time_100ns =
             Some(process_creation_time(unsafe { GetCurrentProcess() }).unwrap() + 1);
         record.phase = Phase::Loaded;
-        record.write(&path).unwrap();
-        // A broker crash or power loss can leave the provider phase durable
-        // while the guardian is gone. We cannot prove UnloadUserProfile ran,
-        // so startup must refuse to adopt or create a second lease.
+        record
+    }
+
+    #[test]
+    fn unconfirmed_lease_stays_fail_closed_while_the_hive_is_loaded() {
+        let fixture = Fixture::new();
+        let path = fixture.record();
+        // The test user's own hive is loaded while it is logged on.
+        let mut raw = null_mut();
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(test)").unwrap() };
+        let loaded_sid = super::super::control::token_user_sid(token.raw()).unwrap();
+        assert!(profile_hive_loaded(&loaded_sid).unwrap());
+        unconfirmed_lease(loaded_sid).write(&path).unwrap();
+        // Unload was never confirmed and the hive is still there: a new load
+        // could adopt a hive nobody owns, so startup refuses.
         assert!(ProfileLease::reconcile(&path).is_err());
+    }
+
+    #[test]
+    fn unconfirmed_lease_is_reconciled_once_the_hive_is_unloaded() {
+        let fixture = Fixture::new();
+        let path = fixture.record();
+        let unloaded_sid = "S-1-5-21-111-222-333-1001".to_owned();
+        assert!(!profile_hive_loaded(&unloaded_sid).unwrap());
+        unconfirmed_lease(unloaded_sid).write(&path).unwrap();
+        // Nothing is left to unload (for example after a reboot), so a
+        // stale lease must not keep the service from starting.
+        ProfileLease::reconcile(&path).unwrap();
     }
     #[test]
     fn inherited_lock_reference_prevents_a_second_owner_after_parent_close() {

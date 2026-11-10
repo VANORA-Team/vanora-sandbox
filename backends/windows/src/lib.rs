@@ -16,6 +16,8 @@ pub mod control;
 pub mod coordinator;
 pub mod error;
 pub mod firewall;
+#[cfg(windows)]
+pub mod git_metadata;
 pub mod ipc;
 pub mod policy;
 pub mod policy_catalog;

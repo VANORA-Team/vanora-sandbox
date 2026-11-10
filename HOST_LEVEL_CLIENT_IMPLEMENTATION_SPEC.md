@@ -186,6 +186,8 @@ SandboxHost::run 必须按以下顺序：
 
 环境变量是 override，不是完整 host environment。host client 自动设置 session-private TEMP、TMP、required runtime PATH、SystemRoot、COMSPEC、PATHEXT，以及 npm 的 workspace-scoped cache/config/prefix。secret-bearing variables 只有 registered profile 明确允许时才可传入。
 
+`CARGO_HOME`、`RUSTUP_HOME` 和 `CARGO_TARGET_DIR` 同样默认放在 cwd 下。唯一例外是 `RUSTUP_HOME`：host 显式传入的值会替代 workspace 默认值，让 `.cargo\bin` 下的 rustup proxy 找到管理员授权的 toolchain 目录（见 [Windows backend 用户目录工具根](backends/windows/README.md#用户目录工具根)）。该值不是 authority，能否读取仍由 OS ACL 决定。`CARGO_HOME` 不可覆盖，因为 cargo 会在其中写 registry cache 和锁文件。
+
 ## command 语义
 
 command 是 argv 数组，不是 shell 字符串：

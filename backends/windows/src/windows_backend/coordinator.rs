@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ use crate::policy::{PolicySnapshot, is_same_or_child, normalize_windows_path};
 use crate::provisioning::ProvisioningState;
 use crate::read_isolation::{
     ReadIsolationBackendKind, ReadIsolationMonitor, ReadMaterialization, ReadMaterializerConfig,
-    materialize_deny_read, materialize_deny_write,
+    materialize_deny_read,
 };
 use crate::recovery::SharedAclRecord;
 use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
@@ -26,10 +26,12 @@ use crate::service_state::{ServiceLifecycle, ServiceState};
 use super::JobLimits;
 use super::account::AccountToken;
 use super::acl::{
-    AclSnapshot, SharedAclGrant, acquire_shared_temp_root, acquire_shared_writable_root,
-    rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
-    verify_shared_acl_drift, writable_root_acl_paths,
+    AclSnapshot, DenyKind, SharedAclGrant, acquire_shared_deny, acquire_shared_temp_root,
+    ensure_git_metadata_guard, ensure_parent_delete_guard, ensure_persistent_workspace_grant,
+    is_deny_grant_key, rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected,
+    shared_acl_snapshot, verify_shared_acl_drift,
 };
+use super::deny_write::{DenySentinels, DenyWriteIndex, quarantine};
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
@@ -184,24 +186,67 @@ struct WindowsLease {
     event_validator: Option<IpcEventValidator>,
     read_materialization: Option<ReadMaterialization>,
     deny_write_materialization: Option<ReadMaterialization>,
+    /// The policy `deny_write_materialization` came from, for the quarantine
+    /// check when the session ends.
+    deny_write_policy: Option<PolicySnapshot>,
+    /// denyWrite placeholders this session holds in `deny_sentinels`.
+    deny_sentinels: Vec<String>,
     read_monitor: Option<ReadIsolationMonitor>,
     app_container: Option<Arc<Mutex<AppContainerReadIsolation>>>,
     pending_app_container_name: Option<String>,
     app_container_monitor: Option<AppContainerReadMonitor>,
     loopback_exemption_owned: bool,
+    /// Whether this lease holds a reference in `firewall_users`.
+    firewall_counted: bool,
     lifecycle: LeaseLifecycle,
 }
 
+type LeaseCell = Arc<Mutex<WindowsLease>>;
+
+/// In-memory recovery journal with group commit (see `update_journal`).
+#[derive(Default)]
+struct JournalState {
+    registry: Option<RecoveryRegistry>,
+    /// Incremented by every change.
+    version: u64,
+    /// Highest version a completed write contained.
+    durable: u64,
+    writing: bool,
+    /// The last failed write: changes up to this version get its error.
+    failed: Option<(u64, SandboxError)>,
+}
+
+/// Locking: `leases` is held only to look up, insert or remove a cell, never
+/// while a lease is locked. A lease lock serializes work on one session only,
+/// so a slow session (runner start, termination, cleanup) never blocks
+/// another. Shared host state has its own short locks: `recovery_io` for the
+/// journal (held only to change the in-memory registry; file writes happen
+/// outside it and are shared by concurrent changes), `firewall_users` and
+/// `firewall_verified` for account-wide network filters, and the ACL ledger
+/// inside `acl.rs`. Code holding one of those never takes a lease lock.
 pub struct WindowsCoordinatorBackend {
     account_token: AccountToken,
     firewall: WfpBackend,
     capabilities: Arc<dyn CapabilityProvisioner>,
     config: WindowsCoordinatorConfig,
     setup: Mutex<Option<ProvisioningState>>,
-    leases: Mutex<BTreeMap<SessionId, WindowsLease>>,
+    leases: Mutex<BTreeMap<SessionId, LeaseCell>>,
     acl_mutation: Mutex<()>,
+    recovery_io: Mutex<JournalState>,
+    journal_written: Condvar,
+    /// Network filters are scoped to the sandbox account, so every session
+    /// with the same plan shares them. Counting users here, under one lock
+    /// with the WFP apply and remove, keeps a session that ends from deleting
+    /// filters that a concurrently starting session has just verified.
+    firewall_users: Mutex<BTreeMap<String, (FirewallPlan, usize)>>,
+    /// When the last successful per-spawn verification of each plan started.
+    firewall_verified: Mutex<BTreeMap<String, Instant>>,
     firewall_health: Mutex<Option<Instant>>,
     startup_ready: AtomicBool,
+    /// Placeholders for missing exact denyWrite paths, shared by sessions.
+    deny_sentinels: DenySentinels,
+    /// denyWrite glob matches per write root, shared by sessions.
+    deny_index: DenyWriteIndex,
 }
 
 impl Drop for WindowsCoordinatorBackend {
@@ -222,12 +267,17 @@ impl Drop for WindowsCoordinatorBackend {
             // process-tree join. Close the Job/transport first, retain the
             // durable grants and journal, and let guardian wait for owner exit.
             self.account_token.defer_profile_until_owner_exit();
-            for (_, mut lease) in remaining {
-                drop(lease.runner.take());
-                drop(lease.pipe.take());
-                drop(lease.read_monitor.take());
-                drop(lease.app_container_monitor.take());
-                std::mem::forget(lease);
+            for (_, cell) in remaining {
+                {
+                    let mut lease = cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(lease.runner.take());
+                    drop(lease.pipe.take());
+                    drop(lease.read_monitor.take());
+                    drop(lease.app_container_monitor.take());
+                }
+                std::mem::forget(cell);
             }
         }
     }
@@ -248,8 +298,14 @@ impl WindowsCoordinatorBackend {
             setup: Mutex::new(None),
             leases: Mutex::new(BTreeMap::new()),
             acl_mutation: Mutex::new(()),
+            recovery_io: Mutex::new(JournalState::default()),
+            journal_written: Condvar::new(),
+            firewall_users: Mutex::new(BTreeMap::new()),
+            firewall_verified: Mutex::new(BTreeMap::new()),
             firewall_health: Mutex::new(None),
             startup_ready: AtomicBool::new(false),
+            deny_sentinels: DenySentinels::default(),
+            deny_index: DenyWriteIndex::default(),
         }
     }
 
@@ -397,7 +453,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
             .insert(
                 session_id,
-                WindowsLease {
+                Arc::new(Mutex::new(WindowsLease {
                     bindings: bindings.clone(),
                     temp: None,
                     acl_snapshots: Vec::new(),
@@ -417,13 +473,16 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     event_validator: None,
                     read_materialization: None,
                     deny_write_materialization: None,
+                    deny_write_policy: None,
+                    deny_sentinels: Vec::new(),
                     read_monitor: None,
                     app_container: None,
                     pending_app_container_name: None,
                     app_container_monitor: None,
                     loopback_exemption_owned: false,
+                    firewall_counted: false,
                     lifecycle: LeaseLifecycle::Provisioning,
-                },
+                })),
             );
         Ok(bindings)
     }
@@ -481,13 +540,16 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|temp| temp.path().to_string_lossy().into_owned())
                 .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
         })?;
-        let grants = match acquire_shared_temp_root(&path, session_id, &bindings.temp_sid) {
-            Ok(grants) => grants,
-            Err(error) => {
-                let _ = self.persist_recovery(session_id);
-                return Err(error);
-            }
-        };
+        let grants =
+            match super::control::token_logon_sid(self.account_token.raw()).and_then(|logon_sid| {
+                acquire_shared_temp_root(&path, session_id, &bindings.temp_sid, &logon_sid)
+            }) {
+                Ok(grants) => grants,
+                Err(error) => {
+                    let _ = self.persist_recovery(session_id);
+                    return Err(error);
+                }
+            };
         self.with_lease_mut(session_id, |lease| {
             lease.shared_acl_grants.extend(grants);
             lease.pending_acl_snapshots.clear();
@@ -504,47 +566,24 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         _capabilities: &CapabilitySet,
         bindings: &CapabilityBindings,
     ) -> Result<(), SandboxError> {
+        // Write roots keep a persistent, check-first grant for the workspace
+        // capability and a persistent delete guard on their parent: nothing to
+        // journal or restore per session, and no propagation over the
+        // workspace or its parent once both exist.
         for root in &policy.policy.write_roots {
-            let paths = writable_root_acl_paths(root)?;
-            let snapshots = paths
-                .iter()
-                .map(|path| AclSnapshot::capture(path))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.journal_pending_acl(session_id, &snapshots)?;
-            let grants = match acquire_shared_writable_root(
-                root,
-                session_id,
-                &bindings.workspace_sid,
-                self.account_token.sid(),
-            ) {
-                Ok(grants) => grants,
-                Err(error) => {
-                    let _ = self.persist_recovery(session_id);
-                    return Err(error);
-                }
-            };
-            self.with_lease_mut(session_id, |lease| {
-                lease.shared_acl_grants.extend(grants);
-                lease.pending_acl_snapshots.clear();
-                Ok(())
-            })?;
-            self.persist_recovery(session_id)?;
+            ensure_persistent_workspace_grant(root, &bindings.workspace_sid)?;
+            ensure_parent_delete_guard(root, self.account_token.sid())?;
+            ensure_git_metadata_guard(root, self.account_token.sid())?;
         }
         match self.config.read_isolation_backend {
             ReadIsolationBackendKind::SnapshotAcl => {
                 let read_materialization =
                     materialize_deny_read(policy, &self.config.read_materializer)?;
-                let pending = read_materialization
-                    .deny_paths
-                    .iter()
-                    .map(|path| AclSnapshot::capture(path))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.journal_pending_acl(session_id, &pending)?;
-                let read_snapshots = super::acl::apply_materialized_deny_read(
-                    &read_materialization,
-                    self.account_token.sid(),
+                self.acquire_deny_grants(
+                    session_id,
+                    &read_materialization.deny_paths,
+                    DenyKind::Read,
                 )?;
-                self.commit_acl_snapshots(session_id, read_snapshots)?;
                 self.with_lease_mut(session_id, |lease| {
                     lease.read_materialization = Some(read_materialization);
                     lease.read_monitor = Some(ReadIsolationMonitor::start(
@@ -631,22 +670,27 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         }
         // denyWrite is an independent account-scoped boundary. Apply it after
         // the read backend so a read-backend failure never leaves a write
-        // deny without a corresponding lease and cleanup path.
-        let deny_write_materialization =
-            materialize_deny_write(policy, &self.config.read_materializer)?;
-        let pending = deny_write_materialization
-            .deny_paths
-            .iter()
-            .map(|path| AclSnapshot::capture(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.journal_pending_acl(session_id, &pending)?;
-        let deny_write_snapshots = super::acl::apply_materialized_deny_write(
-            &deny_write_materialization,
-            self.account_token.sid(),
+        // deny without a corresponding lease and cleanup path. Missing exact
+        // paths get placeholders first, so the deny ACEs cover them too.
+        let sentinels = self.deny_sentinels.acquire(policy)?;
+        if let Err(error) = self.with_lease_mut(session_id, |lease| {
+            lease.deny_sentinels = sentinels.clone();
+            Ok(())
+        }) {
+            let _ = self.deny_sentinels.release(&sentinels);
+            return Err(error);
+        }
+        let deny_write_materialization = self
+            .deny_index
+            .materialize(policy, &self.config.read_materializer)?;
+        self.acquire_deny_grants(
+            session_id,
+            &deny_write_materialization.deny_paths,
+            DenyKind::Write,
         )?;
-        self.commit_acl_snapshots(session_id, deny_write_snapshots)?;
         self.with_lease_mut(session_id, |lease| {
             lease.deny_write_materialization = Some(deny_write_materialization);
+            lease.deny_write_policy = Some(policy.clone());
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
@@ -678,8 +722,44 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             Ok(())
         })?;
         self.persist_recovery(session_id)?;
-        self.firewall.apply(plan)?;
-        self.firewall.verify(plan)?;
+        {
+            let mut users = self
+                .firewall_users
+                .lock()
+                .map_err(|_| backend_error(ErrorStage::Firewall, "firewall user lock poisoned"))?;
+            if let Some((_, users_of_plan)) = users.get_mut(&plan.rule_prefix) {
+                // Installed and verified when first applied, and kept while
+                // idle. Every spawn verifies it again, and the health check
+                // re-verifies it every 5 seconds.
+                *users_of_plan += 1;
+            } else {
+                // One account runs one network plan. A different plan left
+                // installed by sessions that have ended goes first; a plan
+                // still in use makes `apply` refuse the conflict.
+                let idle = users
+                    .values()
+                    .filter(|(_, count)| *count == 0)
+                    .map(|(installed, _)| installed.clone())
+                    .collect::<Vec<_>>();
+                for installed in idle {
+                    self.firewall.remove(&installed)?;
+                    users.remove(&installed.rule_prefix);
+                }
+                // `apply` verifies the filters it installs.
+                if let Err(error) = self.firewall.apply(plan) {
+                    let _ = self.firewall.remove(plan);
+                    return Err(error);
+                }
+                users.insert(plan.rule_prefix.clone(), (plan.clone(), 1));
+            }
+        }
+        if let Err(error) = self.with_lease_mut(session_id, |lease| {
+            lease.firewall_counted = true;
+            Ok(())
+        }) {
+            self.release_firewall_user(plan);
+            return Err(error);
+        }
         if self.config.read_isolation_backend == ReadIsolationBackendKind::AppContainer
             && !plan.loopback_ports.is_empty()
         {
@@ -730,12 +810,27 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })
                 .transpose()
         })?;
+        // A write check passes only if the restricting SIDs are granted too.
+        // Windows grants some writes almost every program needs only to
+        // Everyone: creating named objects (user32 initialization, MSYS2),
+        // the NUL, crypto (KsecDD, CNG; the .NET runtime), socket and pipe
+        // devices, and objects that runtimes create with an Everyone-only
+        // descriptor (MSYS2's shared directory). RESTRICTED covers what
+        // Windows grants restricted code, such as COM/RPC endpoints.
+        //
+        // Accepted cost of Everyone: a workload may write any file, registry
+        // key or object that grants Everyone write access. Workspace,
+        // sibling, parent, profile and tool-root isolation rely on grants
+        // that never name Everyone and are unchanged; the session reports
+        // the `world-writable-objects-writable` limitation.
         let restricting_sids = vec![
             self.account_token.sid().to_owned(),
             bindings.workspace_sid.clone(),
             bindings.session_sid.clone(),
             bindings.temp_sid.clone(),
             bindings.network_sid.clone(),
+            RESTRICTED_CODE_SID.to_owned(),
+            EVERYONE_SID.to_owned(),
         ];
         let spec = RestrictedTokenSpec { restricting_sids };
         let token = match self.config.read_isolation_backend {
@@ -932,33 +1027,42 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
     }
 
     fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError> {
-        let mut state = self
+        let id = lease.session_id.unwrap_or(SessionId::nil());
+        let Some(cell) = self
             .leases
             .lock()
-            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
-        let id = lease.session_id.unwrap_or(SessionId::nil());
-        if let Some(current) = state.get_mut(&id) {
-            current.lifecycle = LeaseLifecycle::Terminating;
-        }
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .get(&id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        lock_lease(&cell)?.lifecycle = LeaseLifecycle::Terminating;
         // Make the terminating state durable before touching the runner or
         // any ACL.  A broker crash during cleanup must be recoverable as a
         // termination, rather than looking like a still-ready session.
-        drop(state);
         let _ = self.persist_recovery(id);
-        let mut state = self
-            .leases
-            .lock()
-            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
-        if let Some(runner) = state.get(&id).and_then(|lease| lease.runner.as_ref()) {
+        if let Some(runner) = lock_lease(&cell)?.runner.as_ref() {
             // Keep every grant/deny and the lease alive if quiescence fails.
             runner.terminate_tree_and_wait(10_000)?;
         }
-        let Some(mut owned) = state.remove(&id) else {
-            return Ok(());
-        };
+        // No new request can find the lease now; a request that already
+        // holds its lock finishes before cleanup takes it.
+        self.leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .remove(&id);
+        let mut owned = lock_lease(&cell)?;
         drop(owned.runner.take());
         drop(owned.pipe.take());
         let mut first_error = None;
+        // The process tree is gone, so nothing can still be writing.
+        if let (Some(policy), Some(start)) = (
+            owned.deny_write_policy.take(),
+            owned.deny_write_materialization.as_ref(),
+        ) {
+            self.quarantine_new_deny_write(id, &policy, start);
+        }
         // Stop the dynamic ACL worker before restoring descriptors and
         // deleting the session's profile. The worker owns no authority after
         // this point and cannot race cleanup with a late refresh.
@@ -1004,20 +1108,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             }
         }
         if let Some(plan) = owned.firewall_plan.take() {
-            // Firewall rules are account-scoped and may be shared by more
-            // than one session. Only remove the rule prefix when no other
-            // live lease still references it.
-            let still_in_use = state.values().any(|other| {
-                other
-                    .firewall_plan
-                    .as_ref()
-                    .is_some_and(|candidate| candidate.rule_prefix == plan.rule_prefix)
-            });
-            if still_in_use {
-                owned.firewall_plan = Some(plan);
-            } else if let Err(error) = self.firewall.remove(&plan) {
-                first_error.get_or_insert(error);
-                owned.firewall_plan = Some(plan);
+            // Filters are account-scoped and shared by every session with
+            // this plan. A plan that was never counted failed to apply and
+            // was already rolled back.
+            if owned.firewall_counted {
+                self.release_firewall_user(&plan);
+                owned.firewall_counted = false;
             }
         }
         let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
@@ -1033,6 +1129,13 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         // broker restart.
         if shared_acl_ok {
             owned.shared_acl_grants.clear();
+            // Placeholders go after their deny ACEs are released.
+            match self.deny_sentinels.release(&owned.deny_sentinels) {
+                Ok(()) => owned.deny_sentinels.clear(),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         let mut pending_acl_ok = true;
         for snapshot in owned.pending_acl_snapshots.iter().rev() {
@@ -1098,8 +1201,11 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             // This prevents a failed release from becoming an orphaned
             // shared-ledger entry while the service remains alive.
             owned.lifecycle = LeaseLifecycle::Exited;
-            state.insert(id, owned);
-            drop(state);
+            drop(owned);
+            self.leases
+                .lock()
+                .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+                .insert(id, Arc::clone(&cell));
             let _ = self.persist_recovery(id);
         }
         first_error.map_or(Ok(()), Err)
@@ -1145,18 +1251,16 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             }
         };
         if should_verify_firewall {
-            let plans = self
-                .leases
+            // Verify under the user lock: a plan counted here cannot be
+            // removed by an ending session halfway through verification.
+            let users = self
+                .firewall_users
                 .lock()
-                .map_err(|_| {
-                    backend_error(ErrorStage::Firewall, "coordinator lease store poisoned")
-                })?
-                .values()
-                .filter_map(|lease| lease.firewall_plan.clone())
-                .collect::<Vec<_>>();
-            for plan in plans {
-                self.firewall.verify(&plan)?;
+                .map_err(|_| backend_error(ErrorStage::Firewall, "firewall user lock poisoned"))?;
+            for (plan, _) in users.values() {
+                self.firewall.verify(plan)?;
             }
+            drop(users);
             *self.firewall_health.lock().map_err(|_| {
                 backend_error(ErrorStage::Firewall, "firewall health lock poisoned")
             })? = Some(Instant::now());
@@ -1187,6 +1291,14 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
 
     fn poll_event(&self, session_id: SessionId) -> Result<Option<IpcFrame>, SandboxError> {
         WindowsCoordinatorBackend::poll_event(self, session_id)
+    }
+
+    fn wait_event(
+        &self,
+        session_id: SessionId,
+        wait: Duration,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        WindowsCoordinatorBackend::wait_event(self, session_id, wait)
     }
 
     fn write_stdin(&self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError> {
@@ -1225,6 +1337,25 @@ impl WindowsCoordinatorBackend {
                 first_error.get_or_insert(error);
             }
         }
+        // Network plans no session uses any more are left installed while
+        // the broker runs (see `release_firewall_user`); remove them now.
+        if let Ok(mut users) = self.firewall_users.lock() {
+            let idle = users
+                .values()
+                .filter(|(_, count)| *count == 0)
+                .map(|(plan, _)| plan.clone())
+                .collect::<Vec<_>>();
+            for plan in idle {
+                match self.firewall.remove(&plan) {
+                    Ok(()) => {
+                        users.remove(&plan.rule_prefix);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
         self.startup_ready.store(false, Ordering::Release);
         if first_error.is_none() {
             if let Err(error) = self.account_token.unload_profile() {
@@ -1232,6 +1363,157 @@ impl WindowsCoordinatorBackend {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Verifies `plan`'s filters with a check that started no earlier than
+    /// `requested`, so a spawn never relies on a verification older than its
+    /// own request. Concurrent spawns share checks: whoever holds the lock
+    /// verifies, and spawns that arrived before that check started reuse it,
+    /// so a burst costs at most two WFP enumerations instead of one each.
+    fn verify_firewall_since(
+        &self,
+        plan: &FirewallPlan,
+        requested: Instant,
+    ) -> Result<(), SandboxError> {
+        let mut verified = self.firewall_verified.lock().map_err(|_| {
+            backend_error(ErrorStage::Firewall, "firewall verification lock poisoned")
+        })?;
+        if verified
+            .get(&plan.rule_prefix)
+            .is_some_and(|started| *started >= requested)
+        {
+            return Ok(());
+        }
+        let started = Instant::now();
+        self.firewall.verify(plan)?;
+        verified.insert(plan.rule_prefix.clone(), started);
+        Ok(())
+    }
+
+    /// Drops one session's reference to an account-wide network plan. A plan
+    /// whose last user ends stays installed: it only restricts the sandbox
+    /// account, which runs nothing between sessions, and the next session
+    /// with the same plan then needs no WFP transaction. A session with a
+    /// different plan removes it first; shutdown removes it; startup
+    /// recovery removes filters of any plan that survived a crash.
+    fn release_firewall_user(&self, plan: &FirewallPlan) {
+        let mut users = self
+            .firewall_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, count)) = users.get_mut(&plan.rule_prefix) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Places the session's deny ACEs through the shared ledger. The current
+    /// DACLs are journaled first so that a broker crash mid-way is restored
+    /// at startup. On an in-process failure the ledger has already undone
+    /// this session's part, and replaying the journal could strip a deny
+    /// that a concurrent session placed on the same path, so it is dropped.
+    /// Moves denyWrite matches that appeared while the session ran, which its
+    /// deny ACEs therefore never covered, into quarantine. Failures are logged
+    /// rather than returned, so they never keep the session's other resources
+    /// from being released.
+    fn quarantine_new_deny_write(
+        &self,
+        session_id: SessionId,
+        policy: &PolicySnapshot,
+        start: &ReadMaterialization,
+    ) {
+        let current = match self
+            .deny_index
+            .materialize(policy, &self.config.read_materializer)
+        {
+            Ok(current) => current,
+            Err(error) => {
+                eprintln!(
+                    "sandbox-broker: denyWrite check after session {session_id} failed: {}",
+                    error.message
+                );
+                return;
+            }
+        };
+        let before = start.deny_paths.iter().collect::<BTreeSet<_>>();
+        let appeared = current
+            .deny_paths
+            .iter()
+            .filter(|path| !before.contains(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if appeared.is_empty() {
+            return;
+        }
+        let root = self
+            .config
+            .recovery_registry
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|state| state.join("quarantine"));
+        match quarantine(&appeared, root.as_deref(), session_id) {
+            Ok(()) => eprintln!(
+                "sandbox-broker: quarantined denyWrite objects that appeared during session {session_id}: {}",
+                appeared.join(", ")
+            ),
+            Err(error) => eprintln!(
+                "sandbox-broker: denyWrite quarantine after session {session_id} failed: {}",
+                error.message
+            ),
+        }
+    }
+
+    fn acquire_deny_grants(
+        &self,
+        session_id: SessionId,
+        paths: &[String],
+        kind: DenyKind,
+    ) -> Result<(), SandboxError> {
+        if paths.is_empty() {
+            // Nothing to deny, so nothing to journal.
+            return Ok(());
+        }
+        let pending = paths
+            .iter()
+            .map(|path| AclSnapshot::capture(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.journal_pending_acl(session_id, &pending)?;
+        let grants = match acquire_shared_deny(paths, session_id, self.account_token.sid(), kind) {
+            Ok(grants) => grants,
+            Err(error) => {
+                let _ = self.with_lease_mut(session_id, |lease| {
+                    lease.pending_acl_snapshots.clear();
+                    Ok(())
+                });
+                let _ = self.persist_recovery(session_id);
+                return Err(error);
+            }
+        };
+        self.with_lease_mut(session_id, |lease| {
+            lease.shared_acl_grants.extend(grants);
+            lease.pending_acl_snapshots.clear();
+            Ok(())
+        })?;
+        self.persist_recovery(session_id)
+    }
+
+    /// Waits up to `wait` for the session's next runner event. Each check
+    /// holds only this session's lock, and only to peek at its pipe.
+    pub fn wait_event(
+        &self,
+        session_id: SessionId,
+        wait: Duration,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(frame) = self.read_event_inner(session_id, true)? {
+                return Ok(Some(frame));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(EVENT_POLL_INTERVAL));
+        }
     }
 
     pub fn reconcile_recovery(
@@ -1319,19 +1601,35 @@ impl WindowsCoordinatorBackend {
             // A pending write-ahead intent describes ACLs captured immediately
             // before a dynamic mutation. Restore it even when the broker died
             // before the new descriptor set was folded into the lease.
+            // An object that no longer exists (typically the session temp
+            // directory, already removed) has nothing to restore.
             for snapshot in lease.pending_acl_snapshots.iter().rev() {
                 if active_shared_paths.contains(&snapshot.path) {
                     continue;
                 }
-                if let Err(error) = snapshot.restore() {
+                if let Err(error) = snapshot.restore_if_present() {
                     failed.get_or_insert(error);
                 }
             }
+            // A deny baseline is restored only onto the same object still
+            // carrying exactly the DACL the broker left (see acl.rs): a file
+            // the user replaced or edited keeps its DACL, so a stale deny
+            // never blocks recovery.
+            let deny_expected = lease
+                .shared_acl_grants
+                .iter()
+                .filter(|grant| is_deny_grant_key(&grant.key))
+                .map(|grant| (grant.path.to_ascii_lowercase(), &grant.expected))
+                .collect::<BTreeMap<_, _>>();
             for snapshot in lease.acl_snapshots.iter().rev() {
                 if active_shared_paths.contains(&snapshot.path) {
                     continue;
                 }
-                if let Err(error) = snapshot.restore() {
+                let result = match deny_expected.get(&snapshot.path.to_ascii_lowercase()) {
+                    Some(expected) if expected.verify_current_descriptor().is_err() => Ok(false),
+                    _ => snapshot.restore_if_present(),
+                };
+                if let Err(error) = result {
                     failed.get_or_insert(error);
                 }
             }
@@ -1535,9 +1833,57 @@ impl WindowsCoordinatorBackend {
                 lifecycle: lease.lifecycle,
             })
         })?;
-        let mut registry = RecoveryRegistry::load_trusted(path)?;
-        registry.upsert(lease)?;
-        registry.write_atomic(path)
+        self.update_journal(path, |registry| registry.upsert(lease))
+    }
+
+    /// Applies `change` to the journal and returns once a write containing it
+    /// is durable. Sessions journal concurrently, and each write flushes the
+    /// whole file twice (data, then the atomic rename), so changes that
+    /// arrive while a write is in flight are committed together by the next
+    /// write instead of each waiting for its own. The registry is kept in
+    /// memory after the first load: the broker is its only writer, and
+    /// startup recovery reads the file before any session journals.
+    fn update_journal(
+        &self,
+        path: &Path,
+        change: impl FnOnce(&mut RecoveryRegistry) -> Result<(), SandboxError>,
+    ) -> Result<(), SandboxError> {
+        let poisoned = || backend_error(ErrorStage::Setup, "recovery journal lock poisoned");
+        let mut journal = self.recovery_io.lock().map_err(|_| poisoned())?;
+        if journal.registry.is_none() {
+            journal.registry = Some(RecoveryRegistry::load_trusted(path)?);
+        }
+        change(journal.registry.as_mut().expect("registry loaded above"))?;
+        journal.version += 1;
+        let mine = journal.version;
+        loop {
+            if journal.durable >= mine {
+                return Ok(());
+            }
+            if let Some((through, error)) = &journal.failed {
+                if *through >= mine {
+                    return Err(error.clone());
+                }
+            }
+            if journal.writing {
+                journal = self.journal_written.wait(journal).map_err(|_| poisoned())?;
+                continue;
+            }
+            journal.writing = true;
+            let version = journal.version;
+            let snapshot = journal.registry.clone().expect("registry loaded above");
+            drop(journal);
+            let result = snapshot.write_atomic(path);
+            journal = self.recovery_io.lock().map_err(|_| poisoned())?;
+            journal.writing = false;
+            match result {
+                Ok(()) => journal.durable = journal.durable.max(version),
+                // Callers whose change this write carried get the error. The
+                // change stays in memory, so the next write retries it.
+                Err(error) => journal.failed = Some((version, error)),
+            }
+            self.journal_written.notify_all();
+        }
     }
 
     fn journal_pending_acl(
@@ -1552,39 +1898,36 @@ impl WindowsCoordinatorBackend {
         self.persist_recovery(session_id)
     }
 
-    fn commit_acl_snapshots(
-        &self,
-        session_id: SessionId,
-        snapshots: Vec<AclSnapshot>,
-    ) -> Result<(), SandboxError> {
-        self.with_lease_mut(session_id, |lease| {
-            lease.acl_snapshots.extend(snapshots);
-            lease.pending_acl_snapshots.clear();
-            Ok(())
-        })?;
-        self.persist_recovery(session_id)
-    }
-
     fn remove_recovery_record(&self, session_id: SessionId) -> Result<(), SandboxError> {
         let Some(path) = &self.config.recovery_registry else {
             return Ok(());
         };
-        let mut registry = RecoveryRegistry::load_trusted(path)?;
-        registry.remove(session_id);
-        registry.write_atomic(path)
+        self.update_journal(path, |registry| {
+            registry.remove(session_id);
+            Ok(())
+        })
     }
 
     pub fn send_spawn(&self, mut request: SpawnRequest) -> Result<(), SandboxError> {
+        let requested = Instant::now();
         self.account_token.profile_health()?;
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
         // Serialize dynamic ACL refreshes. Besides preventing concurrent
         // DACL writers, this keeps the write-ahead intent and the subsequent
-        // refresh as one coordinator-owned critical section.
-        let _acl_guard = self
-            .acl_mutation
-            .lock()
-            .map_err(|_| backend_error(ErrorStage::Acl, "ACL mutation lock poisoned"))?;
+        // refresh as one coordinator-owned critical section. Only the
+        // AppContainer backend refreshes DACLs per spawn; other sessions
+        // spawn without waiting on each other.
+        let _acl_guard =
+            if self.config.read_isolation_backend == ReadIsolationBackendKind::AppContainer {
+                Some(
+                    self.acl_mutation.lock().map_err(|_| {
+                        backend_error(ErrorStage::Acl, "ACL mutation lock poisoned")
+                    })?,
+                )
+            } else {
+                None
+            };
         let mut dynamic_state_changed = false;
         let mut refresh_attempted = false;
         let mut dynamic_current = None;
@@ -1610,7 +1953,7 @@ impl WindowsCoordinatorBackend {
             request.env.values.insert("TEMP".into(), temp_path.clone());
             request.env.values.insert("TMP".into(), temp_path);
             if let Some(plan) = &lease.firewall_plan {
-                self.firewall.verify(plan)?;
+                self.verify_firewall_since(plan, requested)?;
             }
             if lease.app_container.is_some() {
                 if lease
@@ -1668,7 +2011,7 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if let Some(initial) = &lease.deny_write_materialization {
-                let current = materialize_deny_write(policy, &materializer_config)?;
+                let current = self.deny_index.materialize(policy, &materializer_config)?;
                 if current.deny_paths != initial.deny_paths {
                     return Err(backend_error(
                         ErrorStage::PolicyResolve,
@@ -2022,20 +2365,34 @@ fn validate_spawn_request(
 }
 
 impl WindowsCoordinatorBackend {
+    /// Runs `operation` under this session's lock only. The lease map is
+    /// released first, so other sessions proceed while `operation` blocks.
     fn with_lease_mut<T>(
         &self,
         session_id: SessionId,
         operation: impl FnOnce(&mut WindowsLease) -> Result<T, SandboxError>,
     ) -> Result<T, SandboxError> {
-        let mut state = self
+        let cell = self
             .leases
             .lock()
-            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?;
-        let lease = state
-            .get_mut(&session_id)
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .get(&session_id)
+            .cloned()
             .ok_or_else(|| Self::lease_error("session capability lease is missing"))?;
-        operation(lease)
+        operation(&mut *lock_lease(&cell)?)
     }
+}
+
+/// NT AUTHORITY\RESTRICTED, the SID Windows grants to restricted code.
+const RESTRICTED_CODE_SID: &str = "S-1-5-12";
+const EVERYONE_SID: &str = "S-1-1-0";
+
+/// How often `wait_event` peeks at a runner pipe while waiting.
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn lock_lease(cell: &LeaseCell) -> Result<std::sync::MutexGuard<'_, WindowsLease>, SandboxError> {
+    cell.lock()
+        .map_err(|_| WindowsCoordinatorBackend::lease_error("session lease is poisoned"))
 }
 
 fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {

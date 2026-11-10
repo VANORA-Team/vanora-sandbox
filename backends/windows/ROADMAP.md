@@ -15,6 +15,81 @@
 
 ## 已记录阶段
 
+### 2026-11-10 `.git` 只读与 denyWrite 覆盖新建对象
+
+- 探针结论（真实 broker 上）：只保护 `.git/config` 和 `hooks` 不安全。`git add` 必须在 `.git` 顶层创建 `index.lock`，同一权限允许沙箱创建 `.git/commondir`；指向沙箱副本后，用户自己的 `git status` 执行了沙箱写入的 `core.fsmonitor`。沙箱新建的 `.git` 则由 git 自身的 ownership 检查拒绝（owner 是 sandbox 账户）。
+- denyWrite 掩码改为不含 `SYNCHRONIZE`/`READ_CONTROL` 的写权限集合：之前 `FILE_GENERIC_WRITE` 让 denyWrite 文件在沙箱内也无法读取。
+- write root 的 `.git`（及 gitdir 指针目标）得到持久、可继承的 deny-write ACE，先检查后写、只传播一次；provisioner 卸载或更换 workspace 时撤销。沙箱内 `status`/`diff`/`log` 可用，`add`/`commit` 失败。
+- 不存在的精确 denyWrite 路径在 session 期间有占位文件（空、隐藏、带标记流），按 session 计数，最后释放时删除；被写入过则保留内容。
+- denyWrite glob 只在 write roots 下展开，由目录监视器维护的索引回答；session 期间新出现的匹配在进程树结束后移入 `state\quarantine\<session>`。
+- 实测（vanora workspace）：`.git` 内创建文件和 `git add` 被拒绝，`status`/`log` 可用；`.env` 占位在命令期间存在且不可写、删、换，命令后消失；已有 `.env` 可读不可写；临时 glob `*.sbxdeny` 下已有匹配可读不可写，新建匹配被隔离；首条命令建索引 8.0 s，之后 0.56–1.0 s（无 glob 0.55 s）。
+
+### 2026-11-10 受信任文件夹的沙箱 git
+
+- 问题：沙箱进程以 sandbox 账户运行，仓库属于用户，git 报 "detected dubious ownership" 并拒绝运行。
+- 修复（与 Codex 相同）：bridge 请求新增 `git_safe_directories`，bridge 把它转成 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`（git 的 command scope 配置，git 只从受保护配置读取 `safe.directory`，不读仓库自身的 config）。最多两项：仓库根和 `<根>/*`（其下的嵌套仓库）。未传时设置 `GIT_CONFIG_COUNT=0`，忽略从宿主环境继承的同名变量。不写任何 gitconfig 文件。
+- Vanora 打开 git 仓库时询问是否信任文件夹（与 `/trust` 共用 trust store），只为受信任的文件夹发送该字段。
+- policy：五个变量名加入 workload environment allow list。`--upgrade` 现在会把缺少的 allow 名称补进已有的 `policies.json`（保留管理员自加的名称，失败时回滚），已安装的系统只需 `/sandbox upgrade`。
+- 验证：已安装 broker 上，未受信任时 `git status` 仍报 dubious ownership 且 `GIT_CONFIG_COUNT=0`；受信任时 bash 和 PowerShell 中的 git、子目录 cwd、小写路径 cwd 均可用；工作区外写入和用户 profile 读取仍被拒绝。
+
+### 2026-11-10 外部程序在沙箱内启动
+
+- 根因：write-restricted token 的写检查要求 restricting SID 也被授予，而 Windows 把多数程序启动需要的写权限只授予 `Everyone`：session 0 的 `\BaseNamedObjects` 只允许 `Everyone` 创建对象（`user32`），`KsecDD`、`CNG`、`Afd` 等设备给 `RESTRICTED` 只读（.NET），MSYS2 创建只授予 `Everyone` 的目录对象（Git Bash）。另外 window station participant 缺少 `WINSTA_EXITWINDOWS`。所有加载 `user32` 的程序（`whoami`、`where`、git、PowerShell）都以 `0xC0000142` 失败。
+- 修复：participant 加入 `WINSTA_EXITWINDOWS`；`RESTRICTED`（S-1-5-12）和 `Everyone`（S-1-1-0）加入 restricting SID（与 Codex 相同；按对象授予需要改系统设备 DACL 且覆盖不了 MSYS2，已放弃）；session temp 改为授予 temp SID 和 broker logon SID（不能用账户 SID，否则跨 session 可写）；负的退出码（NTSTATUS）不再被丢弃。Session limitation 由 `strict-token-user32-compatibility-unverified` 改为 `world-writable-objects-writable`。
+- 结果：PowerShell 5.1、Git Bash 5.3（`/tmp` 落在 session temp）、git、`whoami`、`where`、写 `NUL`、写 session `%TEMP%` 可用；12 项隔离探针、重叠 session 的 `.env` deny、跨 session temp 写拒绝、`C:\Windows\Temp` 和兄弟项目写拒绝均通过；10 客户端 50 条命令并发通过。
+- 代价审计（本机）：扫描 71,818 个目录，14 个授予 `Everyone` 写权限，包括 `C:\ProgramData\Alibaba*`、`boost_interprocess`、`C:\Users\Public\Wks`、用户 profile 下的 `uSmartView\temp_log`、`Microsoft\DeviceSync`、`Crypto\*\MachineKeys`（只能新建）等；扫描 200,852 个注册表项，真正可写的只有 `HKLM\SOFTWARE\Microsoft\DRM`（含 WOW6432Node）和 6 个 `Control\Nsi` 子项，其余 981 项只有读加 `KEY_CREATE_LINK`（受限 token 不能创建注册表链接）。
+- profile lease：关机终止 guardian 后，旧 lease 没有 unload 确认，broker 永远拒绝启动。现在 owner 和 guardian 都已退出且 `HKEY_USERS\<sid>` 未加载时接受该 lease；hive 仍加载时继续拒绝。
+
+### 2026-11-10 后续
+
+- 可选：把审计到的 `Everyone` 可写目录加入默认 `denyWrite`。
+- `.vanora`、`.agents` 等前端配置目录也会让用户进程执行代码（Codex 同样保护 `.codex`、`.agents`），可按 `.git` 的方式加入只读元数据。
+- 卸载时清理残留的 denyWrite 占位文件和隔离区。
+
+### 2026-11-10 并发 control plane 与 session 生命周期
+
+- 根因（取代下文 Phase 1 条目中对失败原因的推测）：
+  - bridge 收到 `NoEvent` 后立即再次请求 `ReadEvent`，没有任何等待；listener 在一个连接上累计 4096 个 request id 后断开连接。运行超过约 0.25 秒轮询的命令（约启动后 1.3 秒）因此以 `Transport` 失败，其 session 和 runner 留在 broker 中。
+  - 控制管道只有一个 instance、一个服务线程，dispatch 持有全局 application 锁；客户端在 instance 忙时 `CreateFileW` 失败且不重试（`BrokerUnavailable`）。
+  - 连接断开时不释放 session；本机一次测试后留下 13 个 runner，pending lease 让 install/upgrade/uninstall 拒绝执行，直到 service 停止。
+- 修复：pipe instance 池和每连接线程；`ReadEvent` 在 broker 端最多等待 500 ms；request id 改为 1024 的滑动窗口；客户端遇到 `ERROR_PIPE_BUSY` 重试；session 归创建它的连接所有，连接结束即释放；coordinator 改为每 session 一把锁，共享主机状态各用短锁。
+- 并发引出的安全修复：denyRead/denyWrite 改走 shared ACL ledger 计数（否则先结束的 session 会恢复原始 DACL，去掉另一个仍在运行的 session 依赖的 `.env` deny）；账户级 WFP filter 按 plan 计数（否则结束的 session 会删除刚开始的 session 已校验的 filter）；recovery journal 和 capability registry 的读改写加锁；修复 capability provisioner 的锁顺序反转；失败的 bind 不再删除共享的 workspace 组。
+- 控制管道 SDDL 不再给客户端 `FILE_CREATE_PIPE_INSTANCE`；旧版 bridge 以 `GENERIC_WRITE` 打开管道，会被新 broker 拒绝，需要用同一版本重新构建。
+- 性能：recovery journal group commit；WFP filter 在空闲时保留，不再每个 session 安装、删除；并发 Spawn 共享 filter 校验；read-isolation monitor 停止时立即唤醒。
+- 实测（release bridge，16 逻辑 CPU；短命令为 `cmd /c echo hi`，每客户端顺序 5 条）：
+
+  | 并发客户端 | 修复前 | 修复后：吞吐 | p50 / p95 延迟 | 失败 |
+  | --- | --- | --- | --- | --- |
+  | 2 | 0.7 条/秒，p50 2.3 秒 | 3.8 条/秒 | 0.47 / 0.66 秒 | 0 |
+  | 5 | 15 条中 10 条失败 | 6.3 条/秒 | 0.71 / 0.93 秒 | 0 |
+  | 10 | 30 条中 25 条失败 | 8.9 条/秒 | 1.06 / 1.39 秒 | 0 |
+  | 20 | — | 12.5–16.4 条/秒 | 1.15–1.48 / 1.5–2.0 秒 | 0 |
+
+  - 单客户端：每条命令约 0.42 秒（CreateSession 166 ms、运行 151 ms、ReleaseSession 28 ms），修复前约 1.15 秒。
+  - 长时间 CPU 密集命令（单独运行约 7 秒）：2/5/10/20 个并发全部成功，p50 7.0/7.3/8.0/9.9 秒；修复前单独运行超过约 1.3 秒即以 `Transport` 失败。
+  - 10 个长命令运行期间，5 个客户端的短命令 p50 0.70 秒，全部成功。
+  - 杀死 5/20 个运行中的 bridge：runner 在 0.59/0.54 秒内全部结束，下一条命令正常。
+  - 2 秒超时取消 5/20 个长命令：全部以超时结束，无残留 runner。
+  - 运行 5 个长命令时重启 service：进行中的命令以 `Transport` 失败，无残留 runner 或 lease，重启后命令正常。
+  - broker 资源（20 客户端）：线程不超过 46，句柄峰值约 510，工作集不超过 20 MB；空闲时句柄 203–206，两轮各 100 条命令后不增长。
+  - 全部测试后 recovery lease、capability lease、session temp 目录均为 0。
+- 剩余的主要串行部分是每个 session 创建、删除本地组（SAM），10 个并发时约占 CreateSession 的一半，属于下一阶段（持久化 per-session 组）。AppContainer 后端的 read monitor 仍按轮询间隔休眠，未在本阶段修改。
+
+### 2026-11-10 持久工作区写授权（Phase 1）
+
+- writable root 改为持久、先检查的 workspace capability 组授权，父目录
+  `FILE_DELETE_CHILD` guard 改为持久、不传播的 deny ACE；两者不再进入 shared ACL
+  ledger，session release 和 recovery 不再恢复它们。下文 2026-10-30 中“writable root 与
+  父目录 guard 复用 shared ledger”的描述已被取代；temp 仍使用 ledger。
+- workspace 授权不再含 `FILE_DELETE_CHILD`，根本身不含 `DELETE`。实测
+  write-restricted token 的 `FILE_DELETE_CHILD` 只检查普通 SID，而 runtime 账户是
+  workspace 组常驻成员，旧授权允许沙箱通过目录删除带 deny-write 的子项。
+- provisioner 在卸载和更换 workspace 时撤销 workspace 组授权和父目录 guard。
+- 本机 `C:\Data\codes\js\vanora`：每条命令从约 25 秒降到约 1.2 秒；升级后首条命令
+  一次性约 10.5 秒（替换旧授权并传播）。
+- 已知未解决：broker 控制管道一次只服务一个连接，并在 `ReadEvent` 中阻塞到 runner
+  产生事件，因此并发客户端被串行化，部分连接直接失败。
+
 ### 2026-10-30 动态 ACL 写前日志阶段（历史记录）
 
 - AppContainer deny-read 动态刷新在新增 concrete object 前先捕获原始 DACL，写入

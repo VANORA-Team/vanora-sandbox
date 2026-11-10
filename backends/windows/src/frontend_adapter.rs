@@ -292,7 +292,9 @@ impl<T: WindowsControlTransport> WindowsFrontendBackend<T> {
                 self.active_workloads.remove(&session_id);
                 Ok(SandboxEvent::Exited {
                     workload_id,
-                    code: code.and_then(|value| u32::try_from(value).ok()),
+                    // The runner carries the DWORD exit code as i32; reinterpret the bits
+                    // so NTSTATUS failures such as 0xC0000142 stay visible.
+                    code: code.map(|value| value as u32),
                 })
             }
             IpcMessage::Error(error) => {

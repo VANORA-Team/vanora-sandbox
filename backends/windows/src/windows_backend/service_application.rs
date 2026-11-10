@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::api::SpawnRequest;
 use crate::api::{Session, SessionId};
@@ -231,6 +232,17 @@ impl ProvisionedServiceApplication {
             .poll_event(session_id)
     }
 
+    pub fn wait_event(
+        &self,
+        session_id: SessionId,
+        wait: Duration,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        self.provisioner
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?
+            .wait_event(session_id, wait)
+    }
+
     pub fn write_stdin(
         &self,
         session_id: crate::api::SessionId,
@@ -439,8 +451,10 @@ impl ProvisionedServiceApplication {
             ControlMessage::GetStatus { session_id } => {
                 self.get_status(session_id).map(ControlReply::Status)
             }
+            // Wait briefly for the runner instead of answering NoEvent at
+            // once, so a client can ask again immediately without spinning.
             ControlMessage::ReadEvent { session_id } => self
-                .poll_event(session_id)
+                .wait_event(session_id, READ_EVENT_WAIT)
                 .map(|event| event.map_or(ControlReply::NoEvent, ControlReply::Event)),
             ControlMessage::ReleaseSession { session_id } => {
                 self.release_session(session_id)?;
@@ -548,7 +562,9 @@ impl ServiceApplication for ProvisionedServiceApplication {
         if self.config.read_isolation_backend
             == crate::read_isolation::ReadIsolationBackendKind::SnapshotAcl
         {
-            limitations.push("strict-token-user32-compatibility-unverified".into());
+            // Everyone is a restricting SID of the workload token (see the
+            // coordinator's create_runtime).
+            limitations.push("world-writable-objects-writable".into());
         }
         limitations.push("shared-account-is-not-mutual-isolation".into());
         let provisioner = SessionProvisioner::new(
@@ -593,13 +609,38 @@ impl ServiceApplication for ProvisionedServiceApplication {
     }
 
     fn handle_control(
-        &mut self,
+        &self,
         peer: &ControlPeerIdentity,
         frame: ControlFrame,
     ) -> Result<ControlReply, SandboxError> {
         self.handle_control_message(peer, frame.message)
     }
+
+    fn release_abandoned_session(
+        &self,
+        peer: &ControlPeerIdentity,
+        session_id: SessionId,
+    ) -> Result<(), SandboxError> {
+        let owned_by_peer = self
+            .sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .get(&session_id)
+            .is_some_and(|owned| owned.owner_sid == peer.user_sid);
+        if !owned_by_peer {
+            // Already released, or never this caller's.
+            return Ok(());
+        }
+        // Cleanup terminates the runner's process tree before releasing any
+        // capability, ACL or network rule.
+        self.release_session(session_id)
+    }
 }
+
+/// How long one ReadEvent request waits for a runner event before replying
+/// NoEvent. Bounded so the host client can enforce its own timeout and the
+/// broker notices a vanished client within this interval.
+const READ_EVENT_WAIT: Duration = Duration::from_millis(500);
 
 fn service_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Setup, "ProvisionedServiceApplication", message)

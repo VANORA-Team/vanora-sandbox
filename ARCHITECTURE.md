@@ -228,7 +228,7 @@ ControlFrame / ControlReplyFrame JSON
 | `ListPolicies` | 返回当前真实 caller SID 可见的 policy descriptors |
 | `CreateSession` | 以 policy reference/hash 和只能收紧的 constraints 创建 session |
 | `Spawn` | 启动 workload |
-| `ReadEvent` | 非阻塞读取 runner event |
+| `ReadEvent` | 等待下一个 runner event，最多 500 ms；无事件时回复 `NoEvent` |
 | `WriteStdin` / `CloseStdin` | 写入或关闭 stdin |
 | `Resize` | 修改 ConPTY 尺寸 |
 | `Terminate` | 终止当前 workload |
@@ -280,7 +280,7 @@ pipe 模式保留 stdout/stderr 两条流；ConPTY 模式由 Windows pseudoconso
 
 ### 7.3 ControlPipeServer 与 listener
 
-Windows native control server 负责 broker-owned SDDL、message mode、overlapped I/O、bounded frame、取消/断开、client PID、真实 SID/integrity 读取和 allowlist 校验。listener 负责 Hello-first、请求 sequence、request ID 去重、peer identity 稳定性、dispatch 和 graceful stop。
+Windows native control server 负责 broker-owned SDDL、message mode、overlapped I/O、bounded frame、取消/断开、client PID、真实 SID/integrity 读取和 allowlist 校验。listener 负责 Hello-first、请求 sequence、request ID 去重、peer identity 稳定性、dispatch 和 graceful stop。多个客户端由 pipe instance 池和每连接一个线程并发服务；连接创建的 session 在连接结束时由 broker 释放。细节见 [`backends/windows/ARCHITECTURE.md`](backends/windows/ARCHITECTURE.md) 4.4 节。
 
 `ProvisionedServiceApplication::handle_control_message` 在 dispatch 前检查：
 
