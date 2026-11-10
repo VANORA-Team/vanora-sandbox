@@ -282,6 +282,7 @@ mod tests {
                 cwd: r"C:\Repo".into(),
                 env: Environment::default(),
                 tty: false,
+                timeout_ms: None,
             }),
         );
         let encoded = frame.encode().expect("encode");

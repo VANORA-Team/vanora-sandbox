@@ -461,6 +461,25 @@ fn verify_filter(engine: &Engine, expected: &FWPM_FILTER0) -> Result<(), Sandbox
     Ok(())
 }
 impl WfpBackend {
+    /// Checks the sublayer and every filter `plan` relies on, each by key:
+    /// a deleted or altered filter or sublayer fails. Unlike
+    /// [`FirewallBackend::verify`] it does not enumerate the machine's
+    /// filters (about 115 ms here; BFE has no all-layer query by provider),
+    /// so it cannot see extra filters under this provider, which only an
+    /// administrator could add. Session creation and the periodic health
+    /// check run the full verification, so each spawn can use this one.
+    pub fn verify_filters(&self, plan: &FirewallPlan) -> Result<(), SandboxError> {
+        plan.verify_shape()?;
+        let engine = Engine::open()?;
+        self.verify_sublayer(&engine, plan)?;
+        for intent in plan.filters()? {
+            native_filter(self.provider, plan, &intent, |filter| {
+                verify_filter(&engine, filter)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Explicit administrative cleanup, only for a namespace with no filters,
     /// sublayers or active policies. Never remove foreign/provider children.
     pub fn cleanup_empty_namespace(&self) -> Result<(), SandboxError> {

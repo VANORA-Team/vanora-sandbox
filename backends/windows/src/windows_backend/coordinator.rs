@@ -28,8 +28,8 @@ use super::account::{AccountPassword, AccountToken, SandboxAccount};
 use super::acl::{
     AclSnapshot, DenyKind, SharedAclGrant, acquire_shared_deny, acquire_shared_temp_root,
     ensure_git_metadata_guard, ensure_parent_delete_guard, ensure_persistent_workspace_grant,
-    is_deny_grant_key, rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected,
-    shared_acl_snapshot, verify_shared_acl_drift,
+    is_deny_grant_key, is_deny_write_grant_key, rehydrate_shared_acl, release_shared_writable_root,
+    shared_acl_expected, shared_acl_snapshot, verify_shared_acl_drift, verify_shared_denies,
 };
 use super::deny_write::{DenySentinels, DenyWriteIndex, quarantine};
 use super::desktop::PrivateDesktop;
@@ -194,6 +194,9 @@ struct WindowsLease {
     deny_write_policy: Option<PolicySnapshot>,
     /// denyWrite placeholders this session holds in `deny_sentinels`.
     deny_sentinels: Vec<String>,
+    /// Placeholders released while the session is idle, taken again by the
+    /// next spawn (see `release_idle_sentinels`).
+    idle_sentinels: Vec<String>,
     /// This session's own logon of the sandbox account and its logon SID.
     /// The token is dropped with the lease, after the process tree is gone.
     logon: Option<AccountToken>,
@@ -547,6 +550,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     deny_write_materialization: None,
                     deny_write_policy: None,
                     deny_sentinels: Vec::new(),
+                    idle_sentinels: Vec::new(),
                     logon: None,
                     logon_sid: None,
                     read_monitor: None,
@@ -1283,8 +1287,9 @@ impl WindowsCoordinatorBackend {
     /// Verifies `plan`'s filters with a check that started no earlier than
     /// `requested`, so a spawn never relies on a verification older than its
     /// own request. Concurrent spawns share checks: whoever holds the lock
-    /// verifies, and spawns that arrived before that check started reuse it,
-    /// so a burst costs at most two WFP enumerations instead of one each.
+    /// verifies, and spawns that arrived before that check started reuse it.
+    /// The check looks up the plan's sublayer and filters by key; the full
+    /// enumeration runs at session creation and in the health check.
     fn verify_firewall_since(
         &self,
         plan: &FirewallPlan,
@@ -1300,7 +1305,7 @@ impl WindowsCoordinatorBackend {
             return Ok(());
         }
         let started = Instant::now();
-        self.firewall.verify(plan)?;
+        self.firewall.verify_filters(plan)?;
         verified.insert(plan.rule_prefix.clone(), started);
         Ok(())
     }
@@ -1375,6 +1380,77 @@ impl WindowsCoordinatorBackend {
                 error.message
             ),
         }
+    }
+
+    /// Releases this session's denyWrite placeholders and their deny ACEs
+    /// after a workload ended. Between workloads the session runs no process
+    /// (the runner reports the end after the tree exited), so they protect
+    /// nothing, while a hidden placeholder makes the user's own tools fail to
+    /// create the file: Node, Python and cmd open with `CREATE_ALWAYS`, which
+    /// Windows refuses for an existing hidden file. Other sessions' references
+    /// keep both in place while those sessions run. The next spawn takes them
+    /// again before its checks ([`Self::reacquire_idle_sentinels`]).
+    fn release_idle_sentinels(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        let changed = self.with_lease_mut(session_id, |lease| {
+            if lease.deny_sentinels.is_empty() {
+                return Ok(false);
+            }
+            let sentinels = lease.deny_sentinels.clone();
+            let (grants, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut lease.shared_acl_grants)
+                .into_iter()
+                .partition(|grant| {
+                    is_deny_write_grant_key(&grant.key) && sentinels.contains(&grant.path)
+                });
+            lease.shared_acl_grants = kept;
+            // The deny goes first, then the file it is on. On failure both
+            // stay recorded; the session releases them when it ends.
+            if let Err(error) = release_shared_writable_root(&grants) {
+                lease.shared_acl_grants.extend(grants);
+                return Err(error);
+            }
+            self.deny_sentinels.release(&sentinels)?;
+            lease.idle_sentinels = std::mem::take(&mut lease.deny_sentinels);
+            Ok(true)
+        })?;
+        if changed {
+            self.persist_recovery(session_id)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the placeholders released by [`Self::release_idle_sentinels`]
+    /// again, and denies every path that had one: a new placeholder, or the
+    /// file the user created there meanwhile. Runs before a spawn's checks,
+    /// so the deny-write set and the deny ACEs match the session's start.
+    fn reacquire_idle_sentinels(&self, session_id: SessionId) -> Result<(), SandboxError> {
+        let (policy, idle) = self.with_lease_mut(session_id, |lease| {
+            if lease.lifecycle != LeaseLifecycle::Ready || lease.idle_sentinels.is_empty() {
+                return Ok((None, Vec::new()));
+            }
+            Ok((
+                lease.deny_write_policy.clone(),
+                std::mem::take(&mut lease.idle_sentinels),
+            ))
+        })?;
+        let Some(policy) = policy else {
+            return Ok(());
+        };
+        let held = self.deny_sentinels.acquire(&policy)?;
+        // Record them at once, so the session releases them on any failure.
+        if let Err(error) = self.with_lease_mut(session_id, |lease| {
+            lease.deny_sentinels = held.clone();
+            Ok(())
+        }) {
+            let _ = self.deny_sentinels.release(&held);
+            return Err(error);
+        }
+        // A path whose parent disappeared has nothing to deny; the deny-write
+        // set then differs from the session's start and the spawn refuses.
+        let present = idle
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect::<Vec<_>>();
+        self.acquire_deny_grants(session_id, &present, DenyKind::Write)
     }
 
     fn acquire_deny_grants(
@@ -1823,9 +1899,18 @@ impl WindowsCoordinatorBackend {
         })
     }
 
-    pub fn send_spawn(&self, mut request: SpawnRequest) -> Result<(), SandboxError> {
+    pub fn send_spawn(&self, request: SpawnRequest) -> Result<(), SandboxError> {
+        crate::phase_timing::measure("spawn.total", || self.send_spawn_inner(request))
+    }
+
+    fn send_spawn_inner(&self, mut request: SpawnRequest) -> Result<(), SandboxError> {
         let requested = Instant::now();
-        self.account_token.profile_health()?;
+        crate::phase_timing::measure("spawn.reacquire_sentinels", || {
+            self.reacquire_idle_sentinels(request.session_id)
+        })?;
+        crate::phase_timing::measure("spawn.profile_health", || {
+            self.account_token.profile_health()
+        })?;
         let session_id = request.session_id;
         let materializer_config = self.config.read_materializer.clone();
         // Serialize dynamic ACL refreshes. Besides preventing concurrent
@@ -1872,8 +1957,18 @@ impl WindowsCoordinatorBackend {
             for (name, value) in session_home(temp.path())? {
                 request.env.values.insert(name.into(), value);
             }
+            for name in SYSTEM_ENVIRONMENT {
+                if let Some(value) = std::env::var_os(name).and_then(|value| value.into_string().ok()) {
+                    set_variable(&mut request.env.values, name, value);
+                }
+            }
+            set_variable(
+                &mut request.env.values,
+                "USERNAME",
+                self.account_token.account.username.clone(),
+            );
             if let Some(plan) = &lease.firewall_plan {
-                self.verify_firewall_since(plan, requested)?;
+                crate::phase_timing::measure("spawn.firewall_verify", || self.verify_firewall_since(plan, requested))?;
             }
             if lease.app_container.is_some() {
                 if lease
@@ -1922,7 +2017,7 @@ impl WindowsCoordinatorBackend {
                         "read isolation monitor detected a policy object change; recreate the session",
                     ));
                 }
-                let current = materialize_deny_read(policy, &materializer_config)?;
+                let current = crate::phase_timing::measure("spawn.deny_read", || materialize_deny_read(policy, &materializer_config))?;
                 if current.deny_paths != initial.deny_paths {
                     return Err(backend_error(
                         ErrorStage::PolicyResolve,
@@ -1931,7 +2026,7 @@ impl WindowsCoordinatorBackend {
                 }
             }
             if let Some(initial) = &lease.deny_write_materialization {
-                let current = self.deny_index.materialize(policy, &materializer_config)?;
+                let current = crate::phase_timing::measure("spawn.deny_write", || self.deny_index.materialize(policy, &materializer_config))?;
                 if current.deny_paths != initial.deny_paths {
                     return Err(backend_error(
                         ErrorStage::PolicyResolve,
@@ -1939,6 +2034,9 @@ impl WindowsCoordinatorBackend {
                     ));
                 }
             }
+            // A session reused for another workload may have sat idle while
+            // the user replaced a denied file with a new object.
+            crate::phase_timing::measure("spawn.verify_denies", || verify_shared_denies(&lease.shared_acl_grants))?;
             Ok(())
         });
         if let Err(error) = result {
@@ -2099,7 +2197,44 @@ impl WindowsCoordinatorBackend {
                 .as_mut()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .accept(&frame)?;
-            Ok(Some(frame))
+            // The runner reports a workload's end after its whole process tree
+            // exited. Matches that appeared during this workload are moved now,
+            // before the client sees the end, so the session can run another
+            // workload. Matches that appear while the session is idle are the
+            // user's: the next spawn finds the changed set and refuses, and a
+            // new session denies them instead.
+            let ended = matches!(
+                frame.message,
+                IpcMessage::Exit { .. } | IpcMessage::Error(_)
+            );
+            if ended {
+                if let (Some(policy), Some(start)) =
+                    (&lease.deny_write_policy, &lease.deny_write_materialization)
+                {
+                    crate::phase_timing::measure("workload.quarantine", || {
+                        self.quarantine_new_deny_write(session_id, policy, start)
+                    });
+                }
+            }
+            Ok(Some((frame, ended)))
+        });
+        // Also before the client sees the end, so the placeholders are gone
+        // when the command's result arrives. A failure keeps them; the
+        // session releases them when it ends.
+        let result = result.map(|event| {
+            event.map(|(frame, ended)| {
+                if ended {
+                    if let Err(error) = crate::phase_timing::measure("workload.release_sentinels", || {
+                        self.release_idle_sentinels(session_id)
+                    }) {
+                        eprintln!(
+                            "sandbox-broker: releasing placeholders after a workload of session {session_id} failed: {}",
+                            error.message
+                        );
+                    }
+                }
+                frame
+            })
         });
         // Transport errors, dead runners and malformed events all invalidate the
         // control channel. Idle polls are successful and never terminate it.
@@ -2266,6 +2401,15 @@ fn validate_spawn_request(
             "TTY is disabled by policy",
         ));
     }
+    if request
+        .timeout_ms
+        .is_some_and(|value| value == 0 || value > policy.policy.process.timeout_ms)
+    {
+        return Err(backend_error(
+            ErrorStage::ProcessCreate,
+            "workload timeout must be positive and may only lower the session timeout",
+        ));
+    }
     for (name, value) in &request.env.values {
         if !policy
             .policy
@@ -2296,7 +2440,16 @@ impl WindowsCoordinatorBackend {
         else {
             return Ok(());
         };
-        lock_lease(&cell)?.lifecycle = LeaseLifecycle::Terminating;
+        // A workload whose end the client never read was cut off here; one
+        // that ended normally already had its matches quarantined.
+        let workload_active = {
+            let mut lease = lock_lease(&cell)?;
+            lease.lifecycle = LeaseLifecycle::Terminating;
+            lease
+                .event_validator
+                .as_ref()
+                .is_some_and(|validator| validator.ensure_idle().is_err())
+        };
         // Make the terminating state durable before touching the runner or
         // any ACL.  A broker crash during cleanup must be recoverable as a
         // termination, rather than looking like a still-ready session.
@@ -2317,8 +2470,11 @@ impl WindowsCoordinatorBackend {
         drop(owned.runner.take());
         drop(owned.pipe.take());
         let mut first_error = None;
-        // The process tree is gone, so nothing can still be writing.
-        if let (Some(policy), Some(start)) = (
+        // The process tree is gone, so nothing can still be writing. Without
+        // a running workload, anything new appeared while the session was
+        // idle and belongs to the user.
+        if let (true, Some(policy), Some(start)) = (
+            workload_active,
             owned.deny_write_policy.take(),
             owned.deny_write_materialization.as_ref(),
         ) {
@@ -2509,6 +2665,40 @@ fn lock_lease(cell: &LeaseCell) -> Result<std::sync::MutexGuard<'_, WindowsLease
 
 /// Creates `<temp>\home` with its AppData folders and returns the variables
 /// that point a workload's home and application data there.
+/// Machine-wide variables Windows gives every process. Without them Windows
+/// code falls back to unexpanded paths: one workload expanded
+/// `%SystemDrive%\ProgramData` relative to its directory and created
+/// `%SystemDrive%\ProgramData\Microsoft\Windows\Caches` in the workspace. The
+/// broker copies them from its own environment, which the service control
+/// manager builds from the machine configuration; clients cannot set them.
+const SYSTEM_ENVIRONMENT: [&str; 18] = [
+    "SystemDrive",
+    "windir",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "OS",
+    "COMPUTERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+];
+
+/// Sets `name`, replacing an entry that differs only in case: Windows
+/// environment names are case-insensitive and the runner rejects duplicates.
+fn set_variable(values: &mut BTreeMap<String, String>, name: &str, value: String) {
+    values.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+    values.insert(name.to_owned(), value);
+}
+
 fn session_home(temp: &Path) -> Result<[(&'static str, String); 4], SandboxError> {
     let home = temp.join("home");
     let roaming = home.join("AppData").join("Roaming");
@@ -2537,6 +2727,14 @@ fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_variables_replace_entries_that_differ_only_in_case() {
+        let mut values = BTreeMap::from([("PROGRAMDATA".to_owned(), "client".to_owned())]);
+        set_variable(&mut values, "ProgramData", "broker".into());
+        assert_eq!(values.len(), 1);
+        assert_eq!(values["ProgramData"], "broker");
+    }
 
     #[test]
     fn session_home_is_created_inside_the_session_temp() {

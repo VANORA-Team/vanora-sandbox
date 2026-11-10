@@ -187,7 +187,7 @@ application 以读写锁持有：control dispatch 在读锁下并发执行，sta
 
 - **recovery journal 采用 group commit。** coordinator 在启动恢复之后把 registry 保留在内存中（broker 是唯一写入者），锁只保护内存修改；文件写入（数据 flush 和 write-through rename）在锁外进行。写入进行中到达的修改由下一次写入一起落盘，每个调用者仍然等到包含自己修改的写入完成才返回；写入失败时，该次写入所含修改的调用者得到错误，修改留在内存中由下一次写入重试。
 - **WFP filter 在空闲时保留。** filter 只限制 sandbox 账户，而账户在 session 之间不运行任何进程，所以最后一个 session 结束后 plan 保持安装，下一个同 plan 的 session 无需 WFP 事务。需要不同 plan 的 session 先移除空闲 plan；service 停止时移除空闲 plan；崩溃后启动恢复移除所有残留 filter。
-- **每次 Spawn 的 filter 校验可以共享。** 每个 Spawn 仍然依赖一次在其请求到达之后才开始的校验；并发的 Spawn 复用同一次校验，一批并发 Spawn 最多两次 WFP 枚举。
+- **每次 Spawn 的 filter 校验按 key 查找，可以共享。** 每个 Spawn 依赖一次在其请求到达之后才开始的校验，并发的 Spawn 复用同一次校验。校验按 key 读取 plan 的 sublayer 和每个 filter（`WfpBackend::verify_filters`），删除或改动任何一个都会失败；它不枚举全机 filter（BFE 没有按 provider 跨 layer 的查询，全量枚举在本机约 115 ms，曾占复用 session 一条命令的 73%），因此看不到本 provider 下多出的 filter，那只有管理员能添加。全量校验（含多余 filter）在首次安装 plan 时和 health check 中每 5 s 运行。实测每次 Spawn 的校验 115 ms → 0.9 ms。
 - **read-isolation monitor 停止时立即唤醒**，释放 session 不再等待剩余的轮询间隔（原先平均 0.5 秒）。
 
 ## 5. 控制协议与策略授权
@@ -393,7 +393,7 @@ deny ACE 需要对象存在，所以 session 开始时不存在的路径原本�
 
 - **精确路径的占位文件**：父目录存在、路径在 write root 内但对象不存在时，broker 在 session 开始前建一个空的隐藏文件（带 `:vanora-sandbox-sentinel` 流作标记），它随后像普通 deny 路径一样拿到 deny ACE，沙箱无法新建、覆盖、改名覆盖或删除它。占位文件按 session 计数共享，最后一个 session 结束且 deny ACE 释放后删除；有人写入过内容则保留内容，只去掉标记和隐藏属性。broker 崩溃留下的占位文件由下一个 session 按标记认领后删除。文件名按小写创建（policy 路径是大写）。
 - **glob 索引**：每个 (write root, glob 集合) 保留匹配集合，由 `ReadDirectoryChangesW` 目录监视器维护。首次使用全量扫描一次（实测 vanora workspace 705k 项约 8 s）；之后每个 session 只复查已知匹配是否还在、扫描新增或移入的名字（实测每条命令 0.56–1.0 s，无 glob 时 0.55 s）。缓冲区溢出或监视结束时回到全量扫描。reparse point 既不匹配也不跟随。
-- **隔离区**：进程树结束后，session 期间新出现的匹配（glob 匹配，以及父目录不存在、无法建占位的精确路径）移到 `state\quarantine\<session>\`，并在 `manifest.tsv` 记录原路径；无法移动时删除。按“session 期间新出现”判断，不按 owner：沙箱可以把用户拥有的文件改名到被拒绝的名字上。失败只写日志，不阻止其他资源释放。
+- **隔离区**：每个 workload 的进程树结束后（broker 读到它的结束事件时，或 session 在 workload 未结束时被释放），这个 workload 期间新出现的匹配（glob 匹配，以及父目录不存在、无法建占位的精确路径）移到 `state\quarantine\<session>\`，并在 `manifest.tsv` 记录原路径；无法移动时删除。按“workload 期间新出现”判断，不按 owner：沙箱可以把用户拥有的文件改名到被拒绝的名字上。session 空闲期间出现的匹配不移动（10.3）。失败只写日志，不阻止其他资源释放。
 
 同一 policy 的并发 session 拒绝相同的路径，而 deny ACE 只针对共享的 sandbox 账户 SID。若每个 session 各自快照、各自恢复，先结束的 session 会恢复原始 DACL，去掉另一个仍在运行的 session 依赖的 deny。ledger 计数避免这一点。
 
@@ -422,6 +422,10 @@ profile 对所有 session 只读。所有 session 运行在同一账户下，可
 - `HKEY_USERS\<sid>` 和 `HKEY_USERS\<sid>_Classes` 的每一个键：账户 SID 的 deny ACE（`KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER`），并对新子键继承。只写根键不够：用户 hive 的键带受保护的 DACL 和自己对用户的授权，不继承根上的 ACE。遍历时只在当前线程启用 `SeBackupPrivilege`/`SeRestorePrivilege`（`ImpersonateSelf`），用 `REG_OPTION_BACKUP_RESTORE | REG_OPTION_OPEN_LINK` 打开键（有些键连 SYSTEM 都没有授权；链接键不跟随），只写缺少 deny 的键，已有时不写。
 
 读取不受影响。session 的 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` 指向 `<session temp>\home`（及其下 `AppData\Roaming`、`AppData\Local`），工具的配置和缓存写到 session 自己的目录，随 session 删除。
+
+broker 还从自己的环境（服务控制管理器按机器配置建立）复制 Windows 给每个进程的机器级变量：`SystemDrive`、`windir`、`ProgramData`、`ALLUSERSPROFILE`、`PUBLIC`、`ProgramFiles`（含 `(x86)` 和 `W6432` 变体）、`CommonProgramFiles`（同）、`OS`、`COMPUTERNAME`、`NUMBER_OF_PROCESSORS`、`PROCESSOR_*`，以及 `USERNAME`（sandbox 账户名）。客户端不能设置它们。没有这些变量时，Windows 代码用未展开的路径：一次 PowerShell `Start-Process` 把 `%SystemDrive%\ProgramData` 当作相对路径，在 workspace 里建了 `%SystemDrive%\ProgramData\Microsoft\Windows\Caches`。runner 接受环境变量名中的 `(`、`)`（`ProgramFiles(x86)`）。
+
+tool root 位于用户 profile 下时（如 `C:\Users\me\scoop\apps\nodejs`），provisioner 还给 profile 与 tool root 之间的每个目录（`scoop`、`scoop\apps`）授予 sandbox 账户 `FILE_READ_ATTRIBUTES | SYNCHRONIZE`：不继承、不能列目录、不能读其中的文件，不传播写入（`SetFileSecurityW`）。路径解析逐级 `lstat`（Node 在加载脚本前的 `realpath`）；账户能看到 profile 本身，是因为它可以列出 `C:\Users`，但看不到 profile 下的目录，所以 `npm`、`pnpm` 等 tool root 中的 Node 脚本原先以 `EPERM: lstat 'C:\Users\me\scoop'` 失败。这些目录记录在 tool-root 记录的 `ancestors` 中，不再需要时撤销。
 
 ### 8.2 Restricted Token 和 AppContainer Token
 
@@ -486,6 +490,10 @@ station 上下文锁只在切换进程 station 时需要（创建 desktop、reco
 - 保存 PID 和 process creation FILETIME，避免 PID reuse 误杀。
 
 `tty=false` 使用三路 pipe；`tty=true` 使用 ConPTY，stderr 与 pseudoconsole 输出合并。ConPTY 创建、resize 或关闭失败不会降级为普通 pipe。
+
+命令行按 C runtime 规则引用参数，`cmd.exe` 除外：cmd 不解析 `\"`，带 `/s /c` 时去掉其余命令行的第一个和最后一个引号、原样执行其间内容。按 C runtime 引用时 `node -e "process.exit(7)"` 在 cmd 中执行的是一个字符串字面量（退出码 0），`start "" /b ...` 的标题被拆坏后 cmd 去 ShellExecute 一个不存在的目标并一直阻塞。现在 `/s` 出现在 `/c`（或 `/k`）之前时，`/c` 之后的命令不经转义放在一对引号中，与 Node、Python 给 cmd 传命令的方式相同；没有 `/s` 时保持原规则。参数可以跨行（here-document、多行脚本）；工具名、cwd、profile 和 pipe 名仍拒绝换行。
+
+session temp 和其他可写根的授权含执行权限（`FILE_TRAVERSE`）：缺少它时沙箱不能 `cd` 进自己的 temp（Git Bash `cd /tmp`、cmd `cd /d %TEMP%`），也不能运行放在那里的程序或脚本。
 
 ## 9. 网络隔离
 
@@ -563,12 +571,38 @@ JSON(IpcFrame)
 4. runner 先发送 `SpawnStarted(process_id)`；
 5. bounded queue 转发 stdout/stderr；
 6. `maxOutputBytes` 是 workload 级共享预算，超限时 kill Job、排空输出，并只发送一个终态 Error；
-7. watchdog 按 `timeoutMs` 终止 workload；
-8. root 退出后主动收敛 Job tree，不允许 detached descendants 继续运行；
+7. watchdog 按 workload 的超时终止它：`SpawnRequest.timeout_ms`，不超过 session policy 的 `timeoutMs`（broker 拒绝更大的值，runner 取两者较小值）；没有时用 session 的 `timeoutMs`；
+8. root 退出后终止 Job tree 并等待其退出（最多 10 s，超时则 runner 退出、broker 按 pipe 失败处理），不允许 detached descendants 继续运行，也保证下一个 workload 和 broker 的隔离区检查不会与仍在写入的子进程并发；
 9. 等待 stdin、输出流和 ConPTY 完成后发送 `Exit` 或 `Error`；
 10. workload terminal 后 validator reset workload budget，但 session sequence 保持单调。
 
 同一 session 中并发 Spawn 会在准备资源前被拒绝。pipe 断开、malformed event、runner 无事件退出或 control write 失败都会终止 runner Job、关闭失效 transport、写回 recovery，并阻止继续使用该 lease。
+
+### 10.3 Session 复用和持久 bridge
+
+**问题。** 之前 Vanora 每条命令启动一个 `sandbox-bridge.exe`，bridge 连接 broker、建 session、执行、释放 session、退出。建 session（登录、temp、ACL、firewall、desktop、runner）占一条短命令的大部分时间：1 个客户端 `echo hi` p50 0.31 s，其中 session 创建约 0.1 s、释放约 0.02 s（14.0 的阶段计时），另有 bridge 进程启动和连接。
+
+**做法。** 一个 bridge 服务一个宿主进程的多条命令，保持连接和 session：
+
+- 输入每行一个请求或 `{"type":"cancel"}`；每个请求以 `{"type":"done"}` 结束，之后 bridge 才接收下一个请求。超时报告为 `{"type":"timeout"}`。stdin 关闭时 bridge 完成正在执行的命令、释放 session 并退出（一次性客户端写一个请求后立即关闭 stdin 仍然可用）。bridge 死亡时 broker 照旧按连接释放其 session（5.3、`release_abandoned`）。
+- 宿主死亡：宿主进程被强杀时 stdin 未必干净地关闭，而 EOF 本来就表示“完成当前命令”，所以没有输出的长命令（如 dev server）会在无人读取的情况下一直运行。Vanora 启动 bridge 时传 `--parent-pid <自己的 pid>`；bridge 等待该进程，进程退出时取消正在执行的命令、释放 session 并退出。写 stdout 失败同样视为宿主已不在。实测：宿主被强杀 3 s 内 bridge、workload 和 runner 都已结束；不传参数时它们一直运行到命令自己结束。
+- `SandboxHost` 只在 policy hash 和网络模式相同时复用 session，这两项在建 session 时固定。cwd、环境变量（含 git `safe.directory`）和超时随每次 spawn 传递；session 不再携带命令超时，否则第一条命令的超时会限制之后的命令。bridge 在 profile、pipe 或网络模式变化时重新连接，旧 session 随旧连接释放。
+- Vanora 维护 bridge 池：每条命令取一个空闲 bridge，全部忙时再启动一个，所以并行的工具调用仍各自在独立 session 中并行执行。空闲 30 s 的 bridge 被关闭，释放 session。`/sandbox install|upgrade|uninstall` 和会话切换前先关闭所有 bridge（运行中的 bridge 锁住自己的可执行文件，源码构建无法替换它）。
+- 取消：bridge 收到 cancel 后终止 workload，并等待 runner 报告结束（最多 20 s，否则释放 session），session 随后可以复用。主机端超时同样处理。
+
+**复用带来的新问题和对策。** 新 session 在创建时按当时状态施加 deny、生成占位文件，并在结束时检查新出现的 glob 匹配。复用的 session 在两条命令之间可能空闲很久，期间用户可能改动这些路径。broker 在每次 spawn 前重新检查，任何一项不符就拒绝本次 spawn；`SandboxHost` 随后释放这个 session，并在新 session 中重试一次（spawn 失败时 workload 没有运行，重试是安全的；新 session 再失败则报错）：
+
+- **被替换的 deny 文件。** 例：session 对 `.env` 写了 deny ACE；用户的编辑器经临时文件保存，`.env` 成为没有 deny 的新对象。只比较 deny 路径集合发现不了，下一条命令就能写用户的新 `.env`。现在每次 spawn 对本 session 的每个 deny 条目核对对象身份和 DACL（`verify_shared_denies`；先在 ledger 锁内复制期望值，锁外做文件 I/O），不符则拒绝，新 session 为新对象重新取 baseline 并施加 deny。实测：替换后的下一条命令换了 session，写入被拒绝，内容不变。
+- **新出现的 glob 匹配。** 隔离区原本在 session 结束时比较“session 期间”新出现的匹配。复用后 session 跨越空闲期，用户在空闲期新建的匹配也会被移走。现在 broker 在读到 workload 的结束事件时（runner 已等待进程树退出）比较本 workload 期间的变化并移入隔离区，然后才把结束事件交给客户端；session 释放时只在仍有未结束的 workload 时检查。空闲期出现的匹配属于用户：下一次 spawn 发现集合变化而拒绝，新 session 对它施加 deny，不移动它。实测：agent 创建的匹配在命令结束时已被移走，同一 session 继续使用；用户在空闲期创建的匹配触发新 session，保留原处，沙箱不能写入。
+- 已有的每次 spawn 检查继续生效：deny-read/deny-write 集合、read monitor、firewall 验证、profile 健康、runner 存活。
+
+**不变的部分。** 隔离单位仍是 session：不同宿主进程（不同 bridge 连接）从不共享 session，每个 session 有自己的登录、temp、station/desktop 和 Job；一个 session 中顺序执行的命令属于同一个宿主进程，本来就是同一主体。每个 workload 的进程树在其结束时被终止，所以后台进程不会延续到下一条命令。
+
+**占位文件按 workload 释放。** 占位文件（如隐藏的空 `.env`）原先存在于整个 session 期间。Windows 拒绝对已存在的隐藏文件以 `CREATE_ALWAYS` 打开，实测 session 空闲期间用户的 Node `writeFileSync`、Python `open('w')`、cmd 重定向写 `.env` 都失败（Git Bash、PowerShell 成功）。现在 broker 在读到 workload 的结束事件时（隔离区检查之后、交给客户端之前）释放本 session 对占位路径的 deny 引用和占位文件，下一次 spawn 在其他检查之前重新取回，并对每个原占位路径施加 deny：仍是占位文件，或用户在此期间建立的文件。只释放 denyWrite 引用（denyRead 不受影响）；共享 ledger 和占位文件都按 session 计数，另一个 session 的 workload 仍在运行时两者保留。不削弱保护的理由：两个 workload 之间本 session 没有进程（runner 等进程树退出后才报告结束），下一个 workload 在 deny 重新施加后才开始。实测两个并发的持久 session：B 运行期间占位文件存在，A 的命令和 B 都不能写，A 空闲后仍保留，两者都空闲后消失；空闲期间五种工具都能建立 `.env`，之后沙箱不能写它。代价约每条命令 20 ms（取回 13.5 ms、释放 7 ms，主要是 recovery journal 写入；journal 不能省：崩溃后 recovery 会把旧快照用在新的占位文件上）。
+
+**代价。** 同一 session 的命令共享 temp 和 `home`（与普通 shell 相同）。命令执行期间占位文件仍然存在，期间以 `CREATE_ALWAYS` 新建同名文件会失败。
+
+**剩余的每条命令开销**（复用 session，`cmd /c echo hi`，客户端测得 p50 65 ms）：spawn 请求 16 ms（其中取回占位文件 13.5 ms，firewall 校验 0.9 ms，deny 集合与对象核对 0.3 ms）；runner 建立进程到 `SpawnStarted` 约 6 ms；cmd 启动到输出 16 ms（本机直接运行 `cmd /c echo` 12 ms）；输出到结束事件 25 ms（runner 等进程树退出、10 ms 轮询、释放占位文件 7 ms、broker 5 ms 轮询）。bash 80 ms，PowerShell 390 ms（PowerShell 本机启动 190 ms）。
 
 ## 11. Recovery 和持久状态
 
@@ -677,8 +711,9 @@ JSON(IpcFrame)
 5. **网络仍受主机策略影响**：企业 GPO、其他 provider 的 hard permit、IPv6 host policy、外部 NIC 和低盒代理流量组合必须在目标主机单独验收。
 6. **provisioning 不是安装器**：账户创建、密码轮换、profile/目录初始 ACL、WFP BFE 环境、catalog 发布和管理员权限仍需要受保护的部署流程。
 7. **跨进程并发和外部修改仍需运行态策略**：control client 断开、长时间未消费 ReadEvent、外部管理员同时修改 ACL/WFP/loopback 列表时，需要监控和告警配套。
-8. **新出现的 glob 匹配在命令结束前存在**：它们在进程树结束后才被移到隔离区，期间用户自己的工具（IDE、带 watch 的 dev server）可能读到；同一时间由用户新建的匹配也会被移走。精确路径用占位文件阻止创建，没有这个窗口。
+8. **新出现的 glob 匹配在命令结束前存在**：它们在进程树结束后才被移到隔离区，期间用户自己的工具（IDE、带 watch 的 dev server）可能读到；命令执行期间由用户新建的匹配也会被移走（session 空闲期间新建的不会，10.3）。精确路径用占位文件阻止创建，没有这个窗口；占位文件只在命令执行期间存在（10.3）。
 9. **写 `.git` 的 git 命令需要在沙箱外运行**：沙箱外批准执行的 `git commit` 会运行位于工作区内、沙箱可写的 hook（例如 husky 的 `.husky/`）。
+10. **网络和本地监听由 provisioned policy 决定**：默认 policy 为 `offline` 且 `allowLocalBinding: false`，session constraint 只能收紧，所以 Vanora 的 `networkAccess: true` 不会打开网络（`npm install` 从 registry 以 `EACCES` 失败），dev server 不能监听 `127.0.0.1`（`listen EACCES`）。需要网络或监听的命令经批准在沙箱外运行，或由管理员发布允许它们的 policy。
 
 ## 14. 验证和证据
 

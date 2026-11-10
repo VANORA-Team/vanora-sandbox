@@ -258,9 +258,9 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
             constraints: SessionConstraints {
                 max_processes: None,
                 max_output_bytes: None,
-                timeout_ms: options
-                    .timeout
-                    .map(|value| value.as_millis().min(u64::MAX as u128) as u64),
+                // The host reuses the session for later commands with other
+                // timeouts, so each spawn carries its own (see `spawn`).
+                timeout_ms: None,
                 offline: matches!(
                     options.network,
                     Some(agent_sandbox_frontend::NetworkMode::Offline)
@@ -291,6 +291,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         cwd: &Path,
         environment: &BTreeMap<String, String>,
         tty: bool,
+        timeout: Option<std::time::Duration>,
     ) -> Result<WorkloadId, HostError> {
         let workload_id = WorkloadId::new_v4();
         if argv.is_empty() {
@@ -325,7 +326,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 .get(&session_id)
                 .cloned()
                 .unwrap_or_default(),
-            timeout: None,
+            timeout,
             tty,
             stdin_open: true,
         };
@@ -340,6 +341,9 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 values: environment.clone(),
             },
             tty,
+            // Whole milliseconds, at least one: the broker rejects zero.
+            timeout_ms: timeout
+                .map(|value| (value.as_millis().min(u64::MAX as u128) as u64).max(1)),
         }))?;
         if !matches!(reply, ControlReply::Accepted) {
             return Err(protocol_error(format!(

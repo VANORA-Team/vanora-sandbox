@@ -43,6 +43,11 @@ pub struct SpawnRequest {
     pub cwd: String,
     pub env: Environment,
     pub tty: bool,
+    /// Kills this workload after this many milliseconds. Must not exceed the
+    /// session policy's `timeoutMs`, which applies when this is absent. A
+    /// reused session carries no per-command timeout of its own.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +341,7 @@ mod tests {
                 cwd: r"C:\Repo".into(),
                 env: Environment::default(),
                 tty: false,
+                timeout_ms: None,
             })
             .expect_err("backend is intentionally absent");
         assert_eq!(error.stage, ErrorStage::ProcessCreate);

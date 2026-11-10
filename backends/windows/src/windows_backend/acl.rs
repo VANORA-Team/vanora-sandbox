@@ -37,7 +37,11 @@ use super::handles::{OwnedHandle, OwnedSid};
 use super::{wide, win32_error};
 
 /// The access granted to a workspace capability on a writable directory.
+/// Includes execute: without `FILE_TRAVERSE` the sandbox could not `cd` into
+/// its own temp directory (Git Bash `cd /tmp`, cmd `cd /d %TEMP%`) or run a
+/// tool or script it extracted there; the workspace grant includes it too.
 pub const WORKSPACE_WRITE_PERMISSIONS: u32 = FILE_GENERIC_READ
+    | FILE_GENERIC_EXECUTE
     | FILE_GENERIC_WRITE
     | FILE_APPEND_DATA
     | FILE_WRITE_ATTRIBUTES
@@ -125,6 +129,15 @@ pub(crate) fn is_deny_grant_key(key: &str) -> bool {
     key.starts_with(DENY_GRANT_PREFIX)
 }
 
+fn deny_grant_key(owner: Uuid, account_sid: &str, permissions: u32) -> String {
+    format!("{DENY_GRANT_PREFIX}{owner}:{account_sid}:{permissions:08x}")
+}
+
+/// Whether `key` is a denyWrite grant (as opposed to a denyRead one).
+pub(crate) fn is_deny_write_grant_key(key: &str) -> bool {
+    is_deny_grant_key(key) && key.ends_with(&format!(":{DENY_WRITE_PERMISSIONS:08x}"))
+}
+
 /// The account-scoped deny ACEs a session places on its policy's deny paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DenyKind {
@@ -147,7 +160,7 @@ pub(crate) fn acquire_shared_deny(
     };
     let mut grants = Vec::with_capacity(paths.len());
     for path in paths {
-        let key = format!("{DENY_GRANT_PREFIX}{owner}:{account_sid}:{permissions:08x}");
+        let key = deny_grant_key(owner, account_sid, permissions);
         match acquire_shared_acl_with_key(path, key, || {
             apply_deny(path, account_sid, permissions, label)
         }) {
@@ -291,6 +304,45 @@ pub(crate) fn release_shared_acl(grant: &SharedAclGrant) -> Result<(), SandboxEr
         entry.grants.remove(&grant.key);
     }
     Ok(())
+}
+
+/// Checks that every deny ACE in `grants` is still on the object it was
+/// written to. An editor that saves through a temporary file replaces a denied
+/// file with a new object that lacks the deny. A new session applies the deny
+/// again; a session reused for another workload must find out first.
+///
+/// The expected descriptors are copied under the ledger lock and checked
+/// after it is released, so the file I/O never blocks other sessions.
+pub(crate) fn verify_shared_denies(grants: &[SharedAclGrant]) -> Result<(), SandboxError> {
+    let expected = {
+        let ledger = shared_acl_ledger().lock().map_err(|_| {
+            SandboxError::new(ErrorStage::Acl, "SharedAclLedger", "ledger poisoned")
+        })?;
+        grants
+            .iter()
+            .filter(|grant| is_deny_grant_key(&grant.key))
+            .map(|grant| {
+                ledger
+                    .get(&grant.path)
+                    .map(|entry| entry.expected.clone())
+                    .ok_or_else(|| changed_deny(&grant.path))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for snapshot in &expected {
+        snapshot
+            .verify_current_descriptor()
+            .map_err(|_| changed_deny(&snapshot.path))?;
+    }
+    Ok(())
+}
+
+fn changed_deny(path: &str) -> SandboxError {
+    SandboxError::new(
+        ErrorStage::PolicyResolve,
+        "verify_shared_denies",
+        format!("a denied path changed since the session started; recreate the session: {path}"),
+    )
 }
 
 /// A broker-owned session temp root does not need a per-session mutation on
@@ -1592,6 +1644,70 @@ pub fn ensure_git_metadata_guard(
     Ok(changed)
 }
 
+const ATTRIBUTE_READ: u32 =
+    FILE_READ_ATTRIBUTES | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+
+/// Lets the sandbox account read the attributes of `path`, a directory
+/// between a user profile and a tool root, and nothing else: no listing, no
+/// inheritance. Path resolution `lstat`s every component (Node's `realpath`
+/// does before it loads a script), and the account can see a profile itself
+/// only because it may list `C:\Users`; for `scoop` in
+/// `C:\Users\me\scoop\apps\nodejs` it fails, so `npm` cannot start. Written
+/// without propagation. Returns whether the DACL changed.
+pub fn ensure_attribute_read_grant(path: &str, account_sid: &str) -> Result<bool, SandboxError> {
+    let path = normalize_windows_path(path)?;
+    validate_path_components(&path)?;
+    if attribute_read_grant_present(&path, account_sid)? {
+        return Ok(false);
+    }
+    let sid = parse_sid(account_sid)?;
+    add_entries_without_propagation(
+        &path,
+        &[EXPLICIT_ACCESS_W {
+            grfAccessPermissions: ATTRIBUTE_READ,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: 0,
+            Trustee: trustee(sid.as_ptr()),
+        }],
+    )?;
+    if !attribute_read_grant_present(&path, account_sid)? {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "ensure_attribute_read_grant",
+            "attribute grant did not converge",
+        ));
+    }
+    Ok(true)
+}
+
+/// Removes every allow ACE for `account_sid` from `path`, without
+/// propagation; undoes [`ensure_attribute_read_grant`].
+pub fn remove_attribute_read_grant(path: &str, account_sid: &str) -> Result<(), SandboxError> {
+    let path = normalize_windows_path(path)?;
+    validate_path_components(&path)?;
+    if explicit_aces(&path, account_sid, ACCESS_ALLOWED)?.is_empty() {
+        return Ok(());
+    }
+    let sid = parse_sid(account_sid)?;
+    add_entries_without_propagation(
+        &path,
+        &[EXPLICIT_ACCESS_W {
+            grfAccessPermissions: 0,
+            grfAccessMode: REVOKE_ACCESS,
+            grfInheritance: 0,
+            Trustee: trustee(sid.as_ptr()),
+        }],
+    )
+}
+
+fn attribute_read_grant_present(path: &str, account_sid: &str) -> Result<bool, SandboxError> {
+    Ok(explicit_aces(path, account_sid, ACCESS_ALLOWED)?
+        .iter()
+        .any(|ace| {
+            ace.flags & INHERITANCE_FLAGS == 0 && ace.mask & ATTRIBUTE_READ == ATTRIBUTE_READ
+        }))
+}
+
 // KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER
 const DENY_KEY_WRITE: u32 = 0x0002 | 0x0004 | 0x0020 | DELETE | WRITE_DAC | WRITE_OWNER;
 
@@ -2209,6 +2325,25 @@ mod tests {
             0
         );
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&relative).as_ptr()) };
+    }
+
+    #[test]
+    fn deny_write_keys_are_told_apart_from_deny_read_keys() {
+        let owner = Uuid::new_v4();
+        assert!(is_deny_write_grant_key(&deny_grant_key(
+            owner,
+            DENIED_SID,
+            DENY_WRITE_PERMISSIONS
+        )));
+        assert!(!is_deny_write_grant_key(&deny_grant_key(
+            owner,
+            DENIED_SID,
+            FILE_GENERIC_READ
+        )));
+        // A broker grant with the same mask is not a deny.
+        assert!(!is_deny_write_grant_key(&format!(
+            "{owner}:{DENIED_SID}:{DENY_WRITE_PERMISSIONS:08x}"
+        )));
     }
 
     #[test]

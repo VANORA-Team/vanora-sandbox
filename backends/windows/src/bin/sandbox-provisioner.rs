@@ -15,7 +15,8 @@ use agent_sandbox::service_config::ProvisioningConfig;
 use agent_sandbox::setup::{SETUP_SCHEMA_VERSION, SetupMarker, SetupSnapshot};
 #[cfg(windows)]
 use agent_sandbox::windows_backend::{
-    READ_ROOT_PERMISSIONS, has_inheritable_allow_ace, lookup_local_account_sid, protect_machine,
+    READ_ROOT_PERMISSIONS, ensure_attribute_read_grant, has_inheritable_allow_ace,
+    lookup_local_account_sid, protect_machine, remove_attribute_read_grant,
 };
 #[cfg(windows)]
 use serde::{Deserialize, Serialize};
@@ -412,6 +413,10 @@ struct ToolRootGrant {
 struct ToolRootRecord {
     schema_version: u32,
     grants: Vec<ToolRootGrant>,
+    /// Directories between a profile and a tool root that hold an
+    /// attribute-read grant (see `profile_ancestors`).
+    #[serde(default)]
+    ancestors: Vec<ToolRootGrant>,
 }
 
 #[cfg(windows)]
@@ -531,9 +536,13 @@ fn resolve_tool_roots(requested: &[String], scope: &ToolRootScope) -> Result<Vec
 }
 
 #[cfg(windows)]
-fn load_tool_root_grants(path: &Path) -> Result<Vec<ToolRootGrant>, String> {
+fn load_tool_root_record(path: &Path) -> Result<ToolRootRecord, String> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(ToolRootRecord {
+            schema_version: 1,
+            grants: Vec::new(),
+            ancestors: Vec::new(),
+        });
     }
     let bytes =
         fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -545,19 +554,71 @@ fn load_tool_root_grants(path: &Path) -> Result<Vec<ToolRootGrant>, String> {
             path.display()
         ));
     }
-    Ok(record.grants)
+    Ok(record)
 }
 
 #[cfg(windows)]
-fn write_tool_root_grants(path: &Path, grants: &[ToolRootGrant]) -> Result<(), String> {
+fn write_tool_root_record(
+    path: &Path,
+    grants: &[ToolRootGrant],
+    ancestors: &[ToolRootGrant],
+) -> Result<(), String> {
     let record = ToolRootRecord {
         schema_version: 1,
         grants: grants.to_vec(),
+        ancestors: ancestors.to_vec(),
     };
     write_json(
         path,
         &serde_json::to_value(record).map_err(|error| error.to_string())?,
     )
+}
+
+/// The directories strictly between a user's profile and `root`, outermost
+/// first; empty for a root outside `profiles`. The sandbox account can read a
+/// profile's attributes because it may list the profiles directory, but it
+/// can neither list the profile nor read anything below it, so resolving a
+/// path in `root` (Node's `realpath` before it loads `npm-cli.js`) fails at
+/// the first of these directories.
+#[cfg(windows)]
+fn profile_ancestors(root: &Path, profiles: &str) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for ancestor in root.ancestors().skip(1) {
+        let Some(parent) = ancestor.parent() else {
+            return Ok(Vec::new());
+        };
+        if normalize_path(parent)? == profiles {
+            found.reverse();
+            return Ok(found);
+        }
+        found.push(ancestor.to_path_buf());
+    }
+    Ok(Vec::new())
+}
+
+/// The attribute-read grants `roots` need: their profile ancestors that no
+/// root already covers, each once.
+#[cfg(windows)]
+fn ancestor_grants(roots: &[ToolRootGrant], profiles: &str) -> Result<Vec<ToolRootGrant>, String> {
+    let covered = roots
+        .iter()
+        .map(|grant| normalize_path(&grant.root))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut grants = Vec::new();
+    for grant in roots {
+        for ancestor in profile_ancestors(&grant.root, profiles)? {
+            let key = normalize_path(&ancestor)?;
+            if covered.iter().any(|root| is_same_or_child(&key, root)) || !seen.insert(key) {
+                continue;
+            }
+            grants.push(ToolRootGrant {
+                root: ancestor,
+                account_sid: grant.account_sid.clone(),
+            });
+        }
+    }
+    Ok(grants)
 }
 
 #[cfg(windows)]
@@ -586,6 +647,9 @@ struct ToolRootSync {
     unchanged: Vec<PathBuf>,
     revoked: Vec<PathBuf>,
     failed: Vec<String>,
+    /// Profile ancestors that gained or lost their attribute-read grant.
+    ancestors_granted: Vec<PathBuf>,
+    ancestors_revoked: Vec<PathBuf>,
 }
 
 /// Makes `desired` the complete set of tool-root grants. The record is
@@ -593,22 +657,37 @@ struct ToolRootSync {
 /// so the next sync or uninstall finishes an interrupted run. A root that
 /// already holds its grant is left alone: re-granting would re-propagate
 /// inheritance through every file below it. One root's failure does not stop
-/// the others; failed revocations stay in the record.
+/// the others; failed revocations stay in the record. `ancestors` are the
+/// attribute-read grants the desired roots need (see `ancestor_grants`).
 #[cfg(windows)]
-fn reconcile_tool_roots(record: &Path, desired: &[ToolRootGrant]) -> Result<ToolRootSync, String> {
-    let previous = load_tool_root_grants(record)?;
+fn reconcile_tool_roots(
+    record: &Path,
+    desired: &[ToolRootGrant],
+    ancestors: &[ToolRootGrant],
+) -> Result<ToolRootSync, String> {
+    let ToolRootRecord {
+        grants: previous,
+        ancestors: previous_ancestors,
+        ..
+    } = load_tool_root_record(record)?;
     let mut sync = ToolRootSync::default();
-    if previous.is_empty() && desired.is_empty() {
+    if previous.is_empty()
+        && desired.is_empty()
+        && previous_ancestors.is_empty()
+        && ancestors.is_empty()
+    {
         return Ok(sync);
     }
-    let mut pending = previous.clone();
-    pending.extend(
-        desired
-            .iter()
-            .filter(|grant| !previous.contains(grant))
-            .cloned(),
-    );
-    write_tool_root_grants(record, &pending)?;
+    let union = |old: &[ToolRootGrant], new: &[ToolRootGrant]| {
+        let mut all = old.to_vec();
+        all.extend(new.iter().filter(|grant| !old.contains(grant)).cloned());
+        all
+    };
+    write_tool_root_record(
+        record,
+        &union(&previous, desired),
+        &union(&previous_ancestors, ancestors),
+    )?;
     let mut kept = Vec::new();
     for grant in previous.iter().filter(|grant| !desired.contains(grant)) {
         // A deleted directory holds no grant.
@@ -623,6 +702,33 @@ fn reconcile_tool_roots(record: &Path, desired: &[ToolRootGrant]) -> Result<Tool
             Err(error) => {
                 sync.failed.push(error);
                 kept.push(grant.clone());
+            }
+        }
+    }
+    // Revoking removes every allow ACE of the account on the directory, so
+    // it runs before the root grants: a former ancestor may be a root now.
+    let mut kept_ancestors = Vec::new();
+    for grant in previous_ancestors
+        .iter()
+        .filter(|grant| !ancestors.contains(grant))
+    {
+        if !grant.root.exists() {
+            continue;
+        }
+        // A former ancestor that became a root keeps its ACEs for the root grant.
+        let result = if desired.iter().any(|root| root.root == grant.root) {
+            Ok(())
+        } else {
+            remove_attribute_read_grant(&grant.root.to_string_lossy(), &grant.account_sid)
+        };
+        match result {
+            Ok(()) => sync.ancestors_revoked.push(grant.root.clone()),
+            Err(error) => {
+                sync.failed.push(format!(
+                    "cannot revoke the attribute grant on {}: {error}",
+                    grant.root.display()
+                ));
+                kept_ancestors.push(grant.clone());
             }
         }
     }
@@ -651,8 +757,19 @@ fn reconcile_tool_roots(record: &Path, desired: &[ToolRootGrant]) -> Result<Tool
             Err(error) => sync.failed.push(error),
         }
     }
+    for grant in ancestors {
+        match ensure_attribute_read_grant(&grant.root.to_string_lossy(), &grant.account_sid) {
+            Ok(true) => sync.ancestors_granted.push(grant.root.clone()),
+            Ok(false) => {}
+            Err(error) => sync.failed.push(format!(
+                "cannot grant attribute reads on {}: {error}",
+                grant.root.display()
+            )),
+        }
+    }
     kept.extend(desired.iter().cloned());
-    write_tool_root_grants(record, &kept)?;
+    kept_ancestors.extend(ancestors.iter().cloned());
+    write_tool_root_record(record, &kept, &kept_ancestors)?;
     Ok(sync)
 }
 
@@ -732,7 +849,8 @@ fn sync_tool_roots(args: &[String]) -> Result<(), String> {
             account_sid: account_sid.clone(),
         })
         .collect::<Vec<_>>();
-    let sync = reconcile_tool_roots(&record, &desired)?;
+    let ancestors = ancestor_grants(&desired, &scope.profiles)?;
+    let sync = reconcile_tool_roots(&record, &desired, &ancestors)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&sync).map_err(|error| error.to_string())?
@@ -1376,7 +1494,7 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     // The account is about to be deleted; revoke its tool-root grants first so
     // no orphaned SID stays in the user's ACLs.
     if let Some(record) = argument(args, "--tool-roots-record") {
-        let sync = reconcile_tool_roots(Path::new(&record), &[])?;
+        let sync = reconcile_tool_roots(Path::new(&record), &[], &[])?;
         if !sync.failed.is_empty() {
             return Err(format!(
                 "cannot revoke tool-root grants: {}",
@@ -1664,25 +1782,99 @@ mod tests {
         };
         assert!(!has_grant(&first));
 
-        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)]).unwrap();
+        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)], &[]).unwrap();
         assert_eq!(sync.granted, [first.clone(), second.clone()]);
         assert!(sync.failed.is_empty(), "{:?}", sync.failed);
         assert!(has_grant(&first) && has_grant(&second));
         // Children inherit the grant instead of holding their own.
         assert!(!has_grant(&first.join("nested")));
 
-        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)]).unwrap();
+        let sync = reconcile_tool_roots(&record, &[grant(&first), grant(&second)], &[]).unwrap();
         assert!(sync.granted.is_empty());
         assert_eq!(sync.unchanged, [first.clone(), second.clone()]);
 
-        let sync = reconcile_tool_roots(&record, &[grant(&second)]).unwrap();
+        let sync = reconcile_tool_roots(&record, &[grant(&second)], &[]).unwrap();
         assert_eq!(sync.revoked, std::slice::from_ref(&first));
         assert!(!has_grant(&first) && has_grant(&second));
-        assert_eq!(load_tool_root_grants(&record).unwrap(), [grant(&second)]);
+        assert_eq!(
+            load_tool_root_record(&record).unwrap().grants,
+            [grant(&second)]
+        );
 
-        reconcile_tool_roots(&record, &[]).unwrap();
+        reconcile_tool_roots(&record, &[], &[]).unwrap();
         assert!(!has_grant(&second));
-        assert!(load_tool_root_grants(&record).unwrap().is_empty());
+        assert!(load_tool_root_record(&record).unwrap().grants.is_empty());
+    }
+
+    #[test]
+    fn profile_ancestors_lie_between_the_profile_and_the_root() {
+        let profiles = r"C:\USERS";
+        assert_eq!(
+            profile_ancestors(Path::new(r"C:\Users\me\scoop\apps\nodejs"), profiles).unwrap(),
+            [
+                PathBuf::from(r"C:\Users\me\scoop"),
+                PathBuf::from(r"C:\Users\me\scoop\apps")
+            ]
+        );
+        assert!(
+            profile_ancestors(Path::new(r"C:\Users\me\tools"), profiles)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            profile_ancestors(Path::new(r"C:\tools\bin"), profiles)
+                .unwrap()
+                .is_empty()
+        );
+        let grant = |root: &str| ToolRootGrant {
+            root: PathBuf::from(root),
+            account_sid: "S-1-5-11".into(),
+        };
+        // Shared ancestors appear once; one inside another root is covered by it.
+        let ancestors = ancestor_grants(
+            &[
+                grant(r"C:\Users\me\scoop\apps\git"),
+                grant(r"C:\Users\me\scoop\apps\nodejs"),
+                grant(r"C:\Users\me\opt"),
+                grant(r"C:\Users\me\opt\node\bin"),
+            ],
+            profiles,
+        )
+        .unwrap();
+        assert_eq!(
+            ancestors
+                .iter()
+                .map(|grant| grant.root.clone())
+                .collect::<Vec<_>>(),
+            [
+                PathBuf::from(r"C:\Users\me\scoop"),
+                PathBuf::from(r"C:\Users\me\scoop\apps")
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_grants_and_revokes_ancestor_attribute_reads() {
+        // Authenticated Users stands in for the sandbox account.
+        const SID: &str = "S-1-5-11";
+        let temp = TempDir::new();
+        let (ancestor, root) = (temp.0.join("scoop"), temp.0.join(r"scoop\apps\tool"));
+        fs::create_dir_all(&root).unwrap();
+        let record = temp.0.join(r"agent\tool-roots.json");
+        let grant = |path: &Path| ToolRootGrant {
+            root: path.to_path_buf(),
+            account_sid: SID.into(),
+        };
+        let sync = reconcile_tool_roots(&record, &[grant(&root)], &[grant(&ancestor)]).unwrap();
+        assert!(sync.failed.is_empty(), "{:?}", sync.failed);
+        assert_eq!(sync.ancestors_granted, std::slice::from_ref(&ancestor));
+        // The ancestor grant is not inheritable.
+        assert!(!has_inheritable_allow_ace(&ancestor.to_string_lossy(), SID, 0x80).unwrap());
+        let again = reconcile_tool_roots(&record, &[grant(&root)], &[grant(&ancestor)]).unwrap();
+        assert!(again.ancestors_granted.is_empty());
+        let removed = reconcile_tool_roots(&record, &[], &[]).unwrap();
+        assert_eq!(removed.ancestors_revoked, std::slice::from_ref(&ancestor));
+        assert!(load_tool_root_record(&record).unwrap().ancestors.is_empty());
     }
 
     #[test]

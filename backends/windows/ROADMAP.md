@@ -15,6 +15,95 @@
 
 ## 已记录阶段
 
+### 2026-11-11 稳定化：实际开发流程、生命周期、TUI 审批与剩余延迟
+
+- 延迟剖析：
+  - 方法：bridge 的 `SANDBOX_BRIDGE_TIMING=1` 和 broker 新增的 `spawn.*`、`workload.*` 阶段计时。
+  - 发现：复用 session 的 `cmd /c echo hi` 共 157 ms，其中每次 spawn 的 WFP 全量枚举 115 ms。
+  - 修复：改为按 key 校验 plan 的 sublayer 和 filter，全量校验留在 health check（ARCHITECTURE 4 节）。
+  - 结果：校验 0.9 ms，命令 157 → 45 ms；加上占位文件按命令释放后为 65 ms，分解见 10.3。
+  - 未做：runner 10 ms 轮询和 broker 5 ms 轮询合计每条命令不到 10 ms，不值得改结构。
+- 占位文件按命令释放（ARCHITECTURE 10.3）：
+  - 起因：实测空闲 session 的隐藏 `.env` 让用户的 Node、Python、cmd 写 `.env` 失败。
+  - 做法：workload 结束时释放，下一次 spawn 前取回。
+  - 并发验证：两个持久 session 6 项全部通过。
+  - 代价：约 20 ms/命令。
+- 实际流程（持久 bridge，与 Vanora 相同的请求，25 项全部通过）：
+  - git：status、log、diff、show、blame、grep、worktree；`git add` 按设计被拒绝。
+  - Git Bash：管道、文本工具、here-document、后台任务、信号。
+  - PowerShell：对象、作业、`Select-String`；网络请求被拒绝。
+  - Node：worker threads、child_process。
+  - npm：`init`、`pkg set`、`run build`（tsc）、`start`、本地包 `install`。
+  - TypeScript：类型错误被报告。
+  - 仓库：沙箱内跑 vitest，monorepo `tsc --noEmit` 4 s。
+- 过程中发现并修复的问题：
+  - 多行命令被拒绝（"input contains NUL or newline"）：Vanora 中任何 here-document 都会落到沙箱外审批。现在参数可以跨行。
+  - cmd 引用：`"` 被转义成 `\"`，cmd 不认识。`node -e "process.exit(7)"` 退出码 0；`start "" /b` 一直阻塞。现在 `/s /c` 之后原样传递。
+  - workload 环境缺 `SystemDrive`、`ProgramData`、`ProgramFiles` 等：一次 `Start-Process` 在 workspace 建了 `%SystemDrive%\ProgramData\...`。现在由 broker 提供。
+  - session temp 无执行权限：`cd /tmp`、`cd /d %TEMP%` 被拒绝，temp 中的程序不能运行。现在授权含 `FILE_TRAVERSE`。
+  - tool root 中的 Node 脚本（npm、pnpm）因 `lstat` profile 下的祖先目录得到 `EPERM`。现在给 profile 与 tool root 之间的目录授予只读属性权限，不能列目录。
+  - 宿主被强杀时，持久 bridge 和没有输出的长命令一直运行。现在用 `--parent-pid` 监视宿主，写 stdout 失败也视为宿主已不在。
+- 生命周期（15 项全部通过）：
+  - 输出边运行边到达。
+  - 前台长进程可取消（0.33 s）、可超时，之后 session 复用。
+  - cmd `start /b`、`start "t" /b`、`Start-Process`、`nohup`/`setsid`、node `detached` 启动的进程都随命令结束。
+  - 崩溃的 workload 报告其状态，退出码正确传回。
+  - 强杀 bridge 后 workload 结束。
+- 真实 TUI 审批：
+  - 方法：ConPTY 驱动 Vanora 交互模式，扩展注册脚本化 faux 模型，`--tools bash,powershell,write,read`。
+  - 结果：12 项全部通过，含一次批准、拒绝、本 session 前缀规则、复合命令不被覆盖、永久规则写入 `sandbox.json` 并在重启后生效、写 `.env` 的确认、沙箱内 `git add` 失败而不弹窗。
+  - 未覆盖：默认的编排模式（审批由子代理触发）。
+- 安全回归，全部通过：
+  - 跨 session：读写内存、终止、station 枚举、clipboard/atom、station 写全部拒绝；temp 列目录和写入拒绝。
+  - profile 与 `HKCU`：写入拒绝 5 项，读 `HKCU` 正常。
+  - 文件与 deny：12 项隔离探针、12 项基础探针、重叠 `.env` deny、`.git`/`.env` 10 项。
+  - 复用：复用 9 项、替换 `.env` 5 项、glob 隔离区 6 项。
+  - 新祖先授权不能列出 profile、`scoop`、`scoop\apps`，也不能读 `.gitconfig`。
+  - 负载场景：disconnect、cancel、mixed；持久 bridge 下强杀 broker 5 项。
+- 已知限制，按要求保留：
+  - Git Bash 跨 session 可见并可发信号，仍然存在（`ps -ef` 能看到另一个 session 的 `sleep`）。
+  - 默认 policy 离线且不允许本地监听（ARCHITECTURE 13.2 第 10 条）。
+- 性能：持久 bridge，3 轮中位数，Phase 3 → 本轮。
+  - 1 并发：p50 0.157 → 0.064 s，吞吐 5.8 → 11.0。
+  - 5 并发：p50 0.236 → 0.080 s，吞吐 17.3 → 42.7。
+  - 10 并发：p50 0.254 → 0.092 s，吞吐 30.4 → 71.7。
+  - 20 并发：p50 0.257 → 0.128 s，p95 0.657 → 0.353 s，吞吐 54.7 → 95.1。
+  - 一次性 bridge：p50 0.185/0.260/0.270/0.321 s。
+  - 基准共 1,950 条，全部成功。
+
+### 2026-11-11 Phase 3：持久 bridge 与 session 复用
+
+- 变化（ARCHITECTURE 10.2、10.3、7.4）：
+  - bridge 在请求之间保持连接和 session。协议：每个请求以 `done` 结束；`{"type":"cancel"}` 取消；超时报告为 `timeout`；stdin 关闭后完成当前命令再退出。
+  - Vanora 维护 bridge 池，并行命令各用一个 bridge，空闲 30 s 关闭。
+  - session 只按 policy hash 和网络模式复用。超时改为每次 spawn 携带（`SpawnRequest.timeout_ms`，不超过 session 的 `timeoutMs`）。
+  - runner 在 workload 结束时等待进程树退出，再报告结束。
+  - 每次 spawn 核对本 session 每个 deny 条目的对象身份和 DACL（`verify_shared_denies`）。
+  - 隔离区检查从 session 结束改到每个 workload 结束。
+  - 复用的 session 被拒绝时，`SandboxHost` 释放它并在新 session 中重试一次。
+- 修复的问题：一次性客户端写一个请求后立即关闭 stdin，第一版把 EOF 当作取消，命令被立即终止（回归套件发现）。现在 EOF 只表示没有新请求。
+- 复用专项探针（全部通过）：
+  - 连续命令共用 session：首条 0.45 s，复用 0.16 s。
+  - 取消在 0.16 s 内结束，之后复用。
+  - 超时报告为 `timeout`，之后复用；下一条命令不受前一条的超时限制。
+  - 网络模式变化换 session。
+  - 空闲期用户经临时文件替换 `.env`：下一条命令换了 session，写入被拒绝，内容不变。
+  - 加 `*.sbxdeny` 测试 glob：agent 创建的匹配在命令结束时已进入隔离区，session 继续复用；空闲期用户创建的匹配触发新 session，保留原处且沙箱不能写入。
+  - 持久 bridge 下强杀 broker：运行中的命令报错；空闲 bridge 的下一条命令自动重连（0.40 s）；journal 中 2 个 lease 恢复，temp 清空，无残留 runner。
+- 回归（全部通过）：
+  - 跨 session：读写内存、终止进程、station 枚举、clipboard/atom、station 写全部拒绝；temp 列目录和写入拒绝。
+  - 文件和 deny：12 项隔离探针、`sandbox_probes` 12 项、重叠 `.env` deny、`.git`/`.env` 10 项。
+  - 负载场景：disconnect（kill 后 0.06 s 无残留 runner）、cancel 5/5、mixed 30/30。
+  - 测试：库 139 项、runner 集成 11 项（新增每 workload 超时测试）、frontend host client 12 项（新增复用和重试测试）、Vanora bridge 池 10 项。
+- 性能：`echo hi`，前为当前版本一次性 bridge 3 轮，后为持久 bridge 3 轮，取中位数，前 → 后。每个客户端 5 条命令（1 并发 20 条），首条命令建 session。
+  - 1 并发：p50 0.305 → 0.157 s，p95 0.380 → 0.254 s，吞吐 3.1 → 5.8 条/s。
+  - 5 并发：p50 0.423 → 0.236 s，p95 0.742 → 0.449 s，吞吐 9.6 → 17.3。
+  - 10 并发：p50 0.557 → 0.254 s，p95 0.831 → 0.485 s，吞吐 15.0 → 30.4。
+  - 20 并发：p50 0.651 → 0.257 s，p95 1.062 → 0.657 s，吞吐 27.0 → 54.7。
+  - 新版本的一次性模式（1 轮）：p50 0.297/0.378/0.490/0.717 s，吞吐 3.3/11.2/18.2/25.6，与之前相当。
+  - 基准共 1,365 条命令，全部成功。
+- 后续候选：复用 session 的 spawn 仍约 0.16 s（解析工具、firewall 验证、deny 集合与对象核对、cmd 启动、事件轮询、结束时的隔离区检查），可用阶段计时细分。
+
 ### 2026-11-10 Phase 2：每 session 单独登录与只读 profile
 
 - 变化（ARCHITECTURE 8.1、8.2、8.3）：

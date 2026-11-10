@@ -83,7 +83,7 @@ mod windows {
                                     "concurrent Spawn is forbidden",
                                 ));
                             }
-                            match Workload::start(request, session_id, tx.clone()) {
+                            match Workload::start(request, session_id, timeout_ms, tx.clone()) {
                                 Ok(workload) => {
                                     // Readers may enqueue data immediately, but this is always the first event.
                                     send(
@@ -170,15 +170,18 @@ mod windows {
                     if let Some(code) = workload.process.try_wait()? {
                         workload.exit = Some(code as i32);
                         // A root exiting does not authorize detached descendants to outlive it.
-                        workload.process.terminate(1)?;
+                        // Wait for them: the end event lets the broker check for new denyWrite
+                        // matches and start the next workload of the session, and neither may
+                        // race a descendant that is still writing.
+                        workload.process.terminate_tree_and_wait(10_000)?;
                         workload.close_console(tx.clone());
                         if workload.console_closed {
                             workload.stop_input();
                         }
-                    } else if workload.started.elapsed() >= Duration::from_millis(timeout_ms) {
+                    } else if workload.started.elapsed() >= workload.timeout {
                         workload.fail(runtime_error(
                             ErrorStage::Terminate,
-                            "workload exceeded policy timeoutMs",
+                            "workload exceeded its timeout",
                         ))?;
                     }
                 }
@@ -216,6 +219,8 @@ mod windows {
         input: Option<mpsc::SyncSender<Vec<u8>>>,
         input_thread: thread::JoinHandle<()>,
         started: Instant,
+        /// The request's timeout, capped by the session policy's.
+        timeout: Duration,
         streams: usize,
         output_bytes: u64,
         error: Option<SandboxError>,
@@ -228,6 +233,7 @@ mod windows {
         fn start(
             request: SpawnRequest,
             session_id: Uuid,
+            session_timeout_ms: u64,
             tx: mpsc::SyncSender<Event>,
         ) -> Result<Self, SandboxError> {
             if request.session_id != session_id {
@@ -237,6 +243,11 @@ mod windows {
                 ));
             }
             validate_request(&request)?;
+            let timeout = Duration::from_millis(
+                request
+                    .timeout_ms
+                    .map_or(session_timeout_ms, |value| value.min(session_timeout_ms)),
+            );
             let mut process = SpawnedProcess::spawn_current(&ProcessSpec {
                 application_path: request.argv[0].clone(),
                 argv: request.argv,
@@ -279,6 +290,7 @@ mod windows {
                 input: Some(input_tx),
                 input_thread,
                 started: Instant::now(),
+                timeout,
                 streams,
                 output_bytes: 0,
                 error: None,
@@ -396,7 +408,10 @@ mod windows {
         for (name, value) in &request.env.values {
             if name.is_empty()
                 || !name.bytes().enumerate().all(|(i, b)| {
-                    b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())
+                    // `ProgramFiles(x86)` is a standard Windows name.
+                    b.is_ascii_alphabetic()
+                        || b == b'_'
+                        || (i > 0 && (b.is_ascii_digit() || b == b'(' || b == b')'))
                 })
                 || value.contains(['\0', '\r', '\n'])
             {

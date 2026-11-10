@@ -183,6 +183,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
                 values: request.environment,
             },
             tty: request.tty,
+            timeout_ms: None,
         }))?;
         match reply {
             ControlReply::Accepted => {

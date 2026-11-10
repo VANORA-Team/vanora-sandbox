@@ -733,15 +733,48 @@ fn build_environment(values: &[(String, String)]) -> Result<Vec<u16>, SandboxErr
 }
 
 fn build_command_line(application: &str, argv: &[String]) -> Vec<u16> {
+    wide(&command_line(application, argv))
+}
+
+fn command_line(application: &str, argv: &[String]) -> String {
     let mut values = Vec::with_capacity(argv.len() + 1);
     values.push(application.to_owned());
     values.extend(argv.iter().skip(1).cloned());
-    let command_line = values
+    // cmd.exe does not parse C runtime escapes. With `/s /c` it removes the
+    // first and last quote of the rest of its command line and runs what is
+    // between verbatim, so `\"` would reach the command as a backslash and a
+    // quote: `node -e "process.exit(7)"` evaluated a string literal, and
+    // `start "" /b ...` lost its title. The command goes between one pair of
+    // quotes unescaped, as Node and Python pass it to cmd.
+    let is_cmd = std::path::Path::new(application)
+        .file_name()
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+        });
+    let switches = values
+        .iter()
+        .position(|value| value.eq_ignore_ascii_case("/c") || value.eq_ignore_ascii_case("/k"));
+    if let Some(index) = switches.filter(|index| {
+        is_cmd
+            && values[1..*index]
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("/s"))
+    }) {
+        let mut line = values[..=index]
+            .iter()
+            .map(|value| quote_windows_arg(value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        line.push_str(" \"");
+        line.push_str(&values[index + 1..].join(" "));
+        line.push('"');
+        return line;
+    }
+    values
         .iter()
         .map(|value| quote_windows_arg(value))
         .collect::<Vec<_>>()
-        .join(" ");
-    wide(&command_line)
+        .join(" ")
 }
 
 pub(crate) fn quote_windows_arg(value: &str) -> String {
@@ -907,6 +940,42 @@ impl Drop for SpawnTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_receives_its_command_verbatim_after_s_and_c() {
+        let argv = |command: &str| {
+            ["cmd.exe", "/d", "/s", "/c", command]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        assert_eq!(
+            command_line(
+                r"C:\Windows\System32\cmd.exe",
+                &argv(r#"node -e "process.exit(7)""#)
+            ),
+            r#"C:\Windows\System32\cmd.exe /d /s /c "node -e "process.exit(7)"""#
+        );
+        assert_eq!(
+            command_line("cmd.exe", &argv(r#"start "" /b ping & echo done"#)),
+            r#"cmd.exe /d /s /c "start "" /b ping & echo done""#
+        );
+        // Without /s cmd guesses which quotes to strip, so C runtime quoting stays.
+        assert_eq!(
+            command_line(
+                "cmd.exe",
+                &["cmd.exe", "/c", "echo \"a\""].map(str::to_owned)
+            ),
+            r#"cmd.exe /c "echo \"a\"""#
+        );
+        // Other programs keep C runtime quoting.
+        assert_eq!(
+            command_line(
+                "node.exe",
+                &["node.exe", "-e", "x(\"y\")"].map(str::to_owned)
+            ),
+            r#"node.exe -e "x(\"y\")""#
+        );
+    }
 
     #[test]
     fn quotes_command_line_arguments_using_windows_rules() {

@@ -268,6 +268,9 @@ pub trait HostTransport: Send {
         profile: &ResolvedProfile,
         options: &RunOptions,
     ) -> Result<SessionId, HostError>;
+    /// Starts a workload in an idle session. `timeout` ends this workload
+    /// only; sessions are reused across workloads with different timeouts.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &mut self,
         session_id: SessionId,
@@ -276,6 +279,7 @@ pub trait HostTransport: Send {
         cwd: &std::path::Path,
         environment: &BTreeMap<String, String>,
         tty: bool,
+        timeout: Option<Duration>,
     ) -> Result<WorkloadId, HostError>;
     fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError>;
     fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError>;
@@ -297,6 +301,7 @@ struct HostInner {
 #[derive(Debug)]
 struct SessionState {
     policy_hash: String,
+    network: Option<crate::NetworkMode>,
     workload: Option<WorkloadState>,
 }
 
@@ -381,67 +386,78 @@ impl SandboxHost {
             ));
         }
         let environment = build_environment(&resolved_profile, &options)?;
-        let (session_id, new_session) = if let Some((session_id, state)) = inner
-            .sessions
-            .iter()
-            .find(|(_, state)| state.policy_hash == resolved_profile.policy_hash)
-        {
-            if state
-                .workload
-                .as_ref()
-                .is_some_and(|workload| !workload.terminal)
+        // A session is reused only with the same policy and network mode: the
+        // broker fixes both when it creates the session. Everything else
+        // (cwd, environment, timeout) travels with each spawn.
+        let mut reused = match inner.sessions.iter().find(|(_, state)| {
+            state.policy_hash == resolved_profile.policy_hash && state.network == options.network
+        }) {
+            Some((_, state))
+                if state
+                    .workload
+                    .as_ref()
+                    .is_some_and(|workload| !workload.terminal) =>
             {
                 return Err(HostError::new(
                     HostErrorStage::WorkloadStartFailed,
                     "session already has an active workload",
                 ));
             }
-            (*session_id, false)
-        } else {
-            (
-                inner
-                    .transport
-                    .create_session(&resolved_profile, &options)?,
-                true,
-            )
+            Some((session_id, _)) => Some(*session_id),
+            None => None,
         };
-        let workload_id = match inner.transport.spawn(
-            session_id,
-            &tool,
-            command,
-            &options.cwd,
-            &environment,
-            options.tty,
-        ) {
-            Ok(id) => id,
-            Err(error) => {
-                return Err(if new_session {
-                    cleanup_session(&mut inner, session_id, error)
-                } else {
-                    error
-                });
+        let (session_id, workload_id) = loop {
+            let (session_id, new_session) = match reused.take() {
+                Some(session_id) => (session_id, false),
+                None => (
+                    inner
+                        .transport
+                        .create_session(&resolved_profile, &options)?,
+                    true,
+                ),
+            };
+            match inner.transport.spawn(
+                session_id,
+                &tool,
+                command,
+                &options.cwd,
+                &environment,
+                options.tty,
+                options.timeout,
+            ) {
+                Ok(workload_id) => break (session_id, workload_id),
+                // The broker re-checks a reused session before each spawn and
+                // refuses it when something the session relied on changed
+                // while it was idle: a denied file was replaced, a denyWrite
+                // match appeared, the runner died. Nothing ran, so a new
+                // session, which applies the current state, may try once more.
+                Err(_) if !new_session => {
+                    let _ = cleanup_session(
+                        &mut inner,
+                        session_id,
+                        HostError::new(HostErrorStage::WorkloadStartFailed, "stale session"),
+                    );
+                }
+                Err(error) => return Err(cleanup_session(&mut inner, session_id, error)),
             }
         };
         if let Some(stdin) = &options.stdin {
-            if let Err(error) = inner.transport.write_stdin(session_id, stdin) {
-                return Err(if new_session {
-                    cleanup_session(&mut inner, session_id, error)
-                } else {
-                    error
-                });
-            }
-            if let Err(error) = inner.transport.close_stdin(session_id) {
-                return Err(if new_session {
-                    cleanup_session(&mut inner, session_id, error)
-                } else {
-                    error
-                });
+            // The workload is running, so the session's state is unknown
+            // after a failure here: release it whether it was new or reused.
+            if let Err(error) = inner
+                .transport
+                .write_stdin(session_id, stdin)
+                .and_then(|()| inner.transport.close_stdin(session_id))
+            {
+                let _ = inner.transport.terminate(session_id, "stdin failed");
+                return Err(cleanup_session(&mut inner, session_id, error));
             }
         }
         inner.sessions.insert(
             session_id,
             SessionState {
                 policy_hash: resolved_profile.policy_hash,
+                network: options.network,
                 workload: Some(WorkloadState {
                     workload_id,
                     started: Instant::now(),
@@ -820,11 +836,15 @@ fn validate_pipe_name(pipe: &str) -> Result<(), HostError> {
 }
 
 fn validate_command(command: &[String]) -> Result<(), HostError> {
-    if command.is_empty() {
+    let Some((tool, arguments)) = command.split_first() else {
         return Err(HostError::configuration("command must not be empty"));
-    }
-    for argument in command {
-        validate_text(argument)?;
+    };
+    validate_text(tool)?;
+    // Arguments may span lines: a shell receives a multi-line script (a
+    // here-document, several statements) as one argument, and the Windows
+    // command line keeps newlines inside a quoted argument.
+    if arguments.iter().any(|argument| argument.contains('\0')) {
+        return Err(HostError::configuration("argument contains NUL"));
     }
     Ok(())
 }
@@ -873,6 +893,10 @@ mod tests {
         terminated: usize,
         release_error: Option<HostError>,
         last_environment: BTreeMap<String, String>,
+        last_timeout: Option<Duration>,
+        /// Sessions whose next spawn the broker refuses, as it does a stale one.
+        refuse_spawn_in: BTreeSet<SessionId>,
+        spawned_in: Vec<SessionId>,
     }
 
     impl MockTransport {
@@ -888,6 +912,9 @@ mod tests {
                 terminated: 0,
                 release_error: None,
                 last_environment: BTreeMap::new(),
+                last_timeout: None,
+                refuse_spawn_in: BTreeSet::new(),
+                spawned_in: Vec::new(),
             }
         }
     }
@@ -950,15 +977,24 @@ mod tests {
 
         fn spawn(
             &mut self,
-            _session_id: SessionId,
+            session_id: SessionId,
             _executable: &ToolDescriptor,
             _argv: &[String],
             _cwd: &std::path::Path,
             environment: &BTreeMap<String, String>,
             _tty: bool,
+            timeout: Option<Duration>,
         ) -> Result<WorkloadId, HostError> {
             self.spawns += 1;
             self.last_environment = environment.clone();
+            self.last_timeout = timeout;
+            if self.refuse_spawn_in.remove(&session_id) {
+                return Err(HostError::new(
+                    HostErrorStage::Authorization,
+                    "deny-write materialization changed; recreate the session",
+                ));
+            }
+            self.spawned_in.push(session_id);
             Ok(WorkloadId::new_v4())
         }
 
@@ -1025,6 +1061,28 @@ mod tests {
                 .stage,
             HostErrorStage::Configuration
         );
+        assert_eq!(
+            host.run(
+                &["tool".into(), "-c".into(), "a\0b".into()],
+                RunOptions::new(r"C:\workspace")
+            )
+            .unwrap_err()
+            .stage,
+            HostErrorStage::Configuration
+        );
+    }
+
+    #[test]
+    fn multi_line_scripts_are_accepted_as_arguments() {
+        let host = host(MockTransport::new());
+        let script = "cat <<'EOF'\r\nline one\nline two\nEOF".to_owned();
+        assert!(
+            host.run(
+                &["tool".into(), "-c".into(), script],
+                RunOptions::new(r"C:\workspace")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1086,6 +1144,140 @@ mod tests {
         let second = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
         assert!(second.is_ok());
         host.close().unwrap();
+    }
+
+    /// A transport whose counters the test can read after the host owns it.
+    struct Shared(Arc<Mutex<MockTransport>>);
+
+    impl HostTransport for Shared {
+        fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+            self.0.lock().unwrap().capabilities()
+        }
+        fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+            self.0.lock().unwrap().resolve_profile(profile)
+        }
+        fn resolve_tool(&mut self, profile: &str, name: &str) -> Result<ToolDescriptor, HostError> {
+            self.0.lock().unwrap().resolve_tool(profile, name)
+        }
+        fn create_session(
+            &mut self,
+            profile: &ResolvedProfile,
+            options: &RunOptions,
+        ) -> Result<SessionId, HostError> {
+            self.0.lock().unwrap().create_session(profile, options)
+        }
+        fn spawn(
+            &mut self,
+            session_id: SessionId,
+            executable: &ToolDescriptor,
+            argv: &[String],
+            cwd: &std::path::Path,
+            environment: &BTreeMap<String, String>,
+            tty: bool,
+            timeout: Option<Duration>,
+        ) -> Result<WorkloadId, HostError> {
+            self.0.lock().unwrap().spawn(
+                session_id,
+                executable,
+                argv,
+                cwd,
+                environment,
+                tty,
+                timeout,
+            )
+        }
+        /// Every workload exits at once, so a session can run many.
+        fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError> {
+            self.0
+                .lock()
+                .unwrap()
+                .read_event(session_id)
+                .map(|event| match event {
+                    SandboxEvent::NoEvent => SandboxEvent::Exited {
+                        workload_id: WorkloadId::nil(),
+                        code: Some(0),
+                    },
+                    event => event,
+                })
+        }
+        fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError> {
+            self.0.lock().unwrap().write_stdin(session_id, bytes)
+        }
+        fn close_stdin(&mut self, session_id: SessionId) -> Result<(), HostError> {
+            self.0.lock().unwrap().close_stdin(session_id)
+        }
+        fn resize(&mut self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), HostError> {
+            self.0.lock().unwrap().resize(session_id, rows, cols)
+        }
+        fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), HostError> {
+            self.0.lock().unwrap().terminate(session_id, reason)
+        }
+        fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
+            self.0.lock().unwrap().release_session(session_id)
+        }
+        fn close(&mut self) -> Result<(), HostError> {
+            self.0.lock().unwrap().close()
+        }
+    }
+
+    fn shared_host() -> (SandboxHost, Arc<Mutex<MockTransport>>) {
+        let transport = Arc::new(Mutex::new(MockTransport::new()));
+        let host = SandboxHost::connect_with_transport(
+            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            Box::new(Shared(Arc::clone(&transport))),
+        )
+        .unwrap();
+        (host, transport)
+    }
+
+    fn finish(host: &SandboxHost, options: RunOptions) -> SessionId {
+        let mut workload = host.run(&["tool".into()], options).unwrap();
+        while !matches!(
+            workload.next_event().unwrap(),
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+        ) {}
+        workload.session_id
+    }
+
+    #[test]
+    fn reused_session_carries_each_workload_timeout_and_network_mode_splits_sessions() {
+        let (host, transport) = shared_host();
+        let mut first = RunOptions::new(r"C:\workspace");
+        first.timeout = Some(Duration::from_secs(5));
+        let session = finish(&host, first);
+        let mut second = RunOptions::new(r"C:\workspace\sub");
+        second.timeout = Some(Duration::from_secs(600));
+        assert_eq!(finish(&host, second), session);
+        assert_eq!(
+            transport.lock().unwrap().last_timeout,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(transport.lock().unwrap().sessions, 1);
+        let mut online = RunOptions::new(r"C:\workspace");
+        online.network = Some(crate::NetworkMode::Unrestricted);
+        assert_ne!(finish(&host, online), session);
+        assert_eq!(transport.lock().unwrap().sessions, 2);
+        host.close().unwrap();
+        assert_eq!(transport.lock().unwrap().releases, 2);
+    }
+
+    #[test]
+    fn refused_reuse_releases_the_session_and_starts_once_in_a_new_one() {
+        let (host, transport) = shared_host();
+        let stale = finish(&host, RunOptions::new(r"C:\workspace"));
+        transport.lock().unwrap().refuse_spawn_in.insert(stale);
+        let fresh = finish(&host, RunOptions::new(r"C:\workspace"));
+        assert_ne!(fresh, stale);
+        let transport_state = transport.lock().unwrap();
+        assert_eq!(transport_state.sessions, 2);
+        assert_eq!(transport_state.releases, 1);
+        assert_eq!(transport_state.spawned_in, vec![stale, fresh]);
+        drop(transport_state);
+        // A new session that is refused is not retried.
+        let (host, transport) = shared_host();
+        let _ = finish(&host, RunOptions::new(r"C:\workspace"));
+        let next = transport.lock().unwrap().sessions;
+        assert_eq!(next, 1);
     }
 
     #[test]

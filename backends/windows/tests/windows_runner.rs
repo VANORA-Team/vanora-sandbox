@@ -91,6 +91,16 @@ impl Runner {
     }
 
     fn spawn(&mut self, application: &str, args: &[&str], tty: bool) -> u32 {
+        self.spawn_with_timeout(application, args, tty, None)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        application: &str,
+        args: &[&str],
+        tty: bool,
+        timeout_ms: Option<u64>,
+    ) -> u32 {
         let mut argv = vec![application.to_owned()];
         argv.extend(args.iter().map(|v| (*v).to_owned()));
         let env = Environment {
@@ -111,6 +121,7 @@ impl Runner {
                 .into_owned(),
             env,
             tty,
+            timeout_ms,
         }));
         match self.event().message {
             IpcMessage::SpawnStarted { process_id } => process_id,
@@ -205,7 +216,7 @@ fn timeout_and_output_limit_are_single_terminal_errors_and_session_is_reusable()
     let mut runner = Runner::new(32, 500);
     sleeping(&mut runner, false);
     assert!(
-        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("timeoutMs"))
+        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("exceeded its timeout"))
     );
     runner.spawn(
         &cmd(),
@@ -296,6 +307,57 @@ fn runner_crash_kills_job_owned_workload() {
 }
 
 #[test]
+fn request_timeout_ends_one_workload_and_the_session_keeps_its_own() {
+    // The harness watchdog ends the runner after 25 s, so the session cap stays short.
+    let mut runner = Runner::new(1024 * 1024, 6_000);
+    let started = Instant::now();
+    runner.spawn_with_timeout(
+        &powershell(),
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 60",
+        ],
+        false,
+        Some(700),
+    );
+    assert!(
+        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("exceeded its timeout"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    // The next workload of the reused session falls back to the session's timeout.
+    runner.spawn(
+        &cmd(),
+        &["/d", "/s", "/c", "ping -n 2 127.0.0.1 >nul & echo after"],
+        false,
+    );
+    let (stdout, _, terminal) = runner.finish();
+    assert!(String::from_utf8_lossy(&stdout).contains("after"));
+    assert_eq!(terminal, IpcMessage::Exit { code: Some(0) });
+    // A request may not raise the session's timeout.
+    runner.spawn_with_timeout(
+        &powershell(),
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 60",
+        ],
+        false,
+        Some(600_000),
+    );
+    let started = Instant::now();
+    assert!(
+        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("exceeded its timeout"))
+    );
+    assert!(started.elapsed() >= Duration::from_millis(5_500));
+    assert!(started.elapsed() < Duration::from_secs(12));
+}
+
+#[test]
 fn conpty_input_close_and_timeout_release_console() {
     let mut runner = Runner::new(1024 * 1024, 800);
     sleeping(&mut runner, true);
@@ -305,12 +367,12 @@ fn conpty_input_close_and_timeout_release_console() {
     let terminal = runner.finish().2;
     assert!(
         matches!(&terminal, IpcMessage::Exit { .. })
-            || matches!(&terminal, IpcMessage::Error(error) if error.message.contains("timeoutMs")),
+            || matches!(&terminal, IpcMessage::Error(error) if error.message.contains("exceeded its timeout")),
         "{terminal:?}"
     );
     sleeping(&mut runner, true);
     assert!(
-        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("timeoutMs"))
+        matches!(runner.finish().2, IpcMessage::Error(error) if error.message.contains("exceeded its timeout"))
     );
     runner.spawn(&cmd(), &["/d", "/s", "/c", "echo tty-recovered"], true);
     let (stdout, _, terminal) = runner.finish();

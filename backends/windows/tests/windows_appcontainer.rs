@@ -270,6 +270,7 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
             cwd: base.to_string_lossy().into_owned(),
             env: Environment::default(),
             tty: false,
+            timeout_ms: None,
         }),
     ))
     .unwrap();
