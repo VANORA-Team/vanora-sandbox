@@ -15,6 +15,67 @@
 
 ## 已记录阶段
 
+### 2026-11-10 Phase 2：每 session 单独登录与只读 profile
+
+- 变化（ARCHITECTURE 8.1、8.2、8.3）：
+  - 每个 session `LogonUserW(BATCH)` 一次，得到自己的 logon SID。temp、station/desktop 和 token default DACL 授予这个 logon SID。
+  - profile 目录和 `HKEY_USERS\<sid>`、`<sid>_Classes` 的每个键对账户加 deny-write。
+  - session 的 `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA` 指向 session temp 下的 `home`。
+  - provisioner 把 `temp` 根目录改为只授予 SYSTEM 和 Administrators。
+  - 账户 SID 保留为 restricting SID：试验去掉后 Git Bash 报 `couldn't create signal pipe, Win32 error 5`。
+- 跨 session 探针（B 针对 A，两个并发 session）：
+  - 读内存、写内存、终止进程、station 枚举、clipboard/atom、station 写全部拒绝；之前读内存、终止和枚举允许。
+  - A 的 temp 列目录和写入拒绝。
+  - `HKCU` 下新建键或写值拒绝（`Software`、`Command Processor`、`Environment`、`Classes`），读 `HKCU` 正常；profile 写入拒绝。
+  - 自己的 `home` 可写。
+- 遗留问题（ARCHITECTURE 13.2 第 3 条）：
+  - B 的 `ps -ef` 能看到 A 的 Git Bash 进程和完整命令行。
+  - B 的 `kill -9` 能结束 A 的进程：A 的 `sleep 25` 在 4.4 s 后以状态 2304（SIGKILL）退出。
+  - 原因：MSYS2 进程表和 signal pipe 位于按安装路径共享的命名空间，用户 SID 描述符保护，而账户 SID 在每个 session 中都存在。
+  - 修复需要每个并发 session 不同的用户 SID（账户池），本阶段未做。
+- 回归，全部通过：
+  - 安全：12 项隔离探针、`sandbox_probes` 12 项、重叠 `.env` deny、`.git`/`.env` 10 项。
+  - Git Bash：管道、子 shell、后台任务与 `kill`。
+  - PowerShell：`Start-Job`、`Add-Type`、`Stop-Process`、`Get-FileHash`、`ConvertTo-Json`。
+  - cmd：`whoami`、`where`、嵌套 cmd。
+  - git：`status`、`log`、`diff`。
+  - 负载场景：long/mixed 30/30、disconnect（kill 后 0.05 s 无残留 runner）、cancel 5/5。
+  - 崩溃测试：两个长命令运行时强杀 broker，runner 随 job 结束；重启后 2 个 lease 恢复，temp 清空，之后 15/15 成功。
+- 性能：registry 版 3 轮对比本阶段 5 轮，取中位数，前 → 后。
+  - 1 并发：p50 0.27 → 0.30 s，吞吐 3.6 → 3.2；另测 4 轮 p50 0.26–0.29 s。
+  - 5 并发：p50 0.48 → 0.45 s，吞吐 9.6 → 9.0。
+  - 10 并发：p50 0.55 → 0.57 s，p95 0.61 → 0.91 s，吞吐 18.1 → 14.9。
+  - 20 并发：p50 0.65 → 0.63 s，p95 0.86 → 1.01 s，吞吐 28.2 → 28.5。
+  - 975 条全部成功。
+  - 第 1、2 轮所有阶段都慢一倍，包括与登录无关的 firewall，属于主机噪声；第 4、5 轮各并发数都等于或优于基线（10 并发 p50 0.48–0.49 s，吞吐 19.0–19.8）。
+  - `session.logon`（在 `session.temp` 内）p50 为 13 ms（1 并发）到 23–29 ms（20 并发），不持锁。
+
+### 2026-11-10 Phase 2：capability registry 写入、恢复修复与隔离调查
+
+- registry：新 session 不再写 `capabilities.json`（核对见 ARCHITECTURE 6.2）。新增测试覆盖“无 registry 记录时崩溃恢复”。实测（各 3 轮中位数，前 → 后）：`bind` 1 并发 6 ms → 0、20 并发 p50 127 ms → 0；20 并发 cleanup p50 100 → 37 ms、p95 688 → 127 ms。端到端：1 并发 p50 0.29 → 0.27 s；10 并发 p95 1.03 → 0.61 s、吞吐 13.9 → 18.1；20 并发 p50 0.79 → 0.65 s、p95 1.57 → 0.86 s、吞吐 21.2 → 28.2；5 并发 0.41 → 0.48 s（在轮间波动范围内）。585 条全部成功；回归套件全部通过。
+- 恢复修复：试验切到 AppContainer 后端时 session 无法创建（为 read root `C:\Windows` 授权失败），三个 lease 留在 journal，而 recovery 无条件写回 `C:\Windows` 的快照被拒绝，服务停在 degraded。restore 改为当前 DACL 等于快照时不写（ARCHITECTURE 7.3），修复后恢复完成。失败的 AppContainer session 还在 workspace 子项留下了继承的 package SID ACE（旧回滚用不传播的 `SetFileSecurityW` 恢复根目录）；已用 `SetNamedSecurityInfoW` 重新传播根 DACL 清除，抽查 300 个文件为 0，`.git` guard 保留。
+- 崩溃测试发现既有问题：强杀 broker 后 profile hive 一直保持加载（2 分钟后仍在，已无 sandbox 进程），profile lease 检查拒绝启动，服务要到重启才能恢复。改为 owner 和 guardian 都已退出时接受该 lease 并沿用仍加载的 hive（ARCHITECTURE 8.1）；guardian 仍在运行时照旧等待。
+- 修复后连续两次崩溃测试：长命令运行中强杀 broker，runner 随 job 结束；重启后服务 ready，journal 中 3 个和 2 个 lease 全部恢复，temp 清空，下一条命令成功。崩溃时存在的 `.env` 占位文件在下一个 session 被认领并删除（重启到下一个 session 之间它作为空的隐藏文件留在 workspace）。
+- 隔离调查：所有 session 共用账户 profile 和 `HKCU` 且可写（已在下一阶段改为只读）。每 session 单独登录：`LogonUserW(BATCH)` p50 6 ms、p95 8 ms，30 次得到 30 个不同 logon SID。AppContainer 后端在本机无法创建 session，每次 10–13 s 后失败。
+
+### 2026-11-10 Phase 2：window station/desktop 测量与跨 session 加固
+
+- 测量（新增 `phase_timing`，见 ARCHITECTURE 14.0；release bridge，`cmd /c echo hi`）：创建 station 0.5 ms、desktop 0.2 ms，授权、撤销、关闭合计约 0.1 ms，1–20 并发下不变；session 创建 p50 89 ms（1 并发）到 425 ms（20 并发）。station 锁等待 p95 最高 16 ms，来自 runner spawn（每次约 5 ms）持锁。结论：station/desktop 不是瓶颈，不做复用（理由见 ARCHITECTURE 8.3）。
+- 并发下真正增长的是落盘的阶段：`bind`（capability registry 写入并 fsync，20 并发 p50 104 ms）、`temp`、`acl` 和 cleanup（recovery journal）。
+- 锁：runner 以 `station\desktop` 全名启动，不再持 station 锁；子进程错误模式在 broker 进程上设置一次。锁等待 p95 → 0。端到端（各 3 轮中位数，前 → 后）：1 并发 p50 0.29 → 0.29 s；5 并发 p50 0.47 → 0.41 s、吞吐 9.6 → 10.4；10 并发 p50 0.60 → 0.60 s；20 并发 p50 0.80 → 0.79 s、吞吐 21.8 → 21.2。10 和 20 并发 p95 分别 0.79 → 1.03 s、1.19 → 1.57 s：增长出现在 `bind`/`temp`/`acl`/cleanup，即更多 session 同时到达 fsync 写入。
+- 跨 session 探针（两个并发 session，B 针对 A）发现既有问题：B 能以写内存、建远程线程、终止权限打开 A 的进程，以 hook/写对象/建窗口权限打开 A 的 desktop，打开 A 的 station（clipboard/atom）；sandbox 进程的 DACL 还给 `Everyone`、`RESTRICTED`、账户 SID `GENERIC_ALL`（`Everyone` 部分由 Option 1 引入）。原因：授权给了在每个 session 里同时是普通和 restricting SID 的账户 SID。
+- 加固：token default DACL 改为 SYSTEM、logon SID、session SID 完全访问，`OWNER RIGHTS` 只给 `READ_CONTROL`；station/desktop participant 改为 logon SID + session SID。加固后 B → A：写内存、hook、写对象、建窗口、clipboard/atom、station 写都被拒绝；读内存、终止进程、枚举 station 仍允许（只按普通 SID 检查，见 ARCHITECTURE 13.2 第 3 条）。
+- 回归：12 项隔离探针、跨 session temp、重叠 `.env` deny、`.git`/`.env` 10 项、Git Bash（管道、子 shell、后台任务与 `kill`）、PowerShell（`Start-Job`、`Stop-Process`、`Add-Type`）、cmd、git 均通过；long、mixed、disconnect（kill 后 0.39 s 无残留 runner）、cancel 场景通过；库测试 135 项和 desktop/workspace 集成测试通过。
+- 下一步候选：新 lease 的 capability registry 记录已无可回收的组，可以不再每个 session fsync 写入两次；recovery journal 写入合并。
+
+### 2026-11-10 Phase 2 第一步：session 身份不再使用本地组
+
+- 变化：session、temp、network capability 改为每个 session 随机生成的 SID，不再创建、删除本地组；standing workspace 组每个 broker 进程只确认一次。capability registry 接受没有临时组的 lease。
+- 依据：账户在服务启动时登录一次，之后创建的组从未进入 token，这三个 SID 只作为 restricting SID 和 ACE 使用（见 ARCHITECTURE 6.2）。
+- 实测（release bridge，`cmd /c echo hi`，vanora workspace）：1 个客户端 p50 0.39 s → 0.30 s；10 个客户端各 5 条，p50 0.95 s → 0.62 s，p95 1.33 s → 0.78 s，吞吐 9.4 → 14.5 条/s，60 条全部成功；6 个 session 后本地组数不变（只剩 3 个 standing workspace 组）。
+- 安全回归：12 项隔离探针通过；跨 session temp 写拒绝（列目录仍允许，同前）；重叠 session 的 `.env` deny 保持到最后一个 session 结束。
+- Phase 2 剩余：window station/desktop（见上一条：测量后决定不复用）。网络部分已在并发阶段完成（账户级 WFP filter 空闲时保留并计数）。
+
 ### 2026-11-10 `.git` 只读与 denyWrite 覆盖新建对象
 
 - 探针结论（真实 broker 上）：只保护 `.git/config` 和 `hooks` 不安全。`git add` 必须在 `.git` 顶层创建 `index.lock`，同一权限允许沙箱创建 `.git/commondir`；指向沙箱副本后，用户自己的 `git status` 执行了沙箱写入的 `core.fsmonitor`。沙箱新建的 `.git` 则由 git 自身的 ownership 检查拒绝（owner 是 sandbox 账户）。
@@ -73,7 +134,7 @@
   - 运行 5 个长命令时重启 service：进行中的命令以 `Transport` 失败，无残留 runner 或 lease，重启后命令正常。
   - broker 资源（20 客户端）：线程不超过 46，句柄峰值约 510，工作集不超过 20 MB；空闲时句柄 203–206，两轮各 100 条命令后不增长。
   - 全部测试后 recovery lease、capability lease、session temp 目录均为 0。
-- 剩余的主要串行部分是每个 session 创建、删除本地组（SAM），10 个并发时约占 CreateSession 的一半，属于下一阶段（持久化 per-session 组）。AppContainer 后端的 read monitor 仍按轮询间隔休眠，未在本阶段修改。
+- 剩余的主要串行部分是每个 session 创建、删除本地组（SAM），10 个并发时约占 CreateSession 的一半，已在 Phase 2 第一步改为随机 SID。AppContainer 后端的 read monitor 仍按轮询间隔休眠，未在本阶段修改。
 
 ### 2026-11-10 持久工作区写授权（Phase 1）
 

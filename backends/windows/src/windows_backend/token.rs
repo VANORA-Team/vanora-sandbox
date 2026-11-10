@@ -29,6 +29,22 @@ pub struct RestrictedTokenSpec {
     /// Restricting SIDs are produced by provisioning/session management. They
     /// are not accepted as arbitrary SID strings from an Agent request.
     pub restricting_sids: Vec<String>,
+    /// SIDs that get full access, besides SYSTEM, to the objects the token's
+    /// processes create without their own security descriptor: the processes
+    /// and threads themselves and kernel objects such as events or sections.
+    /// Empty keeps the base token's default DACL and adds every restricting
+    /// SID.
+    ///
+    /// Sessions of one broker share the account SID, which is both a normal
+    /// and a restricting SID, and the logon SID, which is only a normal one.
+    /// The broker passes the logon SID (for the normal check) and the
+    /// session's own SID (for the restricting check). Another session then
+    /// fails the restricting check for every write-type access, such as
+    /// writing memory, creating a thread or terminating. Read-type access
+    /// (querying, reading memory) needs only the normal check, which every
+    /// session passes. An OWNER RIGHTS entry limits the shared owner, the
+    /// account, to READ_CONTROL, so no session can rewrite another's DACL.
+    pub object_access_sids: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -108,7 +124,15 @@ impl RestrictedToken {
             ));
         }
         let handle = unsafe { OwnedHandle::from_raw(raw, "CreateRestrictedToken")? };
-        set_default_dacl(handle.raw(), &sids)?;
+        if spec.object_access_sids.is_empty() {
+            set_default_dacl(handle.raw(), &sids, false)?;
+        } else {
+            let mut full_access = vec![parse_broker_sid(SYSTEM_SID)?];
+            for sid in &spec.object_access_sids {
+                full_access.push(parse_broker_sid(sid)?);
+            }
+            set_default_dacl(handle.raw(), &full_access, true)?;
+        }
         Ok(Self { handle })
     }
 
@@ -205,10 +229,29 @@ pub(crate) fn parse_broker_sid(value: &str) -> Result<OwnedSid, SandboxError> {
     unsafe { OwnedSid::from_raw(raw) }
 }
 
+const SYSTEM_SID: &str = "S-1-5-18";
+const OWNER_RIGHTS_SID: &str = "S-1-3-4";
+// READ_CONTROL: the only implicit right the owner keeps under an explicit DACL.
+const OWNER_RIGHTS_ACCESS: u32 = 0x0002_0000;
+
+/// Grants `sids` full access in the token's default DACL. With `replace`, the
+/// DACL holds only those grants plus an OWNER RIGHTS entry that limits the
+/// owner to READ_CONTROL; otherwise the grants are added to the base token's
+/// default DACL.
 fn set_default_dacl(
     token: windows_sys::Win32::Foundation::HANDLE,
     sids: &[OwnedSid],
+    replace: bool,
 ) -> Result<(), SandboxError> {
+    if replace {
+        let owner_rights = parse_broker_sid(OWNER_RIGHTS_SID)?;
+        let mut entries = sids
+            .iter()
+            .map(|sid| full_access_entry(sid, GENERIC_ALL))
+            .collect::<Vec<_>>();
+        entries.push(full_access_entry(&owner_rights, OWNER_RIGHTS_ACCESS));
+        return write_default_dacl(token, &entries, null_mut());
+    }
     let mut size = 0u32;
     unsafe {
         let _ = GetTokenInformation(token, TokenDefaultDacl, null_mut(), 0, &mut size);
@@ -244,19 +287,34 @@ fn set_default_dacl(
     };
     let entries = sids
         .iter()
-        .map(|sid| EXPLICIT_ACCESS_W {
-            grfAccessPermissions: GENERIC_ALL,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: NO_INHERITANCE,
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: null_mut(),
-                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                ptstrName: sid.as_ptr() as *mut u16,
-            },
-        })
+        .map(|sid| full_access_entry(sid, GENERIC_ALL))
         .collect::<Vec<_>>();
+    write_default_dacl(token, &entries, old_dacl)
+}
+
+fn full_access_entry(sid: &OwnedSid, access: u32) -> EXPLICIT_ACCESS_W {
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_ptr() as *mut u16,
+        },
+    }
+}
+
+/// Composes `entries` onto `base` (null for an empty DACL) and installs the
+/// result as the token's default DACL.
+fn write_default_dacl(
+    token: windows_sys::Win32::Foundation::HANDLE,
+    entries: &[EXPLICIT_ACCESS_W],
+    base: *mut ACL,
+) -> Result<(), SandboxError> {
+    let old_dacl = base;
     let mut new_dacl: *mut ACL = null_mut();
     let status = unsafe {
         SetEntriesInAclW(

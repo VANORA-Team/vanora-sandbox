@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALIAS_EXISTS, ERROR_MEMBER_IN_ALIAS, GetLastError, LocalFree,
@@ -14,7 +13,7 @@ use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
 
 use crate::api::SessionId;
 use crate::capability::{CapabilityBindings, CapabilitySet};
-use crate::capability_registry::{CapabilityLeaseRecord, CapabilityRegistry};
+use crate::capability_registry::CapabilityRegistry;
 use crate::error::{ErrorStage, SandboxError};
 
 use super::coordinator::CapabilityProvisioner;
@@ -25,19 +24,26 @@ use super::wide;
 #[derive(Debug)]
 struct GroupLease {
     bindings: CapabilityBindings,
-    session_name: String,
-    session_created: bool,
-    temp_name: String,
-    temp_created: bool,
-    network_name: String,
-    network_created: bool,
 }
 
+/// Maps a workspace to its standing local group and gives every session
+/// random capability SIDs.
+///
+/// The workspace group is a real group the account belongs to, created once
+/// per workspace. The session, temp and network SIDs are not groups: the
+/// broker logs the account on once at service start, so groups created for a
+/// session never reached the account's token and those SIDs only ever acted
+/// as restricting SIDs and in the ACEs that grant them. A random SID does the
+/// same without touching SAM, which removes the largest serial cost of
+/// CreateSession (creating and deleting three local groups).
 #[derive(Debug)]
 pub struct LocalGroupCapabilityProvisioner {
     account_sid: String,
     registry_path: Option<PathBuf>,
     leases: Mutex<BTreeMap<SessionId, GroupLease>>,
+    /// Standing workspace group SIDs already ensured, with the account as a
+    /// member, by group name.
+    workspace_sids: Mutex<BTreeMap<String, String>>,
     /// Serializes read-modify-write of the registry file by concurrent binds
     /// and revokes.
     registry_io: Mutex<()>,
@@ -60,6 +66,7 @@ impl LocalGroupCapabilityProvisioner {
             account_sid,
             registry_path: None,
             leases: Mutex::new(BTreeMap::new()),
+            workspace_sids: Mutex::new(BTreeMap::new()),
             registry_io: Mutex::new(()),
         })
     }
@@ -88,66 +95,18 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
         keys: &CapabilitySet,
     ) -> Result<CapabilityBindings, SandboxError> {
         let workspace_name = group_name(&keys.workspace_key);
-        let session_name = group_name(&keys.session_key);
-        let temp_name = group_name(&keys.temp_key);
-        let network_name = group_name(&keys.network_key);
-
-        let mut created = Vec::new();
-        // The workspace group is a standing grant shared by every session of
-        // the workspace: a failed bind never deletes it, even if this call
-        // created it, because a concurrent bind may already be using it.
-        let workspace_sid = ensure_group(&workspace_name)?.0;
-        let session_sid = match ensure_group(&session_name) {
-            Ok((sid, was_created)) => {
-                created.push((session_name.clone(), was_created));
-                sid
-            }
-            Err(error) => {
-                rollback_created(&created);
-                return Err(error);
-            }
-        };
-        let temp_sid = match ensure_group(&temp_name) {
-            Ok((sid, was_created)) => {
-                created.push((temp_name.clone(), was_created));
-                sid
-            }
-            Err(error) => {
-                rollback_created(&created);
-                return Err(error);
-            }
-        };
-        let network_sid = match ensure_group(&network_name) {
-            Ok((sid, was_created)) => {
-                created.push((network_name.clone(), was_created));
-                sid
-            }
-            Err(error) => {
-                rollback_created(&created);
-                return Err(error);
-            }
-        };
-        let bindings =
-            match CapabilityBindings::new(workspace_sid, session_sid, temp_sid, network_sid) {
-                Ok(bindings) => bindings,
-                Err(error) => {
-                    rollback_created(&created);
-                    return Err(error);
-                }
-            };
-        let account_sid = match parse_broker_sid(&self.account_sid) {
-            Ok(sid) => sid,
-            Err(error) => {
-                rollback_created(&created);
-                return Err(error);
-            }
-        };
-        for name in [&workspace_name, &session_name, &temp_name, &network_name] {
-            if let Err(error) = add_member(name, account_sid.as_ptr()) {
-                rollback_created(&created);
-                return Err(error);
-            }
-        }
+        let workspace_sid = self.standing_workspace_sid(&workspace_name)?;
+        let bindings = CapabilityBindings::new(
+            workspace_sid,
+            session_capability_sid(&self.account_sid),
+            session_capability_sid(&self.account_sid),
+            session_capability_sid(&self.account_sid),
+        )?;
+        // No registry record: the registry exists so that startup can delete
+        // the temporary groups of sessions a crashed broker left behind, and
+        // these SIDs have no group. Recovery of the session's other resources
+        // comes from the recovery journal, which records these bindings, and
+        // `confirm_stale_revoked` accepts them because they never resolve.
         self.leases
             .lock()
             .map_err(|_| group_error("capability lease store poisoned"))?
@@ -155,28 +114,8 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
                 session_id,
                 GroupLease {
                     bindings: bindings.clone(),
-                    session_created: was_created(&created, &session_name),
-                    temp_created: was_created(&created, &temp_name),
-                    network_created: was_created(&created, &network_name),
-                    session_name: session_name.clone(),
-                    temp_name: temp_name.clone(),
-                    network_name: network_name.clone(),
                 },
             );
-        if let Err(error) = self.persist_registry_record(
-            session_id,
-            keys,
-            &workspace_name,
-            [&session_name, &temp_name, &network_name],
-        ) {
-            let _ = self
-                .leases
-                .lock()
-                .ok()
-                .map(|mut leases| leases.remove(&session_id));
-            rollback_created(&created);
-            return Err(error);
-        }
         Ok(bindings)
     }
 
@@ -194,18 +133,9 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
                 "capability binding is not owned by this provisioner",
             ));
         };
-        let lease = leases.remove(&lease).expect("lease exists");
-        for (name, was_created) in [
-            (&lease.session_name, lease.session_created),
-            (&lease.temp_name, lease.temp_created),
-            (&lease.network_name, lease.network_created),
-        ] {
-            if was_created {
-                delete_group(name)?;
-            }
-        }
-        self.remove_registry_record(bindings)?;
-        // workspace_name intentionally remains as a standing grant.
+        leases.remove(&lease);
+        // Session SIDs have no SAM object or registry record to delete; the
+        // workspace group intentionally remains as a standing grant.
         Ok(())
     }
 
@@ -254,10 +184,10 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
     fn grant_desktop(
         &self,
         desktop: &PrivateDesktop,
-        account_sid: &str,
+        normal_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError> {
-        desktop.grant_participants(account_sid, session_sid)
+        desktop.grant_participants(normal_sid, session_sid)
     }
 
     fn revoke_desktop(
@@ -281,6 +211,30 @@ impl CapabilityProvisioner for LocalGroupCapabilityProvisioner {
 }
 
 impl LocalGroupCapabilityProvisioner {
+    /// Ensures the standing workspace group once per broker, with the account
+    /// as a member, and remembers its SID.
+    fn standing_workspace_sid(&self, name: &str) -> Result<String, SandboxError> {
+        if let Some(sid) = self
+            .workspace_sids
+            .lock()
+            .map_err(|_| group_error("workspace group cache poisoned"))?
+            .get(name)
+        {
+            return Ok(sid.clone());
+        }
+        let sid = ensure_group(name)?.0;
+        let account_sid = parse_broker_sid(&self.account_sid)?;
+        add_member(name, account_sid.as_ptr())?;
+        self.workspace_sids
+            .lock()
+            .map_err(|_| group_error("workspace group cache poisoned"))?
+            .insert(name.to_owned(), sid.clone());
+        Ok(sid)
+    }
+
+    /// Deletes the temporary groups that sessions of an earlier broker
+    /// version recorded and did not release. Sessions of this version write
+    /// no record.
     pub fn reconcile_registry(
         &self,
         active_sessions: &std::collections::BTreeSet<SessionId>,
@@ -312,67 +266,6 @@ impl LocalGroupCapabilityProvisioner {
             }
         }
         Ok(stale_ids)
-    }
-
-    fn persist_registry_record<I>(
-        &self,
-        session_id: SessionId,
-        keys: &CapabilitySet,
-        workspace_group: &str,
-        temporary_groups: I,
-    ) -> Result<(), SandboxError>
-    where
-        I: IntoIterator,
-        I::Item: AsRef<str>,
-    {
-        let Some(path) = &self.registry_path else {
-            return Ok(());
-        };
-        // Read the lease before taking the registry lock: `revoke` holds the
-        // lease store while it takes the registry lock.
-        let bindings = self
-            .leases
-            .lock()
-            .map_err(|_| group_error("capability lease store poisoned"))?
-            .get(&session_id)
-            .map(|lease| lease.bindings.clone())
-            .ok_or_else(|| group_error("capability lease missing while persisting registry"))?;
-        let _registry = self.lock_registry()?;
-        let mut registry = CapabilityRegistry::load_trusted(path)?;
-        let created_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| group_error("system clock is before UNIX epoch"))?
-            .as_millis();
-        registry.upsert(CapabilityLeaseRecord {
-            session_id,
-            keys: keys.clone(),
-            bindings,
-            workspace_group: workspace_group.to_owned(),
-            temporary_groups: temporary_groups
-                .into_iter()
-                .map(|group| group.as_ref().to_owned())
-                .collect(),
-            created_unix_ms,
-        })?;
-        registry.write_atomic(path)
-    }
-
-    fn remove_registry_record(&self, bindings: &CapabilityBindings) -> Result<(), SandboxError> {
-        let Some(path) = &self.registry_path else {
-            return Ok(());
-        };
-        let _registry = self.lock_registry()?;
-        let mut registry = CapabilityRegistry::load_trusted(path)?;
-        if let Some(record) = registry
-            .leases
-            .iter()
-            .find(|record| &record.bindings == bindings)
-            .map(|record| record.session_id)
-        {
-            registry.remove(record);
-            registry.write_atomic(path)?;
-        }
-        Ok(())
     }
 }
 
@@ -438,19 +331,25 @@ fn ensure_group(name: &str) -> Result<(String, bool), SandboxError> {
     }
 }
 
-fn rollback_created(groups: &[(String, bool)]) {
-    for (name, was_created) in groups.iter().rev() {
-        if *was_created {
-            let _ = delete_group(name);
+/// A random SID for one session's session, temp or network capability, in
+/// the domain form Codex uses for its capability SIDs. Its domain part never
+/// equals the account's, so it cannot name a local account or group.
+fn session_capability_sid(account_sid: &str) -> String {
+    loop {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let part = |index: usize| {
+            u32::from_le_bytes([
+                bytes[index],
+                bytes[index + 1],
+                bytes[index + 2],
+                bytes[index + 3],
+            ])
+        };
+        let domain = format!("S-1-5-21-{}-{}-{}", part(0), part(4), part(8));
+        if !account_sid.starts_with(&format!("{domain}-")) {
+            return format!("{domain}-{}", part(12));
         }
     }
-}
-
-fn was_created(groups: &[(String, bool)], name: &str) -> bool {
-    groups
-        .iter()
-        .find(|(group, _)| group == name)
-        .is_some_and(|(_, created)| *created)
 }
 
 fn add_member(group: &str, sid: windows_sys::Win32::Security::PSID) -> Result<(), SandboxError> {
@@ -592,6 +491,66 @@ mod tests {
                 .confirm_stale_revoked(SessionId::new_v4(), &existing)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn session_capability_sids_are_fresh_valid_and_outside_the_account_domain() {
+        let account = "S-1-5-21-2732479409-2244360485-707816874-3877";
+        let first = session_capability_sid(account);
+        let second = session_capability_sid(account);
+        assert_ne!(first, second);
+        for sid in [&first, &second] {
+            assert!(sid.starts_with("S-1-5-21-"));
+            assert_eq!(sid.split('-').count(), 8);
+            assert!(!sid.starts_with("S-1-5-21-2732479409-2244360485-707816874-"));
+            parse_broker_sid(sid).expect("a valid SID");
+        }
+    }
+
+    #[test]
+    fn sessions_write_no_registry_record_and_recover_without_one() {
+        let dir = std::env::temp_dir().join(format!("cap-provider-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = dir.join("capabilities.json");
+        let provider = LocalGroupCapabilityProvisioner::with_registry(
+            "test",
+            "S-1-5-21-1-2-3-1001",
+            &registry,
+        )
+        .unwrap();
+        let keys = CapabilitySet::for_workspace(r"C:\Repo").unwrap();
+        // The standing workspace group is already ensured; this test needs no SAM access.
+        provider
+            .workspace_sids
+            .lock()
+            .unwrap()
+            .insert(group_name(&keys.workspace_key), "S-1-5-32-545".into());
+        let session = SessionId::new_v4();
+        let bindings = provider.bind(session, &keys).unwrap();
+        assert!(!registry.exists(), "bind writes nothing to disk");
+
+        // The broker crashes here. The next one finds no registry record for
+        // the session, so recovery confirms the journal's bindings directly.
+        let restarted = LocalGroupCapabilityProvisioner::with_registry(
+            "test",
+            "S-1-5-21-1-2-3-1001",
+            &registry,
+        )
+        .unwrap();
+        assert!(
+            restarted
+                .reconcile_stale(&Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        restarted.confirm_stale_revoked(session, &bindings).unwrap();
+
+        provider.revoke(&bindings).unwrap();
+        assert!(
+            provider.revoke(&bindings).is_err(),
+            "a binding is revoked once"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

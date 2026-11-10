@@ -579,12 +579,14 @@ impl ProfileLease {
                 return Err(error("profile lease owner is still alive"));
             }
         }
-        // Owner and guardian are gone from here on. A lease whose unload was
-        // never confirmed (broker crash, power loss, shutdown before the
-        // guardian finished) is refused only while the account's hive is
-        // still loaded: then a new load could adopt a hive nobody owns. If
-        // the hive is not loaded, as after a reboot, nothing is left to
-        // unload and a new lease is safe.
+        // Owner and guardian are gone from here on, so nobody holds the lease
+        // any more and it is accepted even if its unload was never confirmed
+        // (broker crash, power loss, shutdown before the guardian finished).
+        // The account's hive may still be loaded: after a broker was killed,
+        // the hive stayed loaded for minutes with no sandbox process left.
+        // The new lease then adopts that hive. Its stale reference keeps the
+        // hive loaded until reboot, which grants no access; refusing instead
+        // kept the broker from starting until a reboot.
         if let (Some(pid), Some(created)) =
             (record.guardian_pid, record.guardian_creation_time_100ns)
         {
@@ -593,17 +595,16 @@ impl ProfileLease {
                     return Err(error("prior profile guardian has not completed unload"));
                 }
             }
-            if !matches!(read_authority(path)?.phase, Phase::Unloaded | Phase::Failed)
-                && profile_hive_loaded(&record.account_sid)?
-            {
-                return Err(error(
-                    "prior profile guardian did not confirm unload and the profile hive is still loaded; refusing another load",
-                ));
-            }
-        } else if record.phase != Phase::Launching && profile_hive_loaded(&record.account_sid)? {
-            return Err(error(
-                "unbound profile lease cannot be reconciled while the profile hive is loaded",
-            ));
+        }
+        let confirmed = matches!(read_authority(path)?.phase, Phase::Unloaded | Phase::Failed);
+        if !confirmed
+            && record.phase != Phase::Launching
+            && profile_hive_loaded(&record.account_sid).unwrap_or(true)
+        {
+            eprintln!(
+                "sandbox-broker: adopting the still-loaded profile hive of {}; the previous lease never confirmed its unload",
+                record.account_sid
+            );
         }
         Ok(())
     }
@@ -1012,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_lease_stays_fail_closed_while_the_hive_is_loaded() {
+    fn unconfirmed_lease_adopts_a_hive_that_is_still_loaded() {
         let fixture = Fixture::new();
         let path = fixture.record();
         // The test user's own hive is loaded while it is logged on.
@@ -1025,9 +1026,10 @@ mod tests {
         let loaded_sid = super::super::control::token_user_sid(token.raw()).unwrap();
         assert!(profile_hive_loaded(&loaded_sid).unwrap());
         unconfirmed_lease(loaded_sid).write(&path).unwrap();
-        // Unload was never confirmed and the hive is still there: a new load
-        // could adopt a hive nobody owns, so startup refuses.
-        assert!(ProfileLease::reconcile(&path).is_err());
+        // Unload was never confirmed and the hive is still there, but its
+        // owner and guardian are gone: the next lease adopts the hive instead
+        // of keeping the service down until a reboot.
+        ProfileLease::reconcile(&path).unwrap();
     }
 
     #[test]

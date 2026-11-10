@@ -180,11 +180,10 @@ impl CapabilityRegistry {
             return Err(registry_error("unsupported capability registry schema"));
         }
         let mut sessions = BTreeSet::new();
+        // A lease may have no temporary groups: current sessions get random
+        // capability SIDs instead of local groups.
         for lease in &self.leases {
-            if !sessions.insert(lease.session_id)
-                || lease.workspace_group.is_empty()
-                || lease.temporary_groups.is_empty()
-            {
+            if !sessions.insert(lease.session_id) || lease.workspace_group.is_empty() {
                 return Err(registry_error(
                     "capability registry contains duplicate/incomplete lease",
                 ));
@@ -274,6 +273,25 @@ mod tests {
         let active = BTreeSet::from([first]);
         assert_eq!(loaded.stale(&active).len(), 1);
         assert_eq!(loaded.stale(&active)[0].session_id, second);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lease_without_temporary_groups_is_valid() {
+        let dir = std::env::temp_dir().join(format!("cap-reg-{}", Uuid::new_v4()));
+        let path = dir.join("capabilities.json");
+        let mut registry = CapabilityRegistry::empty();
+        registry
+            .upsert(CapabilityLeaseRecord {
+                temporary_groups: Vec::new(),
+                ..record(Uuid::new_v4())
+            })
+            .expect("upsert");
+        registry.write_atomic(&path).expect("write");
+        assert_eq!(
+            CapabilityRegistry::load(&path).expect("load").leases.len(),
+            1
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

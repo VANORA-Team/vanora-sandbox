@@ -92,6 +92,7 @@ fn icacls(path: &Path, args: &[&str]) {
 fn run_sandboxed(cwd: &Path, capability: &str, command: &str) -> String {
     let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
         restricting_sids: vec![own_sid(), capability.into()],
+        object_access_sids: Vec::new(),
     })
     .unwrap();
     let system_root = std::env::var("SystemRoot").unwrap();

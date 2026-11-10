@@ -24,7 +24,7 @@ use crate::recovery::{LeaseLifecycle, RecoveryLease, RecoveryRegistry};
 use crate::service_state::{ServiceLifecycle, ServiceState};
 
 use super::JobLimits;
-use super::account::AccountToken;
+use super::account::{AccountPassword, AccountToken, SandboxAccount};
 use super::acl::{
     AclSnapshot, DenyKind, SharedAclGrant, acquire_shared_deny, acquire_shared_temp_root,
     ensure_git_metadata_guard, ensure_parent_delete_guard, ensure_persistent_workspace_grant,
@@ -46,10 +46,13 @@ pub trait CapabilityProvisioner: Send + Sync {
         keys: &CapabilitySet,
     ) -> Result<CapabilityBindings, SandboxError>;
     fn revoke(&self, bindings: &CapabilityBindings) -> Result<(), SandboxError>;
+    /// Grants the session's processes participant access to its private
+    /// station and desktop: `normal_sid` passes the normal access check and
+    /// `session_sid` the restricting one.
     fn grant_desktop(
         &self,
         desktop: &PrivateDesktop,
-        account_sid: &str,
+        normal_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError>;
     fn revoke_desktop(
@@ -191,6 +194,10 @@ struct WindowsLease {
     deny_write_policy: Option<PolicySnapshot>,
     /// denyWrite placeholders this session holds in `deny_sentinels`.
     deny_sentinels: Vec<String>,
+    /// This session's own logon of the sandbox account and its logon SID.
+    /// The token is dropped with the lease, after the process tree is gone.
+    logon: Option<AccountToken>,
+    logon_sid: Option<String>,
     read_monitor: Option<ReadIsolationMonitor>,
     app_container: Option<Arc<Mutex<AppContainerReadIsolation>>>,
     pending_app_container_name: Option<String>,
@@ -247,6 +254,24 @@ pub struct WindowsCoordinatorBackend {
     deny_sentinels: DenySentinels,
     /// denyWrite glob matches per write root, shared by sessions.
     deny_index: DenyWriteIndex,
+    /// Logs the account on again for each session; absent in tests and
+    /// hosts without the stored password, which share the broker's logon.
+    session_logon: Option<SessionLogon>,
+}
+
+/// The account and its DPAPI-protected password, kept to log the account on
+/// for each session. The password is decrypted only for each logon.
+struct SessionLogon {
+    account: SandboxAccount,
+    protected_password: Vec<u8>,
+}
+
+impl SessionLogon {
+    fn logon(&self) -> Result<AccountToken, SandboxError> {
+        let password = super::unprotect_machine(&self.protected_password, &[])?;
+        let password = AccountPassword::from_utf8(password.as_slice())?;
+        self.account.logon_batch_secret(&password)
+    }
 }
 
 impl Drop for WindowsCoordinatorBackend {
@@ -306,7 +331,54 @@ impl WindowsCoordinatorBackend {
             startup_ready: AtomicBool::new(false),
             deny_sentinels: DenySentinels::default(),
             deny_index: DenyWriteIndex::default(),
+            session_logon: None,
         }
+    }
+
+    /// Gives every session its own logon of `account`, whose password is the
+    /// machine-scope DPAPI blob `protected_password`.
+    ///
+    /// Sessions that share one logon share its logon SID, which is a normal
+    /// SID in each of their tokens. A write-restricted token checks reads and
+    /// some other access (querying or reading a process's memory, terminating
+    /// it, opening a window station) against its normal SIDs only, so no DACL
+    /// can keep such sessions apart. A separate logon gives each session a
+    /// logon SID no other session's token holds; the broker grants the
+    /// session's objects to that SID.
+    pub fn with_session_logon(
+        mut self,
+        account: SandboxAccount,
+        protected_password: Vec<u8>,
+    ) -> Self {
+        self.session_logon = Some(SessionLogon {
+            account,
+            protected_password,
+        });
+        self
+    }
+
+    /// The logon SID of the session's own logon, created on first use.
+    fn ensure_session_logon(&self, session_id: SessionId) -> Result<String, SandboxError> {
+        if let Some(sid) = self.with_lease_mut(session_id, |lease| Ok(lease.logon_sid.clone()))? {
+            return Ok(sid);
+        }
+        let Some(source) = &self.session_logon else {
+            return super::control::token_logon_sid(self.account_token.raw());
+        };
+        let token = crate::phase_timing::measure("session.logon", || source.logon())?;
+        if token.sid() != self.account_token.sid() {
+            return Err(backend_error(
+                ErrorStage::TokenCreate,
+                "session logon returned a different account",
+            ));
+        }
+        let sid = super::control::token_logon_sid(token.raw())?;
+        self.with_lease_mut(session_id, |lease| {
+            lease.logon = Some(token);
+            lease.logon_sid = Some(sid.clone());
+            Ok(())
+        })?;
+        Ok(sid)
     }
 
     fn lease_error(message: impl Into<String>) -> SandboxError {
@@ -475,6 +547,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     deny_write_materialization: None,
                     deny_write_policy: None,
                     deny_sentinels: Vec::new(),
+                    logon: None,
+                    logon_sid: None,
                     read_monitor: None,
                     app_container: None,
                     pending_app_container_name: None,
@@ -540,16 +614,15 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 .map(|temp| temp.path().to_string_lossy().into_owned())
                 .ok_or_else(|| backend_error(ErrorStage::SessionCreate, "temp lease is missing"))
         })?;
-        let grants =
-            match super::control::token_logon_sid(self.account_token.raw()).and_then(|logon_sid| {
-                acquire_shared_temp_root(&path, session_id, &bindings.temp_sid, &logon_sid)
-            }) {
-                Ok(grants) => grants,
-                Err(error) => {
-                    let _ = self.persist_recovery(session_id);
-                    return Err(error);
-                }
-            };
+        let grants = match self.ensure_session_logon(session_id).and_then(|logon_sid| {
+            acquire_shared_temp_root(&path, session_id, &bindings.temp_sid, &logon_sid)
+        }) {
+            Ok(grants) => grants,
+            Err(error) => {
+                let _ = self.persist_recovery(session_id);
+                return Err(error);
+            }
+        };
         self.with_lease_mut(session_id, |lease| {
             lease.shared_acl_grants.extend(grants);
             lease.pending_acl_snapshots.clear();
@@ -823,6 +896,14 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         // sibling, parent, profile and tool-root isolation rely on grants
         // that never name Everyone and are unchanged; the session reports
         // the `world-writable-objects-writable` limitation.
+        //
+        // The account SID stays a restricting SID: runtimes create objects
+        // whose descriptor names only the user, such as Git Bash's signal
+        // pipes, and the workload must pass the restricting check for them.
+        // What the account itself is granted and sessions share, its profile
+        // and registry hives, is kept read-only by deny ACEs instead
+        // (`ensure_account_profile_guard`), and workloads get a private HOME
+        // and AppData in their temp.
         let restricting_sids = vec![
             self.account_token.sid().to_owned(),
             bindings.workspace_sid.clone(),
@@ -832,7 +913,18 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             RESTRICTED_CODE_SID.to_owned(),
             EVERYONE_SID.to_owned(),
         ];
-        let spec = RestrictedTokenSpec { restricting_sids };
+        // Sessions share the account SID, so anything granted to it is open to
+        // every other session. The workload's own objects (default DACL), its
+        // window station and desktop are granted instead to this session's
+        // logon SID (a normal SID) and session SID (a restricting SID). With
+        // a logon per session (`with_session_logon`), no other session holds
+        // either one: it cannot read or write another workload's memory,
+        // terminate it, or open its window station or desktop.
+        let logon_sid = self.ensure_session_logon(session_id)?;
+        let spec = RestrictedTokenSpec {
+            restricting_sids,
+            object_access_sids: vec![logon_sid.clone(), bindings.session_sid.clone()],
+        };
         let token = match self.config.read_isolation_backend {
             ReadIsolationBackendKind::AppContainer => {
                 if app_container_sid.is_none() {
@@ -845,9 +937,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     &self.account_token,
                 )?)
             }
-            ReadIsolationBackendKind::SnapshotAcl => SessionToken::Restricted(
-                RestrictedToken::from_account_token(&self.account_token, &spec)?,
-            ),
+            ReadIsolationBackendKind::SnapshotAcl => {
+                SessionToken::Restricted(self.with_lease_mut(session_id, |lease| {
+                    let base = lease.logon.as_ref().unwrap_or(&self.account_token);
+                    RestrictedToken::from_account_token(base, &spec)
+                })?)
+            }
             ReadIsolationBackendKind::Mxc => {
                 return Err(backend_error(
                     ErrorStage::TokenCreate,
@@ -857,11 +952,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         };
         let desktop_name = format!("{}-{}", self.config.desktop_prefix, session_id);
         let desktop = PrivateDesktop::create(&desktop_name)?;
-        self.capabilities.grant_desktop(
-            &desktop,
-            self.account_token.sid(),
-            &bindings.session_sid,
-        )?;
+        crate::phase_timing::measure("desktop.grant", || {
+            self.capabilities
+                .grant_desktop(&desktop, &logon_sid, &bindings.session_sid)
+        })?;
         if let Some(sid) = &app_container_sid {
             desktop.grant_app_container(sid)?;
         }
@@ -1028,187 +1122,8 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
 
     fn cleanup(&self, lease: &ResourceLease) -> Result<(), SandboxError> {
         let id = lease.session_id.unwrap_or(SessionId::nil());
-        let Some(cell) = self
-            .leases
-            .lock()
-            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
-            .get(&id)
-            .cloned()
-        else {
-            return Ok(());
-        };
-        lock_lease(&cell)?.lifecycle = LeaseLifecycle::Terminating;
-        // Make the terminating state durable before touching the runner or
-        // any ACL.  A broker crash during cleanup must be recoverable as a
-        // termination, rather than looking like a still-ready session.
-        let _ = self.persist_recovery(id);
-        if let Some(runner) = lock_lease(&cell)?.runner.as_ref() {
-            // Keep every grant/deny and the lease alive if quiescence fails.
-            runner.terminate_tree_and_wait(10_000)?;
-        }
-        // No new request can find the lease now; a request that already
-        // holds its lock finishes before cleanup takes it.
-        self.leases
-            .lock()
-            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
-            .remove(&id);
-        let mut owned = lock_lease(&cell)?;
-        drop(owned.runner.take());
-        drop(owned.pipe.take());
-        let mut first_error = None;
-        // The process tree is gone, so nothing can still be writing.
-        if let (Some(policy), Some(start)) = (
-            owned.deny_write_policy.take(),
-            owned.deny_write_materialization.as_ref(),
-        ) {
-            self.quarantine_new_deny_write(id, &policy, start);
-        }
-        // Stop the dynamic ACL worker before restoring descriptors and
-        // deleting the session's profile. The worker owns no authority after
-        // this point and cannot race cleanup with a late refresh.
-        drop(owned.app_container_monitor.take());
-        if owned.loopback_exemption_owned {
-            if let Some(profile) = &owned.app_container {
-                match profile.lock() {
-                    Ok(profile) => {
-                        if let Err(error) =
-                            super::loopback::set_owned(profile.app_container_sid(), false)
-                        {
-                            first_error.get_or_insert(error);
-                        }
-                    }
-                    Err(_) => {
-                        first_error.get_or_insert(backend_error(
-                            ErrorStage::Firewall,
-                            "package lock poisoned during loopback cleanup",
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(isolation) = owned.app_container.take() {
-            let release_result = match isolation.lock() {
-                Ok(mut isolation) => isolation.release(),
-                Err(_) => Err(backend_error(
-                    ErrorStage::Acl,
-                    "AppContainer read-isolation lease is poisoned",
-                )),
-            };
-            if let Err(error) = release_result {
-                first_error.get_or_insert(error);
-                owned.app_container = Some(isolation);
-            }
-        }
-        if let Some(profile_name) = owned.pending_app_container_name.take() {
-            if let Err(error) =
-                AppContainerReadIsolation::delete_profile(&profile_name, &self.account_token)
-            {
-                first_error.get_or_insert(error);
-                owned.pending_app_container_name = Some(profile_name);
-            }
-        }
-        if let Some(plan) = owned.firewall_plan.take() {
-            // Filters are account-scoped and shared by every session with
-            // this plan. A plan that was never counted failed to apply and
-            // was already rolled back.
-            if owned.firewall_counted {
-                self.release_firewall_user(&plan);
-                owned.firewall_counted = false;
-            }
-        }
-        let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
-            Ok(()) => true,
-            Err(error) => {
-                first_error.get_or_insert(error);
-                false
-            }
-        };
-        // Keep the grant records when any release failed.  The in-memory
-        // ledger and the durable journal must describe the same retryable
-        // authority; clearing this vector would strand a live grant until a
-        // broker restart.
-        if shared_acl_ok {
-            owned.shared_acl_grants.clear();
-            // Placeholders go after their deny ACEs are released.
-            match self.deny_sentinels.release(&owned.deny_sentinels) {
-                Ok(()) => owned.deny_sentinels.clear(),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        let mut pending_acl_ok = true;
-        for snapshot in owned.pending_acl_snapshots.iter().rev() {
-            if let Err(error) = snapshot.restore() {
-                first_error.get_or_insert(error);
-                pending_acl_ok = false;
-            }
-        }
-        if pending_acl_ok {
-            owned.pending_acl_snapshots.clear();
-        }
-        let mut acl_ok = pending_acl_ok;
-        let mut committed_acl_ok = true;
-        for snapshot in owned.acl_snapshots.iter().rev() {
-            if let Err(error) = snapshot.restore() {
-                first_error.get_or_insert(error);
-                committed_acl_ok = false;
-            }
-        }
-        if committed_acl_ok {
-            owned.acl_snapshots.clear();
-        }
-        acl_ok &= committed_acl_ok && shared_acl_ok;
-        if let Some(mut temp) = owned.temp.take() {
-            // Never delete a temp path after an ACL identity/reparse restore
-            // failure. The path may have been replaced by a different object
-            // or junction; retain it with the recovery record for inspection.
-            if first_error.is_none() && acl_ok {
-                if let Err(error) = temp.cleanup() {
-                    first_error.get_or_insert(error);
-                    temp.retain_on_drop();
-                    owned.temp = Some(temp);
-                }
-            } else {
-                temp.retain_on_drop();
-                owned.temp = Some(temp);
-            }
-        }
-        // Capability revocation is deliberately last.  If an earlier
-        // resource is still pending, retain the capability identity so a
-        // later recovery attempt can still validate and restore its ACL.
-        if first_error.is_none() {
-            if let Some(desktop) = owned.desktop.take() {
-                if let Err(error) = self.capabilities.revoke_desktop(
-                    &desktop,
-                    self.account_token.sid(),
-                    &owned.bindings.session_sid,
-                ) {
-                    first_error.get_or_insert(error);
-                    owned.desktop = Some(desktop);
-                }
-            }
-            if first_error.is_none() {
-                if let Err(error) = self.capabilities.revoke(&owned.bindings) {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        if first_error.is_none() {
-            let _ = self.remove_recovery_record(lease.session_id.unwrap_or(SessionId::nil()));
-        } else {
-            // Keep a retryable lease in the broker as well as in the journal.
-            // This prevents a failed release from becoming an orphaned
-            // shared-ledger entry while the service remains alive.
-            owned.lifecycle = LeaseLifecycle::Exited;
-            drop(owned);
-            self.leases
-                .lock()
-                .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
-                .insert(id, Arc::clone(&cell));
-            let _ = self.persist_recovery(id);
-        }
-        first_error.map_or(Ok(()), Err)
+        let _timing = crate::phase_timing::SessionScope::enter(id);
+        crate::phase_timing::measure("cleanup.total", || self.cleanup_session(id))
     }
 
     fn shutdown(&self) -> Result<(), SandboxError> {
@@ -1952,6 +1867,11 @@ impl WindowsCoordinatorBackend {
             let temp_path = temp.path().to_string_lossy().into_owned();
             request.env.values.insert("TEMP".into(), temp_path.clone());
             request.env.values.insert("TMP".into(), temp_path);
+            // The shared account profile is read-only for workloads, so tools
+            // that keep state under HOME or AppData get a private one.
+            for (name, value) in session_home(temp.path())? {
+                request.env.values.insert(name.into(), value);
+            }
             if let Some(plan) = &lease.firewall_plan {
                 self.verify_firewall_since(plan, requested)?;
             }
@@ -2365,6 +2285,198 @@ fn validate_spawn_request(
 }
 
 impl WindowsCoordinatorBackend {
+    /// Releases a session's resources; see [`CoordinatorBackend::cleanup`].
+    fn cleanup_session(&self, id: SessionId) -> Result<(), SandboxError> {
+        let Some(cell) = self
+            .leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .get(&id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        lock_lease(&cell)?.lifecycle = LeaseLifecycle::Terminating;
+        // Make the terminating state durable before touching the runner or
+        // any ACL.  A broker crash during cleanup must be recoverable as a
+        // termination, rather than looking like a still-ready session.
+        let _ = self.persist_recovery(id);
+        if let Some(runner) = lock_lease(&cell)?.runner.as_ref() {
+            // Keep every grant/deny and the lease alive if quiescence fails.
+            crate::phase_timing::measure("cleanup.terminate", || {
+                runner.terminate_tree_and_wait(10_000)
+            })?;
+        }
+        // No new request can find the lease now; a request that already
+        // holds its lock finishes before cleanup takes it.
+        self.leases
+            .lock()
+            .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+            .remove(&id);
+        let mut owned = lock_lease(&cell)?;
+        drop(owned.runner.take());
+        drop(owned.pipe.take());
+        let mut first_error = None;
+        // The process tree is gone, so nothing can still be writing.
+        if let (Some(policy), Some(start)) = (
+            owned.deny_write_policy.take(),
+            owned.deny_write_materialization.as_ref(),
+        ) {
+            self.quarantine_new_deny_write(id, &policy, start);
+        }
+        // Stop the dynamic ACL worker before restoring descriptors and
+        // deleting the session's profile. The worker owns no authority after
+        // this point and cannot race cleanup with a late refresh.
+        drop(owned.app_container_monitor.take());
+        if owned.loopback_exemption_owned {
+            if let Some(profile) = &owned.app_container {
+                match profile.lock() {
+                    Ok(profile) => {
+                        if let Err(error) =
+                            super::loopback::set_owned(profile.app_container_sid(), false)
+                        {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    Err(_) => {
+                        first_error.get_or_insert(backend_error(
+                            ErrorStage::Firewall,
+                            "package lock poisoned during loopback cleanup",
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(isolation) = owned.app_container.take() {
+            let release_result = match isolation.lock() {
+                Ok(mut isolation) => isolation.release(),
+                Err(_) => Err(backend_error(
+                    ErrorStage::Acl,
+                    "AppContainer read-isolation lease is poisoned",
+                )),
+            };
+            if let Err(error) = release_result {
+                first_error.get_or_insert(error);
+                owned.app_container = Some(isolation);
+            }
+        }
+        if let Some(profile_name) = owned.pending_app_container_name.take() {
+            if let Err(error) =
+                AppContainerReadIsolation::delete_profile(&profile_name, &self.account_token)
+            {
+                first_error.get_or_insert(error);
+                owned.pending_app_container_name = Some(profile_name);
+            }
+        }
+        if let Some(plan) = owned.firewall_plan.take() {
+            // Filters are account-scoped and shared by every session with
+            // this plan. A plan that was never counted failed to apply and
+            // was already rolled back.
+            if owned.firewall_counted {
+                self.release_firewall_user(&plan);
+                owned.firewall_counted = false;
+            }
+        }
+        let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
+            Ok(()) => true,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                false
+            }
+        };
+        // Keep the grant records when any release failed.  The in-memory
+        // ledger and the durable journal must describe the same retryable
+        // authority; clearing this vector would strand a live grant until a
+        // broker restart.
+        if shared_acl_ok {
+            owned.shared_acl_grants.clear();
+            // Placeholders go after their deny ACEs are released.
+            match self.deny_sentinels.release(&owned.deny_sentinels) {
+                Ok(()) => owned.deny_sentinels.clear(),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let mut pending_acl_ok = true;
+        for snapshot in owned.pending_acl_snapshots.iter().rev() {
+            if let Err(error) = snapshot.restore() {
+                first_error.get_or_insert(error);
+                pending_acl_ok = false;
+            }
+        }
+        if pending_acl_ok {
+            owned.pending_acl_snapshots.clear();
+        }
+        let mut acl_ok = pending_acl_ok;
+        let mut committed_acl_ok = true;
+        for snapshot in owned.acl_snapshots.iter().rev() {
+            if let Err(error) = snapshot.restore() {
+                first_error.get_or_insert(error);
+                committed_acl_ok = false;
+            }
+        }
+        if committed_acl_ok {
+            owned.acl_snapshots.clear();
+        }
+        acl_ok &= committed_acl_ok && shared_acl_ok;
+        if let Some(mut temp) = owned.temp.take() {
+            // Never delete a temp path after an ACL identity/reparse restore
+            // failure. The path may have been replaced by a different object
+            // or junction; retain it with the recovery record for inspection.
+            if first_error.is_none() && acl_ok {
+                if let Err(error) = temp.cleanup() {
+                    first_error.get_or_insert(error);
+                    temp.retain_on_drop();
+                    owned.temp = Some(temp);
+                }
+            } else {
+                temp.retain_on_drop();
+                owned.temp = Some(temp);
+            }
+        }
+        // Capability revocation is deliberately last.  If an earlier
+        // resource is still pending, retain the capability identity so a
+        // later recovery attempt can still validate and restore its ACL.
+        if first_error.is_none() {
+            if let Some(desktop) = owned.desktop.take() {
+                let revoked = crate::phase_timing::measure("desktop.revoke", || {
+                    self.capabilities.revoke_desktop(
+                        &desktop,
+                        self.account_token.sid(),
+                        &owned.bindings.session_sid,
+                    )
+                });
+                if let Err(error) = revoked {
+                    first_error.get_or_insert(error);
+                    owned.desktop = Some(desktop);
+                } else {
+                    crate::phase_timing::measure("desktop.close", || drop(desktop));
+                }
+            }
+            if first_error.is_none() {
+                if let Err(error) = self.capabilities.revoke(&owned.bindings) {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if first_error.is_none() {
+            let _ = self.remove_recovery_record(id);
+        } else {
+            // Keep a retryable lease in the broker as well as in the journal.
+            // This prevents a failed release from becoming an orphaned
+            // shared-ledger entry while the service remains alive.
+            owned.lifecycle = LeaseLifecycle::Exited;
+            drop(owned);
+            self.leases
+                .lock()
+                .map_err(|_| Self::lease_error("coordinator lease store poisoned"))?
+                .insert(id, Arc::clone(&cell));
+            let _ = self.persist_recovery(id);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Runs `operation` under this session's lock only. The lease map is
     /// released first, so other sessions proceed while `operation` blocks.
     fn with_lease_mut<T>(
@@ -2395,6 +2507,54 @@ fn lock_lease(cell: &LeaseCell) -> Result<std::sync::MutexGuard<'_, WindowsLease
         .map_err(|_| WindowsCoordinatorBackend::lease_error("session lease is poisoned"))
 }
 
+/// Creates `<temp>\home` with its AppData folders and returns the variables
+/// that point a workload's home and application data there.
+fn session_home(temp: &Path) -> Result<[(&'static str, String); 4], SandboxError> {
+    let home = temp.join("home");
+    let roaming = home.join("AppData").join("Roaming");
+    let local = home.join("AppData").join("Local");
+    for folder in [&roaming, &local] {
+        std::fs::create_dir_all(folder).map_err(|error| {
+            backend_error(
+                ErrorStage::ProcessCreate,
+                format!("cannot create the session home: {error}"),
+            )
+        })?;
+    }
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    Ok([
+        ("HOME", text(&home)),
+        ("USERPROFILE", text(&home)),
+        ("APPDATA", text(&roaming)),
+        ("LOCALAPPDATA", text(&local)),
+    ])
+}
+
 fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
     SandboxError::new(stage, "WindowsCoordinatorBackend", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_home_is_created_inside_the_session_temp() {
+        let temp = std::env::temp_dir().join(format!("session-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let variables = session_home(&temp).unwrap();
+        let home = temp.join("home");
+        for (name, value) in &variables {
+            assert!(Path::new(value).is_dir(), "{name} points at a directory");
+            assert!(
+                Path::new(value).starts_with(&home),
+                "{name} stays in the session temp"
+            );
+        }
+        let names = variables.map(|(name, _)| name);
+        assert_eq!(names, ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
+        // A second spawn in the same session reuses the folders.
+        session_home(&temp).unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 }

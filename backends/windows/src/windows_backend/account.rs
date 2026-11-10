@@ -243,6 +243,31 @@ impl AccountToken {
         }
         unsafe { OwnedHandle::from_raw(raw, "DuplicateHandle(profile token)") }
     }
+    /// The account's profile folder, such as `C:\Users\<account>`.
+    pub fn profile_directory(&self) -> Result<String, SandboxError> {
+        use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+        let mut size = 0u32;
+        unsafe { GetUserProfileDirectoryW(self.raw(), std::ptr::null_mut(), &mut size) };
+        if size == 0 {
+            return Err(win32_error(
+                ErrorStage::TokenCreate,
+                "GetUserProfileDirectoryW",
+            ));
+        }
+        let mut buffer = vec![0u16; size as usize];
+        if unsafe { GetUserProfileDirectoryW(self.raw(), buffer.as_mut_ptr(), &mut size) } == 0 {
+            return Err(win32_error(
+                ErrorStage::TokenCreate,
+                "GetUserProfileDirectoryW",
+            ));
+        }
+        let length = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        Ok(String::from_utf16_lossy(&buffer[..length]))
+    }
+
     pub fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
         self.handle.raw()
     }

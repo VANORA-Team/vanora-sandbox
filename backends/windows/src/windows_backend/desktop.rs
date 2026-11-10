@@ -22,10 +22,12 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     SetProcessWindowStation, SetThreadDesktop, UOI_FLAGS, UOI_NAME,
 };
 
-// The broker owns its process UI context. All library process creation and
-// station selection share this lock; embedding callers must not switch the
-// process station independently. The original thread desktop is restored too;
-// the input desktop is never selected or displayed.
+// The broker owns its process UI context. Station selection (desktop creation
+// and recovery) and the creation of any process that takes the current
+// station share this lock; a process given a `station\desktop` name does not
+// need it. Embedding callers must not switch the process station
+// independently. The original thread desktop is restored too; the input
+// desktop is never selected or displayed.
 static STATION_CONTEXT: Mutex<()> = Mutex::new(());
 static CONTEXT_VALID: AtomicBool = AtomicBool::new(true);
 const WINSTA_ALL_ACCESS: u32 = 0x000f_037f;
@@ -176,7 +178,7 @@ impl PrivateDesktop {
 
     fn create_private(name: &str, named: bool) -> Result<Self, SandboxError> {
         validate_desktop_name(name)?;
-        let _context = lock_station_context()?;
+        let _context = crate::phase_timing::measure("desktop.lock_wait", lock_station_context)?;
         let station_name = format!("AgentSandbox-Ws-{}", uuid::Uuid::new_v4());
         // Explicit protected owner/System DACL, not the shared station's ACL.
         let mut token = std::ptr::null_mut();
@@ -217,6 +219,7 @@ impl PrivateDesktop {
             bInheritHandle: 0,
         };
         let wide_station = wide(&station_name);
+        let created = std::time::Instant::now();
         let raw = unsafe {
             CreateWindowStationW(
                 if named {
@@ -233,6 +236,8 @@ impl PrivateDesktop {
             return Err(win32_error(ErrorStage::Desktop, "CreateWindowStationW"));
         }
         let station = OwnedStation(raw);
+        crate::phase_timing::record("desktop.create_station", created.elapsed());
+        let created = std::time::Instant::now();
         let station_name = object_name(station.0)?;
         if object_flags(station.0)? & 1 != 0 {
             return Err(desktop_error("window station must be noninteractive", 5));
@@ -255,6 +260,7 @@ impl PrivateDesktop {
         };
         selection.restore()?;
         let desktop = desktop?;
+        crate::phase_timing::record("desktop.create_desktop", created.elapsed());
         Ok(Self {
             handle: desktop.into_raw(),
             station,
@@ -275,12 +281,18 @@ impl PrivateDesktop {
     pub fn current_descriptor(&self) -> Result<Vec<u8>, SandboxError> {
         capture_descriptor(self.handle)
     }
+    /// Grants participant access on the station and desktop to `normal_sid`
+    /// and `session_sid`. A write-restricted token needs a grant in both its
+    /// normal and its restricting SIDs for write-type rights, so the broker
+    /// passes the logon SID (normal only) and the session SID (restricting
+    /// only): another session of the same account then gets no write-type
+    /// right here, such as hooks or windows on this desktop.
     pub fn grant_participants(
         &self,
-        account_sid: &str,
+        normal_sid: &str,
         session_sid: &str,
     ) -> Result<(), SandboxError> {
-        self.grant_sids(&[account_sid, session_sid])
+        self.grant_sids(&[normal_sid, session_sid])
     }
     pub fn grant_app_container(&self, sid: &str) -> Result<(), SandboxError> {
         self.grant_sids(&[sid])

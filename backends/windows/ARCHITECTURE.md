@@ -285,9 +285,11 @@ Session 保存完整 `PolicySnapshot`。后续 cwd、环境变量、TTY、deny-r
 - `workspace_key`：由 canonical workspace 稳定计算；
 - `session_key`、`temp_key`、`network_key`：随机生成。
 
-`LocalGroupCapabilityProvisioner` 将这些 key 映射为 `AgentSandbox-*` local group，读取真实 group SID，把专用账户加入组，并把 `CapabilityBindings` 保留在 broker 侧。workspace group 是 standing grant，session/temp/network group 按本次 lease 的 created 状态回收。
+`LocalGroupCapabilityProvisioner` 把 `workspace_key` 映射为 standing 的 `AgentSandbox-*` local group，专用账户是其成员；每个 broker 进程对每个 workspace 只确认一次（建组、读 SID、加成员），之后从内存缓存取 SID。`CapabilityBindings` 保留在 broker 侧。
 
-创建 group、读取 SID、加入成员和写 registry 是一组事务；部分失败会删除本次新创建的组。`capabilities.json` 用于启动时 stale group reconcile。
+session、temp、network 不再是 local group，而是每个 session 随机生成的 SID（`S-1-5-21-<随机>-<随机>-<随机>-<随机>`，与 Codex 的 capability SID 形式相同；domain 部分保证不同于账户所在 domain）。原因：这三个 SID 只作为 restricting SID 和授予它们的 ACE 使用，不需要是账户所属的组（restricting SID 由 `CreateRestrictedToken` 直接加入），随机 SID 效果相同且不写 SAM。每个 session 建、删三个本地组曾是 CreateSession 最大的串行开销（10 并发时约占一半）。
+
+`capabilities.json` 不再为新 session 写记录。它的唯一作用是让启动时的 reconcile 删除崩溃 broker 留下的临时组，而随机 SID 没有组。已核对其他用途：授权（session 归属在 service session store，policy 在 catalog）不读它；进行中的 lease 在 provisioner 内存里；崩溃恢复由 recovery journal 驱动，journal 记录 bindings，没有 registry 记录时 `confirm_stale_revoked` 确认这些 SID 不能解析（随机 SID 永远不能）；`--audit-capabilities` 只列出旧版本留下的记录（进行中的 session 由 `--audit-recovery` 列出）。启动 reconcile 仍处理旧版本 broker 的记录。每个 session 因此少两次带 fsync 的文件写入。
 
 ### 6.3 固定 provisioning 顺序
 
@@ -376,6 +378,8 @@ temp、AppContainer read/write grant，以及 SnapshotAcl 下的 denyRead/denyWr
 
 如果 ACL restore 失败，相关 temp path、grant、deny 和 recovery lease 会保留，避免删除一个已经被替换为 junction/reparse 的路径。
 
+当前 DACL 已经等于快照时，restore 不再写入：journal 里可能有从未执行的修改的快照（例如 AppContainer 后端为 `C:\Windows` 记下的 pending 快照），而 broker 对这类对象没有 `WRITE_DAC`，无条件写入会让 recovery 永久失败、服务停在 degraded。
+
 ### 7.4 denyWrite
 
 `denyWrite` 已经接入实际执行：
@@ -409,15 +413,22 @@ service 使用单独 sandbox 账户，不使用 ambient user fallback。账户�
 - broker 正常 stop 时配对 unload；
 - broker 被强杀时继续完成 unload；
 - 新 broker 启动时等待旧 guardian 退出并核对 lease 终态；
-- 旧 lease 未记录 unload 确认（例如关机时 guardian 被终止）但 owner 和 guardian 都已退出时，只在 `HKEY_USERS\<sid>` 仍加载时拒绝；hive 已卸载说明 unload 实际完成，lease 按已卸载处理；
+- 旧 lease 未记录 unload 确认（broker 被强杀、断电、关机时 guardian 被终止）但 owner 和 guardian 都已退出时，接受该 lease：没有任何进程持有它。账户 hive 可能仍在加载（实测强杀 broker 后数分钟未卸载，且已无 sandbox 进程），此时新 lease 沿用这个 hive 并写日志；残留的引用让 hive 保持加载到重启，不授予任何访问。之前在这种情况下拒绝启动，服务要到重启才能恢复；
 - guardian 健康丢失、profile lease 不可解释或 DACL drift 时阻止 readiness。
+
+profile 对所有 session 只读。所有 session 运行在同一账户下，可写的 profile 和 `HKCU` 会让一个 session 给另一个 session 留下之后执行的内容（例如 `HKCU\Software\Microsoft\Command Processor\AutoRun`，每个不带 `/d` 的 `cmd` 都会执行）。broker 加载 profile 后调用 `ensure_account_profile_guard`：
+
+- profile 目录：账户 SID 的可继承 deny-write ACE（与 denyWrite 同一掩码）；
+- `HKEY_USERS\<sid>` 和 `HKEY_USERS\<sid>_Classes` 的每一个键：账户 SID 的 deny ACE（`KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER`），并对新子键继承。只写根键不够：用户 hive 的键带受保护的 DACL 和自己对用户的授权，不继承根上的 ACE。遍历时只在当前线程启用 `SeBackupPrivilege`/`SeRestorePrivilege`（`ImpersonateSelf`），用 `REG_OPTION_BACKUP_RESTORE | REG_OPTION_OPEN_LINK` 打开键（有些键连 SYSTEM 都没有授权；链接键不跟随），只写缺少 deny 的键，已有时不写。
+
+读取不受影响。session 的 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` 指向 `<session temp>\home`（及其下 `AppData\Roaming`、`AppData\Local`），工具的配置和缓存写到 session 自己的目录，随 session 删除。
 
 ### 8.2 Restricted Token 和 AppContainer Token
 
 Snapshot ACL 模式使用：
 
 ```text
-AccountToken
+LogonUserW(LOGON32_LOGON_BATCH)，每个 session 一次 -> 独立 logon SID
   -> CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)
   -> account/workspace/session/temp/network/RESTRICTED(S-1-5-12)/Everyone(S-1-1-0) restricting SIDs
   -> token default DACL
@@ -430,10 +441,13 @@ write-restricted token 的写检查要求普通 SID 和 restricting SID 两遍�
 - 代价（`world-writable-objects-writable` limitation）：沙箱可以写入任何已授予 `Everyone` 写权限的文件、注册表项和内核对象，与同一台机器上的普通进程相同。Windows 默认安装中这类位置很少；第三方软件可能添加。policy 的 `denyWrite` 可以覆盖已知的此类路径。
 - 未改变的部分：用户 profile、项目目录、系统目录等不授予 `Everyone` 写权限的位置仍然只读或不可见；`.env` 等 deny 条目仍有效；其他 session 的 workspace、session 和 temp SID 不在本 token 中。
 - window station participant 加入 `WINSTA_EXITWINDOWS`（见 8.3）。
-- session temp 目录授予 temp SID（restricting）和 broker 登录会话的 logon SID（只是普通 SID）。不能用账户 SID：它也是 restricting SID，会让一个 session 写入另一个 session 的 temp。
+- session temp 目录授予 temp SID（restricting）和本 session 的 logon SID（只是普通 SID）。不能用账户 SID：它也是 restricting SID，会让一个 session 写入另一个 session 的 temp。`temp` 根目录本身只授予 SYSTEM 和 Administrators（provisioner 去掉继承），session 不能列出其他 session 的 temp。
 
-专用账户通过 `LogonUserW(LOGON32_LOGON_BATCH)` 得到的句柄在进入 session
-provisioning 前读取 `TokenType` 并必须等于 `TokenPrimary`。Restricted Token 和
+**每个 session 单独登录。** write-restricted token 的读取类访问（读文件和注册表、读进程内存、`PROCESS_TERMINATE`、station 枚举）只按普通 SID 检查。共用 broker 的一个 logon token 时所有 session 的普通 SID 相同，一个 session 因此能读另一个 session 的进程内存、终止其进程、列出其 temp。现在 broker 在 `create_temp` 中为每个 session 调用一次 `LogonUserW(BATCH)`（密码由 DPAPI 解密，用后清零），核对 token 用户等于账户 SID，再从这个 token 派生 restricted token。每个 session 因此有自己的 logon SID，所有按 session 授予的对象（temp、station/desktop、token default DACL）都授予它，而不是授予共享的身份。登录 p50 约 13 ms，在任何锁之外执行；token 由 lease 持有，lease 结束时关闭。没有配置密码来源的部署（测试）回落到 broker 的 logon SID。
+
+**账户 SID 仍是 restricting SID。** 去掉它后 Git Bash 无法启动（`couldn't create signal pipe, Win32 error 5`）：MSYS2 用只授予用户 SID 的描述符创建自己的 signal pipe 等对象，write-restricted token 创建或打开它们时 restricting 检查需要用户 SID。代价是授予账户 SID 的对象对所有 session 都可写，所以 profile 和 `HKCU` 由 8.1 的 deny guard 改为只读；MSYS2 自己的对象仍跨 session 共享（13.2 第 3 条）。
+
+每个 session 的登录 token 在进入 session provisioning 前读取 `TokenType` 并必须等于 `TokenPrimary`。Restricted Token 和
 AppContainer source 的派生入口都会再次执行这个检查；检查失败时 session 不会进入
 runtime，也不会回退到当前服务身份。
 
@@ -451,6 +465,14 @@ AppContainer 模式使用不带 legacy restricting SID 的 privilege-reduced sou
 每个 service session 创建独立、非交互的 Window Station 和 private Desktop，不修改 WinSta0，不调用 SwitchDesktop。station 和 desktop 都保存原始 DACL，并在 recovery/release 时恢复。
 
 Desktop participant ACL 只授予必要的窗口、菜单、消息、clipboard/global atom 权限，不授予 screen-read、desktop switching、DELETE、WRITE_DAC 或 WRITE_OWNER。window station participant 另含 `WINSTA_EXITWINDOWS`：没有它 `user32` 初始化以 `STATUS_DLL_INIT_FAILED` 失败（已用 restricted token 在 private station 上验证）；它只作用于该 session 自己的非交互 station，且 sandbox token 没有关机特权。AppContainer package SID 需要时额外加入 participant ACL。
+
+participant ACE 授予本 session 的 logon SID（只是普通 SID，见 8.2）和本 session 的 SID（只是 restricting SID），不授予账户 SID。账户 SID 在每个 session 的 token 里既是普通 SID 又是 restricting SID，授予它等于授予所有 session：实测另一个 session 可以打开本 session 的 station（clipboard/atom 权限）并以 hook、写对象、建窗口权限打开 desktop。改为 logon SID + session SID 后这些都被拒绝；每个 session 有了自己的 logon SID 后，只按普通 SID 检查的 station 枚举也被拒绝。
+
+workload 自己创建的对象（进程、线程、无显式描述符的内核对象）使用 token default DACL，同样按此授予：SYSTEM、本 session 的 logon SID、session SID 完全访问，`OWNER RIGHTS` 只给 `READ_CONTROL`（账户是所有 session 共同的 owner，否则可改写 DACL）。之前 default DACL 给每个 restricting SID `GENERIC_ALL`，包括账户 SID、`RESTRICTED` 和 `Everyone`：另一个 session 可以写入本 session 进程内存、创建远程线程，本机任何用户都能打开 sandbox 进程。实测（两个并发 session，B 针对 A）：读内存、写内存、终止进程、station 枚举、clipboard/atom、station 写全部拒绝。
+
+**不复用 station/desktop。** 实测（release broker，`phase_timing`，1–20 并发）：创建 station 约 0.5 ms，创建 desktop 约 0.2 ms，授权、撤销、关闭合计约 0.1 ms，与并发数无关；而一次 session 创建 90–425 ms（p50）。复用最多省下不到 1 ms，却要求在不同 session 之间共享 clipboard、global atom table 和 desktop：并发共享允许 hook 注入和窗口消息，顺序复用会留下 clipboard 内容和 atom（atom 无法可靠清空）。session 复用（同一身份跨命令保留 session）不存在这些问题，留给后续阶段。
+
+station 上下文锁只在切换进程 station 时需要（创建 desktop、recovery 打开 desktop），以及创建继承当前 station 的进程时。runner 以 `station\desktop` 全名启动，不再持锁；子进程的错误模式（不弹对话框）在 broker 进程上设置一次，不再每次 spawn 切换。实测锁等待 p95 从 6.6–15.7 ms 降为 0，端到端 p50 和吞吐不变。
 
 ### 8.4 Job、stdio 和 ConPTY
 
@@ -650,7 +672,7 @@ JSON(IpcFrame)
 
 1. **默认严格读取隔离未完成**：Snapshot ACL 不把所有 read roots 变成 object-level confinement；deny glob 和动态对象仍然是 bounded snapshot 语义。
 2. **AppContainer 仍是 partial**：平台默认 read grants 可能超过 policy；最小 staged LPAC child 已验证，但 `cmd.exe` 等系统依赖必须显式 stage；MXC provider 未安装时只能拒绝。
-3. **同一专用账户不是互不信任隔离**：同账户的多个 session 共享账户身份，capability/ACL/Job 可以隔离资源，但不能把同一账户下的主体当成相互不信任的安全域。
+3. **同一专用账户不是完全的互不信任隔离**：每个 session 单独登录（8.2）后，按 session 授予的对象（进程、线程、temp、station/desktop）跨 session 的读写都被拒绝，profile 和 `HKCU` 对所有 session 只读（8.1）。剩下的是账户 SID 本身：它在每个 session 里既是普通 SID 又是 restricting SID（MSYS2 需要），workload 用只授予用户 SID 的显式描述符创建的对象对所有 session 可访问。实测的例子是 MSYS2：它的进程表和 signal pipe 位于按 MSYS2 安装路径共享的对象命名空间，session B 的 `ps -ef` 能看到 session A 的 Git Bash 进程及完整命令行，`kill -9` 能结束它们（经 MSYS2 signal，不是 `TerminateProcess`）。此外 session 0 的 `\BaseNamedObjects` 由所有 session 共用，一个 session 可以抢先创建另一个 session 将要使用的命名对象。完全隔离需要每个并发 session 不同的用户 SID（账户池）或独立的对象命名空间（每 session 一个 AppContainer）。
 4. **Everyone 可写的位置对沙箱可写**：Restricted Token 把 `Everyone` 列为 restricting SID，以便 `user32`、PowerShell 和 Git Bash 启动；授予 `Everyone` 写权限的文件、注册表项和对象对沙箱可写，需要用 `denyWrite` 覆盖。
 5. **网络仍受主机策略影响**：企业 GPO、其他 provider 的 hard permit、IPv6 host policy、外部 NIC 和低盒代理流量组合必须在目标主机单独验收。
 6. **provisioning 不是安装器**：账户创建、密码轮换、profile/目录初始 ACL、WFP BFE 环境、catalog 发布和管理员权限仍需要受保护的部署流程。
@@ -659,6 +681,10 @@ JSON(IpcFrame)
 9. **写 `.git` 的 git 命令需要在沙箱外运行**：沙箱外批准执行的 `git commit` 会运行位于工作区内、沙箱可写的 hook（例如 husky 的 `.husky/`）。
 
 ## 14. 验证和证据
+
+### 14.0 session 阶段计时
+
+在 state 目录（`provisioning.json` 中 recovery registry 所在目录）创建 `phase-timing.enabled` 并重启服务后，broker 把每个 session 的阶段耗时追加到同目录的 `phase-timing.log`（`<session>\t<phase>\t<微秒>`）：`session.*`（bind、temp、acl、firewall、runtime、runner、provision，以及 temp 内的 logon）、`desktop.*`（锁等待、建 station、建 desktop、授权、撤销、关闭）、`spawn.*` 和 `cleanup.*`。每条记录单独打开文件，收集者可以随时删除日志。默认关闭。
 
 ### 14.1 Rust 回归
 
@@ -711,7 +737,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 - 完成 LPAC child runner 或明确废弃该后端；
 - 评估 MXC provider 并在目标 Windows 版本上完成 capability/性能/恢复验收；
-- 明确同账户多 session 的信任模型，必要时为不互信主体分配独立账户；
+- 为并发 session 分配不同的用户 SID（预先创建的账户池），消除经账户 SID 共享的对象（MSYS2 进程表和 signal、用户 SID 描述符的对象）；
 - 对 read roots、deny glob、hard link/junction、future object creation 做 object-level 或更强 sandbox backend。
 
 ### P2：生产兼容性

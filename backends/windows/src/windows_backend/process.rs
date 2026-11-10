@@ -47,22 +47,20 @@ pub struct SpawnedProcess {
     primary_thread: Option<OwnedHandle>,
 }
 
-struct ChildErrorMode(u32);
-impl ChildErrorMode {
-    fn suppress_dialogs() -> Self {
-        use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode};
-        let previous = unsafe { GetErrorMode() };
-        unsafe {
-            SetErrorMode(previous | 0x8003);
-        } // fail-critical / no-GP / no-open-file UI
-        Self(previous)
-    }
-}
-impl Drop for ChildErrorMode {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode(self.0);
-        }
+/// Keeps critical-error, GP-fault and open-file dialogs off for every child.
+///
+/// A child inherits its parent's error mode, and on the broker's noninteractive
+/// station a dialog would hang the child. The flags stay set on this process
+/// rather than being toggled around each spawn: toggling the process-wide mode
+/// raced between concurrent spawns, so every spawn had to hold a lock. Setting
+/// the same bits again is idempotent, so no lock is needed.
+fn suppress_child_error_dialogs() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode};
+    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
+    const DIALOGS_OFF: u32 = 0x8003;
+    let current = unsafe { GetErrorMode() };
+    if current & DIALOGS_OFF != DIALOGS_OFF {
+        unsafe { SetErrorMode(current | DIALOGS_OFF) };
     }
 }
 
@@ -179,8 +177,23 @@ impl SpawnedProcess {
         profile_context: Option<HANDLE>,
     ) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
-        let _station_context = super::desktop::lock_station_context()?;
-        let _child_error_mode = ChildErrorMode::suppress_dialogs();
+        // A child given `station\desktop` is placed by name. Only a child that
+        // takes this process's current station needs the station context
+        // stable, since desktop creation switches it briefly.
+        let inherits_station = !spec
+            .desktop
+            .as_deref()
+            .is_some_and(|desktop| desktop.contains('\\'));
+        let _station_context = if inherits_station {
+            Some(crate::phase_timing::measure(
+                "spawn.lock_wait",
+                super::desktop::lock_station_context,
+            )?)
+        } else {
+            None
+        };
+        let _spawn_timing = SpawnTiming(std::time::Instant::now());
+        suppress_child_error_dialogs();
         let mut attributes = ProcThreadAttributeList::new(if let Some(ac) = &spec.app_container {
             2 + usize::from(ac.less_privileged)
         } else {
@@ -879,6 +892,15 @@ impl Drop for ProcThreadAttributeList {
             }
         }
         let _ = self.storage.as_ptr();
+    }
+}
+
+/// Records how long process creation took, with or without the station lock.
+struct SpawnTiming(std::time::Instant);
+
+impl Drop for SpawnTiming {
+    fn drop(&mut self) {
+        crate::phase_timing::record("spawn.create", self.0.elapsed());
     }
 }
 

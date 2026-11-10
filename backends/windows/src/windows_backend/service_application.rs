@@ -524,12 +524,23 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 .service_state
                 .with_extension("profile-lease.json"),
         )?;
+        super::ensure_account_profile_guard(
+            &account_token.profile_directory()?,
+            account_token.sid(),
+        )?;
         let capability = LocalGroupCapabilityProvisioner::with_registry(
             self.config.account_name.clone(),
             account_token.sid().to_owned(),
             &self.config.capability_registry,
         )?;
         let firewall = WfpBackend::new(self.config.firewall_group.clone())?;
+        // Diagnostics only: an administrator creates the flag file to log
+        // session phase timings next to the service state.
+        if let Some(state) = self.config.recovery_registry.parent() {
+            if state.join("phase-timing.enabled").exists() {
+                crate::phase_timing::configure(&state.join("phase-timing.log"));
+            }
+        }
         let coordinator = WindowsCoordinatorBackend::new(
             account_token,
             firewall,
@@ -544,7 +555,8 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 app_container_less_privileged: self.config.app_container_less_privileged,
                 ..WindowsCoordinatorConfig::default()
             },
-        );
+        )
+        .with_session_logon(account, protected);
         coordinator.startup(&setup, &BTreeSet::new())?;
         let mut limitations = CoordinatorConfig::default().limitations;
         limitations.push(

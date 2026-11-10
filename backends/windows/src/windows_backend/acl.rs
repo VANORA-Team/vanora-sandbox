@@ -8,8 +8,8 @@ use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-    REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
-    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    REVOKE_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE, SET_ACCESS, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
@@ -562,6 +562,15 @@ impl AclSnapshot {
 
     pub fn restore(&self) -> Result<(), SandboxError> {
         self.verify_current_identity()?;
+        // Nothing to restore when the DACL is already the baseline, for
+        // example a snapshot journaled before a mutation that never happened.
+        // Writing it anyway needs WRITE_DAC, which the broker lacks on
+        // objects such as the Windows directory; failing there would block
+        // recovery for good.
+        let unchanged = Self::capture(&self.path)?;
+        if same_expected_descriptor(&unchanged, self) {
+            return Ok(());
+        }
         if let Some(expected) = &self.expected_descriptor {
             let current = Self::capture(&self.path)?;
             let matches = if let Some(expected_fingerprint) = &self.expected_semantic_fingerprint {
@@ -1164,13 +1173,21 @@ fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxE
 /// the final DACL once, so a revoke followed by a grant propagates to the
 /// descendants a single time.
 fn update_dacl_in_passes(path: &str, passes: &[&[EXPLICIT_ACCESS_W]]) -> Result<(), SandboxError> {
+    update_dacl_on(SE_FILE_OBJECT, path, passes)
+}
+
+fn update_dacl_on(
+    object: SE_OBJECT_TYPE,
+    path: &str,
+    passes: &[&[EXPLICIT_ACCESS_W]],
+) -> Result<(), SandboxError> {
     let path = wide(path);
     let mut old_dacl: *mut ACL = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
         GetNamedSecurityInfoW(
             path.as_ptr(),
-            SE_FILE_OBJECT,
+            object,
             DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
@@ -1220,7 +1237,7 @@ fn update_dacl_in_passes(path: &str, passes: &[&[EXPLICIT_ACCESS_W]]) -> Result<
     let status = unsafe {
         SetNamedSecurityInfoW(
             path.as_ptr(),
-            SE_FILE_OBJECT,
+            object,
             DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
@@ -1305,6 +1322,15 @@ const ACCESS_DENIED: u8 = 1;
 /// Lists the explicit, non-inherited ACEs of `ace_type` that `path` holds for
 /// `sid`. Allowed and denied ACEs share the `ACCESS_ALLOWED_ACE` layout.
 fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>, SandboxError> {
+    explicit_aces_on(SE_FILE_OBJECT, path, sid, ace_type)
+}
+
+fn explicit_aces_on(
+    object: SE_OBJECT_TYPE,
+    path: &str,
+    sid: &str,
+    ace_type: u8,
+) -> Result<Vec<ExplicitAce>, SandboxError> {
     let sid = parse_sid(sid)?;
     let wide_path = wide(path);
     let mut dacl: *mut ACL = null_mut();
@@ -1312,7 +1338,7 @@ fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>
     let status = unsafe {
         GetNamedSecurityInfoW(
             wide_path.as_ptr(),
-            SE_FILE_OBJECT,
+            object,
             DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
@@ -1330,7 +1356,18 @@ fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>
         )
         .with_win32_error(status));
     }
-    let mut aces = Ok(Vec::new());
+    let aces = dacl_explicit_aces(dacl, &sid, ace_type);
+    free_local(descriptor);
+    aces
+}
+
+/// The explicit ACEs of `ace_type` for `sid` in `dacl` (which may be null).
+fn dacl_explicit_aces(
+    dacl: *mut ACL,
+    sid: &OwnedSid,
+    ace_type: u8,
+) -> Result<Vec<ExplicitAce>, SandboxError> {
+    let mut aces = Vec::new();
     let count = if dacl.is_null() {
         0
     } else {
@@ -1339,8 +1376,7 @@ fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>
     for index in 0..u32::from(count) {
         let mut raw = null_mut();
         if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
-            aces = Err(win32_error(ErrorStage::Acl, "GetAce"));
-            break;
+            return Err(win32_error(ErrorStage::Acl, "GetAce"));
         }
         let header = unsafe { &*raw.cast::<ACE_HEADER>() };
         let flags = u32::from(header.AceFlags);
@@ -1350,16 +1386,13 @@ fn explicit_aces(path: &str, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>
         let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
         let ace_sid: PSID = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
         if unsafe { EqualSid(ace_sid, sid.as_ptr()) } != 0 {
-            if let Ok(aces) = &mut aces {
-                aces.push(ExplicitAce {
-                    flags: flags & INHERITANCE_FLAGS,
-                    mask: unsafe { (*ace).Mask },
-                });
-            }
+            aces.push(ExplicitAce {
+                flags: flags & INHERITANCE_FLAGS,
+                mask: unsafe { (*ace).Mask },
+            });
         }
     }
-    free_local(descriptor);
-    aces
+    Ok(aces)
 }
 
 /// Serializes the slow path of [`ensure_persistent_workspace_grant`] inside
@@ -1557,6 +1590,297 @@ pub fn ensure_git_metadata_guard(
         changed |= ensure_deny_ace(&path.to_string_lossy(), account_sid, flags)?;
     }
     Ok(changed)
+}
+
+// KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER
+const DENY_KEY_WRITE: u32 = 0x0002 | 0x0004 | 0x0020 | DELETE | WRITE_DAC | WRITE_OWNER;
+
+/// Keeps the sandbox account's profile folder and registry hives read-only
+/// for every process running as the account, across sessions. Returns
+/// whether a DACL had to change.
+///
+/// Sessions share the account, and so its profile (Git Bash's default home)
+/// and HKCU, which grant the account itself. Writable, they let one session
+/// leave code that a later one runs: a `Command Processor\AutoRun` value runs
+/// in every `cmd` started without `/d`, a file association in the
+/// `<sid>_Classes` hive in every `start`. Removing the account SID from the
+/// restricting SIDs would also stop it, but breaks runtimes that create
+/// objects whose descriptor names only the user, such as Git Bash's signal
+/// pipes. Only sandboxed processes run as the account (the profile service
+/// loads and saves the hive as SYSTEM), so a deny ACE for the account SID
+/// affects nothing else. Workloads get a private HOME and AppData instead.
+pub fn ensure_account_profile_guard(
+    profile_dir: &str,
+    account_sid: &str,
+) -> Result<usize, SandboxError> {
+    let mut changed = usize::from(ensure_deny_ace(
+        profile_dir,
+        account_sid,
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+    )?);
+    for hive in [account_sid.to_owned(), format!("{account_sid}_Classes")] {
+        changed += deny_registry_tree(&hive, account_sid)?;
+    }
+    Ok(changed)
+}
+
+/// Adds a write deny for `account_sid`, inherited by new subkeys, to
+/// `HKEY_USERS\<subkey>` and every key below it that lacks one. Returns how
+/// many keys changed; a hive that is not loaded changes nothing.
+///
+/// A deny on the hive root alone is not enough: the keys of a user hive carry
+/// protected DACLs with their own grant to the user, so nothing inherits it.
+/// Link keys (such as `Software\Classes`) are opened as links, not followed.
+fn deny_registry_tree(subkey: &str, account_sid: &str) -> Result<usize, SandboxError> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, REG_OPTION_BACKUP_RESTORE, REG_OPTION_OPEN_LINK,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    };
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let sid = parse_sid(account_sid)?;
+    // A user hive can hold keys whose DACL grants only the user, which even
+    // SYSTEM cannot open. Backup-restore intent with both privileges enabled
+    // opens them anyway; without the privileges (tests run as a normal user)
+    // an ordinary open is used.
+    let privileges = BackupRestorePrivileges::enter().ok();
+    let options = if privileges.is_some() {
+        REG_OPTION_OPEN_LINK | REG_OPTION_BACKUP_RESTORE
+    } else {
+        REG_OPTION_OPEN_LINK
+    };
+    let mut changed = 0;
+    let mut stack = vec![subkey.to_owned()];
+    while let Some(path) = stack.pop() {
+        let mut raw: HKEY = null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_USERS,
+                wide(&path).as_ptr(),
+                options,
+                KEY_ENUMERATE_SUB_KEYS | READ_CONTROL | WRITE_DAC,
+                &mut raw,
+            )
+        };
+        // The hive is not loaded, or the key was deleted while walking.
+        if status == ERROR_FILE_NOT_FOUND {
+            continue;
+        }
+        if status != 0 {
+            return Err(registry_error("RegOpenKeyExW", &path, status));
+        }
+        let key = Key(raw);
+        let denied = deny_key_write(key.0, &sid).map_err(|error| {
+            let code = error.win32_error.unwrap_or(0);
+            registry_error(error.api, &path, code)
+        })?;
+        if denied {
+            changed += 1;
+        }
+        let mut index = 0;
+        loop {
+            let mut name = [0u16; 256];
+            let mut length = name.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut length,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status != 0 {
+                return Err(registry_error("RegEnumKeyExW", &path, status));
+            }
+            stack.push(format!(
+                "{path}\\{}",
+                String::from_utf16_lossy(&name[..length as usize])
+            ));
+            index += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Enables the backup and restore privileges for the current thread only,
+/// by impersonating the process's own token, until dropped.
+struct BackupRestorePrivileges;
+
+impl BackupRestorePrivileges {
+    fn enter() -> Result<Self, SandboxError> {
+        use windows_sys::Win32::Foundation::LUID;
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "ImpersonateSelf"));
+        }
+        // From here on, dropping the scope reverts the impersonation.
+        let scope = Self;
+        let mut raw = null_mut();
+        if unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                0,
+                &mut raw,
+            )
+        } == 0
+        {
+            return Err(win32_error(ErrorStage::Acl, "OpenThreadToken"));
+        }
+        let token = unsafe { OwnedHandle::from_raw(raw, "OpenThreadToken")? };
+        for name in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+            let mut id = LUID::default();
+            if unsafe { LookupPrivilegeValueW(null_mut(), wide(name).as_ptr(), &mut id) } == 0 {
+                return Err(win32_error(ErrorStage::Acl, "LookupPrivilegeValueW"));
+            }
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: id,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            if unsafe {
+                AdjustTokenPrivileges(token.raw(), 0, &privileges, 0, null_mut(), null_mut())
+            } == 0
+                || unsafe { GetLastError() } != 0
+            {
+                return Err(win32_error(ErrorStage::Acl, "AdjustTokenPrivileges"));
+            }
+        }
+        Ok(scope)
+    }
+}
+
+impl Drop for BackupRestorePrivileges {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Security::RevertToSelf() };
+    }
+}
+
+/// Adds the account's write deny to one open key unless it already has it.
+/// Writes only this key's DACL and keeps its protection state.
+fn deny_key_write(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    sid: &OwnedSid,
+) -> Result<bool, SandboxError> {
+    use windows_sys::Win32::System::Registry::{RegGetKeySecurity, RegSetKeySecurity};
+    let mut size = 0u32;
+    unsafe { RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, null_mut(), &mut size) };
+    if size == 0 {
+        return Err(win32_error(ErrorStage::Acl, "RegGetKeySecurity(size)"));
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let status = unsafe {
+        RegGetKeySecurity(
+            key,
+            DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "RegGetKeySecurity",
+            "failed to read a key DACL",
+        )
+        .with_win32_error(status));
+    }
+    let descriptor = buffer.as_mut_ptr().cast();
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = null_mut();
+    if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }
+        == 0
+    {
+        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorDacl"));
+    }
+    if present == 0 {
+        dacl = null_mut();
+    }
+    if dacl_explicit_aces(dacl, sid, ACCESS_DENIED)?
+        .iter()
+        .any(|ace| {
+            ace.flags & CONTAINER_INHERIT_ACE != 0 && ace.mask & DENY_KEY_WRITE == DENY_KEY_WRITE
+        })
+    {
+        return Ok(false);
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorControl"));
+    }
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: DENY_KEY_WRITE,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: CONTAINER_INHERIT_ACE,
+        Trustee: trustee(sid.as_ptr()),
+    };
+    let mut new_dacl: *mut ACL = null_mut();
+    let status = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetEntriesInAclW",
+            "failed to compose a key DACL",
+        )
+        .with_win32_error(status));
+    }
+    let result = (|| {
+        let mut absolute = SECURITY_DESCRIPTOR::default();
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast();
+        // SECURITY_DESCRIPTOR_REVISION is 1.
+        if unsafe { InitializeSecurityDescriptor(absolute_ptr, 1) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "InitializeSecurityDescriptor"));
+        }
+        if unsafe { SetSecurityDescriptorDacl(absolute_ptr, 1, new_dacl, 0) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorDacl"));
+        }
+        let kept = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+        if unsafe { SetSecurityDescriptorControl(absolute_ptr, kept, control & kept) } == 0 {
+            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorControl"));
+        }
+        let status = unsafe { RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, absolute_ptr) };
+        if status != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "RegSetKeySecurity",
+                "failed to write a key DACL",
+            )
+            .with_win32_error(status));
+        }
+        Ok(())
+    })();
+    free_local(new_dacl as _);
+    result.map(|()| true)
+}
+
+fn registry_error(api: impl Into<String>, path: &str, status: u32) -> SandboxError {
+    SandboxError::new(
+        ErrorStage::Acl,
+        api,
+        format!("registry operation failed on HKEY_USERS\\{path}"),
+    )
+    .with_win32_error(status)
 }
 
 /// Whether `path` holds an explicit deny ACE for `account_sid` with exactly
@@ -1791,6 +2115,112 @@ mod tests {
     }
 
     #[test]
+    fn registry_write_guard_reaches_keys_with_protected_dacls() {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_REGISTRY_KEY,
+        };
+        use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey,
+            RegCreateKeyExW, RegDeleteTreeW,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    windows_sys::Win32::Security::TOKEN_QUERY,
+                    &mut token,
+                )
+            },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw(token, "OpenProcessToken(test)").unwrap() };
+        let own_sid = super::super::control::token_user_sid(token.raw()).unwrap();
+        let relative = format!("Software\\SandboxGuardTest-{}", Uuid::new_v4());
+        let child = format!("{relative}\\child");
+        let mut key = null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide(&child).as_ptr(),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_ALL_ACCESS,
+                null_mut(),
+                &mut key,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, 0);
+        unsafe { RegCloseKey(key) };
+        // Like the keys of a user hive: a protected DACL with its own grant.
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(&format!("D:P(A;CI;KA;;;{own_sid})(A;CI;KA;;;SY)")).as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = null_mut();
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+        let child_name = wide(&format!("CURRENT_USER\\{child}"));
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                child_name.as_ptr(),
+                SE_REGISTRY_KEY,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        free_local(descriptor);
+        assert_eq!(status, 0);
+
+        let tree = format!("{own_sid}\\{relative}");
+        assert_eq!(deny_registry_tree(&tree, DENIED_SID).unwrap(), 2);
+        assert_eq!(deny_registry_tree(&tree, DENIED_SID).unwrap(), 0);
+        let explicit = explicit_aces_on(
+            SE_REGISTRY_KEY,
+            &format!("CURRENT_USER\\{child}"),
+            DENIED_SID,
+            ACCESS_DENIED,
+        )
+        .unwrap();
+        assert!(
+            explicit
+                .iter()
+                .any(|ace| ace.mask & DENY_KEY_WRITE == DENY_KEY_WRITE)
+        );
+        // A hive that is not loaded is skipped.
+        assert_eq!(
+            deny_registry_tree("S-1-5-21-111-222-333-1001", DENIED_SID).unwrap(),
+            0
+        );
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&relative).as_ptr()) };
+    }
+
+    #[test]
+    fn restoring_an_unchanged_dacl_needs_no_write_access() {
+        // The test user cannot write the Windows directory's DACL. A snapshot
+        // of it that was never acted on must still restore.
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let snapshot = AclSnapshot::capture(&windows).unwrap();
+        snapshot.restore().unwrap();
+    }
+
+    #[test]
     fn shared_acl_ledger_restores_only_after_last_owner() {
         let root = std::env::temp_dir().join(format!("sandbox-acl-ledger-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1846,6 +2276,10 @@ mod tests {
 
     /// The combined mask of the inherited deny ACEs `path` holds for `sid`.
     fn inherited_deny_mask(path: &str, sid: &str) -> u32 {
+        inherited_deny_mask_on(SE_FILE_OBJECT, path, sid)
+    }
+
+    fn inherited_deny_mask_on(object: SE_OBJECT_TYPE, path: &str, sid: &str) -> u32 {
         let owned = parse_sid(sid).unwrap();
         let wide_path = wide(path);
         let mut dacl: *mut ACL = null_mut();
@@ -1853,7 +2287,7 @@ mod tests {
         let status = unsafe {
             GetNamedSecurityInfoW(
                 wide_path.as_ptr(),
-                SE_FILE_OBJECT,
+                object,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),

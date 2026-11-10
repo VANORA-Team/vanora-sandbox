@@ -120,6 +120,7 @@ fn run_native_probe(app_container: bool) -> (&'static str, u32) {
     }
     let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
         restricting_sids: vec![own_sid(), session_sid.into()],
+        object_access_sids: Vec::new(),
     })
     .unwrap();
     let root = std::env::var("SystemRoot").unwrap();

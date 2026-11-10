@@ -234,8 +234,10 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
         account_sid: &str,
     ) -> Result<ProvisionedSession, SandboxError> {
         let mut lease = ResourceLease::default();
-        let result =
-            self.provision_inner(&mut lease, session_id, &policy, &capabilities, account_sid);
+        let _timing = crate::phase_timing::SessionScope::enter(session_id);
+        let result = crate::phase_timing::measure("session.provision", || {
+            self.provision_inner(&mut lease, session_id, &policy, &capabilities, account_sid)
+        });
         match result {
             Ok(()) => Ok(ProvisionedSession {
                 session: Session {
@@ -365,10 +367,10 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
             .verify_host(&self.setup)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
-        let bindings = self
-            .backend
-            .bind_capabilities(session_id, capabilities)
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        let bindings = crate::phase_timing::measure("session.bind", || {
+            self.backend.bind_capabilities(session_id, capabilities)
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.capability_bindings = Some(bindings.clone());
         lease.capabilities_bound = true;
 
@@ -377,37 +379,44 @@ impl<B: CoordinatorBackend> SessionProvisioner<B> {
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
         let root = self.config.temp_root.as_deref().map(Path::new);
-        lease.temp_path = self
-            .backend
-            .create_temp(session_id, root, capabilities, &bindings)
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        lease.temp_path = crate::phase_timing::measure("session.temp", || {
+            self.backend
+                .create_temp(session_id, root, capabilities, &bindings)
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
 
-        self.backend
-            .apply_acl(session_id, policy, capabilities, &bindings)
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        crate::phase_timing::measure("session.acl", || {
+            self.backend
+                .apply_acl(session_id, policy, capabilities, &bindings)
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.acl_applied = true;
 
         let firewall = FirewallPlan::from_policy(&policy.policy, account_sid)
             .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
-        self.backend
-            .apply_firewall(session_id, &firewall)
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        crate::phase_timing::measure("session.firewall", || {
+            self.backend.apply_firewall(session_id, &firewall)
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.firewall_applied = true;
 
-        self.backend
-            .create_runtime(session_id, policy, capabilities, &bindings)
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        crate::phase_timing::measure("session.runtime", || {
+            self.backend
+                .create_runtime(session_id, policy, capabilities, &bindings)
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.runtime_ready = true;
 
-        self.backend
-            .runner_handshake(
+        crate::phase_timing::measure("session.runner", || {
+            self.backend.runner_handshake(
                 session_id,
                 policy,
                 &policy.policy_hash,
                 capabilities,
                 &bindings,
             )
-            .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
+        })
+        .map_err(|error| bind_error(error, session_id, &policy.policy_hash))?;
         lease.runner_ready = true;
         Ok(())
     }

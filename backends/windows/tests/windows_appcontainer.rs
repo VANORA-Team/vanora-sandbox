@@ -318,6 +318,7 @@ fn restricted_primary_token_can_launch_verified_appcontainer() {
     let profile = AppContainerProfile::create(uuid::Uuid::new_v4()).unwrap();
     let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
         restricting_sids: vec!["S-1-1-0".into()],
+        object_access_sids: Vec::new(),
     })
     .unwrap();
     let root = std::env::var("SystemRoot").unwrap();

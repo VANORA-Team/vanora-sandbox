@@ -19,6 +19,7 @@ pub mod firewall;
 #[cfg(windows)]
 pub mod git_metadata;
 pub mod ipc;
+pub mod phase_timing;
 pub mod policy;
 pub mod policy_catalog;
 pub mod provisioning;

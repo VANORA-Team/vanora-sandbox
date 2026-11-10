@@ -266,10 +266,15 @@ fn secure_install_root(root: &Path) -> Result<(), String> {
     let state = root.join("state");
     let runner = root.join("runner");
     let broker = root.join("broker");
+    // Session temps live below `temp`. It must not inherit the account's
+    // read grant on the root: every session's token holds the account SID,
+    // so each could list and read the others' temp. A session reaches its
+    // own temp through the grants the broker gives that session.
+    let temp = root.join("temp");
     let script = format!(
         concat!(
-            "$ErrorActionPreference='Stop';$root={root};$state={state};$runner={runner};$broker={broker};",
-            "foreach($p in @($root,$state,$runner,$broker)){{New-Item -ItemType Directory -Force -Path $p | Out-Null;",
+            "$ErrorActionPreference='Stop';$root={root};$state={state};$runner={runner};$broker={broker};$temp={temp};",
+            "foreach($p in @($root,$state,$runner,$broker,$temp)){{New-Item -ItemType Directory -Force -Path $p | Out-Null;",
             "& icacls $p /inheritance:r | Out-Null;",
             "& icacls $p /remove:g '*S-1-5-32-545' '*S-1-3-0' | Out-Null;",
             "& icacls $p /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' | Out-Null}};",
@@ -282,6 +287,7 @@ fn secure_install_root(root: &Path) -> Result<(), String> {
         state = ps_literal(&state.to_string_lossy()),
         runner = ps_literal(&runner.to_string_lossy()),
         broker = ps_literal(&broker.to_string_lossy()),
+        temp = ps_literal(&temp.to_string_lossy()),
     );
     run_powershell(&script).map(|_| ())
 }
