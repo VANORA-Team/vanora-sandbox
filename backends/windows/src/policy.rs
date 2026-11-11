@@ -299,6 +299,17 @@ fn validate_ports(network: &NetworkPolicy) -> Result<(), SandboxError> {
             "proxy-only mode requires at least one proxy port",
         ));
     }
+    // Every listed port becomes an outbound loopback permit, so an offline
+    // policy that lists ports without local binding would quietly behave as
+    // proxy-only.
+    if matches!(network.mode, NetworkMode::Offline)
+        && !network.allow_local_binding
+        && !network.proxy_ports.is_empty()
+    {
+        return Err(policy_error(
+            "offline mode lists proxyPorts only together with allowLocalBinding",
+        ));
+    }
     Ok(())
 }
 
@@ -401,15 +412,29 @@ mod tests {
     #[test]
     fn normalizes_case_insensitive_environment_and_ports() {
         let mut first = policy();
+        first.network.mode = NetworkMode::ProxyOnly;
         first.network.proxy_ports = vec![18081, 18080];
         first.environment.allow = vec!["temp".into(), "Path".into()];
         let mut second = policy();
+        second.network.mode = NetworkMode::ProxyOnly;
         second.network.proxy_ports = vec![18080, 18081];
         second.environment.allow = vec!["PATH".into(), "TEMP".into()];
         let first = first.resolve().expect("valid policy");
         let second = second.resolve().expect("valid policy");
         assert_eq!(first.policy_hash, second.policy_hash);
         assert_eq!(first.policy.environment.allow, vec!["PATH", "TEMP"]);
+    }
+
+    #[test]
+    fn offline_lists_ports_only_with_local_binding() {
+        let mut ports_only = policy();
+        ports_only.network.proxy_ports = vec![18080];
+        assert!(ports_only.resolve().is_err());
+
+        let mut binding = policy();
+        binding.network.proxy_ports = vec![18080];
+        binding.network.allow_local_binding = true;
+        assert!(binding.resolve().is_ok());
     }
 
     #[test]

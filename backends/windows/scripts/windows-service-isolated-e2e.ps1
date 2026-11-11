@@ -19,7 +19,8 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $serviceScript = Join-Path $PSScriptRoot 'windows-service-e2e.ps1'
 $controlScript = Join-Path $PSScriptRoot 'windows-control-e2e.ps1'
 $compatScript = Join-Path $PSScriptRoot 'windows-compatibility-e2e.ps1'
-$serviceArgs = @('-ConfigPath', $ConfigPath, '-BrokerBinary', $BrokerBinary, '-ServiceName', $ServiceName, '-TimeoutSeconds', $TimeoutSeconds)
+# The control and compatibility steps below need the service this step installs.
+$serviceArgs = @('-ConfigPath', $ConfigPath, '-BrokerBinary', $BrokerBinary, '-ServiceName', $ServiceName, '-TimeoutSeconds', $TimeoutSeconds, '-KeepInstalled')
 if ($ResetExisting) { $serviceArgs += '-ResetExisting' }
 & $serviceScript @serviceArgs
 if ($LASTEXITCODE -ne 0) { throw "service lifecycle failed with exit $LASTEXITCODE" }

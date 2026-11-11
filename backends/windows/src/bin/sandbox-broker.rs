@@ -98,9 +98,7 @@ fn main() {
     let default_config = || {
         std::env::var_os("SANDBOX_PROVISIONING_CONFIG")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\ProgramData\WindowsAgentSandbox\provisioning.json")
-            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Vanora\Sandbox\provisioning.json"))
     };
     if args.iter().any(|argument| argument == "--audit-recovery") {
         let config_path = argument("--config").unwrap_or_else(default_config);
@@ -188,19 +186,23 @@ fn main() {
             "lpac_runtime_root_count": config.lpac_runtime_roots.len(),
             "mxc_provider": mxc_status,
             "lpac_runtime_staging": lpac_status,
-            "object_level_read_confinement": "requires-mxc-or-filter-provider",
+            "read_scope": "account-permissions-plus-deny-read",
             "profile_provider_power_loss_atomicity": "not-claimable-with-userenv-provider",
             "external_nic_gpo_provider_matrix": "target-host-required",
             "enforcement": "partial",
             "control_pipe_configured": config.control_pipe_name.is_some(),
             "policy_catalog_configured": true,
             "compatibility_case_count": matrix.len(),
+            // Mirrors "Known limits" in SECURITY.md.
             "limitations": [
-                "ordinary-appcontainer-platform-read-grants",
-                "deny-glob-bounded-materialization",
-                "object-level-read-confinement-requires-mxc-or-stronger-provider",
-                "mxc-provider-required",
-                "lpac-runtime-dependencies-must-be-staged"
+                "reads-follow-account-permissions-not-read-roots",
+                "git-bash-processes-visible-across-sessions",
+                "everyone-writable-objects-are-writable",
+                "network-enforcement-depends-on-host-wfp-providers",
+                "extra-firewall-filters-found-by-periodic-check",
+                "workspace-files-can-carry-code-into-user-runs",
+                "denied-glob-matches-quarantined-at-command-end",
+                "profile-load-not-power-loss-atomic"
             ]
         });
         println!(
@@ -221,7 +223,7 @@ fn main() {
         };
         if let Err(error) = install_service(
             service_name,
-            "Windows Agent Sandbox Broker",
+            "Vanora Agent Sandbox Broker",
             &binary,
             &config_path,
         ) {

@@ -1070,6 +1070,21 @@ fn stop_service(service_name: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Stops the service when it is installed; a missing service is not an error.
+#[cfg(windows)]
+fn stop_service_if_installed(service_name: &str) -> Result<(), String> {
+    run_powershell(&format!(
+        concat!(
+            "$ErrorActionPreference='Stop';",
+            "$s=Get-Service -Name {name} -ErrorAction SilentlyContinue;",
+            "if($null -ne $s -and $s.Status -ne 'Stopped'){{Stop-Service -Name {name} -Force;",
+            "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))}}"
+        ),
+        name = ps_literal(service_name),
+    ))
+    .map(|_| ())
+}
+
 #[cfg(windows)]
 fn runner_processes() -> Result<Vec<String>, String> {
     let output = Command::new("tasklist.exe")
@@ -1248,6 +1263,8 @@ fn upgrade(args: &[String]) -> Result<(), String> {
             .write_atomic(&marker_path)
             .map_err(|error| error.to_string())?;
 
+        agent_sandbox::service_host::configure_automatic_start(&service_name)
+            .map_err(|error| error.to_string())?;
         start_service_and_wait_ready(&service_name, &config.service_state)?;
         service_stopped = false;
         let new_hash = sha256(&expected_runner)?;
@@ -1303,6 +1320,14 @@ fn provision(args: &[String]) -> Result<(), String> {
     }
     if !broker.is_file() || !runner_source.is_file() || !workspace.is_dir() {
         return Err("broker, runner and workspace must exist".into());
+    }
+    let reinstall = args.iter().any(|arg| arg == "--reinstall");
+    // A running service holds the broker and runner images open, so they
+    // cannot be replaced below. Stopping it also releases its sessions, which
+    // empties the recovery journal checked next.
+    if reinstall {
+        stop_service_if_installed(&service_name)?;
+        wait_for_runners_to_exit()?;
     }
     // Never erase evidence or recovery authority during a reinstall.
     let recovery = install_root.join("state/recovery.json");
@@ -1421,7 +1446,7 @@ fn provision(args: &[String]) -> Result<(), String> {
     });
     let config_path = install_root.join("provisioning.json");
     write_json(&config_path, &config)?;
-    if args.iter().any(|arg| arg == "--reinstall") {
+    if reinstall {
         let _ = agent_sandbox::service_host::uninstall_service(&service_name);
     }
     agent_sandbox::service_host::install_service(
@@ -1463,11 +1488,7 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     let service_name = argument(args, "--service-name").unwrap_or_else(|| SERVICE_NAME.into());
     let force = args.iter().any(|arg| arg == "--force");
     let sid = runtime_account_sid()?;
-    let stop_script = format!(
-        "$ErrorActionPreference='Stop';$s=Get-Service -Name {name} -ErrorAction SilentlyContinue;if($null -ne $s -and $s.Status -ne 'Stopped'){{Stop-Service -Name {name} -Force;$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))}}",
-        name = ps_literal(&service_name)
-    );
-    run_powershell(&stop_script)?;
+    stop_service_if_installed(&service_name)?;
     let recovery = install_root.join("state/recovery.json");
     if recovery.exists() {
         let journal: Value =

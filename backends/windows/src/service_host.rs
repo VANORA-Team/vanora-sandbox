@@ -10,14 +10,15 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART,
-    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_NONE,
+    SC_ACTION_RESTART, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -303,6 +304,56 @@ fn configure_failure_recovery(
     Ok(())
 }
 
+/// Services the broker needs before it can start: the filtering engine that
+/// holds its WFP filters, the firewall service whose profiles it checks, and
+/// the user profile service that loads the sandbox account's profile. The
+/// list is NUL-separated; `wide` adds the final NUL that ends it.
+const SERVICE_DEPENDENCIES: &str = "BFE\0MpsSvc\0ProfSvc\0";
+
+/// Makes an installed service start at boot, after its dependencies. Upgrades
+/// call this so services installed as manual-start are switched over.
+pub fn configure_automatic_start(service_name: &str) -> Result<(), SandboxError> {
+    validate_service_name(service_name)?;
+    let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return Err(
+            service_error("OpenSCManagerW failed").with_win32_error(unsafe { GetLastError() })
+        );
+    }
+    let service =
+        unsafe { OpenServiceW(manager, wide(service_name).as_ptr(), SERVICE_CHANGE_CONFIG) };
+    let result = if service.is_null() {
+        Err(service_error("OpenServiceW failed").with_win32_error(unsafe { GetLastError() }))
+    } else if unsafe {
+        ChangeServiceConfigW(
+            service,
+            SERVICE_NO_CHANGE,
+            SERVICE_AUTO_START,
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            wide(SERVICE_DEPENDENCIES).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        Err(service_error("ChangeServiceConfigW failed")
+            .with_win32_error(unsafe { GetLastError() }))
+    } else {
+        Ok(())
+    };
+    unsafe {
+        if !service.is_null() {
+            let _ = CloseServiceHandle(service);
+        }
+        let _ = CloseServiceHandle(manager);
+    }
+    result
+}
+
 pub fn install_service(
     service_name: &str,
     display_name: &str,
@@ -334,12 +385,12 @@ pub fn install_service(
             wide(display_name).as_ptr(),
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_DEMAND_START,
+            SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
             wide(&command_line).as_ptr(),
             std::ptr::null(),
             std::ptr::null_mut(),
-            std::ptr::null(),
+            wide(SERVICE_DEPENDENCIES).as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
         )

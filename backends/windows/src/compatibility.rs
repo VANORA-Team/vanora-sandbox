@@ -108,9 +108,21 @@ pub fn compatibility_matrix() -> Vec<CompatibilityCase> {
             "npm-local-install",
             CompatibilityFamily::Interpreter,
             &[r"%SystemRoot%\System32\cmd.exe"],
-            &["/d", "/s", "/c", "npm --version && echo npm-install-ok"],
+            &[
+                "/d",
+                "/s",
+                "/c",
+                concat!(
+                    r#"cd /d "%TEMP%" && (if exist npm-local-install rmdir /s /q npm-local-install)"#,
+                    r" && mkdir npm-local-install\dep && cd npm-local-install\dep && npm init -y >NUL",
+                    r" && cd .. && npm init -y >NUL",
+                    r" && npm install --offline --ignore-scripts --no-audit --no-fund --update-notifier=false ./dep >NUL",
+                    r" && (if exist node_modules\dep\package.json if exist package-lock.json echo npm-install-ok)",
+                    r#" & cd /d "%TEMP%" & rmdir /s /q "%TEMP%\npm-local-install""#,
+                ),
+            ],
             "npm-install-ok",
-            "Runs a dependency-free offline npm install in a workspace-scoped prefix to verify package metadata and lockfile writes without network or lifecycle scripts.",
+            "Installs a dependency-free local package offline in a scratch project under TEMP, without lifecycle scripts, and checks that node_modules and the lockfile were written. The scratch project is removed afterwards.",
         ),
         CompatibilityCase::new(
             "git-basic",
@@ -264,6 +276,15 @@ mod tests {
             .find(|case| case.id == "npm-basic")
             .expect("npm case");
         assert!(case.args.iter().any(|arg| arg.contains("npm --version")));
+        let install = compatibility_matrix()
+            .into_iter()
+            .find(|case| case.id == "npm-local-install")
+            .expect("npm install case");
+        assert!(
+            install.args.iter().any(
+                |arg| arg.contains("npm install --offline") && arg.contains("--ignore-scripts")
+            )
+        );
         for case in compatibility_matrix()
             .iter()
             .filter(|case| case.id.starts_with("npm-"))
