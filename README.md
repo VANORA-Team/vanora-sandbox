@@ -1,117 +1,163 @@
-# Agent Sandbox
+# Vanora Sandbox
 
-这是一个以 **host-level client** 为唯一本地执行入口的跨平台 Agent Sandbox。Agent 只提交 command、绝对 cwd、profile、TTY、stdin 和受控环境变量；Windows broker/service 负责 token、ACL、WFP、private desktop、runner、ConPTY、named-pipe peer identity 和 recovery。
+Vanora Sandbox is the part of the Vanora coding agent that runs the agent's
+shell commands on Windows. Every `bash` or `powershell` command the agent runs
+executes under a separate, locked-down Windows account instead of your own. The command can build, test and edit your project. It
+cannot read your SSH keys, rewrite your git history, reach the network, or leave
+a process running after it ends, even when the agent has been talked into
+trying.
 
-本地执行路径不绑定 HTTP、gRPC、WebSocket 或 loopback TCP。客户端不会接触 SID、ACL、token、HANDLE、runner pipe 或 policy 文件路径。Linux 和 macOS backend 当前保持 fail-closed，占位实现不会退回当前用户执行。
+This repository holds the Windows side: a service that does all the privileged
+work, a small process that starts commands, the bridge Vanora talks to, and the
+installer. The Vanora side, which decides when to use the sandbox and asks you
+before anything runs outside it, lives in the Vanora repository under
+`packages/coding-agent/src/extensions/sandbox`.
 
-## 快速开始
+## What a sandboxed command can and cannot do
 
-稳定的高层 API 位于 [`src/host_client.rs`](src/host_client.rs)。Windows 应通过 backend adapter 建立已经认证的本机 transport：
+| The command tries to... | Result |
+| --- | --- |
+| Create, edit, rename or delete files in the project | Allowed |
+| Run git commands that only read (`status`, `diff`, `log`, `blame`) | Allowed, in folders you trusted |
+| Run git commands that write `.git` (`add`, `commit`, `checkout`) | Refused; the agent is told to request running them outside the sandbox, which asks you |
+| Write the project's `.env` | Refused |
+| Write anywhere outside the project, including your user profile | Refused |
+| Read your user profile (`.ssh`, browser data, `.gitconfig`) | Refused |
+| Read folders every local user can read, such as `C:\Windows` or `C:\Program Files` | Allowed |
+| Connect to the network, or listen on a local port | Refused |
+| Leave a background process running | The process is killed when the command ends |
+| See or touch another sandboxed session's processes, temp files or desktop | Refused (with one exception for Git Bash, see [SECURITY.md](SECURITY.md)) |
 
-```rust
-// root crate 提供 SandboxHost/RunOptions；Windows crate 提供 adapter。
-let host = WindowsHostTransport::connect_service_host(
-    "workspace",
-    r"\\.\pipe\agent-sandbox-control",
-)?;
-let mut workload = host.run(
-    &["git".into(), "status".into(), "--short".into()],
-    RunOptions::new(r"C:\workspace"),
-)?;
-for event in workload.events() {
-    println!("{event:?}");
-}
-workload.release()?;
-host.close()?;
-```
+Reads are limited by the sandbox account's own Windows permissions, not by a
+list of allowed folders. Anything a standard local user can read, the sandbox
+can read too. [SECURITY.md](SECURITY.md) explains exactly what is enforced and
+where the limits are.
 
-桌面 Agent 可以使用 sidecar 模式：host client 启动 `sandbox-broker.exe --sidecar`，broker 在随机 private pipe 上提供同一 control protocol，并绑定 parent PID。父进程退出、pipe 断开或 broker 出错时，sidecar 保持 fail-closed 并执行 broker cleanup/recovery。
-
-`SandboxHost::run` 使用 argv 数组，不自动拼接 shell 字符串。profile 必须映射到管理员注册的 policy；工具必须来自 registered tool roots，Windows adapter 通过 authenticated control pipe 使用 broker 的 registered tool registry，Agent 可以提交命令名。环境变量是 override，未获 profile allowlist 授权的变量会被拒绝；`TEMP`、`TMP`、runtime `PATH` 和 workspace-scoped npm 配置由 client 统一设置。
-
-跨语言场景使用 [`src/host_client_ffi.rs`](src/host_client_ffi.rs) 提供的 opaque C ABI：ABI/protocol version 协商、caller-owned buffer、polling `next_event` 和 panic-safe `host_free`。该 ABI 只包装 host client，不包装 Windows authority。
-
-## 文档地图
-
-### 入口与总体架构
-
-- [项目架构](ARCHITECTURE.md)：host client、service/sidecar、control protocol、Windows broker、生命周期、安全边界和扩展规则。
-- [Windows backend 入口](backends/windows/README.md)：Windows adapter、service/sidecar 连接方式和专题文档索引。
-- [Windows 深度架构](backends/windows/ARCHITECTURE.md)：SCM、policy catalog、coordinator、native provider、recovery 和服务控制面细节。
-
-### Host client 设计与接口
-
-- [Host-level client 设计与实现边界](HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md)：当前 host API、transport、tool registry、environment、C ABI 和实现状态。
-- [`src/host_client.rs`](src/host_client.rs)：Rust 高层 API 的实际实现。
-- [`src/host_client_ffi.rs`](src/host_client_ffi.rs)：C ABI 的实际实现和 ownership 规则。
-
-### Windows 隔离专题
-
-- [AppContainer 与 LPAC](backends/windows/APP_CONTAINER.md)：package identity、read isolation、动态 deny、LPAC staging 和 provider 限制。
-- [网络隔离](backends/windows/NETWORK_ISOLATION.md)：WFP ALE filters、offline/proxy-only、loopback 和恢复边界。
-- [Private desktop](backends/windows/DESKTOP_SCOPE.md)：window station、desktop DACL、GUI/ConPTY 范围和 token 结果。
-- [SCM 与 profile lifecycle](backends/windows/SCM_LIFECYCLE.md)：服务状态、专用账户、profile guardian、crash recovery 和 cleanup。
-
-### 验收、兼容性与可用性
-
-- [Windows compatibility matrix](backends/windows/COMPATIBILITY_MATRIX.md)：cmd、PowerShell、Python、Node、npm、Git、GCC、tar、7-Zip、CNG 和 DLL smoke case。
-- [Windows 可用性报告](SANDBOX_AVAILABILITY_REPORT.md)：当前已验证能力、证据范围和不能宣称的安全边界。
-- [Windows 实施路线与历史](backends/windows/ROADMAP.md)：实现阶段记录、当前状态和后续验证项；历史条目不替代当前代码和可用性报告。
-
-### 背景资料
-
-- [Codex Windows 沙箱对比](CODEX_WINDOWS_SANDBOX_COMPARISON.md)：外部实现与本项目边界的背景对比，不是本项目的权限规范。
-
-## 项目结构
+## How it fits together
 
 ```text
-src/
-├── lib.rs                 # portable domain contract and capability model
-├── host_client.rs         # SandboxHost and WorkloadHandle
-├── host_client_ffi.rs     # opaque C ABI
-└── bin/agent-sandbox.rs   # interface/version introspection
-backends/windows/
-├── src/host_client.rs     # WindowsHostTransport
-├── src/control.rs         # ControlFrame v2
-├── src/ipc.rs             # runner IPC v1
-├── src/service_host.rs    # SCM and sidecar lifecycle
-├── src/windows_backend/   # token/ACL/WFP/desktop/process/profile providers
-├── src/bin/               # sandbox-broker and sandbox-runner
-└── scripts/               # administrator provisioning and E2E harnesses
-backends/linux/            # fail-closed placeholder
-backends/macos/            # fail-closed placeholder
+Vanora: bash / powershell tool, or a ! command you type
+   |   one JSON line per command
+   v
+sandbox-bridge.exe      kept running between commands; one per parallel command
+   |   authenticated local named pipe (no network, no port)
+   v
+sandbox-broker.exe      Windows service running as LocalSystem; does all privileged work
+   |   per session: Windows logon, temp folder, file permissions,
+   |   firewall filters, private desktop, Job object
+   v
+sandbox-runner.exe      runs as the sandbox account, starts one command at a time
+   |
+   v
+your command            bash -c ... or powershell -Command ...
 ```
 
-## 运行与验证
+The first command in a burst of agent activity creates a *session*: a Windows
+logon, a private temp folder, permissions and firewall filters, a desktop and a
+runner. Later commands reuse it, so a short command takes about 60 ms instead of
+300 ms. A session is closed after 30 seconds without a command.
+[ARCHITECTURE.md](ARCHITECTURE.md) follows one command through all of this.
 
-根 workspace 使用 Rust 2024、rustc 1.85。常用回归：
+## Using it from Vanora
+
+On Windows, Vanora uses the sandbox automatically once it is installed. The
+status line shows `Sandbox: workspace-write` when it is active.
+
+| Command | What it does |
+| --- | --- |
+| `/sandbox install` | Installs the service for the current folder as the workspace. Asks for administrator rights once. When `root` or `sourceRoot` in `sandbox.json` (or `VANORA_SANDBOX_SOURCE_ROOT`) points at a checkout of this repository, it builds the binaries first. |
+| `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. |
+| `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. |
+| `/sandbox reinstall` | Rebuilds the whole installation, for example to move it to another workspace. Running commands are stopped. |
+| `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals. |
+| `/sandbox suggest` | Proposes tool folders under your profile (Scoop, Cargo, pnpm) that sandboxed commands need. |
+| `/sandbox sync` | Applies `toolRoots` after you edit `sandbox.json` by hand. |
+| `/trust` | Trusts the repository so sandboxed git can use it. Vanora also asks once when you open an undecided repository. |
+
+Start Vanora with `--no-sandbox` to run commands with your own permissions
+instead.
+
+Some commands are refused by design, such as `git commit`. Vanora tells the
+agent to request running such a command outside the sandbox, with a reason;
+Vanora then shows you the command and waits. Vanora also offers this when the
+sandbox itself cannot run a command. A command that simply fails inside the
+sandbox does not prompt you. You can allow a request once, allow every command
+that starts the same way for this session, allow it permanently, or refuse. The
+`write` and `edit` tools also ask before changing `.git` or the project's
+`.env`.
+
+Vanora keeps its settings in `%USERPROFILE%\.vanora\agent\sandbox.json`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Use the sandbox for shell commands. |
+| `mode` | `workspace-write` | `danger-full-access` turns the sandbox off. |
+| `approvalPolicy` | `on-request` | `never` refuses every outside-sandbox request without asking (saved prefixes included) and blocks `write`/`edit` on `.git` and `.env`. |
+| `toolRoots` | `[]` | Folders under your profile whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs`. |
+| `outsidePrefixes` | `[]` | Command prefixes you allowed permanently, such as `git commit`. |
+| `networkAccess` | `false` | Requests network access, but the installed policy is offline, so this has no effect today. |
+
+Tools installed under your profile are invisible to the sandbox account until
+you list their folder in `toolRoots`. This is the most common reason a command
+works outside the sandbox and fails inside it with "command not found" or
+`EPERM`. Run `/sandbox suggest` once after installing.
+
+## Building and installing by hand
+
+You need Windows 10, 11 or Server (x64), Rust 1.85 or newer, and administrator
+rights for the installation step.
 
 ```powershell
-cargo fmt --all -- --check
-cargo test --workspace --locked --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --locked -p windows-agent-sandbox `
+  --bin sandbox-bridge --bin sandbox-broker --bin sandbox-provisioner --bin sandbox-runner
+
+# From an elevated prompt; every path must be absolute.
+.\target\release\sandbox-provisioner.exe `
+  --install-root C:\ProgramData\Vanora\Sandbox `
+  --broker "$PWD\target\release\sandbox-broker.exe" `
+  --runner "$PWD\target\release\sandbox-runner.exe" `
+  --workspace C:\work\my-project
 ```
 
-Windows service mode 需要管理员 provisioning：setup marker、runner hash、machine DPAPI credential、专用账户/profile、policy catalog、capability registry、WFP/Firewall 配置和 authenticated control pipe。sidecar mode 还需要 host 侧提供绝对 broker image 和 trusted config 路径。
+This is what `/sandbox install` runs. The
+[Windows backend guide](backends/windows/README.md) covers what the installer
+creates, upgrades, tool roots, diagnostics and troubleshooting.
 
-Vanora 集成应优先使用 `/sandbox upgrade` 更新已安装的 broker、runner 和 bridge；该路径保留现有账户、DPAPI、policy、capability 与 recovery 状态，并在 runner hash 更新后重启服务。`/sandbox reinstall` 仍表示完整重新 provisioning，适合首次安装或需要重建 managed 状态的场景。
+## Repository layout
 
-正式发布不应依赖开发机绝对路径。Vanora release builder 应从本仓库的固定提交构建 `sandbox-bridge.exe`、`sandbox-broker.exe`、`sandbox-runner.exe` 和 `sandbox-provisioner.exe`，连同 SHA-256/protocol manifest 放入 Vanora 的 `dist/sandbox/win32-x64`。开发机则通过 `VANORA_SANDBOX_SOURCE_ROOT` 指向本地 checkout；该环境变量的值不进入提交或发布包。
+```text
+src/                         shared types and the host client used by the bridge
+  host_client.rs             sessions, reuse, timeouts and events (SandboxHost)
+  environment.rs             the environment a command starts with
+backends/windows/
+  src/bin/sandbox-bridge.rs  the process Vanora talks to
+  src/bin/sandbox-broker.rs  the Windows service
+  src/bin/sandbox-runner.rs  starts commands as the sandbox account
+  src/bin/sandbox-provisioner.rs  install, upgrade, uninstall, tool roots
+  src/windows_backend/       accounts, tokens, permissions, firewall, desktop, processes
+  tests/                     Rust integration tests
+  scripts/                   administrator acceptance harnesses
+```
 
-管理员脚本位于 [`backends/windows/scripts`](backends/windows/scripts)，覆盖 service/sidecar 生命周期、随机 private pipe、parent death、broker crash recovery、unauthorized peer、policy hash mismatch、registered tool roots、stdin/CloseStdin、ConPTY resize、timeout/cancel、工具兼容性和无 TCP listener 检查。
+## Documentation
 
-## 当前安全边界
+| Document | Read it to learn |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How a command travels from Vanora to Windows and back, and what happens when something fails. |
+| [SECURITY.md](SECURITY.md) | What the sandbox protects against, what it enforces, and its known limits. |
+| [Windows backend guide](backends/windows/README.md) | Installing, upgrading, tool roots, diagnostics, troubleshooting and tests. |
+| [Windows internals](backends/windows/ARCHITECTURE.md) | The mechanisms behind each guarantee, for people changing the code. |
+| [Network isolation](backends/windows/NETWORK_ISOLATION.md) | The firewall filters and how they are verified. |
+| [Private desktop](backends/windows/DESKTOP_SCOPE.md) | Why each session gets its own window station and desktop. |
+| [Service lifecycle](backends/windows/SCM_LIFECYCLE.md) | Service start, stop, crash recovery and the profile guardian. |
+| [Compatibility](backends/windows/COMPATIBILITY_MATRIX.md) | Which tools and workflows work in the sandbox, and how that is tested. |
+| [Development history](backends/windows/ROADMAP.md) | Phase-by-phase measurements and decisions (in Chinese). |
 
-Windows 当前整体安全声明仍为 `enforcement=partial`。普通 AppContainer 的平台读取授权、对象级 read confinement、MXC provider、LPAC 依赖闭包、profile provider 跨断电原子性和外部 NIC/GPO/provider 组合仍有明确限制。详见 [Windows 可用性报告](SANDBOX_AVAILABILITY_REPORT.md) 和 [项目架构](ARCHITECTURE.md)。
+## License
 
-控制 pipe 和 runner pipe 都使用版本、长度上限、request/sequence/session 绑定；peer identity 来自 OS token；policy 使用 ID + hash；Job、ACL、WFP、desktop、profile 和 recovery 失败均保持 fail-closed。项目不把管理员、SYSTEM、内核漏洞、恶意驱动或完整 VM 隔离纳入第一版威胁模型。
+GNU General Public License, version 3 or (at your option) any later version
+(GPL-3.0-or-later). The full text is in [LICENSE](LICENSE).
 
-## 版本与维护约定
-
-- host client protocol：`1`
-- C ABI：major `1`、minor `0`
-- Windows control protocol：`2`
-- runner IPC protocol：`1`
-
-公共文档应描述当前代码和可验证证据。设计目标、历史阶段和未来路线必须明确标注，不能把 roadmap 或背景对比当作已实现能力。新增或移动文档时，请同时更新本 README 的文档地图，并使用从该文档位置出发的相对链接。
-
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.

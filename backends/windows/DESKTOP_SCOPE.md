@@ -1,52 +1,79 @@
-# Private station / desktop
+# Private window station and desktop
 
-每个 service session 创建独立的、非交互 window station，再在其中创建 private desktop。
-不修改 WinSta0 或共享 service station 的 DACL；clipboard/global atoms 也处于独立 station。
-station 创建后检查 WSF_VISIBLE 必须为 false。broker 不调用 SwitchDesktop。
+Every session gets its own window station with one private desktop in it.
+Commands are console programs, but many of them still load `user32.dll`, and
+anything that does belongs to a window station and a desktop. Sharing those
+between sessions would share the clipboard, the global atom table and the
+windows, which is enough for one session to inject hooks or send window messages
+into another. A private station and desktop per session prevents that.
 
-Creator 获得 READ_CONTROL/WRITE_DAC 以保存和恢复 ACL；participant 获得 station 的
-读取/枚举、私有 clipboard/global-atom 权限与 desktop 的窗口/菜单/消息相关权限，
-没有 journaling、desktop switching、DELETE/WRITE_DAC/WRITE_OWNER；不授予 screen-read。恢复时保留原有 DACL_PROTECTED 控制位。
-同一 account 的多个不互信主体仍须使用独立账户或更强隔离，不能仅依赖这些 UI 对象。
+## What is created
 
-Win32 CreateDesktop 依赖进程 station，并可能关联调用线程。选择 station、恢复进程及
-线程 UI context，以及库内 process creation 共用锁；任何恢复失败都会禁止后续 launch。
-此 API 面向独立 broker/service 进程，其他线程不能绕过它自行 SetProcessWindowStation。
-服务的 CREATE_ONLY 具名创建要求管理员。失败不会回退 WinSta0 或别人的既有对象。
-显式 create_for_current_logon 使用 Windows 自动名称及 CREATE_ONLY，支持单个 logon
-下的非提升兼容场景；这不是服务的自动 fallback。
+- A named, non-interactive window station, created with `CREATE_ONLY` so it can
+  never be an existing object someone else owns. After creation the broker
+  checks that `WSF_VISIBLE` reads back as false.
+- A desktop inside that station.
 
-日志/恢复 metadata 保存 station 名称、desktop 名称和两个原始 DACL；恢复拒绝无有效
-owned-station binding 的 descriptor。正常结束时关闭 desktop/station，自有对象引用归零
-后由 Windows 回收。已有句柄持有者与长期 provisioning 仍需各自生命周期管理。
+The interactive station `WinSta0` is never modified, and the broker never calls
+`SwitchDesktop`. The runner and every command it starts are launched with
+`station\desktop` as their desktop.
 
-## Token 与原生结果
+## Who may use them
 
-AppContainerToken 仅移除 base 特权，不添加 legacy custom restricting SIDs；其句柄不
-公开，只能通过必填 package identity 的 launch API 使用。Resume 前回读 source 用户
-和实际 AppContainer SID/属性。传统 RestrictedToken 保留原限制，不自动加入 Everyone。
+The broker keeps `READ_CONTROL` and `WRITE_DAC` so it can save the original
+DACLs and restore them when the session ends. The session's two identities, its
+logon SID and its session SID, get:
 
-运行 `cargo test --locked --test windows_desktop`。当前非提升宿主通过 NETCREDENTIALS_ONLY
-建立 fresh LSA logon ID，保留当前本地身份，不调用网络操作，使用无实际账户密码的占位
-凭据；子 fixture 创建自己的匿名非交互 station。提升环境才执行具名创建路径。
-测试创建并销毁隐藏窗口，确认 station 非交互，才检查 SwitchDesktop 被拒绝。
+| Object | Granted | Withheld |
+| --- | --- | --- |
+| Window station | Enumerate it and its desktops, read attributes, the clipboard, global atoms, `WINSTA_EXITWINDOWS` | Creating desktops, writing attributes, reading the screen, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
+| Desktop | Read and write objects, create windows and menus, hooks on this desktop, enumerate | Journal record and playback, switching desktops, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
 
-| Case | 当前结果 |
-| --- | --- |
-| grant | DACL capture/grant/restore 通过 |
-| recovery | station + leaf 打开、重复对象拒绝通过 |
-| restricted | **unsupported，0xC0000142；GUI 未通过** |
-| appcontainer | USER32 初始化、隐藏窗口创建销毁、CNG、禁止切换通过 |
+`WINSTA_EXITWINDOWS` looks surprising. Without it, `user32` fails to initialize
+under the restricted token (`STATUS_DLL_INIT_FAILED`), so PowerShell and Git Bash
+cannot start. The right applies only to the session's own non-interactive
+station, and the token holds no shutdown privilege.
 
-四个报告位于 target/windows-desktop-*.json。父测试实际调用了标记 ignored 的 child fixture；
-其 ignored 属性只是避免独立误执行。测试成功不代表 restricted GUI 成功。
+The account SID is never granted. It is in every session's token, both as a
+normal and as a restricting SID, so granting it would grant every session. Before
+this was changed, a probe from one session could open another session's station
+with clipboard and atom rights and its desktop with hook, write and window
+creation rights. Now those opens are refused, and so is enumerating another
+session's station.
 
-管理员 named-station、SCM service/session 0、专用 batch 账户的 profile/userenv、完整低盒
-六类 workload、低盒 ConPTY 和 MXC 仍未验证/完成；默认 enforcement 保持 partial。
-# Service session 0 补充观察
+## Thread and process context
 
-真实 SYSTEM service 已通过具名 private station/desktop 创建、专用账户普通 AppContainer
-runner 和顺序 cmd workload；重启恢复后可再次创建并执行。此证据不替代 session 0
-USER32 hidden-window/CNG 的专门测试，也不改变 strict token GUI 的 unsupported 结果。
-SCM profile hive 的 broker-crash 回收已由 guardian 修复，两轮强杀和清理通过；
-session 0 GUI/CNG 和完整工具/网络矩阵仍需验证，见 [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md)。
+`CreateDesktop` uses the calling process's current window station and can tie
+the calling thread to it, so switching stations, restoring the broker's own
+station and thread desktop, and creating a desktop share one lock. If restoring
+the context ever fails, later launches are refused rather than made from an
+unknown context.
+
+The runner is started with the full `station\desktop` name and does not need the
+broker to switch stations, so starting runners does not take that lock. This
+removed up to 16 ms of lock waiting per session under load.
+
+## Why stations are not reused
+
+Creating a station costs about 0.5 ms and a desktop about 0.2 ms, against tens to
+hundreds of milliseconds for a whole session. Reusing them would save less than
+a millisecond, while handing a station to the next session would carry over
+clipboard contents and atoms that cannot be reliably cleared. They are created
+per session and closed when it ends; Windows deletes them once the last handle is
+gone.
+
+## Recovery
+
+The recovery journal records the station name, the desktop name and both
+original DACLs. A restarted broker reopens them, restores the descriptors and
+closes them. A restore keeps the `DACL_PROTECTED` flag and is refused for a
+descriptor that is not bound to a station the broker created.
+
+## Tests
+
+`cargo test --locked --test windows_desktop` creates private stations and
+desktops without elevation and checks DACL capture, grant and restore, reopening
+for recovery, and refusal of a duplicate object. That GUI code runs under the
+sandbox's real token is shown by the installed service: PowerShell, .NET,
+`Add-Type` and Git Bash, which all load `user32`, start and exit normally (see
+[COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).

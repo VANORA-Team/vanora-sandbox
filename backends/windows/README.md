@@ -1,71 +1,232 @@
-# Windows Agent Sandbox backend
+# Windows backend guide
 
-Windows backend 是 host-level client 背后的唯一特权 authority。`WindowsControlPipeTransport` 只连接 provisioning 指定的 authenticated named pipe；`WindowsHostTransport` 把高层 profile/tool/run/stdin/resize/terminate/release 映射到 `ControlFrame`/`ControlReplyFrame` 和 per-session runner IPC。SID、ACL、token、WFP、desktop、runner image hash 和 recovery journal 只在 service/broker/coordinator 内部可见。
+This guide is for people who install, operate or develop the sandbox. It covers
+what the installer creates, how to upgrade and remove it, how to let sandboxed
+commands use tools from your profile, how to see what the sandbox is doing, and
+how to run the tests. How the pieces work is described in
+[ARCHITECTURE.md](ARCHITECTURE.md).
 
-`WindowsHostTransport::connect_service` 支持 SCM service 模式；`WindowsHostTransport::connect_sidecar` 启动 `sandbox-broker.exe --sidecar`，使用随机 private pipe、trusted config 和 parent PID。sidecar 默认不启动网络 listener，连接失败或 host close 会杀掉 sidecar，并保留 broker cleanup/recovery 语义。
+## What gets installed
 
-## 文档索引
+`sandbox-provisioner.exe` sets up everything in one elevated run. Vanora's
+`/sandbox install` calls it for you.
 
-### 架构与控制面
+| Item | Details |
+| --- | --- |
+| Account `VanoraSandboxRuntime` | The local account sandboxed commands run as. It gets the right to log on as a batch job. Its password is random and stored only as a machine-scope DPAPI blob. |
+| Account `VanoraSandboxOffline` | Created alongside and recorded in the setup marker; the current service does not use it. |
+| Service `WindowsAgentSandboxBroker` | Runs `sandbox-broker.exe --service` as LocalSystem. Starts at boot, after the Base Filtering Engine (`BFE`), Windows Defender Firewall (`MpsSvc`) and User Profile (`ProfSvc`) services. Restarts after a crash: once after 5 seconds, once after 30 seconds, then gives up until the next day. |
+| Named pipe `\\.\pipe\agent-sandbox-control` | Where the bridge connects. Only the user who ran the install, at medium integrity or higher, may connect. |
+| Folder `C:\ProgramData\Vanora\Sandbox` | Full control for SYSTEM and Administrators only. The sandbox account may read and run the root, `broker\` and `runner\`; `state\` and `temp\` are closed to it. Layout below. |
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md)：Windows service、policy catalog、coordinator、native provider、recovery 和 control pipe 的详细架构。
-- [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md)：整个 workspace 的 host client 主线、service/sidecar 和跨平台边界。
-- [`../../HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md`](../../HOST_LEVEL_CLIENT_IMPLEMENTATION_SPEC.md)：host client API、tool registry、C ABI 和实现边界。
+The broker creates the rest when the first session of a workspace starts:
 
-### 隔离实现专题
+| Item | Details |
+| --- | --- |
+| Group `AgentSandbox-<key>` | One per workspace; the runtime account is a member, and the workspace's write grant names this group. Uninstall removes the grant but leaves the group. |
+| Permissions on the workspace | A write grant for the workspace group, a delete guard on the workspace's parent folder, and a deny-write on `.git`. |
+| Firewall provider and filters | The WFP provider, sublayer and filters for the network plan. They stay installed until the plan changes or the service stops. |
 
-- [`APP_CONTAINER.md`](APP_CONTAINER.md)：普通 AppContainer、LPAC、read isolation、动态 deny 和 runtime staging。
-- [`NETWORK_ISOLATION.md`](NETWORK_ISOLATION.md)：WFP ALE filters、offline/proxy-only、loopback 和网络恢复。
-- [`DESKTOP_SCOPE.md`](DESKTOP_SCOPE.md)：private window station/desktop、participant DACL、GUI 和 ConPTY 范围。
-- [`SCM_LIFECYCLE.md`](SCM_LIFECYCLE.md)：SCM 状态、专用账户、profile guardian、crash recovery 和 cleanup。
+```text
+C:\ProgramData\Vanora\Sandbox\
+  provisioning.json     service configuration: paths, account, pipe, caller SID,
+                        firewall group, policy catalog location
+  broker\               sandbox-broker.exe (the service binary)
+  runner\               sandbox-runner.exe; its SHA-256 is recorded in the setup marker
+  state\
+    setup.json          setup marker: account names, runner hash, firewall rule version
+    policies.json       the policy catalog (see below)
+    password.dpapi      the runtime account's password, encrypted for this machine
+    recovery.json       the recovery journal of open sessions
+    service-state.json  starting / ready / degraded / stopping / stopped
+    quarantine\         files that matched a denied pattern, by session
+  temp\                 one folder per open session, deleted when it ends
+```
 
-### 兼容性与路线
+## Installing, upgrading and removing
 
-- [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)：broker workload 兼容性矩阵和 service-pipe/runner 验收范围。
-- [`ROADMAP.md`](ROADMAP.md)：实现阶段历史、当前状态和后续验证项；当前能力以代码和根目录可用性报告为准。
-- [`../../SANDBOX_AVAILABILITY_REPORT.md`](../../SANDBOX_AVAILABILITY_REPORT.md)：已验证能力、证据和不能宣称的安全边界。
+| Task | From Vanora | By hand, from an elevated prompt |
+| --- | --- | --- |
+| Install | `/sandbox install` | `sandbox-provisioner.exe --install-root C:\ProgramData\Vanora\Sandbox --broker <path>\sandbox-broker.exe --runner <path>\sandbox-runner.exe --workspace <project>` |
+| Upgrade the binaries | `/sandbox upgrade` | `sandbox-provisioner.exe --upgrade --install-root C:\ProgramData\Vanora\Sandbox --broker <path>\sandbox-broker.exe --runner <path>\sandbox-runner.exe` |
+| Rebuild the installation | `/sandbox reinstall` | the install command with `--reinstall` |
+| Remove everything | `/sandbox uninstall` | `sandbox-provisioner.exe --uninstall --install-root C:\ProgramData\Vanora\Sandbox --tool-roots-record <record>` |
 
-## 运行入口
+All paths given to the installer must be absolute.
+
+- **Install** creates the accounts, the folder, the policy for the given
+  workspace and the service, then starts it. `--pipe` and `--service-name`
+  override the defaults.
+- **Upgrade** stops the service, replaces the broker and runner, records the new
+  runner hash, adds environment names that newer versions of the host client
+  send to the policy, sets the service to start at boot (installations from
+  before this change were manual-start), and starts the service again. If the service does not
+  come back, it restores the previous binaries. Accounts, the password, the
+  policy and the recovery state are kept. Upgrade refuses to run while sessions
+  are open; Vanora closes its bridges first.
+- **Reinstall** rebuilds the managed state. Use it to move the sandbox to
+  another workspace: the old workspace's grant, parent guard and `.git` deny are
+  removed. It first stops the service and waits for its runners to exit, which
+  ends running commands, and refuses if the recovery journal still has open
+  sessions afterwards.
+- **Uninstall** stops and deletes the service, revokes the workspace and tool
+  root permissions, and deletes the accounts and the folder. It refuses while
+  the recovery journal still has open sessions; `--force` overrides that, but not
+  while a runner process is still alive. In Vanora, `/sandbox uninstall` also
+  deletes `sandbox.json`.
+
+Vanora's bridge is not installed: Vanora runs it from the build output or the
+packaged binaries. A running bridge locks its own executable, which is why
+Vanora closes all bridges before it rebuilds or upgrades.
+
+## The policy
+
+`state\policies.json` holds the policy the service enforces. The installer
+writes one policy, `workspace`, for the workspace you installed with:
+
+```json
+{
+  "id": "workspace",
+  "allowed_user_sids": ["<your SID>"],
+  "policy": {
+    "workspace": "C:\\work\\project",
+    "readRoots": ["C:\\work\\project", "C:\\Windows"],
+    "writeRoots": ["C:\\work\\project"],
+    "denyRead": [],
+    "denyWrite": ["C:\\work\\project\\.env"],
+    "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
+    "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128,
+                "maxOutputBytes": 67108864, "timeoutMs": 1800000},
+    "environment": {"allow": ["PATH", "PATHEXT", "SYSTEMROOT", "..."]}
+  }
+}
+```
+
+The service reads the catalog at start. To change it, edit the file as an
+administrator and restart the service. Callers can only make a policy stricter:
+narrower read or write roots, a shorter timeout, a smaller output budget,
+offline. They cannot add paths, ports or environment names. A command that asks
+for a timeout longer than `timeoutMs` (30 minutes) is refused.
+
+`denyWrite` and `denyRead` accept exact paths and glob patterns such as
+`C:\work\project\**\*.pem`. `denyWrite` patterns are matched inside the write
+roots, `denyRead` patterns inside the read roots.
+
+## Letting sandboxed commands use your tools
+
+Your user profile grants nothing to the sandbox account, so tools installed
+under `%USERPROFILE%` (Scoop, `.cargo\bin`, pnpm, uv) cannot run in the sandbox
+even when they are on `PATH`. Grant their folders as *tool roots*. You own those
+folders, so this needs no elevation:
 
 ```powershell
-# 构建和运行回归
-cargo test -p windows-agent-sandbox --all-targets
-cargo test --workspace --locked --all-targets
+# Propose folders from your PATH. Prints JSON and changes nothing.
+sandbox-provisioner.exe --suggest-tool-roots `
+  --tool-roots-record $env:USERPROFILE\.vanora\agent\sandbox-tool-roots.json
+
+# Make this list the complete set: grant new folders, revoke ones no longer listed.
+sandbox-provisioner.exe --sync-tool-roots `
+  --tool-roots-record $env:USERPROFILE\.vanora\agent\sandbox-tool-roots.json `
+  --tool-root C:\Users\me\scoop\apps\nodejs --tool-root C:\Users\me\.cargo\bin
+```
+
+In Vanora, `/sandbox suggest` lets you pick from the proposals and saves them in
+`toolRoots`; Vanora syncs them at every start and on `/sandbox sync`.
+
+What a sync does:
+
+- Each tool root gets one inherited read-and-execute entry for the sandbox
+  account. Roots that already have it are skipped, because re-granting would walk
+  the whole tree again.
+- Each folder between your profile and a tool root (for
+  `C:\Users\me\scoop\apps\nodejs`, that is `scoop` and `scoop\apps`) gets a
+  read-attributes entry, without inheritance. It lets path resolution step
+  through the folder, which Node needs before it loads `npm-cli.js`, but does not
+  allow listing it or reading anything in it.
+- Every folder that may hold an entry is recorded before anything changes, so an
+  interrupted sync is finished by the next one, and uninstall can revoke
+  everything.
+- One failing folder does not stop the others; the command exits non-zero and
+  prints the reason.
+
+Some folders are refused: drive roots, network paths, the profiles folder, a
+whole profile, `AppData` and its `Local`, `LocalLow` and `Roaming` children, the
+installation folder, the folder holding the record (Vanora keeps credentials
+there), and folders that are junctions. Grant tool folders only. In particular,
+do not grant `%USERPROFILE%\.cargo` as a whole (`credentials.toml` holds
+registry tokens), or `.ssh`.
+
+How suggestions are chosen:
+
+- Only `PATH` folders under your profile are considered; machine-wide folders
+  are normally readable already.
+- Scoop's `apps\<app>\current` is a junction that moves on every update, so the
+  stable root `apps\<app>` is proposed instead. Scoop shims are followed to the
+  application they point at.
+- If `.cargo\bin` contains `rustup.exe`, the rustup home is proposed too.
+- `WindowsApps` is skipped, because its aliases only work for the user who
+  installed them.
+- Only the folder holding the executable is covered. A launcher that runs
+  something from a parent folder (VS Code's `bin\code.cmd` runs `..\Code.exe`)
+  needs that folder added by hand.
+
+## Seeing what the sandbox does
+
+| Question | Where to look |
+| --- | --- |
+| Is the service ready? | `/sandbox status` or `sc.exe query WindowsAgentSandboxBroker` show whether it runs. A service that fails at start or in a health check stops itself with a nonzero `WIN32_EXIT_CODE`, which `/sandbox status` reports; `state\service-state.json` then says `degraded`, with an error summary. |
+| What is enforced, and which limits apply? | `sandbox-broker.exe --print-security-posture --config <install-root>\provisioning.json` (elevated, read-only). |
+| Are sessions or permission changes left over? | `sandbox-broker.exe --audit-recovery --config ...` (elevated, read-only). |
+| What did the sandbox quarantine? | `state\quarantine\<session>\manifest.tsv` lists each moved file and where it came from. |
+| Where does session time go? | Create `state\phase-timing.enabled` and restart the service. Each phase is appended to `state\phase-timing.log` as tab-separated `<session> <phase> <microseconds>`. Delete the file and restart to turn it off. |
+| Where does a command's time go? | Run the bridge with `SANDBOX_BRIDGE_TIMING=1`; it adds a `timing` line per request: when the spawn was accepted, when the process started, first output, end. |
+
+Reading the installation folder needs administrator rights.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| Vanora says the sandbox is unavailable | The service is not running or not installed. Run `/sandbox status`: it says whether the service is missing, was never started since boot (installations from before automatic start; run `/sandbox upgrade` once), or stopped after an error. Start it with `sc.exe start WindowsAgentSandboxBroker` from an elevated prompt, or run `/sandbox install` if it is missing. After an error, `state\service-state.json` names the failing check. |
+| `git` fails with "detected dubious ownership" | The repository is not trusted. Run `/trust` in Vanora. |
+| `git add` or `git commit` fails with "Permission denied" on `.git` | By design. The agent should ask to run it outside the sandbox; approve it there. |
+| A tool works in your terminal but not in the sandbox ("command not found", `EPERM`) | Its folder is under your profile and not a tool root. Run `/sandbox suggest`. |
+| `npm install`, `git fetch` or a dev server fails with `EACCES` | The policy is offline and does not allow listening. Run the command outside the sandbox. |
+| Your editor or `node` cannot create `.env` while a command runs | The placeholder occupies the name during the command. It disappears when the command ends. |
+| A file you created disappeared | It matched a denied pattern while a sandboxed command ran and was quarantined. It is in `state\quarantine`. |
+| Upgrade fails with "access denied" on `sandbox-bridge.exe` | A bridge is still running. Close Vanora sessions, or wait 30 seconds for idle bridges to exit. |
+
+## Developing
+
+```powershell
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked --all-targets
 ```
 
-管理员 E2E 脚本位于 [`scripts`](scripts)，覆盖 service/sidecar 生命周期、工具兼容性（cmd、PowerShell、Python、Node、npm、Git、GCC、tar、7-Zip）、stdout/stderr/Exit、stdin、resize、timeout/cancel、断开清理、broker crash recovery、policy hash mismatch、unauthorized peer 和无 TCP listener。
+The tests run without elevation. They start real runner processes, create
+private desktops, Job objects, pipes and firewall plans with test SIDs, and
+apply workspace grants in temporary folders.
 
-所有失败路径都 fail-closed；不会回退到当前用户 token，也不会把任意 PATH、workspace root 或 Agent 提供的 Windows 原语提升为 trusted authority。
+The administrator harnesses in [`scripts`](scripts) need an elevated
+PowerShell and an installation that already has its account, password and
+policy (the installer creates those):
 
-Vanora 集成的日常更新通过 `/sandbox upgrade` 调用 `sandbox-provisioner --upgrade`。升级只替换 managed broker/runner、更新 setup marker 中的 runner hash，并在服务启动失败时回滚；账户、DPAPI、policy、capability 和 recovery 状态保持不变。完整重建仍使用 `/sandbox reinstall`。
+| Script | What it does |
+| --- | --- |
+| `windows-service-e2e.ps1` | Installs a service from `-BrokerBinary` for `-ConfigPath`, checks `starting` then `ready`, a clean stop with the stopped marker, and that a killed service process recovers to `ready` after a restart. It refuses an existing service unless `-ResetExisting` is given, and removes the service afterwards unless `-KeepInstalled` is given. Use it on a test machine. |
+| `windows-control-e2e.ps1` | A client over the control pipe: `Hello`, the policy list, a session, two `cmd` commands with events until each exits, release. `-Mode LeaveActive` leaves the session open. |
+| `windows-compatibility-preflight.ps1` | Reports which tools exist, without starting them, to `compatibility-preflight.json` in the current folder. |
+| `windows-compatibility-e2e.ps1` | Runs the compatibility matrix through the service. `-IncludeConPty` adds ConPTY rows. |
+| `windows-service-isolated-e2e.ps1` | Runs the service script (with `-KeepInstalled`), then the control and compatibility scripts against that service, then `cargo test` (skip it with `-SkipRustTests`). The service stays installed afterwards. |
+| `windows-wfp-e2e.ps1` | Firewall filters with throwaway SIDs, and real loopback traffic with a temporary account; writes its reports under `target\`. |
 
-### 用户目录工具根
+The control and compatibility scripts write a JSON report when given
+`-ReportPath`. See [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) for the
+matrix and [ARCHITECTURE.md](ARCHITECTURE.md#code-map) for where things live in
+the code.
 
-snapshot-acl backend 只限制写入，读取按 runtime 账户自身的 ACL 判断。用户 profile 默认只授权 SYSTEM、Administrators 和 profile 所有者，所以安装在 `%USERPROFILE%` 下的工具（Scoop、`.cargo\bin`、pnpm、uv 等）在沙箱内即使出现在 `PATH` 中也无法读取或执行。
-
-用户拥有自己 profile 下目录的 `WRITE_DAC`，修改这些目录的 DACL 不需要管理员权限。因此工具根由 host 以当前用户身份管理，不经过 UAC：
-
-```powershell
-# 让列表成为完整的授权集合：授予新根，撤销不再列出的根
-sandbox-provisioner --sync-tool-roots --tool-roots-record <host 目录>\sandbox-tool-roots.json --tool-root <dir> ...
-# 从当前 PATH 推导候选根，输出 JSON，不修改任何 ACL
-sandbox-provisioner --suggest-tool-roots --tool-roots-record <host 目录>\sandbox-tool-roots.json
-```
-
-`--sync-tool-roots` 为每个根给 runtime 账户添加一条可继承的 `(OI)(CI)(RX)` ACE。修改 ACL 之前，它先把所有可能持有该 ACE 的根写入 `--tool-roots-record`，因此中断的运行由下一次 sync 或 uninstall 完成清理。
-
-- 已经带有该 ACE 的根会被跳过，避免每次 sync 都把继承重新传播到目录树中的每个文件。
-- 单个根失败不影响其他根；撤销失败的根保留在记录中，命令以非零状态退出并输出失败原因。
-- 拒绝盘符根、UNC 路径、profiles 目录、整个用户 profile、`AppData` 及其 `Local`/`LocalLow`/`Roaming`、与 managed install root 重叠的路径、与记录所在目录（host 的 agent 目录，保存凭据）重叠的路径，以及本身是 reparse point 的根。解析 junction 后的真实路径也必须通过同样检查。
-- 只授予工具目录：不要授予 `%USERPROFILE%\.cargo` 整体（其中的 `credentials.toml` 保存 registry token）或 `.ssh` 等目录。
-- `--uninstall --tool-roots-record <file>` 在删除 runtime 账户之前撤销记录中的全部授权；撤销失败时 uninstall 中止。
-- 工具根不加入 policy `readRoots`；AppContainer backend 目前不会为它们授予 package SID 读取权限。
-
-`--suggest-tool-roots` 只考虑 `%USERPROFILE%` 下的 `PATH` 目录，机器级目录通常已对 `Users` 可读：
-
-- 每个目录映射为其路径上第一个 junction 的上级目录。Scoop 的 `apps\<app>\current` 是每次更新都会移动的 junction，因此映射为稳定的 `apps\<app>`。
-- 目录中的 Scoop `.shim` 文件按其 `path = "..."` 目标用同样规则映射，所以只在 `scoop\shims` 中出现的应用也会被提出。
-- `.cargo\bin` 中有 `rustup.exe` 时，同时提出 `RUSTUP_HOME`（默认 `%USERPROFILE%\.rustup`）。
-- 跳过 `WindowsApps`（应用执行别名只对安装它的用户有效）、未通过范围检查的目录，以及位于另一个候选目录之内的目录。
-- 只覆盖可执行文件所在目录。启动器引用上级目录（如 VS Code 的 `bin\code.cmd` 运行 `..\Code.exe`）或依赖其他数据目录（如 Scoop 持久化到 `persist` 的 Python 包、uv tool 环境）时，需要手动添加对应目录。
+Two maintenance helpers exist for cleanup after a failed installation:
+`--cleanup-empty-firewall` removes the sandbox's firewall provider when it no
+longer holds any filters, and `--revoke-batch-right <SID>` takes the batch logon
+right away from an account.
