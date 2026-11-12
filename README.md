@@ -1,42 +1,54 @@
 # Vanora Sandbox
 
 Vanora Sandbox is the part of the Vanora coding agent that runs the agent's
-shell commands on Windows. Every `bash` or `powershell` command the agent runs
-executes under a separate, locked-down Windows account instead of your own. The command can build, test and edit your project. It
-cannot read your SSH keys, rewrite your git history, reach the network, or leave
-a process running after it ends, even when the agent has been talked into
-trying.
+shell commands in a sandbox, on Windows and on Linux. Every `bash` (or, on
+Windows, `powershell`) command the agent runs is confined to your project. The
+command can build, test and edit your project. It cannot read your SSH keys,
+rewrite your git history, reach the network, or leave a process running after
+it ends, even when the agent has been talked into trying.
 
-This repository holds the Windows side: a service that does all the privileged
-work, a small process that starts commands, the bridge Vanora talks to, and the
-installer. It also holds a Linux backend, which enforces the same policy with
-unprivileged Linux namespaces instead of a separate account and needs no
-service or installation; see the [Linux backend guide](backends/linux/README.md)
-for its mechanisms and limits. The Vanora side, which decides when to use the
-sandbox and asks you before anything runs outside it, lives in the Vanora
-repository under `packages/coding-agent/src/extensions/sandbox`.
+Both platforms enforce the same policy and speak the same protocol to Vanora,
+with the mechanisms each operating system offers:
+
+| Platform | How a command is confined | Setup |
+| --- | --- | --- |
+| Windows 10, 11, Server (x64) | A separate, locked-down Windows account; a service owns every privileged object (logons, file permissions, firewall filters, desktops, Job objects). | `/sandbox install`, one administrator prompt |
+| Linux 5.12+ (x64; arm64 builds are packaged but untested), including WSL2 | Fresh unprivileged namespaces per command: a read-only view of the system, the project writable, your home folder hidden, no network. No service and no separate account. | `/sandbox install`, no administrator rights |
+| macOS | Not implemented. The backend crate refuses every operation, so nothing runs unsandboxed by mistake. | |
+
+The Vanora side, which decides when to use the sandbox and asks you before
+anything runs outside it, lives in the Vanora repository under
+`packages/coding-agent/src/extensions/sandbox`.
 
 ## What a sandboxed command can and cannot do
 
 | The command tries to... | Result |
 | --- | --- |
 | Create, edit, rename or delete files in the project | Allowed |
-| Run git commands that only read (`status`, `diff`, `log`, `blame`) | Allowed, in folders you trusted |
+| Run git commands that only read (`status`, `diff`, `log`, `blame`) | Allowed (on Windows, in folders you trusted) |
 | Run git commands that write `.git` (`add`, `commit`, `checkout`) | Refused; the agent is told to request running them outside the sandbox, which asks you |
 | Write the project's `.env` | Refused |
-| Write anywhere outside the project, including your user profile | Refused |
-| Read your user profile (`.ssh`, browser data, `.gitconfig`) | Refused |
-| Read folders every local user can read, such as `C:\Windows` or `C:\Program Files` | Allowed |
-| Connect to the network, or listen on a local port | Refused |
+| Write anywhere outside the project, including your home folder | Refused |
+| Read your home folder (`.ssh`, browser data, `.gitconfig`) | Refused |
+| Read system folders, such as `C:\Windows` and `C:\Program Files`, or `/usr` and `/etc` | Allowed, read-only |
+| Connect to the network, or listen on a local port | Refused (on Linux, listening inside the command's own private network works) |
 | Leave a background process running | The process is killed when the command ends |
-| See or touch another sandboxed session's processes, temp files or desktop | Refused (with one exception for Git Bash, see [SECURITY.md](SECURITY.md)) |
+| See or touch another sandboxed session's processes or temp files | Refused (on Windows, with one exception for Git Bash, see [SECURITY.md](SECURITY.md)) |
 
-Reads are limited by the sandbox account's own Windows permissions, not by a
-list of allowed folders. Anything a standard local user can read, the sandbox
-can read too. [SECURITY.md](SECURITY.md) explains exactly what is enforced and
-where the limits are.
+Reads are not limited to a list of folders. On Windows they are limited by the
+sandbox account's own permissions: anything a standard local user can read,
+the sandbox can read too. On Linux the sandbox hides your home folder, `/root`,
+`/run`, `/mnt` and `/media`, and everything else you can read stays readable.
+[SECURITY.md](SECURITY.md) explains exactly what is enforced on each platform
+and where the limits are.
 
 ## How it fits together
+
+Vanora starts one bridge per parallel command and talks to it with one JSON
+line per command. The bridge is the same program on both platforms in what it
+accepts and reports; behind it, the platforms differ.
+
+On Windows, a service does the privileged work:
 
 ```text
 Vanora: bash / powershell tool, or a ! command you type
@@ -55,30 +67,51 @@ sandbox-runner.exe      runs as the sandbox account, starts one command at a tim
 your command            bash -c ... or powershell -Command ...
 ```
 
-The first command in a burst of agent activity creates a *session*: a Windows
-logon, a private temp folder, permissions and firewall filters, a desktop and a
-runner. Later commands reuse it, so a short command takes about 60 ms instead of
-300 ms. A session is closed after 30 seconds without a command.
+On Linux, nothing is privileged:
+
+```text
+Vanora: bash tool, or a ! command you type
+   |   one JSON line per command
+   v
+linux-sandbox-bridge    runs as you; kept running between commands; plans the mounts
+   |   socketpair + stdio pipes, per command
+   v
+linux-sandbox-runner    runs as you; creates user, mount, PID, IPC, UTS, cgroup
+   |                    and (offline) network namespaces
+   v
+init (PID 1)            builds the read-only view, starts the command, kills what is left
+   |
+   v
+your command            bash -c ..., your uid, no capabilities, no_new_privs
+```
+
+The first command in a burst of agent activity creates a *session*: a private
+temp folder and home, the policy and the network mode (on Windows also a
+logon, permissions, firewall filters, a desktop and a runner). Later commands
+reuse it, so a short command takes about 60 ms on Windows and about 5 ms on
+Linux. A session is closed after 30 seconds without a command.
 [ARCHITECTURE.md](ARCHITECTURE.md) follows one command through all of this.
 
 ## Using it from Vanora
 
-On Windows, Vanora uses the sandbox automatically once it is installed. The
-status line shows `Sandbox: workspace-write` when it is active.
+Vanora uses the sandbox automatically once it is installed. The status line
+shows `Sandbox: workspace-write` when it is active.
 
-| Command | What it does |
-| --- | --- |
-| `/sandbox install` | Installs the service for the current folder as the workspace. Asks for administrator rights once. When `root` or `sourceRoot` in `sandbox.json` (or `VANORA_SANDBOX_SOURCE_ROOT`) points at a checkout of this repository, it builds the binaries first. |
-| `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. |
-| `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. |
-| `/sandbox reinstall` | Rebuilds the whole installation, for example to move it to another workspace. Running commands are stopped. |
-| `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals. |
-| `/sandbox suggest` | Proposes tool folders under your profile (Scoop, Cargo, pnpm) that sandboxed commands need. |
-| `/sandbox sync` | Applies `toolRoots` after you edit `sandbox.json` by hand. |
-| `/trust` | Trusts the repository so sandboxed git can use it. Vanora also asks once when you open an undecided repository. |
+| Command | Windows | Linux |
+| --- | --- | --- |
+| `/sandbox install` | Installs the service for the current folder as the workspace. Asks for administrator rights once. | Builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
+| `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. | Shows the configuration and re-runs the probe for the current folder, with the reason when commands cannot run. |
+| `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. | Same as install. |
+| `/sandbox reinstall` | Rebuilds the whole installation, for example to move it to another workspace. Running commands are stopped. | Same as install. |
+| `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals. | Deletes `sandbox.json`; there is no service or account. The quarantine is kept. |
+| `/sandbox suggest` | Proposes tool folders under your profile (Scoop, Cargo, pnpm) that sandboxed commands need. | Proposes `PATH` folders under your home folder (`~/.cargo/bin`, `~/.nvm/versions/node/<v>`, `~/.local/bin`) and `~/.rustup` with Cargo. |
+| `/sandbox sync` | Applies `toolRoots` after you edit `sandbox.json` by hand. | Checks `toolRoots`; they apply from the next command. |
+| `/trust` | Trusts the repository so sandboxed git can use it. Vanora also asks once when you open an undecided repository. | Not needed: sandboxed commands keep your user id, so git accepts your repository. |
 
-Start Vanora with `--no-sandbox` to run commands with your own permissions
-instead.
+When `root` or `sourceRoot` in `sandbox.json` (or `VANORA_SANDBOX_SOURCE_ROOT`)
+points at a checkout of this repository, install builds the binaries first;
+otherwise it uses the binaries packaged with Vanora. Start Vanora with
+`--no-sandbox` to run commands with your own permissions instead.
 
 Some commands are refused by design, such as `git commit`. Vanora tells the
 agent to request running such a command outside the sandbox, with a reason;
@@ -89,26 +122,37 @@ that starts the same way for this session, allow it permanently, or refuse. The
 `write` and `edit` tools also ask before changing `.git` or the project's
 `.env`.
 
-Vanora keeps its settings in `%USERPROFILE%\.vanora\agent\sandbox.json`:
+Vanora keeps its settings in `~/.vanora/agent/sandbox.json`
+(`%USERPROFILE%\.vanora\agent\sandbox.json` on Windows):
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Use the sandbox for shell commands. |
 | `mode` | `workspace-write` | `danger-full-access` turns the sandbox off. |
 | `approvalPolicy` | `on-request` | `never` refuses every outside-sandbox request without asking (saved prefixes included) and blocks `write`/`edit` on `.git` and `.env`. |
-| `toolRoots` | `[]` | Folders under your profile whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs`. |
+| `toolRoots` | `[]` | Folders under your home folder whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs` or `~/.cargo/bin`. |
 | `outsidePrefixes` | `[]` | Command prefixes you allowed permanently, such as `git commit`. |
-| `networkAccess` | `false` | Requests network access, but the installed policy is offline, so this has no effect today. |
+| `networkAccess` | `false` | Requests network access. The Windows policy is offline, so this has no effect there; on Linux it takes effect only when the Linux policy file allows the network. |
 
-Tools installed under your profile are invisible to the sandbox account until
-you list their folder in `toolRoots`. This is the most common reason a command
+Tools installed under your home folder are invisible to the sandbox until you
+list their folder in `toolRoots`. This is the most common reason a command
 works outside the sandbox and fails inside it with "command not found" or
-`EPERM`. Run `/sandbox suggest` once after installing.
+`EPERM`. Run `/sandbox suggest` once after installing. On Linux, a tool root
+may not contain your home folder or a credential store: list `~/.cargo/bin`,
+not `~/.cargo`, which holds `credentials.toml`.
+
+On Linux, network access, extra writable folders, `denyRead`/`denyWrite` and
+limits are set in `~/.config/vanora/sandbox/linux-policy.json`; see the
+[Linux backend guide](backends/linux/README.md#configuration).
 
 ## Building and installing by hand
 
-You need Windows 10, 11 or Server (x64), Rust 1.85 or newer, and administrator
-rights for the installation step.
+You need Rust 1.85 or newer.
+
+### Windows
+
+Windows 10, 11 or Server (x64), and administrator rights for the installation
+step.
 
 ```powershell
 cargo build --release --locked -p windows-agent-sandbox `
@@ -126,10 +170,29 @@ This is what `/sandbox install` runs. The
 [Windows backend guide](backends/windows/README.md) covers what the installer
 creates, upgrades, tool roots, diagnostics and troubleshooting.
 
+### Linux
+
+Linux 5.12 or newer with unprivileged user namespaces (on Ubuntu 24.04 and
+newer, see the AppArmor note in the
+[Linux backend guide](backends/linux/README.md#requirements)).
+
+```sh
+cargo build --release --locked -p linux-agent-sandbox \
+  --bin linux-sandbox-bridge --bin linux-sandbox-runner
+
+# Keep both binaries in one folder. This runs a real sandboxed command:
+./target/release/linux-sandbox-bridge --probe --workspace ~/work/my-project
+```
+
+There is nothing to install beyond the two binaries; this is what
+`/sandbox install` runs. The [Linux backend guide](backends/linux/README.md)
+covers the policy file, the bridge, crash recovery, limits and tests.
+
 ## Repository layout
 
 ```text
-src/                         shared types and the host client used by the bridge
+src/                         shared types and the host client used by both bridges
+  lib.rs                     the portable backend contract (SandboxBackend) and policy types
   host_client.rs             sessions, reuse, timeouts and events (SandboxHost)
   environment.rs             the environment a command starts with
 backends/windows/
@@ -147,22 +210,23 @@ backends/linux/
   src/runner.rs, state.rs    namespaces and mounts; sessions, placeholders, recovery
   tests/                     end-to-end tests with real namespaces
   scripts/                   crash, isolation and protocol acceptance harnesses; benchmark
+backends/macos/              placeholder that refuses every operation
 ```
 
 ## Documentation
 
 | Document | Read it to learn |
 | --- | --- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | How a command travels from Vanora to Windows and back, and what happens when something fails. |
-| [SECURITY.md](SECURITY.md) | What the sandbox protects against, what it enforces, and its known limits. |
-| [Windows backend guide](backends/windows/README.md) | Installing, upgrading, tool roots, diagnostics, troubleshooting and tests. |
-| [Linux backend guide](backends/linux/README.md) | The namespace sandbox on Linux: requirements, policy file, bridge, limits and tests. |
-| [Windows internals](backends/windows/ARCHITECTURE.md) | The mechanisms behind each guarantee, for people changing the code. |
-| [Network isolation](backends/windows/NETWORK_ISOLATION.md) | The firewall filters and how they are verified. |
-| [Private desktop](backends/windows/DESKTOP_SCOPE.md) | Why each session gets its own window station and desktop. |
-| [Service lifecycle](backends/windows/SCM_LIFECYCLE.md) | Service start, stop, crash recovery and the profile guardian. |
-| [Compatibility](backends/windows/COMPATIBILITY_MATRIX.md) | Which tools and workflows work in the sandbox, and how that is tested. |
-| [Development history](backends/windows/ROADMAP.md) | Phase-by-phase measurements and decisions (in Chinese). |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How a command travels from Vanora into the sandbox and back on each platform, and what happens when something fails. |
+| [SECURITY.md](SECURITY.md) | What the sandbox protects against, what it enforces on each platform, and its known limits. |
+| [Windows backend guide](backends/windows/README.md) | Installing, upgrading, tool roots, diagnostics, troubleshooting and tests on Windows. |
+| [Windows internals](backends/windows/ARCHITECTURE.md) | The Windows mechanisms behind each guarantee, for people changing the code. |
+| [Network isolation](backends/windows/NETWORK_ISOLATION.md) | The Windows firewall filters and how they are verified. |
+| [Private desktop](backends/windows/DESKTOP_SCOPE.md) | Why each Windows session gets its own window station and desktop. |
+| [Service lifecycle](backends/windows/SCM_LIFECYCLE.md) | Windows service start, stop, crash recovery and the profile guardian. |
+| [Compatibility](backends/windows/COMPATIBILITY_MATRIX.md) | Which tools and workflows work in the Windows sandbox, and how that is tested. |
+| [Development history](backends/windows/ROADMAP.md) | Phase-by-phase measurements and decisions of the Windows backend (in Chinese). |
+| [Linux backend guide](backends/linux/README.md) | How the Linux sandbox works, requirements, the policy file, the bridge, crash recovery, limits, performance and tests. |
 
 ## License
 

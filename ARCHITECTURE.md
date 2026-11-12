@@ -1,41 +1,55 @@
 # How a command runs
 
 This document follows one command from the moment Vanora decides to run it to the
-moment its output comes back, and explains what happens when something fails on
-the way. It describes design and data flow; the Windows mechanisms behind each
-step are in [backends/windows/ARCHITECTURE.md](backends/windows/ARCHITECTURE.md).
+moment its output comes back, on Windows and on Linux, and explains what happens
+when something fails on the way. It describes design and data flow. The
+mechanisms behind each step are in
+[backends/windows/ARCHITECTURE.md](backends/windows/ARCHITECTURE.md) and
+[backends/linux/README.md](backends/linux/README.md).
 
-On Linux there is no broker: `linux-sandbox-bridge` speaks the same protocol
-and builds each command's namespaces itself, without privileges. See
-[backends/linux/README.md](backends/linux/README.md#how-a-command-runs).
+Both platforms share the same front half: Vanora's sandbox extension, a bridge
+process that speaks one JSON-lines protocol, and the host client that composes
+the command's environment and manages sessions. They differ behind the bridge.
+On Windows, a privileged service builds each session from a separate account,
+file permissions and firewall filters. On Linux, nothing is privileged: the
+bridge plans each command's view of the file system and a runner builds it in
+fresh unprivileged namespaces.
 
 ## The pieces
 
-| Piece | Runs as | Job |
-| --- | --- | --- |
-| Vanora sandbox extension | You | Decides whether a command runs in the sandbox, keeps a pool of bridges, asks you before anything runs outside. |
-| `sandbox-bridge.exe` | You | Turns one JSON request line into broker calls and streams events back. Keeps its connection and session between commands. |
-| Host client (`SandboxHost`) | You, inside the bridge | Validates the request, builds the command's environment, creates or reuses a session, enforces the timeout. |
-| `sandbox-broker.exe` | LocalSystem, as a Windows service | Owns every privileged object: the sandbox account's logons, file permissions, firewall filters, desktops, Job objects and the crash-recovery journal. |
-| `sandbox-runner.exe` | The sandbox account | Lives for one session and starts that session's commands, one at a time. |
-| Your command | The sandbox account | `bash -c`, `powershell -Command` or `cmd /d /s /c` with the agent's command text. |
+| Piece | Platform | Runs as | Job |
+| --- | --- | --- | --- |
+| Vanora sandbox extension | Both | You | Decides whether a command runs in the sandbox, keeps a pool of bridges, asks you before anything runs outside. |
+| Host client (`SandboxHost`) | Both | You, inside the bridge | Validates the request, builds the command's environment, creates or reuses a session, enforces the timeout. |
+| `sandbox-bridge.exe` | Windows | You | Turns one JSON request line into broker calls and streams events back. Keeps its connection and session between commands. |
+| `sandbox-broker.exe` | Windows | LocalSystem, as a Windows service | Owns every privileged object: the sandbox account's logons, file permissions, firewall filters, desktops, Job objects and the crash-recovery journal. |
+| `sandbox-runner.exe` | Windows | The sandbox account | Lives for one session and starts that session's commands, one at a time. |
+| `linux-sandbox-bridge` | Linux | You | Turns one JSON request line into a sandboxed command. Holds the session (policy, temp folder, placeholder journal) and plans each command's mounts. |
+| `linux-sandbox-runner` | Linux | You, then inside new namespaces | Lives for one command: creates the namespaces, builds the read-only view as PID 1 of the sandbox, starts the command and kills everything it left. |
+| Your command | Both | Windows: the sandbox account. Linux: your uid inside a user namespace, without capabilities | `bash -c`, `powershell -Command` or `cmd /d /s /c` with the agent's command text. |
 
-The only privileged piece is the broker. Everything on your side of the named
-pipe runs with your own rights and cannot grant itself anything: it can only ask
-for a policy the administrator published, and the broker learns who is asking
-from Windows, by impersonating the client at the other end of the pipe, not by
-trusting anything in the request.
+On Windows the only privileged piece is the broker. Everything on your side of
+the named pipe runs with your own rights and cannot grant itself anything: it
+can only ask for a policy the administrator published, and the broker learns
+who is asking from Windows, by impersonating the client at the other end of the
+pipe, not by trusting anything in the request.
+
+On Linux no piece is privileged. The boundary is the set of namespaces around
+the command: everything the command can see was put there by a mount plan that
+the bridge computed before the command existed, and the command holds no
+capability to change it.
 
 ## The life of a command
 
 ### 1. Vanora picks a bridge
 
-When the agent calls the `bash` or `powershell` tool, the sandbox extension takes
-an idle bridge from its pool, or starts a new one when all are busy. Parallel
-tool calls therefore run in parallel, each in its own session. A bridge is
-started with `--parent-pid <vanora pid>` so that it ends if Vanora dies.
+When the agent calls the `bash` tool (or `powershell`, on Windows), the sandbox
+extension takes an idle bridge from its pool, or starts a new one when all are
+busy. Parallel tool calls therefore run in parallel, each in its own session. A
+bridge is started with `--parent-pid <vanora pid>` so that it ends if Vanora
+dies.
 
-The extension sends one line:
+The extension sends one line. On Windows:
 
 ```json
 {"command":"npm test","cwd":"C:\\work\\project","shell":"bash","profile":"workspace",
@@ -43,20 +57,34 @@ The extension sends one line:
  "network_access":false,"env":{},"git_safe_directories":["C:/work/project","C:/work/project/*"]}
 ```
 
+On Linux the request names the workspace, the folder Vanora runs in, instead of
+the service's pipe:
+
+```json
+{"command":"npm test","cwd":"/home/me/project","workspace":"/home/me/project","shell":"bash",
+ "profile":"workspace","timeout_ms":120000,"network_access":false,"env":{},"git_safe_directories":[]}
+```
+
 `timeout_ms` is sent only when the tool call sets a timeout.
 `git_safe_directories` is filled only when you trusted the repository. It makes
-sandboxed git accept a repository owned by another user (you) without changing
-your git configuration. Vanora always sends `bash` or `powershell` as the shell;
-`cmd` is used only when the `VANORA_SANDBOX_SHELL` variable asks for it.
+sandboxed git accept a repository owned by another user without changing your
+git configuration; on Windows that is always the case, because commands run as
+another account. Vanora sends `bash` or `powershell` as the shell on Windows
+(`cmd` only when the `VANORA_SANDBOX_SHELL` variable asks for it) and `bash` on
+Linux.
 
 ### 2. The bridge prepares the request
 
 The bridge turns the shell name into an argument list (`bash -c <command>`,
 `powershell -NoProfile -NonInteractive -Command <command>`, or
 `cmd /d /s /c <command>`). It keeps only a few environment variables from the
-request (`PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI` and,
-when it points into a granted tool root, `RUSTUP_HOME`) and adds git's
-`safe.directory` settings.
+request and adds git's `safe.directory` settings:
+
+- Windows: `PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI` and,
+  when it points into a granted tool root, `RUSTUP_HOME`.
+- Linux: `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI` and
+  `RUSTUP_HOME`. A shell given as a path counts only by its file name, which
+  must be a registered tool; `powershell` maps to `pwsh` and `cmd` is refused.
 
 The host client then validates the request and composes the environment the
 command starts with. It sets `CI=1`, turns off git's terminal prompts and pager,
@@ -66,9 +94,10 @@ marks npm and Cargo offline when the network is off.
 ### 3. The first command creates a session
 
 If the bridge has no session yet, or the existing one was created for a
-different policy or network mode, the host client asks the broker for a new one.
-The broker builds it in a fixed order and returns it only when every step has
-succeeded:
+different policy or network mode, the host client creates a new one.
+
+**On Windows**, the host client asks the broker, which builds the session in a
+fixed order and returns it only when every step has succeeded:
 
 1. **Check the host**: the account is logged on, the runner file is present and
    the firewall profiles are in a known state. (The setup marker and the
@@ -96,12 +125,30 @@ broker that crashes half way can undo the work when it starts again. If any step
 fails, the completed ones are undone in reverse order and the command does not
 run. Nothing ever falls back to running as you.
 
+**On Linux**, a session is cheap because nothing in it is privileged. The bridge:
+
+1. **Resolves the policy** for the workspace from the user's policy file
+   (`~/.config/vanora/sandbox/linux-policy.json`) and Vanora's `toolRoots`. It
+   refuses a workspace or write root that contains your home folder or the
+   sandbox's state, and a read root that would expose your home folder or a
+   credential store.
+2. **Resolves the roots** through their symbolic links, so every path in a later
+   mount plan is canonical.
+3. **Creates the session folder** under `~/.local/state/vanora/sandbox/sessions`
+   (mode 0700), takes an `flock` on it, and creates the session's `tmp` with
+   `tmp/home` inside. The folder gets its final name only once its lock is
+   held, so recovery never takes a session that is still being created.
+
+The namespaces themselves are created per command (step 5), so the session holds
+no process. If any step fails, the command does not run.
+
 ### 4. Each command is checked before it starts
 
-A session can sit idle between commands while you keep working, so before every
-command the broker first puts back the placeholders that stop the sandbox from
-creating a missing `.env` (step 6 explains why they are removed), and then
-checks that:
+A session can sit idle between commands while you keep working.
+
+**On Windows**, before every command the broker first puts back the
+placeholders that stop the sandbox from creating a missing `.env` (step 6
+explains why they are removed), and then checks that:
 
 - the session is still ready and no command is running in it;
 - the profile guardian and the firewall filters are still in place;
@@ -114,49 +161,91 @@ If anything no longer matches, the broker refuses to start the command. The
 host client then releases that session and tries once more in a fresh one, which
 applies the current state. This is safe because a refused command never ran.
 
-### 5. The runner starts the command
+**On Linux**, nothing can go stale, because every command gets a new view built
+from the current state. Before every command the bridge:
 
-The broker sends the runner a spawn request with the argument list, the working
-directory, the environment and the timeout. The broker adds the session's
-`TEMP`, `HOME`, `USERPROFILE` and `APPDATA`, which point into the session's temp
-folder (it creates `home\AppData\Roaming` and `home\AppData\Local` there if
-needed), and machine variables such as `ProgramData` and `ProgramFiles`.
+- resolves the roots and the working directory again, and refuses a working
+  directory outside them;
+- scans the deny entries: `.git`, exact `denyWrite` paths and, when the policy
+  has any, `denyWrite` patterns across the write roots. A protected path that is
+  a symbolic link refuses the command;
+- puts a placeholder at every missing exact path, or adopts the one another
+  session placed. A placeholder is an empty file created under a temporary
+  name, recorded in the session's journal, marked with an extended attribute
+  naming its session, and only then renamed into place. Leftover placeholders
+  whose session died are removed here;
+- computes the mount plan: hide the home folder, `/root`, `/run`, `/mnt` and
+  `/media`; bind the write roots read-write and the read roots read-only; make
+  `.git`, the deny matches and the placeholders read-only; mask `denyRead`.
 
-The runner checks the request again, starts the process in a Job object, and
-reports `SpawnStarted`. Output is forwarded as it arrives:
+### 5. The command starts
+
+**On Windows**, the broker sends the runner a spawn request with the argument
+list, the working directory, the environment and the timeout. The broker adds
+the session's `TEMP`, `HOME`, `USERPROFILE` and `APPDATA`, which point into the
+session's temp folder (it creates `home\AppData\Roaming` and `home\AppData\Local`
+there if needed), and machine variables such as `ProgramData` and
+`ProgramFiles`. The runner checks the request again, starts the process in a Job
+object, and reports `SpawnStarted`.
+
+**On Linux**, the bridge starts a runner for this command and sends it the
+plan. The bridge adds `HOME=/tmp/home`, `TMPDIR`, `TEMP` and `TMP` (`/tmp`, the
+session's temp folder inside the sandbox), `USER` and `LOGNAME`. The runner:
+
+1. creates user, mount, PID, IPC, UTS and cgroup namespaces, and a network
+   namespace unless the policy allows the network, mapping only your uid and gid;
+2. forks init, PID 1 of the new PID namespace, which binds the whole host tree
+   read-only (`nosuid`, `nodev`), binds the session's temp folder at `/tmp`,
+   applies the plan with every source and target opened without following
+   symbolic links, mounts a fresh `/proc` and a minimal `/dev`, and pivots into
+   the new root;
+3. sets `RLIMIT_NPROC`, `no_new_privs` and a new session keyring, then forks and
+   executes the command and reports `started`.
+
+Output is forwarded as it arrives:
 
 ```text
-runner -> broker:  SpawnStarted, Stdout, Stderr, ..., Exit
-bridge -> Vanora:  {"type":"stdout","data":"..."} ... {"type":"exit","code":0} {"type":"done"}
+Windows runner -> broker:  SpawnStarted, Stdout, Stderr, ..., Exit
+Linux runner   -> bridge:  started, then exited; output on stdout/stderr pipes
+bridge -> Vanora:          {"type":"stdout","data":"..."} ... {"type":"exit","code":0} {"type":"done"}
 ```
 
-The bridge asks the broker for the next event in a loop; each request waits up
-to 500 ms for something to arrive.
+The bridge waits up to 500 ms for each next event.
 
 ### 6. The command ends
 
-When the command's main process exits, the runner kills everything else the
-command started (background jobs, `start /b`, `nohup`, detached Node children)
-and waits for the whole process tree to exit. Only then does it report `Exit`.
+When the command's main process exits, everything else it started (background
+jobs, `start /b`, `nohup`, `setsid`, detached Node children) is killed before
+the end is reported. On Windows the runner kills the Job object's process tree
+and waits for it. On Linux init kills every other process in the PID namespace
+and reaps it, then reports the exit status; when init exits, the kernel tears
+down the namespace.
 
-Before the broker passes that `Exit` on, it does two things:
+Before the end is passed on, two things happen:
 
 - **Quarantine**: files matching a denied pattern (for example `*.pem`, if the
-  policy lists one) that appeared during this command are moved to
-  `state\quarantine\<session>`.
-- **Release placeholders**: the empty hidden `.env` placeholder and its deny are
-  released, so your own tools can create `.env` while the agent is idle. They are
-  taken back before the next command.
+  policy lists one) that appeared during this command are moved to the
+  quarantine folder: `state\quarantine\<session>` on Windows,
+  `~/.local/state/vanora/sandbox/quarantine/<session>` on Linux, with a
+  `manifest.tsv` recording where each came from.
+- **Release placeholders**: the empty `.env` placeholder is released, so your
+  own tools can create `.env` while the agent is idle (on Windows its deny is
+  released with it). It is taken back before the next command. A placeholder
+  another session still holds stays until that session's command ends.
 
 The bridge writes `exit` and then `done`, and goes back to the pool.
 
 ### 7. The session ends
 
 A bridge that receives no request for 30 seconds is closed. Closing it releases
-the session: the broker kills the runner's process tree, deletes the temp
-folder, revokes the session's permissions and closes the desktop. The workspace
-grant and the firewall filters stay, because they only affect the sandbox
-account, which runs nothing between sessions.
+the session.
+
+- On Windows, the broker kills the runner's process tree, deletes the temp
+  folder, revokes the session's permissions and closes the desktop. The
+  workspace grant and the firewall filters stay, because they only affect the
+  sandbox account, which runs nothing between sessions.
+- On Linux, the bridge releases the session's placeholders and deletes the
+  session folder with its temp folder. There is nothing else to revoke.
 
 ## What a session fixes and what each command brings
 
@@ -164,28 +253,34 @@ account, which runs nothing between sessions.
 | --- | --- |
 | Policy (workspace, readable and writable roots, deny lists, limits) | Command text and shell |
 | Network mode | Working directory |
-| Windows logon and its SID | Environment, including git `safe.directory` |
-| Temp folder and `home` | Timeout |
-| Desktop, Job object, runner | |
+| Temp folder and `home` | Environment, including git `safe.directory` |
+| Windows: logon and its SID; desktop, Job object, runner | Timeout |
+| | Linux: a fresh set of namespaces and its mount plan |
 
 Commands in one session share the temp folder and `home`, like commands in one
 terminal. A command with a different network mode gets a different session.
-Different Vanora processes never share a session.
+Different Vanora processes never share a session. On Linux, a change to the
+policy file or to `toolRoots` changes the policy's hash, so the next command
+gets a new session.
 
 ## When something goes wrong
 
 | What happens | What the system does |
 | --- | --- |
-| You press Escape | Vanora sends `{"type":"cancel"}`. The broker kills the command's tree; the session is reused for the next command. |
-| The command exceeds the timeout the tool call set | The runner kills it and the bridge reports `{"type":"timeout"}`. The session is reused. |
-| The command runs longer than the policy allows (30 minutes) | The runner kills it and the bridge reports an `error`. A tool call that asks for a longer timeout is refused up front. |
-| A denied file changed while the session was idle | The command is refused before it starts, and the host client retries once in a new session. |
+| You press Escape | Vanora sends `{"type":"cancel"}`. The command's tree is killed and the bridge reports `exit` with code 1; the session is reused for the next command. |
+| The command exceeds the timeout the tool call set | The command is killed and the bridge reports `{"type":"timeout"}`. The session is reused. |
+| The command runs longer than the policy allows (30 minutes) | The command is killed and the bridge reports an `error`. On Windows, a tool call that asks for a longer timeout is refused up front. |
+| A denied file changed while the session was idle | Windows: the command is refused before it starts, and the host client retries once in a new session. Linux: nothing to do; each command's view is built from the current files. |
 | Vanora is killed | The bridge sees its parent exit, cancels the command, releases the session and exits. |
-| A bridge is killed | The broker sees the pipe close and releases every session that connection owned. |
-| The broker crashes | The runners die with their Job objects. Windows restarts the service, which replays the recovery journal: it restores permissions, removes leftover filters and temp folders, and only then accepts new work. An idle bridge reconnects on its next command. |
-| A step of session creation fails | Completed steps are undone in reverse order and the error is returned. The command does not run. |
+| A bridge is killed | Windows: the broker sees the pipe close and releases every session that connection owned. Linux: the runner sees its control socket close and kills the sandbox; the next bridge to start removes the dead session's folder and placeholders. |
+| The broker crashes (Windows) | The runners die with their Job objects. Windows restarts the service, which replays the recovery journal: it restores permissions, removes leftover filters and temp folders, and only then accepts new work. An idle bridge reconnects on its next command. |
+| The runner or the sandbox's PID 1 is killed (Linux) | The namespace dies with every process in it. The bridge reports `error`, releases the placeholders and serves the next command in the same session. |
+| The operating system crashes | Windows: the broker replays its journal at the next start. Linux: the next bridge start removes stale session folders; a placeholder whose journal was lost is recognized by its marker and removed by the next command that needs the path. |
+| A step of session creation fails | Completed steps are undone and the error is returned. The command does not run. |
 
 ## Who may ask for what
+
+On Windows the broker is a boundary between users:
 
 - **Who**: only the Windows user the installation was provisioned for, at
   medium integrity or higher, can talk to the broker. The broker reads this from
@@ -202,25 +297,44 @@ Different Vanora processes never share a session.
   Session ids are random, and a session is released automatically when the
   connection that created it closes.
 
+On Linux there is no boundary between Vanora and the bridge: both run as you,
+and the bridge holds its sessions in its own process, out of other users' reach.
+The boundary is around the command:
+
+- **Which policy**: your policy file and Vanora's `toolRoots` are the authority.
+  Both live under your home folder, which every sandbox hides, so a command can
+  neither read nor change them. A request can make the policy stricter (offline),
+  never looser.
+- **Which program**: the first argument must be a registered tool name (`bash`,
+  `sh`, `dash`, `zsh`, `git`, `node`, `python3` from the system folders, or one
+  the policy file adds). A path is never an authority.
+
 ## Protocols
 
-All three protocols are local. None of them opens a network port.
+All protocols are local. None of them opens a network port.
 
-| Link | Format |
-| --- | --- |
-| Vanora to bridge | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `pipe_name`, `timeout_ms`, `network_access`, `env`, `git_safe_directories` (the Linux bridge also takes `workspace` and ignores `pipe_name`); `{"type":"cancel"}` cancels, and the cancelled command reports `exit` with code 1. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
-| Bridge to broker | Control protocol version 2: a 4-byte length followed by JSON, at most 1 MiB per frame. The connection starts with `Hello`; requests carry increasing sequence numbers and unique ids. |
-| Broker to runner | Runner IPC version 1, with the same framing. The runner's first frame proves which process it is; both directions use strictly increasing sequences. |
+| Link | Platform | Format |
+| --- | --- | --- |
+| Vanora to bridge | Both | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `timeout_ms`, `network_access`, `env`, `git_safe_directories`, plus `pipe_name` on Windows and `workspace` on Linux; each bridge ignores the other's. `{"type":"cancel"}` cancels, and the cancelled command reports `exit` with code 1. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
+| Bridge to broker | Windows | Control protocol version 2: a 4-byte length followed by JSON, at most 1 MiB per frame. The connection starts with `Hello`; requests carry increasing sequence numbers and unique ids. |
+| Broker to runner | Windows | Runner IPC version 1, with the same framing. The runner's first frame proves which process it is; both directions use strictly increasing sequences. |
+| Bridge to runner | Linux | Runner protocol version 1 over a `SOCK_SEQPACKET` socketpair on descriptor 3: one JSON spec (at most 128 KiB) with the mount plan, program, environment and limits; the runner answers `started`, then `exited` or `error`. Output travels on the command's own stdout and stderr pipes. |
 
-The control messages the bridge uses are `Hello`, `ListPolicies`, `ListTools`,
-`ResolveTool`, `CreateSession`, `Spawn`, `ReadEvent`, `WriteStdin`,
-`CloseStdin`, `Resize`, `Terminate`, `GetStatus` and `ReleaseSession`.
+The control messages the Windows bridge uses are `Hello`, `ListPolicies`,
+`ListTools`, `ResolveTool`, `CreateSession`, `Spawn`, `ReadEvent`, `WriteStdin`,
+`CloseStdin`, `Resize`, `Terminate`, `GetStatus` and `ReleaseSession`. The ways
+the two bridges differ for a client (stdin handling, shells, environment names)
+are listed in the
+[Linux backend guide](backends/linux/README.md#using-the-bridge).
 
 ## Where to go next
 
-- [SECURITY.md](SECURITY.md) for the threat model and the known limits.
+- [SECURITY.md](SECURITY.md) for the threat model and the known limits on each
+  platform.
 - [backends/windows/ARCHITECTURE.md](backends/windows/ARCHITECTURE.md) for the
   Windows mechanisms: tokens, permissions, placeholders, firewall, desktops and
   recovery.
 - [backends/windows/README.md](backends/windows/README.md) to install, operate or
-  test the sandbox.
+  test the Windows sandbox.
+- [backends/linux/README.md](backends/linux/README.md) for the Linux mechanisms,
+  the policy file, crash recovery, performance and tests.

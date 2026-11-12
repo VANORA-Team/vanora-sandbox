@@ -1,9 +1,11 @@
 //! High-level host client for authenticated local sandbox execution.
 //!
-//! The client deliberately contains no Windows authority.  It owns the
-//! agent-facing lifecycle and delegates all privileged work to a transport
-//! supplied by the broker adapter.  This keeps SID, ACL, token, WFP, runner
-//! pipe and recovery details outside the stable API.
+//! The client deliberately contains no platform authority. It owns the
+//! agent-facing lifecycle and delegates all sandboxing to a transport supplied
+//! by the platform backend: the Windows broker adapter, or the Linux backend's
+//! in-process engine. This keeps platform details (SIDs, ACLs, tokens and WFP
+//! filters on Windows; namespaces and mounts on Linux), runner pipes and
+//! recovery outside the stable API.
 
 use crate::{
     BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, LauncherKind, SandboxEvent,
