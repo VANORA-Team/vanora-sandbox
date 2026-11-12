@@ -9,9 +9,12 @@ trying.
 
 This repository holds the Windows side: a service that does all the privileged
 work, a small process that starts commands, the bridge Vanora talks to, and the
-installer. The Vanora side, which decides when to use the sandbox and asks you
-before anything runs outside it, lives in the Vanora repository under
-`packages/coding-agent/src/extensions/sandbox`.
+installer. It also holds a Linux backend, which enforces the same policy with
+unprivileged Linux namespaces instead of a separate account and needs no
+service or installation; see the [Linux backend guide](backends/linux/README.md)
+for its mechanisms and limits. The Vanora side, which decides when to use the
+sandbox and asks you before anything runs outside it, lives in the Vanora
+repository under `packages/coding-agent/src/extensions/sandbox`.
 
 ## What a sandboxed command can and cannot do
 
@@ -137,6 +140,13 @@ backends/windows/
   src/windows_backend/       accounts, tokens, permissions, firewall, desktop, processes
   tests/                     Rust integration tests
   scripts/                   administrator acceptance harnesses
+backends/linux/
+  src/bin/linux-sandbox-bridge.rs  the process Vanora talks to (same protocol)
+  src/bin/linux-sandbox-runner.rs  builds the namespaces and runs one command
+  src/policy.rs, plan.rs     policy file and mount planning
+  src/runner.rs, state.rs    namespaces and mounts; sessions, placeholders, recovery
+  tests/                     end-to-end tests with real namespaces
+  scripts/                   crash, isolation and protocol acceptance harnesses; benchmark
 ```
 
 ## Documentation
@@ -146,6 +156,7 @@ backends/windows/
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How a command travels from Vanora to Windows and back, and what happens when something fails. |
 | [SECURITY.md](SECURITY.md) | What the sandbox protects against, what it enforces, and its known limits. |
 | [Windows backend guide](backends/windows/README.md) | Installing, upgrading, tool roots, diagnostics, troubleshooting and tests. |
+| [Linux backend guide](backends/linux/README.md) | The namespace sandbox on Linux: requirements, policy file, bridge, limits and tests. |
 | [Windows internals](backends/windows/ARCHITECTURE.md) | The mechanisms behind each guarantee, for people changing the code. |
 | [Network isolation](backends/windows/NETWORK_ISOLATION.md) | The firewall filters and how they are verified. |
 | [Private desktop](backends/windows/DESKTOP_SCOPE.md) | Why each session gets its own window station and desktop. |

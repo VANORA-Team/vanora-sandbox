@@ -11,8 +11,12 @@ fn main() {
             "capability_protocol_version": BackendCapabilities::PROTOCOL_VERSION,
             "host_client": {
                 "protocol_version": agent_sandbox::host_client::HOST_CLIENT_PROTOCOL_VERSION,
-                "transports": ["authenticated-windows-service-pipe", "authenticated-sidecar-pipe"],
-                "authority": "broker-or-windows-service"
+                "transports": [
+                    "authenticated-windows-service-pipe",
+                    "authenticated-sidecar-pipe",
+                    "linux-in-process-user-namespaces"
+                ],
+                "authority": "broker-or-windows-service-or-linux-user-policy"
             },
             "default": BackendCapabilities::unavailable(
                 BackendKind::Other,

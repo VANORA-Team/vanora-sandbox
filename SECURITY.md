@@ -5,6 +5,10 @@ is enforced, and where the limits are. It is written against the current code.
 Anything that is not enforced is listed under [Known limits](#known-limits)
 rather than left out.
 
+This document covers the Windows backend. The Linux backend enforces the same
+policy with unprivileged namespaces instead of a separate account; its
+mechanisms and limits are in [backends/linux/README.md](backends/linux/README.md).
+
 ## Threat model
 
 The command is untrusted. The agent may have been talked into running something

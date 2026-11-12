@@ -1,0 +1,500 @@
+//! Turns a resolved policy into the runner's mount plan, against the current
+//! state of the file system.
+//!
+//! Symbolic links are resolved here, on the host, so every path in the plan
+//! is canonical. The runner then refuses to follow any symbolic link while it
+//! mounts, so a link a command plants between planning and mounting makes the
+//! next command fail instead of redirecting a mount.
+
+use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, is_same_or_child};
+use crate::spec::MountOp;
+use agent_sandbox_frontend::NetworkMode;
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Lexical write roots paired with their canonical form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots {
+    pub write: Vec<(PathBuf, PathBuf)>,
+    pub workspace: PathBuf,
+}
+
+impl Roots {
+    pub fn resolve(policy: &ResolvedPolicy, host: &HostContext) -> Result<Self, String> {
+        let mut write = Vec::new();
+        for root in ResolvedPolicy::paths(&policy.policy.write_roots) {
+            let canonical = std::fs::canonicalize(&root)
+                .map_err(|error| format!("write root {} is not usable: {error}", root.display()))?;
+            if !canonical.is_dir() {
+                return Err(format!("write root {} is not a folder", root.display()));
+            }
+            // The policy checked the lexical path; a symbolic link must not
+            // turn the root into the home or state folder.
+            for (forbidden, label) in [
+                (&host.home, "home folder"),
+                (&host.state_dir, "sandbox state folder"),
+            ] {
+                if is_same_or_child(forbidden, &canonical) || canonical == Path::new("/") {
+                    return Err(format!(
+                        "write root {} resolves to {}, which contains the {label}",
+                        root.display(),
+                        canonical.display()
+                    ));
+                }
+            }
+            write.push((root, canonical));
+        }
+        let workspace_lexical = policy.workspace();
+        let workspace = write
+            .iter()
+            .find(|(lexical, _)| *lexical == workspace_lexical)
+            .map(|(_, canonical)| canonical.clone())
+            .ok_or("the workspace is not a write root")?;
+        Ok(Self { write, workspace })
+    }
+
+    /// Moves a lexical path below a write root onto the root's canonical
+    /// path. Other paths are returned unchanged.
+    pub fn rebase(&self, path: &Path) -> PathBuf {
+        self.write
+            .iter()
+            .filter(|(lexical, _)| path.starts_with(lexical))
+            .max_by_key(|(lexical, _)| lexical.components().count())
+            .map(|(lexical, canonical)| canonical.join(path.strip_prefix(lexical).expect("prefix")))
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
+    /// A path a command may set as its working directory, in canonical form.
+    pub fn working_directory(
+        &self,
+        policy: &ResolvedPolicy,
+        cwd: &Path,
+    ) -> Result<PathBuf, String> {
+        let canonical = std::fs::canonicalize(cwd)
+            .map_err(|error| format!("cwd {} is not usable: {error}", cwd.display()))?;
+        if !canonical.is_dir() {
+            return Err(format!("cwd {} is not a folder", cwd.display()));
+        }
+        let visible = self
+            .write
+            .iter()
+            .any(|(_, root)| canonical.starts_with(root))
+            || ResolvedPolicy::paths(&policy.policy.read_roots)
+                .iter()
+                .filter_map(|root| std::fs::canonicalize(root).ok())
+                .any(|root| canonical.starts_with(root));
+        if !visible {
+            return Err(format!(
+                "cwd {} is outside the workspace and the policy's roots",
+                cwd.display()
+            ));
+        }
+        Ok(canonical)
+    }
+}
+
+/// The `denyWrite` entries as they are on disk right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DenyScan {
+    /// Existing objects that get a read-only bind.
+    pub existing: Vec<PathBuf>,
+    /// Missing exact paths whose parent folder exists: they get a
+    /// placeholder while a command runs.
+    pub placeable: Vec<PathBuf>,
+    /// Missing exact paths without a parent folder: quarantined if a
+    /// command creates them.
+    pub unplaceable: Vec<PathBuf>,
+    /// Existing exact paths (`.git` excluded). One may be another session's
+    /// placeholder, which that session removes when its command ends; the
+    /// placeholder step adopts it so it stays while this command runs.
+    pub existing_exact: Vec<PathBuf>,
+    /// Canonical patterns, matched against canonical paths.
+    pub patterns: Vec<String>,
+}
+
+impl DenyScan {
+    pub fn scan(policy: &ResolvedPolicy, roots: &Roots) -> Result<Self, String> {
+        let mut scan = Self::default();
+        let mut exact = vec![roots.workspace.join(".git")];
+        for deny in ResolvedPolicy::paths(&policy.policy.deny_write) {
+            if is_glob(&deny) {
+                scan.patterns
+                    .push(roots.rebase(&deny).to_string_lossy().into_owned());
+            } else {
+                exact.push(roots.rebase(&deny));
+            }
+        }
+        exact.sort();
+        exact.dedup();
+        for path in exact {
+            let is_git = path == roots.workspace.join(".git");
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "protected path {} is a symbolic link; replace it with a file or folder",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {
+                    if !is_git {
+                        scan.existing_exact.push(path.clone());
+                    }
+                    scan.existing.push(path);
+                }
+                // Without a repository there is nothing to keep read-only.
+                Err(error) if error.kind() == ErrorKind::NotFound && is_git => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let parent_exists = path
+                        .parent()
+                        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+                        .is_some_and(|metadata| metadata.is_dir());
+                    if parent_exists {
+                        scan.placeable.push(path);
+                    } else {
+                        scan.unplaceable.push(path);
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("cannot inspect {}: {error}", path.display()));
+                }
+            }
+        }
+        if !scan.patterns.is_empty() {
+            let matches = scan.pattern_matches(roots)?;
+            scan.existing.extend(matches);
+            scan.existing.sort();
+            scan.existing.dedup();
+        }
+        Ok(scan)
+    }
+
+    /// Files and folders below the write roots that match a pattern.
+    /// Symbolic links are neither followed nor reported: a link carries no
+    /// content of its own.
+    pub fn pattern_matches(&self, roots: &Roots) -> Result<BTreeSet<PathBuf>, String> {
+        let mut found = BTreeSet::new();
+        if self.patterns.is_empty() {
+            return Ok(found);
+        }
+        let mut pending: Vec<PathBuf> = roots.write.iter().map(|(_, root)| root.clone()).collect();
+        while let Some(dir) = pending.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => continue,
+                Err(error) => return Err(format!("cannot list {}: {error}", dir.display())),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let text = path.to_string_lossy();
+                if self
+                    .patterns
+                    .iter()
+                    .any(|pattern| glob_match(pattern, &text))
+                {
+                    found.insert(path.clone());
+                }
+                if file_type.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Objects a command created that the policy denies: new pattern
+    /// matches, and exact paths that could get no placeholder.
+    pub fn created_since(&self, roots: &Roots) -> Result<Vec<PathBuf>, String> {
+        let before: BTreeSet<&PathBuf> = self.existing.iter().collect();
+        let mut created: Vec<PathBuf> = self
+            .pattern_matches(roots)?
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .collect();
+        for path in &self.unplaceable {
+            if std::fs::symlink_metadata(path).is_ok() {
+                created.push(path.clone());
+            }
+        }
+        // A folder that is moved away takes its contents with it.
+        created.sort();
+        let mut outermost: Vec<PathBuf> = Vec::new();
+        for path in created {
+            if !outermost.iter().any(|parent| path.starts_with(parent)) {
+                outermost.push(path);
+            }
+        }
+        Ok(outermost)
+    }
+}
+
+/// The mount plan for one command, in the order the runner applies it:
+/// hidden folders, binds (parents first), read-only protections, then
+/// `denyRead` masks, which win over everything before them.
+pub fn plan_mounts(
+    policy: &ResolvedPolicy,
+    roots: &Roots,
+    deny: &DenyScan,
+    network: NetworkMode,
+) -> Result<Vec<MountOp>, String> {
+    let mut hidden: Vec<PathBuf> = Vec::new();
+    for root in &policy.hidden_roots {
+        match canonical_existing(root)? {
+            Some(path) if path.is_dir() => {
+                if path == Path::new("/") {
+                    return Err(format!("hidden root {} resolves to /", root.display()));
+                }
+                hidden.push(path);
+            }
+            _ => {}
+        }
+    }
+    hidden.sort();
+    hidden.dedup();
+    let mut outer_hidden: Vec<PathBuf> = Vec::new();
+    for path in hidden {
+        if !outer_hidden.iter().any(|parent| path.starts_with(parent)) {
+            outer_hidden.push(path);
+        }
+    }
+    let is_hidden = |path: &Path| outer_hidden.iter().any(|root| path.starts_with(root));
+
+    let mut binds: Vec<(PathBuf, bool)> = roots
+        .write
+        .iter()
+        .map(|(_, canonical)| (canonical.clone(), true))
+        .collect();
+    let mut readable = Vec::new();
+    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
+        if let Some(path) = canonical_existing(&root)? {
+            readable.push(path);
+        }
+    }
+    if network == NetworkMode::Unrestricted {
+        // Name resolution needs the resolver configuration, which on many
+        // systems is a link into /run.
+        for file in ["/etc/resolv.conf", "/etc/hosts"] {
+            if let Some(path) = canonical_existing(Path::new(file))? {
+                readable.push(path);
+            }
+        }
+    }
+    for path in readable {
+        let covered = binds.iter().any(|(root, _)| path.starts_with(root));
+        if is_hidden(&path) && !covered {
+            binds.push((path, false));
+        }
+    }
+    binds.sort_by(|a, b| {
+        a.0.components()
+            .count()
+            .cmp(&b.0.components().count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    binds.dedup_by(|a, b| a.0 == b.0);
+
+    let mut plan: Vec<MountOp> = outer_hidden
+        .iter()
+        .map(|target| MountOp::Hide {
+            target: target.clone(),
+        })
+        .collect();
+    plan.extend(
+        binds
+            .into_iter()
+            .map(|(path, writable)| MountOp::Bind { path, writable }),
+    );
+    plan.extend(
+        deny.existing
+            .iter()
+            .chain(deny.placeable.iter())
+            .map(|path| MountOp::ReadOnly { path: path.clone() }),
+    );
+    for path in ResolvedPolicy::paths(&policy.policy.deny_read) {
+        let path = roots.rebase(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "denyRead path {} is a symbolic link",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => plan.push(MountOp::Hide { target: path }),
+            Ok(_) => plan.push(MountOp::HideFile { target: path }),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+        }
+    }
+    Ok(plan)
+}
+
+fn canonical_existing(path: &Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        // A root the user cannot read is invisible either way.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(format!("cannot resolve {}: {error}", path.display())),
+    }
+}
+
+#[cfg(all(test, unix))]
+// Tests change one field of a default policy at a time.
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use crate::policy::LinuxPolicyConfig;
+    use std::fs;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("vanora-plan-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup(config: LinuxPolicyConfig) -> (Temp, ResolvedPolicy, Roots) {
+        let temp = Temp::new();
+        let home = temp.0.join("home/u");
+        let workspace = home.join("proj");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        let host = HostContext {
+            home: home.clone(),
+            runtime_dir: None,
+            state_dir: home.join(".local/state/vanora/sandbox"),
+            protected_files: vec![],
+        };
+        let mut config = config;
+        config.hidden_roots = vec![temp.0.join("home").to_string_lossy().into_owned()];
+        let policy = ResolvedPolicy::resolve(&config, &workspace, &host).unwrap();
+        let roots = Roots::resolve(&policy, &host).unwrap();
+        (temp, policy, roots)
+    }
+
+    #[test]
+    fn plan_hides_home_binds_workspace_and_protects_git_and_env() {
+        let mut config = LinuxPolicyConfig::default();
+        config.read_roots = vec!["~/.cargo/bin".into()];
+        let (temp, policy, roots) = setup(config);
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        let workspace = temp.0.join("home/u/proj");
+        assert_eq!(deny.existing, vec![workspace.join(".git")]);
+        assert_eq!(deny.placeable, vec![workspace.join(".env")]);
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                MountOp::Hide {
+                    target: temp.0.join("home")
+                },
+                MountOp::Bind {
+                    path: workspace.clone(),
+                    writable: true
+                },
+                MountOp::Bind {
+                    path: temp.0.join("home/u/.cargo/bin"),
+                    writable: false
+                },
+                MountOp::ReadOnly {
+                    path: workspace.join(".git")
+                },
+                MountOp::ReadOnly {
+                    path: workspace.join(".env")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn symlinked_protected_paths_fail_closed() {
+        let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
+        let workspace = temp.0.join("home/u/proj");
+        std::os::unix::fs::symlink("/etc/hostname", workspace.join(".env")).unwrap();
+        assert!(
+            DenyScan::scan(&policy, &roots)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+    }
+
+    #[test]
+    fn patterns_report_new_matches_for_quarantine() {
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_write = vec![".env".into(), "*.pem".into(), "missing/.env".into()];
+        let (temp, policy, roots) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+        fs::write(workspace.join("old.pem"), b"x").unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert!(deny.existing.contains(&workspace.join("old.pem")));
+        assert_eq!(deny.unplaceable, vec![workspace.join("missing/.env")]);
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::write(workspace.join("sub/new.pem"), b"x").unwrap();
+        fs::create_dir_all(workspace.join("missing")).unwrap();
+        fs::write(workspace.join("missing/.env"), b"x").unwrap();
+        assert_eq!(
+            deny.created_since(&roots).unwrap(),
+            vec![
+                workspace.join("missing/.env"),
+                workspace.join("sub/new.pem")
+            ]
+        );
+    }
+
+    #[test]
+    fn deny_read_masks_files_and_folders_last() {
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_read = vec!["secrets".into(), "key.txt".into()];
+        let (temp, policy, roots) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+        fs::create_dir_all(workspace.join("secrets")).unwrap();
+        fs::write(workspace.join("key.txt"), b"k").unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        let tail = &plan[plan.len() - 2..];
+        assert_eq!(
+            tail,
+            [
+                MountOp::HideFile {
+                    target: workspace.join("key.txt")
+                },
+                MountOp::Hide {
+                    target: workspace.join("secrets")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn working_directory_must_be_visible() {
+        let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
+        let workspace = temp.0.join("home/u/proj");
+        assert_eq!(
+            roots.working_directory(&policy, &workspace).unwrap(),
+            workspace
+        );
+        assert!(
+            roots
+                .working_directory(&policy, &temp.0.join("home/u"))
+                .is_err()
+        );
+    }
+}

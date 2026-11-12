@@ -1,0 +1,374 @@
+# Linux backend
+
+The Linux backend runs each sandboxed command in fresh, unprivileged Linux
+namespaces. It needs no root, no setuid helper, no service and no installation
+step. The kernel must allow unprivileged user namespaces (see
+[Requirements](#requirements)).
+
+Vanora talks to it through `linux-sandbox-bridge`, which speaks the same
+JSON-lines protocol as the Windows `sandbox-bridge.exe`
+([ARCHITECTURE.md](../../ARCHITECTURE.md#protocols)), so the host drives both
+platforms the same way.
+
+## What a sandboxed command can and cannot do
+
+| The command tries to... | Result |
+| --- | --- |
+| Create, edit, rename or delete files in the project | Allowed |
+| Write `.git` (`git add`, `commit`, `checkout`) | Refused: `.git` is mounted read-only |
+| Write the project's `.env` | Refused, even when it does not exist yet (a placeholder is mounted read-only while the command runs) |
+| Create a file matching a `denyWrite` pattern such as `*.pem` | Moved to quarantine when the command ends |
+| Write anywhere outside the project and its own `/tmp` | Refused: the rest of the file system is read-only |
+| Read your home folder (`~/.ssh`, `~/.aws`, browser data) | Refused: it is hidden behind an empty folder |
+| Read `/root`, `/run` (D-Bus, Docker, Wayland sockets), `/mnt`, `/media` | Refused: hidden the same way. On WSL this hides the Windows drives under `/mnt` |
+| Read `/usr`, `/etc`, `/opt` | Allowed, read-only |
+| Connect to the network or resolve a name | Refused: only a private loopback interface exists |
+| Listen on `127.0.0.1` | Allowed inside the command only; nothing outside can connect |
+| Leave a background process running (`&`, `nohup`, `setsid`) | Killed when the command ends |
+| See or signal your other processes | Refused: the command has its own PID namespace |
+| Gain privileges (`sudo`, set-uid programs, file capabilities) | Refused: `no_new_privs` and `nosuid` mounts |
+| Start more than `maxProcesses` threads | Refused by `RLIMIT_NPROC`, counted inside the sandbox only |
+
+## How a command runs
+
+```text
+Vanora ── one JSON line ──> linux-sandbox-bridge          (runs as you)
+                              │ policy, session, mount plan, placeholders
+                              │ socketpair + stdio pipes
+                              v
+                            linux-sandbox-runner          (monitor, runs as you)
+                              │ unshare: user, mount, PID, IPC, UTS, cgroup [, net]
+                              v
+                            init = PID 1 of the sandbox   (builds the mount tree)
+                              │ fork + exec, no capabilities, no_new_privs
+                              v
+                            bash -c <command>
+```
+
+1. **The bridge decides everything.** It resolves the policy for the
+   workspace, resolves symbolic links, checks `.git` and the `denyWrite`
+   entries, places missing-file placeholders, and computes a literal mount plan
+   (`MountOp`s). The runner executes that plan and makes no policy decision of
+   its own.
+2. **The runner builds the namespaces.** It maps only your own uid and gid
+   into a new user namespace and forks init into the new PID namespace.
+3. **Init builds the file system view**, using the same sequence as
+   bubblewrap:
+   - bind the whole host tree read-only, with `nosuid` and `nodev`;
+   - bind a private `/tmp` and `/var/tmp`;
+   - put empty tmpfs mounts over the hidden folders;
+   - bind the workspace and write roots read-write, and read roots read-only;
+   - mount `.git`, `denyWrite` matches and placeholders read-only;
+   - mask `denyRead` paths;
+   - mount a fresh `/proc` and a minimal `/dev`.
+
+   It then calls `pivot_root` into the new tree and detaches the host tree.
+   Every mount source and target is opened with `RESOLVE_NO_SYMLINKS` and
+   mounted through its `/proc/self/fd` path, so a symbolic link a command
+   plants cannot redirect a later mount.
+4. **Init runs the command and reaps everything.** When the command's main
+   process exits, init kills every other process in the namespace and then
+   reports the exit status. If init dies for any reason, the kernel kills the
+   whole namespace.
+5. **The bridge finishes the command.** It drains stdout and stderr, removes
+   the placeholders, quarantines new `denyWrite` matches, and reports `exit`.
+
+Killing the runner kills the sandbox, because init has
+`PR_SET_PDEATHSIG = SIGKILL`. The runner also kills init when the bridge closes
+its control socket, so a crashed bridge, even one killed with `kill -9`, takes
+its commands with it.
+
+### Sessions
+
+A bridge keeps one session between commands, as on Windows. A session fixes
+the policy and network mode, and owns a private folder that every command sees
+as `/tmp`, with `HOME=/tmp/home` inside it. Commands in one session therefore
+share `/tmp` and `~` like commands in one terminal. Other sessions cannot see
+them. Session folders live in `~/.local/state/vanora/sandbox/sessions/`, mode
+0700, and are deleted when the session is released.
+
+### Crash recovery
+
+Namespaces need no cleanup: the kernel ends a sandbox's processes and mounts
+with it, whichever process dies. What can outlive a crashed bridge is files: a
+session's temp folder and the empty placeholders it placed in the workspace.
+
+- Each session holds an `flock` on its folder. Whenever a bridge starts, it
+  releases every session whose lock is free: it removes the placeholders that
+  session's journal lists and deletes its folder.
+- Every placeholder is created under a temporary name
+  (`.vanora-placeholder-<random>`), recorded in the session's journal, and only
+  then renamed into place. It also carries the extended attribute
+  `user.vanora-sandbox-placeholder` naming its session, as the Windows backend
+  marks its placeholders with an NTFS stream.
+- The journal is replaced atomically but not flushed to disk, which costs
+  nothing when the bridge crashes (the data is already in the page cache) but
+  may lose it when the operating system crashes. A placeholder no journal
+  names is still recognized by its marker: the next command that needs the
+  same path removes it, and any half-created temporary file, when the file is
+  empty, carries the marker, belongs to a session whose lock is free, and is
+  held by no other session.
+
+A file that fails any of those tests is left alone. Your own `.env` (no
+marker), a placeholder someone wrote to (not empty), a placeholder another
+running session holds, and a file with a forged marker are never removed.
+
+| Event | Outcome |
+| --- | --- |
+| The bridge is killed (`kill -9`, `SIGTERM`, a crash) | The runner sees its control socket close and kills the sandbox. The next bridge start releases the session and its placeholders. |
+| The runner's monitor or the sandbox's PID 1 is killed | The namespace dies; the bridge reports `error`, releases the placeholders and serves the next command in the same session. |
+| The host given by `--parent-pid` exits | The bridge cancels the command, releases its session and exits. |
+| The operating system crashes | The next bridge start removes stale session folders; the next command in the workspace removes the orphaned placeholder by its marker. |
+
+## Requirements
+
+- Linux 5.12 or newer (`openat2`, `mount_setattr`; `RLIMIT_NPROC` is counted
+  per user namespace from 5.14).
+- Unprivileged user namespaces:
+  - Debian and older kernels: `sysctl kernel.unprivileged_userns_clone=1`.
+  - Ubuntu 24.04 and newer restrict them through AppArmor. Either set
+    `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, or install a
+    profile for the runner:
+
+    ```text
+    abi <abi/4.0>,
+    include <tunables/global>
+    profile vanora-sandbox-runner /path/to/linux-sandbox-runner flags=(unconfined) {
+      userns,
+    }
+    ```
+- Inside containers, the container runtime must allow nested user namespaces.
+
+`LinuxBackend::capabilities()` probes this once and reports the backend as
+unavailable, with the reason, when the kernel refuses. Nothing ever falls back
+to running a command unsandboxed.
+
+## Building
+
+```sh
+cargo build --release -p linux-agent-sandbox
+# target/release/linux-sandbox-bridge and target/release/linux-sandbox-runner
+```
+
+Keep both binaries in the same folder. The bridge finds the runner next to
+itself; set `VANORA_SANDBOX_RUNNER` to use another path. The binaries carry a
+`linux-` prefix because the Windows crate already builds `sandbox-bridge` and
+`sandbox-runner` in this workspace.
+
+## Using it from Vanora
+
+Vanora's built-in sandbox extension drives the bridge on Linux as it drives
+`sandbox-bridge.exe` on Windows: the agent's `bash` tool and the `!` commands
+you type run in the sandbox, and a command the sandbox refuses by design (such
+as `git commit`, which writes `.git`) runs outside only after you approve it.
+
+| Command | On Linux |
+| --- | --- |
+| `/sandbox install`, `upgrade`, `reinstall` | Builds the bridge and runner from `VANORA_SANDBOX_SOURCE_ROOT` (or verifies the packaged ones against their manifest) and runs `--probe`. No administrator rights. |
+| `/sandbox status` | Re-runs the probe for the current folder and shows the bridge, the writable workspace and the policy file. |
+| `/sandbox suggest`, `sync` | Proposes tool folders from `PATH`; checks `toolRoots`. Changes apply from the next command, because the policy hash changes and the bridge starts a new session. |
+| `/sandbox uninstall` | Forgets the configuration. The quarantine is kept. |
+
+Vanora sends the folder it runs in as `workspace` and its agent folder as
+`VANORA_AGENT_DIR`, so the bridge reads the same `toolRoots`. Package the
+binaries for a Vanora release with `npm run build:sandbox:linux --
+--sandbox-root <this checkout>` in the Vanora repository.
+
+## Checking readiness
+
+```sh
+linux-sandbox-bridge --probe --workspace /home/me/project
+```
+
+prints one JSON line and exits 0 when commands can run. It checks, in order,
+that the kernel allows the namespaces (`stage: "namespaces"`), that the runner
+is next to the bridge (`"runner"`), that the policy resolves for the workspace
+(`"policy"`, which catches a bad read root or a workspace that is the home
+folder), and that a real sandbox can be built and run (`"sandbox"`). The last
+step runs `sh -c 'exit 0'` in a fresh folder under the system temp folder, so
+the project is never touched.
+
+## Using the bridge
+
+```sh
+echo '{"command":"cargo test","cwd":"/home/me/project","timeout_ms":600000}' \
+  | linux-sandbox-bridge --parent-pid $$
+```
+
+The request fields are those of the Windows bridge. On Linux:
+
+| Field | Meaning |
+| --- | --- |
+| `command`, `cwd`, `timeout_ms`, `env`, `git_safe_directories` | As on Windows. `env` passes only `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI` and `RUSTUP_HOME`. |
+| `shell` | `bash` (default), `sh`, `zsh`, `dash`, or `powershell`/`pwsh`, which needs `pwsh` registered under `tools`. A path counts only by its file name. |
+| `workspace` | New and optional: the project folder. Without it, the policy file's `workspace` is used, then `cwd`. |
+| `network_access` | Gets the host network only when the policy file says `"network": "unrestricted"`. |
+| `profile` | Only `workspace` exists. |
+| `pipe_name`, `broker_path`, `trusted_config` | Accepted and ignored; there is no broker. |
+
+The bridge closes the command's stdin right away, so a command that reads stdin
+sees end of file instead of waiting for its timeout.
+
+The events and their order are those of the Windows bridge: `stdout` and
+`stderr` while the command runs, then `exit` with its code (or `error`, or
+`timeout`), with `SANDBOX_BRIDGE_TIMING=1` a `timing` line, and finally `done`.
+A cancelled command reports `exit` with code 1, as the Windows runner does for
+a terminated Job object. A command ended by a signal reports `128 + n`, as a
+shell does. `scripts/protocol-e2e.py` checks all of this. Where the two bridges
+differ:
+
+| Behaviour | Windows `sandbox-bridge.exe` | `linux-sandbox-bridge` |
+| --- | --- | --- |
+| Command's stdin | Left open; a command that reads it waits until its timeout | Closed at once (end of file) |
+| Session authority | Broker service, reconnects once after a broker restart | In-process engine; nothing to reconnect |
+| Default `shell` | `powershell`; `cmd` and `bash` too | `bash`; `powershell` maps to `pwsh`; `cmd` is refused |
+| `env` names passed through | `PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI`, `RUSTUP_HOME` | `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI`, `RUSTUP_HOME` |
+| Workspace | Fixed when the service is provisioned | `workspace` field per request |
+| Readiness check | Service state (`sc.exe query`) | `--probe` |
+
+## Configuration
+
+The policy file is `~/.config/vanora/sandbox/linux-policy.json`
+(`$XDG_CONFIG_HOME` is honoured). Every field is optional. Relative paths are
+resolved against the workspace, and `~/` against your home folder. The file is
+re-read for every new session, and a change gives the next command a new
+session.
+
+```json
+{
+  "readRoots": ["~/.cargo/bin", "~/.rustup", "~/.nvm/versions/node/v22"],
+  "writeRoots": [],
+  "hiddenRoots": ["/home", "/root", "/run", "/mnt", "/media"],
+  "denyRead": [],
+  "denyWrite": [".env", "*.pem"],
+  "network": "offline",
+  "maxProcesses": 4096,
+  "maxOutputBytes": 67108864,
+  "timeoutMs": 1800000,
+  "tools": { "pwsh": "/opt/microsoft/powershell/7/pwsh" }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `workspace` | from the request | Fixes the project folder. |
+| `readRoots` | `[]` | Folders inside hidden folders that commands may read, typically tool installations under your home folder. Vanora's `toolRoots` in `~/.vanora/agent/sandbox.json` (`$VANORA_AGENT_DIR`) are added automatically. A read root may not contain the home folder, the sandbox state folder, Vanora's configuration folder, or a credential store such as `~/.ssh`, `~/.config` or `~/.cargo/credentials.toml`: list `~/.cargo/bin`, not `~/.cargo`. |
+| `writeRoots` | `[]` | Writable folders besides the workspace. None may contain your home folder, the sandbox state folder or this file. |
+| `hiddenRoots` | as above | Folders replaced by an empty read-only folder. Your home folder and `$XDG_RUNTIME_DIR` are always added. |
+| `denyRead` | `[]` | Exact paths masked inside the sandbox. |
+| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. `.git` in the workspace is always protected. |
+| `network` | `offline` | `unrestricted` lets requests with `network_access` use the host network. |
+| `maxProcesses` | 4096 | `RLIMIT_NPROC` inside the sandbox. Linux counts threads, so this is higher than the Windows process limit. |
+| `maxOutputBytes`, `timeoutMs` | 64 MiB, 30 min | The command is ended when it exceeds either. |
+| `environmentAllow` | see `policy.rs` | Replaces the list of variable names a command may receive. |
+| `tools` | `bash sh dash zsh git node python3` from `/usr/local/bin`, `/usr/bin`, `/bin` | Command name to absolute executable. |
+
+Quarantined files go to `~/.local/state/vanora/sandbox/quarantine/<session>/`,
+and `manifest.tsv` there records where each one came from.
+
+## Known limits
+
+- **Commands run with your uid.** Isolation comes from namespaces, not from a
+  separate account. Anything the kernel checks against the uid alone, and that
+  is reachable inside the sandbox, behaves as it does for you.
+- **Reads are limited by hiding folders, not by an allow list.** Everything
+  outside `hiddenRoots` that you can read, the command can read too. Hide
+  folders with sensitive data, or list them under `denyRead`.
+- **Unix sockets outside hidden folders stay connectable.** A read-only mount
+  does not stop `connect()`. The defaults hide `/run`, `/tmp` and your home
+  folder, which hold the usual sockets (Docker, D-Bus, X11, Wayland,
+  ssh-agent). A socket elsewhere needs `hiddenRoots` or `denyRead`.
+- **With the host network, abstract Unix sockets are reachable.** These
+  include X11's `@/tmp/.X11-unix/X0`. Offline sessions have their own network
+  namespace and cannot reach them.
+- **New `denyWrite` pattern matches exist until the command ends.** They are
+  quarantined afterwards, not refused at creation. This is the same as on
+  Windows.
+- **The parent of a workspace under `/tmp` is the session's private `/tmp`.**
+  A command can write there, but the host's `/tmp` is untouched.
+- **No pseudo-terminal.** `tty: true` is refused, and `resize` does nothing.
+- **Placeholder markers need user extended attributes.** On a file system
+  without them, a placeholder is identified by its journal alone, so after an
+  operating system crash one may be left behind as an empty file. ext4, tmpfs
+  and WSL's drvfs (`/mnt/c`) support them.
+- **Tools under hidden folders need a read root.** A tool reached through a
+  symbolic link needs its link target listed, because hidden folders do not
+  keep links.
+
+## Performance
+
+Measured with `scripts/bridge-bench.py`, which follows the Windows ROADMAP
+method. N clients start together, each sends `echo hi` through the bridge, 5
+commands per client (20 for one client), and the first command creates the
+session. Latency runs from the request to the bridge's `done` line. The figures
+are medians of 3 rounds: release build, WSL2 (Linux 6.6) on an AMD Ryzen 9
+7945HX, with a workspace under the home folder and the default policy (`.env`
+placeholder included). All 1,170 commands succeeded.
+
+| Clients | Persistent p50 | p95 | Throughput | One-shot p50 | One-shot throughput |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 5.5 ms | 6.7 ms | 165 cmd/s | 8.9 ms | 103 cmd/s |
+| 5 | 7.1 ms | 13.3 ms | 546 | 11.6 ms | 368 |
+| 10 | 8.7 ms | 15.3 ms | 831 | 13.4 ms | 541 |
+| 20 | 16.6 ms | 23.2 ms | 932 | 25.2 ms | 658 |
+
+With one client, a command spends 4.1 ms building its namespaces and mount
+tree and starting the program, and 1.3 ms running and reporting its end. The
+same `bash -c 'echo hi'` takes 1.2 ms unsandboxed. On real work the cost stays
+at that constant few milliseconds:
+
+| Command | Outside | In the sandbox |
+| --- | --- | --- |
+| `git status` (Vanora repository) | 8.1 ms | 12.2 ms |
+| `node -e 0` | 21.3 ms | 26.0 ms |
+| `tsc --noEmit` (Vanora monorepo) | 3.76 s | 3.94 s (+4.8%) |
+
+Throughput stops growing beyond about 10 clients. The extra time is in
+building the sandbox (4.1 ms at 1 client, 10.5 ms at 20), which is kernel work
+on new mount namespaces. 830 to 930 commands per second is far above what
+parallel agent tool calls produce.
+
+Two fixes came out of these measurements:
+
+- The runner's monitor noticed the end of init only on its next 200 ms poll,
+  while the host waited for it, so every command took at least 200 ms. It now
+  waits on a pidfd for init, which becomes readable the moment init exits.
+  A command dropped from 214 ms to 15.7 ms (one client, before the second fix).
+- The placeholder journal was `fsync`ed twice per command under the
+  machine-wide placeholder lock, which serialized all sessions at about 117
+  commands per second. The journal only has to outlive the bridge process,
+  which page-cache writes do (see `write_journal`), so it is no longer synced;
+  the placeholder marker covers the operating-system crash it no longer does
+  (see [Crash recovery](#crash-recovery)). One client: 15.7 ms to 5.2 ms.
+
+Reproduce with:
+
+```sh
+python3 scripts/bridge-bench.py --bridge target/release/linux-sandbox-bridge \
+  --workspace ~/some-project --mode persistent --out results.jsonl
+```
+
+## Tests
+
+```sh
+cargo test -p linux-agent-sandbox
+```
+
+The unit tests cover policy resolution, mount planning, placeholders (including
+orphans identified by their marker and user files that must survive),
+quarantine and recovery. `tests/linux_sandbox.rs` runs real sandboxes: write
+and read isolation, `.git`/`.env` protection, process-tree cleanup, offline
+networking, timeouts and limits, quarantine, symbolic-link refusal, concurrent
+sessions sharing a placeholder, and the portable `SandboxBackend` contract.
+These tests skip, with a message, when the kernel refuses user namespaces.
+
+Release acceptance harnesses run the release bridge from outside, as Vanora
+does. Each takes the bridge, a workspace under your home folder and a scratch
+`XDG_STATE_HOME`, and exits non-zero on any failure:
+
+| Script | Checks |
+| --- | --- |
+| `scripts/crash-e2e.py <bridge> <workspace> <user-workspace> <state>` | 26 checks: `kill -9` and `SIGTERM` of the bridge, killing the monitor or the sandbox's PID 1, the `--parent-pid` host exiting, and an operating system crash that loses the journal. No process or runner survives, placeholders are removed, and a user's `.env` in another workspace is untouched. |
+| `scripts/isolation-e2e.py <bridge> <workspace> <state> <clients>` | 15 isolation facts per session plus host-side checks, alone or under concurrent load (`20`): writes, `.git`/`.env`, hidden folders, network, processes, escapes, keyring, and other sessions' files and processes. |
+| `scripts/protocol-e2e.py <bridge> <workspace> <state>` | 18 protocol behaviours shared with the Windows bridge. |
+| `scripts/bridge-bench.py` | The performance figures above. |

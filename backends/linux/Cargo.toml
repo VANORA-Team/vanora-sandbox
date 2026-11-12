@@ -3,13 +3,29 @@ name = "linux-agent-sandbox"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Linux backend placeholder for the Agent Sandbox contract"
+description = "Linux backend for the Agent Sandbox contract (unprivileged namespaces)"
 license = "GPL-3.0-or-later"
 
 [lib]
 name = "linux_agent_sandbox"
 path = "src/lib.rs"
 
+# The Windows crate already builds binaries named `sandbox-bridge` and
+# `sandbox-runner` in this workspace, so the Linux ones carry a prefix.
+[[bin]]
+name = "linux-sandbox-bridge"
+path = "src/bin/linux-sandbox-bridge.rs"
+
+[[bin]]
+name = "linux-sandbox-runner"
+path = "src/bin/linux-sandbox-runner.rs"
+
 [dependencies]
 agent-sandbox-frontend = { package = "agent-sandbox", path = "../.." }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.18", features = ["serde", "v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

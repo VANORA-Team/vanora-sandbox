@@ -1,0 +1,548 @@
+//! End-to-end tests: real namespaces, real mounts, real processes.
+//!
+//! They need unprivileged user namespaces and skip (with a message) where the
+//! kernel refuses them, as in some containers.
+#![cfg(target_os = "linux")]
+
+use agent_sandbox_frontend::{
+    CreateSessionRequest, NetworkMode, NetworkPolicy, Policy, PolicySource, ProcessLimits,
+    SandboxBackend, SandboxEvent, SessionConstraints, SpawnRequest,
+};
+use linux_agent_sandbox::policy::{HostContext, LinuxPolicyConfig, ResolvedPolicy};
+use linux_agent_sandbox::{LinuxBackend, LinuxSandbox, LinuxSandboxConfig, namespaces_available};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    root: PathBuf,
+    workspace: PathBuf,
+    config: LinuxSandboxConfig,
+}
+
+impl Fixture {
+    /// A workspace with a repository, outside the home folder (which every
+    /// session hides), and private state.
+    fn new() -> Option<Self> {
+        if let Err(reason) = namespaces_available() {
+            eprintln!("skipping: {reason}");
+            return None;
+        }
+        let root = std::env::temp_dir().join(format!("vanora-linux-it-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(workspace.join("readme.txt"), b"hello\n").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let workspace = root.join("workspace");
+        let config = LinuxSandboxConfig {
+            runner: PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-runner")),
+            state_dir: root.join("state"),
+            policy_file: root.join("policy.json"),
+            vanora_settings: None,
+        };
+        Some(Self {
+            root,
+            workspace,
+            config,
+        })
+    }
+
+    fn policy(&self, text: &str) {
+        fs::write(&self.config.policy_file, text).unwrap();
+    }
+
+    fn engine(&self) -> LinuxSandbox {
+        LinuxSandbox::open(self.config.clone()).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Output {
+    stdout: String,
+    stderr: String,
+    code: Option<u32>,
+    failure: Option<String>,
+}
+
+fn session(engine: &mut LinuxSandbox, fixture: &Fixture, network: NetworkMode) -> uuid::Uuid {
+    let policy = engine.resolve_policy(&fixture.workspace).unwrap();
+    engine.create_session(policy, network).unwrap()
+}
+
+fn run(
+    engine: &mut LinuxSandbox,
+    session: uuid::Uuid,
+    script: &str,
+    cwd: &Path,
+    timeout: Option<Duration>,
+) -> Output {
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    engine
+        .spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), script.into()],
+            cwd,
+            &environment,
+            timeout,
+        )
+        .unwrap();
+    engine.close_stdin(session).unwrap();
+    collect(|| engine.poll_event(session).unwrap())
+}
+
+fn collect(mut next: impl FnMut() -> SandboxEvent) -> Output {
+    let mut output = Output::default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        match next() {
+            SandboxEvent::Stdout { bytes, .. } => {
+                output.stdout.push_str(&String::from_utf8_lossy(&bytes))
+            }
+            SandboxEvent::Stderr { bytes, .. } => {
+                output.stderr.push_str(&String::from_utf8_lossy(&bytes))
+            }
+            SandboxEvent::Exited { code, .. } => {
+                output.code = code;
+                return output;
+            }
+            SandboxEvent::Failed { error, .. } => {
+                output.failure = Some(error.message);
+                return output;
+            }
+            _ => {}
+        }
+    }
+    panic!("workload did not end: {output:?}");
+}
+
+#[test]
+fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        r#"
+        echo made > made.txt && echo workspace-ok
+        echo x > .git/HEAD 2>/dev/null || echo git-refused
+        echo SECRET=1 > .env 2>/dev/null || echo env-refused
+        test -e .env && echo env-placeholder-present
+        for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
+        # This workspace lives under /tmp, so its parent inside the sandbox is
+        # the session's private /tmp: writable, but not the host's folder.
+        touch ../x
+        echo done
+        "#,
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    for expected in [
+        "workspace-ok",
+        "git-refused",
+        "env-refused",
+        "env-placeholder-present",
+        "done",
+    ] {
+        assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
+    }
+    assert!(!out.stdout.contains("wrote"), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("made.txt")).unwrap(),
+        "made\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(
+        !fixture.workspace.join(".env").exists(),
+        "placeholder must be released after the command"
+    );
+    assert!(!fixture.root.join("x").exists());
+    engine.release_session(session).unwrap();
+}
+
+#[test]
+fn home_is_hidden_and_the_session_keeps_its_own_tmp_and_home() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let real_home = engine.host().home.clone();
+    let out = run(
+        &mut engine,
+        session,
+        &format!(
+            "ls -A '{}' | wc -l; echo $HOME; echo kept > /tmp/state; echo cfg > ~/.config-test",
+            real_home.display()
+        ),
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert_eq!(
+        out.stdout.lines().next(),
+        Some("0"),
+        "home must look empty: {out:?}"
+    );
+    assert!(out.stdout.contains("/tmp/home"), "{out:?}");
+    let out = run(
+        &mut engine,
+        session,
+        "cat /tmp/state ~/.config-test",
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.stdout, "kept\ncfg\n", "{out:?}");
+    // Another session sees none of it.
+    let other = self::session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        other,
+        "cat /tmp/state 2>&1 || echo absent",
+        &fixture.workspace,
+        None,
+    );
+    assert!(out.stdout.contains("absent"), "{out:?}");
+    engine.release_all().unwrap();
+    assert_eq!(
+        fs::read_dir(fixture.config.state_dir.join("sessions"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn nothing_outlives_the_command_and_processes_are_private() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let marker = format!("vanora-it-{}", uuid::Uuid::new_v4().simple());
+    let out = run(
+        &mut engine,
+        session,
+        &format!(
+            "(exec -a {marker} sleep 300) & nohup bash -c 'exec -a {marker} sleep 300' >/dev/null 2>&1 & \
+             setsid bash -c 'exec -a {marker} sleep 300' & sleep 0.2; ls /proc | grep -c '^[0-9]'"
+        ),
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let visible: u32 = out.stdout.trim().parse().unwrap();
+    assert!(
+        visible < 10,
+        "the sandbox must see only its own processes: {out:?}"
+    );
+    let leftover = std::process::Command::new("pgrep")
+        .args(["-f", &marker])
+        .output()
+        .unwrap();
+    assert!(
+        leftover.stdout.is_empty(),
+        "background processes survived: {:?}",
+        String::from_utf8_lossy(&leftover.stdout)
+    );
+}
+
+#[test]
+fn offline_sessions_have_only_loopback() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '; (exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null && echo connected",
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.stdout.trim(), "lo", "{out:?}");
+    // The policy caps the request: offline by default even if asked.
+    let policy = engine.resolve_policy(&fixture.workspace).unwrap();
+    assert_eq!(
+        policy.effective_network(Some(NetworkMode::Unrestricted)),
+        NetworkMode::Offline
+    );
+}
+
+#[test]
+fn timeouts_termination_and_limits_end_the_workload() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"maxOutputBytes": 4096, "maxProcesses": 16}"#);
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let started = Instant::now();
+    let out = run(
+        &mut engine,
+        session,
+        "sleep 60",
+        &fixture.workspace,
+        Some(Duration::from_millis(500)),
+    );
+    assert_eq!(
+        out.failure.as_deref(),
+        Some("workload timed out"),
+        "{out:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let out = run(
+        &mut engine,
+        session,
+        "yes | head -c 100000",
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(
+        out.failure.as_deref(),
+        Some("workload exceeded policy maxOutputBytes"),
+        "{out:?}"
+    );
+
+    // maxProcesses plus the runner's monitor and init.
+    let out = run(&mut engine, session, "ulimit -u", &fixture.workspace, None);
+    assert_eq!(
+        out.stdout.trim(),
+        "18",
+        "process limit not applied: {out:?}"
+    );
+
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    engine
+        .spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), "sleep 60".into()],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    engine.terminate(session, "test").unwrap();
+    let out = collect(|| engine.poll_event(session).unwrap());
+    // Exit code 1, as the Windows runner reports for a terminated Job.
+    assert_eq!(
+        (out.code, out.failure.as_deref()),
+        (Some(1), None),
+        "{out:?}"
+    );
+
+    // The session is still usable after all of that.
+    let out = run(&mut engine, session, "echo alive", &fixture.workspace, None);
+    assert_eq!(out.stdout, "alive\n", "{out:?}");
+}
+
+#[test]
+fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"denyWrite": [".env", "*.pem"], "denyRead": ["private"]}"#);
+    fs::write(fixture.workspace.join("old.pem"), b"old").unwrap();
+    fs::create_dir(fixture.workspace.join("private")).unwrap();
+    fs::write(fixture.workspace.join("private/key"), b"k").unwrap();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        "echo x >> old.pem 2>/dev/null || echo old-refused; echo new > new.pem; ls private | wc -l",
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(out.stdout.contains("old-refused"), "{out:?}");
+    assert!(
+        out.stdout.trim_end().ends_with('0'),
+        "denyRead folder must look empty: {out:?}"
+    );
+    assert!(out.stderr.contains("quarantine"), "{out:?}");
+    assert_eq!(fs::read(fixture.workspace.join("old.pem")).unwrap(), b"old");
+    assert!(!fixture.workspace.join("new.pem").exists());
+    assert_eq!(
+        fs::read(fixture.workspace.join("private/key")).unwrap(),
+        b"k"
+    );
+}
+
+#[test]
+fn a_symlinked_protected_path_refuses_the_command() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env")).unwrap();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let error = engine
+        .spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), "true".into()],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.message.contains("symbolic link"), "{error:?}");
+}
+
+#[test]
+fn the_portable_backend_runs_an_inline_policy() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let host = HostContext::from_environment(fixture.config.state_dir.clone(), vec![]).unwrap();
+    let workspace = fixture.workspace.to_string_lossy().into_owned();
+    // The defaults resolve for this workspace; the backend applies the same rules.
+    ResolvedPolicy::resolve(&LinuxPolicyConfig::default(), &fixture.workspace, &host).unwrap();
+    let mut backend = LinuxBackend::new(fixture.config.clone());
+    let capabilities = backend.capabilities();
+    assert_eq!(
+        capabilities.backend,
+        agent_sandbox_frontend::BackendKind::Linux
+    );
+    let session = backend
+        .create_session(CreateSessionRequest {
+            agent_id: "test".into(),
+            policy: PolicySource::Inline(Policy {
+                workspace: workspace.clone(),
+                read_roots: vec![workspace.clone()],
+                write_roots: vec![workspace.clone()],
+                deny_read: vec![],
+                deny_write: vec![format!("{workspace}/.env")],
+                network: NetworkPolicy {
+                    mode: NetworkMode::Offline,
+                    proxy_ports: vec![],
+                    allow_local_binding: true,
+                },
+                process: ProcessLimits {
+                    max_processes: 64,
+                    max_output_bytes: 1 << 20,
+                    timeout_ms: 60_000,
+                    tty: false,
+                },
+                environment_allow: vec!["PATH".into()],
+            }),
+            constraints: SessionConstraints {
+                timeout_ms: Some(30_000),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(session.backend, agent_sandbox_frontend::BackendKind::Linux);
+    let refused = backend.spawn(SpawnRequest {
+        session_id: session.session_id,
+        argv: vec!["bash".into(), "-c".into(), "true".into()],
+        cwd: workspace.clone(),
+        environment: BTreeMap::from([("SECRET_TOKEN".into(), "x".into())]),
+        tty: false,
+    });
+    assert!(refused.is_err(), "unlisted environment must be refused");
+    let refused = backend.spawn(SpawnRequest {
+        session_id: session.session_id,
+        argv: vec!["/usr/bin/bash".into(), "-c".into(), "true".into()],
+        cwd: workspace.clone(),
+        environment: BTreeMap::new(),
+        tty: false,
+    });
+    assert!(refused.is_err(), "a path is not a registered tool");
+    backend
+        .spawn(SpawnRequest {
+            session_id: session.session_id,
+            argv: vec!["bash".into(), "-c".into(), "echo portable; exit 3".into()],
+            cwd: workspace,
+            environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            tty: false,
+        })
+        .unwrap();
+    let out = collect(|| backend.poll_event(session.session_id).unwrap());
+    assert_eq!(out.stdout, "portable\n");
+    assert_eq!(out.code, Some(3));
+    backend.release_session(session.session_id).unwrap();
+}
+
+/// Two sessions in one workspace, as parallel tool calls create: the first
+/// session's `.env` placeholder must survive its command's end while the
+/// second session's command still relies on it.
+#[test]
+fn concurrent_sessions_share_a_placeholder_until_the_last_command_ends() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let first = session(&mut engine, &fixture, NetworkMode::Offline);
+    let second = session(&mut engine, &fixture, NetworkMode::Offline);
+    let bash = engine
+        .session_policy(first)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let env = fixture.workspace.join(".env");
+    let start = |engine: &mut LinuxSandbox, session, script: &str| {
+        engine
+            .spawn(
+                session,
+                &bash,
+                &["bash".into(), "-c".into(), script.into()],
+                &fixture.workspace,
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        engine.close_stdin(session).unwrap();
+    };
+    start(&mut engine, first, "sleep 0.3");
+    assert!(env.exists(), "the first command's placeholder");
+    // Prepared while the placeholder exists: it is adopted, not just seen.
+    start(
+        &mut engine,
+        second,
+        "sleep 1; echo x > .env 2>/dev/null || echo still-refused",
+    );
+    let out = collect(|| engine.poll_event(first).unwrap());
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(
+        env.exists(),
+        "the second command still holds the placeholder"
+    );
+    let out = collect(|| engine.poll_event(second).unwrap());
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(out.stdout.contains("still-refused"), "{out:?}");
+    assert!(!env.exists(), "the last command removes it");
+}

@@ -5,6 +5,10 @@ moment its output comes back, and explains what happens when something fails on
 the way. It describes design and data flow; the Windows mechanisms behind each
 step are in [backends/windows/ARCHITECTURE.md](backends/windows/ARCHITECTURE.md).
 
+On Linux there is no broker: `linux-sandbox-bridge` speaks the same protocol
+and builds each command's namespaces itself, without privileges. See
+[backends/linux/README.md](backends/linux/README.md#how-a-command-runs).
+
 ## The pieces
 
 | Piece | Runs as | Job |
@@ -204,7 +208,7 @@ All three protocols are local. None of them opens a network port.
 
 | Link | Format |
 | --- | --- |
-| Vanora to bridge | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `pipe_name`, `timeout_ms`, `network_access`, `env`, `git_safe_directories`; `{"type":"cancel"}` cancels. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
+| Vanora to bridge | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `pipe_name`, `timeout_ms`, `network_access`, `env`, `git_safe_directories` (the Linux bridge also takes `workspace` and ignores `pipe_name`); `{"type":"cancel"}` cancels, and the cancelled command reports `exit` with code 1. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
 | Bridge to broker | Control protocol version 2: a 4-byte length followed by JSON, at most 1 MiB per frame. The connection starts with `Hello`; requests carry increasing sequence numbers and unique ids. |
 | Broker to runner | Runner IPC version 1, with the same framing. The runner's first frame proves which process it is; both directions use strictly increasing sequences. |
 
