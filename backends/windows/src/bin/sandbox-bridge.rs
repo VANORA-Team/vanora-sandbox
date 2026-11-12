@@ -259,14 +259,19 @@ fn main() {
     // a time, so this normally stays empty.
     let mut queued = VecDeque::new();
     let mut connection: Option<Connection> = None;
+    let mut input_done = false;
     loop {
         let next = match queued.pop_front() {
             Some(next) => next,
+            None if input_done => break,
             None => match input.recv() {
                 Ok(next) => next,
                 Err(_) => break,
             },
         };
+        if matches!(next, Input::Closed) {
+            input_done = true;
+        }
         let state = match next {
             Input::Request(request) => {
                 let state = serve(&mut connection, *request, &input, &mut queued);
@@ -389,10 +394,12 @@ fn stream(
         loop {
             match input.try_recv() {
                 Ok(Input::Cancel) => cancel = true,
-                Ok(Input::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
-                    state = InputState::Closed;
-                    break;
-                }
+                // End of input is handled in order, after any requests queued
+                // before it; the running command continues. Treating it as
+                // the end here dropped those requests.
+                Ok(Input::Closed) => queued.push_back(Input::Closed),
+                // The reader sends `Closed` before it stops.
+                Err(mpsc::TryRecvError::Disconnected) => break,
                 Ok(Input::HostGone) => {
                     state = InputState::Closed;
                     cancel = true;
