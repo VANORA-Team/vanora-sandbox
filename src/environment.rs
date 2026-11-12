@@ -6,6 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Separator between `PATH` entries on the platform the workload runs on.
+pub const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentPolicy {
     pub allow: BTreeSet<String>,
@@ -125,12 +128,20 @@ impl EnvironmentSnapshot {
         }
         let mut path_parts = path_entries.to_vec();
         if let Some(path) = values.get("PATH") {
-            path_parts.extend(path.split(';').map(str::to_owned));
+            path_parts.extend(path.split(PATH_SEPARATOR).map(str::to_owned));
         }
         let mut seen = BTreeSet::new();
-        path_parts.retain(|entry| !entry.is_empty() && seen.insert(entry.to_ascii_lowercase()));
+        path_parts.retain(|entry| {
+            // Windows paths compare case-insensitively; POSIX paths do not.
+            let key = if cfg!(windows) {
+                entry.to_ascii_lowercase()
+            } else {
+                entry.clone()
+            };
+            !entry.is_empty() && seen.insert(key)
+        });
         if !path_parts.is_empty() {
-            values.insert("PATH".into(), path_parts.join(";"));
+            values.insert("PATH".into(), path_parts.join(&PATH_SEPARATOR.to_string()));
         }
         if policy.allows("PATHEXT") {
             let pathext = values
@@ -324,7 +335,10 @@ mod tests {
             &[r"C:\runtime".into()],
         )
         .expect("compose");
-        assert_eq!(values.values()["PATH"], r"C:\runtime;C:\shell");
+        assert_eq!(
+            values.values()["PATH"],
+            format!(r"C:\runtime{PATH_SEPARATOR}C:\shell")
+        );
         assert_eq!(values.values()["TEMP"], r"C:\private");
         assert_eq!(values.values()["PATHEXT"], ".CMD;.BAT;.COM;.EXE");
     }
