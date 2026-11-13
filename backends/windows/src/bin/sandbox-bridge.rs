@@ -45,6 +45,10 @@ struct Request {
     env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     network_access: bool,
+    /// The Linux bridge's read-only session. Refused here: the workspace
+    /// grant is fixed when the service is provisioned.
+    #[serde(default)]
+    read_only: bool,
     profile: Option<String>,
     pipe_name: Option<String>,
     broker_path: Option<String>,
@@ -528,6 +532,9 @@ impl Timing {
 /// Turns a request into the shell command line and run options.
 #[cfg(windows)]
 fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
+    if request.read_only {
+        return Err("read_only is not supported by the Windows sandbox".into());
+    }
     let mut options = RunOptions::new(request.cwd);
     options.timeout = request.timeout_ms.map(Duration::from_millis);
     options.network = Some(if request.network_access {

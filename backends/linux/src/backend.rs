@@ -1065,7 +1065,7 @@ pub fn linux_capabilities() -> BackendCapabilities {
                 guarantee(
                     SecurityDomain::FilesystemWrite,
                     SecurityAssurance::Strong,
-                    "read-only bind of the host tree; workspace and write roots bound writable; .git and denyWrite bound read-only",
+                    "read-only bind of the host tree; workspace and write roots bound writable, or read-only in a read-only session; .git and denyWrite bound read-only",
                     &["new denyWrite pattern matches are quarantined after the command, not refused"],
                 ),
                 guarantee(
@@ -1315,6 +1315,7 @@ fn host_error(error: SandboxError) -> HostError {
 pub struct LinuxHostTransport {
     engine: LinuxSandbox,
     workspace: PathBuf,
+    read_only: bool,
 }
 
 impl LinuxHostTransport {
@@ -1325,7 +1326,11 @@ impl LinuxHostTransport {
         if !workspace.is_absolute() {
             return Err(HostError::configuration("workspace must be absolute"));
         }
-        Ok(Self { engine, workspace })
+        Ok(Self {
+            engine,
+            workspace,
+            read_only: false,
+        })
     }
 
     pub fn open(workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
@@ -1334,10 +1339,22 @@ impl LinuxHostTransport {
         Self::new(engine, workspace)
     }
 
+    /// Makes every session of this transport read-only: the workspace and
+    /// the policy's write roots are visible but not writable.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     fn policy(&self) -> Result<ResolvedPolicy, HostError> {
-        self.engine
+        let policy = self
+            .engine
             .resolve_policy(&self.workspace)
-            .map_err(host_error)
+            .map_err(host_error)?;
+        if self.read_only {
+            return policy.read_only().map_err(HostError::configuration);
+        }
+        Ok(policy)
     }
 }
 

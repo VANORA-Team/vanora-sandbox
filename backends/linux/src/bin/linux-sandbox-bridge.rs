@@ -40,6 +40,9 @@ mod bridge {
         env: BTreeMap<String, String>,
         #[serde(default)]
         network_access: bool,
+        /// Nothing on the host is writable, the workspace included.
+        #[serde(default)]
+        pub(super) read_only: bool,
         profile: Option<String>,
         #[serde(default = "default_shell")]
         shell: String,
@@ -183,6 +186,7 @@ mod bridge {
         profile: String,
         workspace: String,
         network_access: bool,
+        read_only: bool,
     }
 
     struct Connection {
@@ -192,8 +196,9 @@ mod bridge {
 
     impl Connection {
         fn open(key: ConnectionKey) -> Result<Self, String> {
-            let transport =
-                LinuxHostTransport::open(&key.workspace).map_err(|error| error.to_string())?;
+            let transport = LinuxHostTransport::open(&key.workspace)
+                .map_err(|error| error.to_string())?
+                .read_only(key.read_only);
             let config = SandboxHostConfig {
                 profile: key.profile.clone(),
                 // The host client keeps the transport mode for diagnostics
@@ -285,6 +290,7 @@ mod bridge {
                 .clone()
                 .unwrap_or_else(|| request.cwd.clone()),
             network_access: request.network_access,
+            read_only: request.read_only,
         };
         let mut timing = Timing::new();
         let (command, options) = match prepare(request) {
@@ -606,6 +612,9 @@ mod probe {
             "ok": true,
             "backend": "linux",
             "policyFile": policy_file,
+            // What a host may rely on. A bridge without `read-only` ignores
+            // the request field and would run the command writable.
+            "features": ["read-only"],
         });
         if let Some(workspace) = workspace {
             let policy = engine
@@ -752,6 +761,12 @@ mod tests {
         assert!(prepare(request(r#"{"command":"dir","cwd":"/w","shell":"cmd"}"#)).is_err());
         let (argv, _) = prepare(request(r#"{"command":"ls","cwd":"/w"}"#)).unwrap();
         assert_eq!(argv[0], "bash");
+    }
+
+    #[test]
+    fn read_only_is_off_unless_requested() {
+        assert!(!request(r#"{"command":"ls","cwd":"/w"}"#).read_only);
+        assert!(request(r#"{"command":"ls","cwd":"/w","read_only":true}"#).read_only);
     }
 
     #[test]

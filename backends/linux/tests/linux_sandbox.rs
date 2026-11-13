@@ -181,6 +181,82 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
 }
 
 #[test]
+fn a_read_only_session_reads_the_workspace_and_writes_only_its_tmp() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let cache = fixture.root.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fixture.policy(&format!(r#"{{"writeRoots":["{}"]}}"#, cache.display()));
+    let mut engine = fixture.engine();
+    let policy = engine
+        .resolve_policy(&fixture.workspace)
+        .unwrap()
+        .read_only()
+        .unwrap();
+    let session = engine.create_session(policy, NetworkMode::Offline).unwrap();
+    let script = format!(
+        r#"
+        cat readme.txt
+        echo made > made.txt 2>/dev/null || echo workspace-refused
+        echo x >> readme.txt 2>/dev/null || echo edit-refused
+        rm readme.txt 2>/dev/null || echo delete-refused
+        mkdir sub 2>/dev/null || echo mkdir-refused
+        echo x > .git/HEAD 2>/dev/null || echo git-refused
+        echo SECRET=1 > .env 2>/dev/null || echo env-refused
+        test -e .env || echo no-env-placeholder
+        touch "{cache}/x" 2>/dev/null || echo write-root-refused
+        for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
+        echo scratch > /tmp/scratch && cat /tmp/scratch
+        echo done
+        "#,
+        cache = cache.display()
+    );
+    let out = run(&mut engine, session, &script, &fixture.workspace, None);
+    assert_eq!(out.code, Some(0), "{out:?}");
+    for expected in [
+        "hello",
+        "workspace-refused",
+        "edit-refused",
+        "delete-refused",
+        "mkdir-refused",
+        "git-refused",
+        "env-refused",
+        "no-env-placeholder",
+        "write-root-refused",
+        "scratch",
+        "done",
+    ] {
+        assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
+    }
+    assert!(!out.stdout.contains("wrote"), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("readme.txt")).unwrap(),
+        "hello\n"
+    );
+    let mut left: Vec<_> = fs::read_dir(&fixture.workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".git", "readme.txt"]);
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+    engine.release_session(session).unwrap();
+
+    // The same workspace is writable again in an ordinary session.
+    let session = self::session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        "echo made > made.txt && echo workspace-ok",
+        &fixture.workspace,
+        None,
+    );
+    assert!(out.stdout.contains("workspace-ok"), "{out:?}");
+    engine.release_session(session).unwrap();
+}
+
+#[test]
 fn home_is_hidden_and_the_session_keeps_its_own_tmp_and_home() {
     let Some(fixture) = Fixture::new() else {
         return;

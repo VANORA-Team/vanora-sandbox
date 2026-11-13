@@ -57,7 +57,8 @@ Vanora ── one JSON line ──> linux-sandbox-bridge          (runs as you)
    - bind the whole host tree read-only, with `nosuid` and `nodev`;
    - bind a private `/tmp` and `/var/tmp`;
    - put empty tmpfs mounts over the hidden folders;
-   - bind the workspace and write roots read-write, and read roots read-only;
+   - bind the workspace and write roots read-write, and read roots read-only
+     (in a read-only session, the workspace read-only and no write roots);
    - mount `.git`, `denyWrite` matches and placeholders read-only;
    - mask `denyRead` paths;
    - mount a fresh `/proc` and a minimal `/dev`.
@@ -188,6 +189,10 @@ folder), and that a real sandbox can be built and run (`"sandbox"`). The last
 step runs `sh -c 'exit 0'` in a fresh folder under the system temp folder, so
 the project is never touched.
 
+A ready bridge also lists its `features`. A host must send `read_only` only to
+a bridge that lists `read-only`: an older bridge ignores the field and runs
+the command with a writable workspace.
+
 ## Using the bridge
 
 ```sh
@@ -203,6 +208,7 @@ The request fields are those of the Windows bridge. On Linux:
 | `shell` | `bash` (default), `sh`, `zsh`, `dash`, or `powershell`/`pwsh`, which needs `pwsh` registered under `tools`. A path counts only by its file name. |
 | `workspace` | New and optional: the project folder. Without it, the policy file's `workspace` is used, then `cwd`. |
 | `network_access` | Gets the host network only when the policy file says `"network": "unrestricted"`. |
+| `read_only` | New and optional. With `true`, the workspace and the policy's `writeRoots` are visible but not writable; the command can write only the session's private `/tmp`. No placeholder is put in the workspace. A change of this field starts a new session. |
 | `profile` | Only `workspace` exists. |
 | `pipe_name`, `broker_path`, `trusted_config` | Accepted and ignored; there is no broker. |
 
@@ -225,6 +231,7 @@ differ:
 | `env` names passed through | `PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI`, `RUSTUP_HOME` | `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI`, `RUSTUP_HOME` |
 | Workspace | Fixed when the service is provisioned | `workspace` field per request |
 | Readiness check | Service state (`sc.exe query`) | `--probe` |
+| `read_only` | Refused with an `error` event | Enforced |
 
 ## Configuration
 
@@ -370,5 +377,5 @@ does. Each takes the bridge, a workspace under your home folder and a scratch
 | --- | --- |
 | `scripts/crash-e2e.py <bridge> <workspace> <user-workspace> <state>` | 26 checks: `kill -9` and `SIGTERM` of the bridge, killing the monitor or the sandbox's PID 1, the `--parent-pid` host exiting, and an operating system crash that loses the journal. No process or runner survives, placeholders are removed, and a user's `.env` in another workspace is untouched. |
 | `scripts/isolation-e2e.py <bridge> <workspace> <state> <clients>` | 15 isolation facts per session plus host-side checks, alone or under concurrent load (`20`): writes, `.git`/`.env`, hidden folders, network, processes, escapes, keyring, and other sessions' files and processes. |
-| `scripts/protocol-e2e.py <bridge> <workspace> <state>` | 18 protocol behaviours shared with the Windows bridge. |
+| `scripts/protocol-e2e.py <bridge> <workspace> <state>` | 19 protocol behaviours: those shared with the Windows bridge, and `read_only`. |
 | `scripts/bridge-bench.py` | The performance figures above. |

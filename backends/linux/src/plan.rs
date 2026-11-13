@@ -16,18 +16,20 @@ use std::path::{Path, PathBuf};
 /// Lexical write roots paired with their canonical form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roots {
+    /// Empty in a read-only session.
     pub write: Vec<(PathBuf, PathBuf)>,
+    /// The canonical workspace. A write root, except in a read-only session.
     pub workspace: PathBuf,
+    workspace_lexical: PathBuf,
 }
 
 impl Roots {
     pub fn resolve(policy: &ResolvedPolicy, host: &HostContext) -> Result<Self, String> {
-        let mut write = Vec::new();
-        for root in ResolvedPolicy::paths(&policy.policy.write_roots) {
-            let canonical = std::fs::canonicalize(&root)
-                .map_err(|error| format!("write root {} is not usable: {error}", root.display()))?;
+        let canonical_root = |root: &Path, kind: &str| -> Result<PathBuf, String> {
+            let canonical = std::fs::canonicalize(root)
+                .map_err(|error| format!("{kind} {} is not usable: {error}", root.display()))?;
             if !canonical.is_dir() {
-                return Err(format!("write root {} is not a folder", root.display()));
+                return Err(format!("{kind} {} is not a folder", root.display()));
             }
             // The policy checked the lexical path; a symbolic link must not
             // turn the root into the home or state folder.
@@ -37,28 +39,43 @@ impl Roots {
             ] {
                 if is_same_or_child(forbidden, &canonical) || canonical == Path::new("/") {
                     return Err(format!(
-                        "write root {} resolves to {}, which contains the {label}",
+                        "{kind} {} resolves to {}, which contains the {label}",
                         root.display(),
                         canonical.display()
                     ));
                 }
             }
+            Ok(canonical)
+        };
+        let mut write = Vec::new();
+        for root in ResolvedPolicy::paths(&policy.policy.write_roots) {
+            let canonical = canonical_root(&root, "write root")?;
             write.push((root, canonical));
         }
         let workspace_lexical = policy.workspace();
-        let workspace = write
+        let workspace = match write
             .iter()
             .find(|(lexical, _)| *lexical == workspace_lexical)
-            .map(|(_, canonical)| canonical.clone())
-            .ok_or("the workspace is not a write root")?;
-        Ok(Self { write, workspace })
+        {
+            Some((_, canonical)) => canonical.clone(),
+            // A read-only session. The workspace is bound over a hidden
+            // folder like a write root, so the same checks apply.
+            None => canonical_root(&workspace_lexical, "workspace")?,
+        };
+        Ok(Self {
+            write,
+            workspace,
+            workspace_lexical,
+        })
     }
 
-    /// Moves a lexical path below a write root onto the root's canonical
-    /// path. Other paths are returned unchanged.
+    /// Moves a lexical path below a write root or the workspace onto the
+    /// root's canonical path. Other paths are returned unchanged.
     pub fn rebase(&self, path: &Path) -> PathBuf {
+        let workspace = (self.workspace_lexical.clone(), self.workspace.clone());
         self.write
             .iter()
+            .chain(std::iter::once(&workspace))
             .filter(|(lexical, _)| path.starts_with(lexical))
             .max_by_key(|(lexical, _)| lexical.components().count())
             .map(|(lexical, canonical)| canonical.join(path.strip_prefix(lexical).expect("prefix")))
@@ -116,6 +133,11 @@ pub struct DenyScan {
 impl DenyScan {
     pub fn scan(policy: &ResolvedPolicy, roots: &Roots) -> Result<Self, String> {
         let mut scan = Self::default();
+        // A read-only session can write nothing on the host, so there is
+        // nothing to protect and no placeholder to put in the workspace.
+        if roots.write.is_empty() {
+            return Ok(scan);
+        }
         let mut exact = vec![roots.workspace.join(".git")];
         for deny in ResolvedPolicy::paths(&policy.policy.deny_write) {
             if is_glob(&deny) {
@@ -273,6 +295,11 @@ pub fn plan_mounts(
         .iter()
         .map(|(_, canonical)| (canonical.clone(), true))
         .collect();
+    // A read-only session binds the workspace too: it may sit below a hidden
+    // folder or below /tmp, which the session's private one covers.
+    if !binds.iter().any(|(root, _)| *root == roots.workspace) {
+        binds.push((roots.workspace.clone(), false));
+    }
     let mut readable = Vec::new();
     for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
         if let Some(path) = canonical_existing(&root)? {
@@ -419,6 +446,52 @@ mod tests {
                 },
                 MountOp::ReadOnly {
                     path: workspace.join(".env")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_only_plan_binds_the_workspace_read_only_and_places_nothing() {
+        let mut config = LinuxPolicyConfig::default();
+        config.read_roots = vec!["~/.cargo/bin".into()];
+        config.deny_read = vec!["secret.txt".into()];
+        let (temp, policy, _) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+        fs::write(workspace.join("secret.txt"), b"x").unwrap();
+        let host = HostContext {
+            home: temp.0.join("home/u"),
+            runtime_dir: None,
+            state_dir: temp.0.join("home/u/.local/state/vanora/sandbox"),
+            protected_files: vec![],
+        };
+        let policy = policy.read_only().unwrap();
+        let roots = Roots::resolve(&policy, &host).unwrap();
+        assert!(roots.write.is_empty());
+        assert_eq!(roots.workspace, workspace);
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert_eq!(deny, DenyScan::default());
+        assert_eq!(
+            roots.working_directory(&policy, &workspace).unwrap(),
+            workspace
+        );
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                MountOp::Hide {
+                    target: temp.0.join("home")
+                },
+                MountOp::Bind {
+                    path: workspace.clone(),
+                    writable: false
+                },
+                MountOp::Bind {
+                    path: temp.0.join("home/u/.cargo/bin"),
+                    writable: false
+                },
+                MountOp::HideFile {
+                    target: workspace.join("secret.txt")
                 },
             ]
         );

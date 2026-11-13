@@ -424,8 +424,11 @@ impl SessionDir {
             self.write_journal()?;
             let name_c =
                 CString::new(name.as_bytes()).map_err(|_| "placeholder name contains NUL")?;
+            // The raw system call: the musl that Rust's musl target links has
+            // no renameat2 wrapper.
             let renamed = unsafe {
-                libc::renameat2(
+                libc::syscall(
+                    libc::SYS_renameat2,
                     dir.as_raw_fd(),
                     temp_c.as_ptr(),
                     dir.as_raw_fd(),

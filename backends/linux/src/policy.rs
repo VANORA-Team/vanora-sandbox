@@ -595,6 +595,20 @@ impl ResolvedPolicy {
         )
     }
 
+    /// The same policy with no write roots: the workspace and the policy's
+    /// other write roots stay visible but read-only. The session's private
+    /// `/tmp` is all a command can write.
+    pub fn read_only(&self) -> Result<Self, String> {
+        let mut policy = self.policy.clone();
+        policy.write_roots.clear();
+        Self::seal(
+            policy,
+            self.hidden_roots.clone(),
+            self.tools.clone(),
+            self.network_ceiling,
+        )
+    }
+
     /// The network a session gets for a requested mode: the request, capped
     /// by the policy. `ProxyOnly` is not implemented and becomes offline.
     pub fn effective_network(&self, requested: Option<NetworkMode>) -> NetworkMode {
@@ -886,6 +900,19 @@ mod tests {
             wider.policy.process.timeout_ms,
             policy.policy.process.timeout_ms
         );
+    }
+
+    #[test]
+    fn read_only_drops_every_write_root_and_changes_the_hash() {
+        let mut config = LinuxPolicyConfig::default();
+        config.write_roots = vec!["/srv/cache".into()];
+        let policy = ResolvedPolicy::resolve(&config, Path::new("/srv/proj"), &host()).unwrap();
+        let read_only = policy.read_only().unwrap();
+        assert!(read_only.policy.write_roots.is_empty());
+        assert_eq!(read_only.policy.workspace, "/srv/proj");
+        assert!(read_only.policy.read_roots.contains(&"/srv/proj".into()));
+        assert_ne!(read_only.hash, policy.hash);
+        assert_eq!(read_only.read_only().unwrap().hash, read_only.hash);
     }
 
     #[test]

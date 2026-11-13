@@ -101,6 +101,7 @@ shows `Sandbox: workspace-write` when it is active.
 | --- | --- | --- |
 | `/sandbox install` | Installs the service for the current folder as the workspace. Asks for administrator rights once. | Builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
 | `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. | Shows the configuration and re-runs the probe for the current folder, with the reason when commands cannot run. |
+| `/sandbox mode` | Sets the mode of the current session: `workspace-write` or `full-access`. `read-only` is refused. | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. |
 | `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. | Same as install. |
 | `/sandbox reinstall` | Rebuilds the whole installation, for example to move it to another workspace. Running commands are stopped. | Same as install. |
 | `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals. | Deletes `sandbox.json`; there is no service or account. The quarantine is kept. |
@@ -128,7 +129,7 @@ Vanora keeps its settings in `~/.vanora/agent/sandbox.json`
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Use the sandbox for shell commands. |
-| `mode` | `workspace-write` | `danger-full-access` turns the sandbox off. |
+| `mode` | `workspace-write` | The default for a session: `workspace-write`, `read-only` (Linux only; nothing on the host is writable) or `danger-full-access`, which turns the sandbox off. `/sandbox mode` changes it for one session. |
 | `approvalPolicy` | `on-request` | `never` refuses every outside-sandbox request without asking (saved prefixes included) and blocks `write`/`edit` on `.git` and `.env`. |
 | `toolRoots` | `[]` | Folders under your home folder whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs` or `~/.cargo/bin`. |
 | `outsidePrefixes` | `[]` | Command prefixes you allowed permanently, such as `git commit`. |

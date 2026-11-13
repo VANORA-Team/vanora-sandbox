@@ -127,6 +127,20 @@ events = [json.loads(line) for line in bridge.stdout]
 check("end of input lets the running command finish", stdout(events) == "finished\n" and kinds(events)[-1] == "done", events)
 check("then the bridge exits 0", bridge.wait(timeout=20) == 0)
 
+# read_only: nothing on the host is writable; the next writable request gets a new session.
+bridge = start()
+probe = "echo x > ro-probe.txt 2>/dev/null && echo wrote || echo refused; echo t > /tmp/t && echo tmp-ok"
+send(bridge, req(probe, read_only=True))
+read_only = stdout(until_done(bridge))
+send(bridge, req(probe))
+writable = stdout(until_done(bridge))
+finish(bridge)
+created = os.path.exists(os.path.join(workspace, "ro-probe.txt"))
+if created:
+    os.remove(os.path.join(workspace, "ro-probe.txt"))
+check("read_only refuses workspace writes but keeps /tmp; a writable request follows in a new session",
+      read_only == "refused\ntmp-ok\n" and writable == "wrote\ntmp-ok\n" and created, [read_only, writable])
+
 # The host stops reading: the bridge cancels and exits.
 bridge = start()
 send(bridge, req("exec -a vanora-protocol-marker bash -c 'while :; do echo flood; done'"))
