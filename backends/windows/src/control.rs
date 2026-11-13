@@ -18,6 +18,14 @@ use crate::policy_catalog::{
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
 
+/// The broker accepts `read_only` in [`SessionConstraints`].
+pub const FEATURE_READ_ONLY: &str = "read-only";
+
+/// What this broker supports beyond protocol version 2, listed in its `Hello`
+/// reply. A feature is an addition a client must not use unless it is listed:
+/// an older broker refuses the frame, or would ignore the addition.
+pub const CONTROL_FEATURES: &[&str] = &[FEATURE_READ_ONLY];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlFrame {
@@ -101,7 +109,12 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ControlReply {
-    HelloAccepted { protocol_version: u16 },
+    HelloAccepted {
+        protocol_version: u16,
+        /// See [`CONTROL_FEATURES`]. Absent from a broker that has none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+    },
     Policies(Vec<PolicyDescriptor>),
     Tools(Vec<RegisteredTool>),
     Tool(RegisteredTool),
@@ -379,6 +392,7 @@ mod tests {
             write_roots: vec![r"C:\Repo".into()],
             deny_read: vec![],
             deny_write: vec![],
+            read_only: false,
             network: NetworkPolicy {
                 mode: NetworkMode::Offline,
                 proxy_ports: vec![],
@@ -511,6 +525,70 @@ mod tests {
         let decoded = ControlReplyFrame::decode(&encoded).expect("decode reply");
         assert_eq!(decoded.request_id, request_id);
         assert_eq!(decoded.reply, ControlReply::Accepted);
+    }
+
+    #[test]
+    fn hello_lists_features_and_reads_a_reply_without_them() {
+        let frame = ControlReplyFrame::new(
+            1,
+            Uuid::new_v4(),
+            ControlReply::HelloAccepted {
+                protocol_version: CONTROL_PROTOCOL_VERSION,
+                features: CONTROL_FEATURES
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            },
+        );
+        let decoded = ControlReplyFrame::decode(&frame.encode().unwrap()).unwrap();
+        assert_eq!(decoded, frame);
+        assert!(matches!(
+            decoded.reply,
+            ControlReply::HelloAccepted { features, .. } if features == [FEATURE_READ_ONLY]
+        ));
+
+        // The reply of a broker from before features existed.
+        let payload = serde_json::json!({
+            "version": CONTROL_PROTOCOL_VERSION,
+            "sequence": 1,
+            "request_id": Uuid::new_v4(),
+            "reply": { "type": "hello_accepted", "payload": { "protocol_version": 2 } }
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut encoded = (bytes.len() as u32).to_le_bytes().to_vec();
+        encoded.extend_from_slice(&bytes);
+        assert_eq!(
+            ControlReplyFrame::decode(&encoded).unwrap().reply,
+            ControlReply::HelloAccepted {
+                protocol_version: 2,
+                features: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_only_session_request_round_trips_and_is_absent_by_default() {
+        let message = |read_only| ControlMessage::CreateSession {
+            agent_id: "agent".into(),
+            policy_ref: PolicyReference {
+                id: "test".into(),
+                hash: policy().resolve().unwrap().policy_hash,
+            },
+            constraints: SessionConstraints {
+                read_only,
+                ..Default::default()
+            },
+        };
+        let frame = ControlFrame::new(1, Uuid::new_v4(), message(true));
+        let encoded = frame.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
+        // An older broker refuses unknown fields, so a writable session must
+        // not mention the field at all.
+        let writable = ControlFrame::new(1, Uuid::new_v4(), message(false))
+            .encode()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&writable).contains("read_only"));
+        assert!(String::from_utf8_lossy(&encoded).contains("read_only"));
     }
 
     #[test]

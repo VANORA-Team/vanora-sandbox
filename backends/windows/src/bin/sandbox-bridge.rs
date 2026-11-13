@@ -7,13 +7,24 @@
 //! One bridge serves one host process and runs one command at a time. It keeps
 //! its broker connection and session between commands, so only the first
 //! command pays for session creation. Input lines are requests or
-//! `{"type":"cancel"}`, which ends the running command. Each request ends with
-//! a `{"type":"done"}` line, after which the bridge accepts the next one. When
-//! stdin closes, the bridge finishes the running command, releases its session
-//! and exits, so a one-shot client can write one request and close stdin. A
-//! host that keeps a bridge passes `--parent-pid <its pid>`; when that process
-//! exits, the bridge cancels the running command and exits. The broker also
-//! releases the session if the bridge dies.
+//! `{"type":"cancel"}`, which ends the running command, or keeps a command
+//! from starting when it arrives while its session is still being created.
+//! The bridge answers a request with `{"type":"preparing"}` at once and with
+//! `{"type":"started"}` when the command runs. Between the two it connects to
+//! the broker and creates the session, which waits for the workspace grant
+//! the first time a workspace is used and can take minutes; a command's
+//! timeout counts from `started`. A request that fails before its command
+//! runs gets no `started`. Each request ends with a `{"type":"done"}` line,
+//! after which the bridge accepts the next one. When stdin closes, the bridge finishes the running
+//! command, releases its session and exits, so a one-shot client can write
+//! one request and close stdin. A host that keeps a bridge passes
+//! `--parent-pid <its pid>`; when that process exits, the bridge cancels the
+//! running command and exits. The broker also releases the session if the
+//! bridge dies.
+//!
+//! `--probe [--pipe <name>]` runs no command: it connects to the broker and
+//! prints one JSON line saying whether it answers and which optional features
+//! (such as `read-only`) both sides support.
 
 #[cfg(windows)]
 use agent_sandbox::host_client::WindowsHostTransport;
@@ -21,7 +32,7 @@ use agent_sandbox::host_client::WindowsHostTransport;
 use agent_sandbox_frontend::SandboxEvent;
 #[cfg(windows)]
 use agent_sandbox_frontend::host_client::{
-    HostErrorStage, RunOptions, SandboxHost, WorkloadHandle,
+    HostErrorStage, RunOptions, SandboxHost, SandboxHostConfig, WorkloadHandle,
 };
 #[cfg(windows)]
 use serde::Deserialize;
@@ -45,8 +56,9 @@ struct Request {
     env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     network_access: bool,
-    /// The Linux bridge's read-only session. Refused here: the workspace
-    /// grant is fixed when the service is provisioned.
+    /// The workspace is readable but not writable; only the session's temp
+    /// folder can be written. Needs a broker that lists the `read-only`
+    /// feature, which `--probe` reports.
     #[serde(default)]
     read_only: bool,
     profile: Option<String>,
@@ -191,7 +203,59 @@ fn parent_pid(mut args: impl Iterator<Item = String>) -> Result<Option<u32>, Str
             .parse()
             .map(Some)
             .map_err(|_| format!("invalid --parent-pid: {pid}")),
-        _ => Err("usage: sandbox-bridge [--parent-pid <pid>]".into()),
+        _ => Err("usage: sandbox-bridge [--parent-pid <pid>] | --probe [--pipe <name>]".into()),
+    }
+}
+
+/// The control pipe of a default installation.
+#[cfg(windows)]
+const DEFAULT_PIPE: &str = r"\\.\pipe\agent-sandbox-control";
+
+/// Optional request fields this bridge implements. A field works only when
+/// the broker lists the feature too, so `--probe` reports the intersection.
+#[cfg(windows)]
+const BRIDGE_FEATURES: [&str; 1] = [agent_sandbox::control::FEATURE_READ_ONLY];
+
+/// `--probe [--pipe <name>]`: the pipe to ask.
+#[cfg(windows)]
+fn probe_pipe(args: &[String]) -> Result<String, String> {
+    match args {
+        [] => Ok(DEFAULT_PIPE.into()),
+        [flag, pipe] if flag == "--pipe" => Ok(pipe.clone()),
+        _ => Err("usage: sandbox-bridge --probe [--pipe <name>]".into()),
+    }
+}
+
+/// What a host may send to this bridge, given what the broker listed.
+#[cfg(windows)]
+fn usable_features(broker: &[String]) -> Vec<&'static str> {
+    BRIDGE_FEATURES
+        .into_iter()
+        .filter(|feature| broker.iter().any(|listed| listed == feature))
+        .collect()
+}
+
+/// Asks the broker which features it supports, without creating a session.
+///
+/// A host must send `read_only` only when the answer lists `read-only`: a
+/// bridge from before the field ignores it and runs the command with a
+/// writable workspace. That bridge also rejects `--probe` as a usage error,
+/// which a host reads as "no features".
+#[cfg(windows)]
+fn probe(pipe: &str) -> serde_json::Value {
+    use agent_sandbox::{WindowsControlPipeTransport, WindowsControlTransport};
+    match WindowsControlPipeTransport::connect(pipe) {
+        Ok(transport) => serde_json::json!({
+            "ok": true,
+            "backend": "windows",
+            "features": usable_features(transport.features()),
+        }),
+        // The service is stopped or not installed, or refuses this caller.
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "stage": "broker",
+            "reason": error.to_string(),
+        }),
     }
 }
 
@@ -205,6 +269,7 @@ struct ConnectionKey {
     broker_path: Option<String>,
     trusted_config: Option<String>,
     network_access: bool,
+    read_only: bool,
 }
 
 #[cfg(windows)]
@@ -216,19 +281,26 @@ struct Connection {
 #[cfg(windows)]
 impl Connection {
     fn open(key: ConnectionKey) -> Result<Self, String> {
-        let host = if let Some(pipe) = &key.pipe_name {
-            WindowsHostTransport::connect_service_host(key.profile.clone(), pipe)
+        let text = |error: agent_sandbox_frontend::host_client::HostError| error.to_string();
+        let (config, transport) = if let Some(pipe) = &key.pipe_name {
+            (
+                SandboxHostConfig::service(key.profile.clone(), pipe.clone()).map_err(text)?,
+                WindowsHostTransport::connect_service(pipe).map_err(text)?,
+            )
         } else if let (Some(broker), Some(config)) = (&key.broker_path, &key.trusted_config) {
-            WindowsHostTransport::connect_sidecar_host(
-                key.profile.clone(),
-                std::path::Path::new(broker),
-                std::path::Path::new(config),
-                None,
+            let (broker, config) = (std::path::Path::new(broker), std::path::Path::new(config));
+            (
+                SandboxHostConfig::sidecar(key.profile.clone(), broker, config).map_err(text)?,
+                WindowsHostTransport::connect_sidecar(broker, config, None).map_err(text)?,
             )
         } else {
             return Err("bridge requires pipe_name or broker_path/trusted_config".into());
-        }
-        .map_err(|error| error.to_string())?;
+        };
+        // The mode is fixed for the connection: every session it creates is
+        // read-only, or none is.
+        let transport = transport.read_only(key.read_only);
+        let host =
+            SandboxHost::connect_with_transport(config, Box::new(transport)).map_err(text)?;
         Ok(Self { key, host })
     }
 
@@ -251,7 +323,24 @@ enum InputState {
 
 #[cfg(windows)]
 fn main() {
-    let parent = match parent_pid(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--probe") {
+        let pipe = match probe_pipe(&args[1..]) {
+            Ok(pipe) => pipe,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        };
+        let result = probe(&pipe);
+        println!("{result}");
+        std::process::exit(if result["ok"] == serde_json::Value::Bool(true) {
+            0
+        } else {
+            1
+        });
+    }
+    let parent = match parent_pid(args.into_iter()) {
         Ok(parent) => parent,
         Err(message) => {
             eprintln!("{message}");
@@ -316,7 +405,10 @@ fn serve(
         broker_path: request.broker_path.clone(),
         trusted_config: request.trusted_config.clone(),
         network_access: request.network_access,
+        read_only: request.read_only,
     };
+    // A host that times the command must not count the session's creation.
+    emit("preparing", None, None);
     let mut timing = Timing::new();
     let (command, options) = match prepare(request) {
         Ok(prepared) => prepared,
@@ -326,6 +418,7 @@ fn serve(
         }
     };
     let mut fresh = false;
+    let mut state = InputState::Open;
     let workload = loop {
         if connection.as_ref().is_none_or(|current| current.key != key) {
             if let Some(old) = connection.take() {
@@ -343,10 +436,25 @@ fn serve(
             }
         }
         let host = &connection.as_ref().expect("connected above").host;
-        match host.run(&command, options.clone()) {
+        // Creating the session can take long, and a cancel that arrives
+        // meanwhile waits in the input. The host asks for it right before it
+        // would start the command, so a cancelled command never starts.
+        let mut cancelled = false;
+        let started = host.run_unless(&command, options.clone(), || {
+            cancelled = take_input(input, queued, &mut state);
+            cancelled
+        });
+        match started {
             Ok(workload) => {
                 timing.run = Some(timing.received.elapsed());
+                emit("started", None, None);
                 break workload;
+            }
+            // Nothing ran. Report what a command cancelled while running
+            // reports; the session, if one was created, serves the next one.
+            Err(_) if cancelled => {
+                emit("exit", None, Some(1));
+                return state;
             }
             // The broker restarted while the bridge was idle. Its sessions
             // died with it, so drop the connection and connect once more.
@@ -375,6 +483,42 @@ fn serve(
     state
 }
 
+/// Takes what arrived on the input since the last look and returns whether the
+/// current request is cancelled: by a cancel line, by the host process being
+/// gone, or by nobody reading the output any more, which also set `state` to
+/// closed. Other lines wait in `queued`, in order.
+#[cfg(windows)]
+fn take_input(
+    input: &mpsc::Receiver<Input>,
+    queued: &mut VecDeque<Input>,
+    state: &mut InputState,
+) -> bool {
+    let mut cancel = false;
+    loop {
+        match input.try_recv() {
+            Ok(Input::Cancel) => cancel = true,
+            // End of input is handled in order, after any requests queued
+            // before it; the current command continues. Treating it as the
+            // end here dropped those requests.
+            Ok(Input::Closed) => queued.push_back(Input::Closed),
+            // The reader sends `Closed` before it stops.
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(Input::HostGone) => {
+                *state = InputState::Closed;
+                cancel = true;
+                break;
+            }
+            Ok(other) => queued.push_back(other),
+            Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    if output_closed() {
+        *state = InputState::Closed;
+        cancel = true;
+    }
+    cancel
+}
+
 /// Forwards one workload's events until it ends. Returns the input state and
 /// whether the session must be released because its state is unknown.
 ///
@@ -394,29 +538,7 @@ fn stream(
     let mut ending: Option<Instant> = None;
     let mut reported = false;
     loop {
-        let mut cancel = false;
-        loop {
-            match input.try_recv() {
-                Ok(Input::Cancel) => cancel = true,
-                // End of input is handled in order, after any requests queued
-                // before it; the running command continues. Treating it as
-                // the end here dropped those requests.
-                Ok(Input::Closed) => queued.push_back(Input::Closed),
-                // The reader sends `Closed` before it stops.
-                Err(mpsc::TryRecvError::Disconnected) => break,
-                Ok(Input::HostGone) => {
-                    state = InputState::Closed;
-                    cancel = true;
-                    break;
-                }
-                Ok(other) => queued.push_back(other),
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if output_closed() {
-            state = InputState::Closed;
-            cancel = true;
-        }
+        let cancel = take_input(input, queued, &mut state);
         if cancel && ending.is_none() {
             ending = Some(Instant::now());
             if workload.cancel("cancelled by host").is_err() {
@@ -532,9 +654,6 @@ impl Timing {
 /// Turns a request into the shell command line and run options.
 #[cfg(windows)]
 fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
-    if request.read_only {
-        return Err("read_only is not supported by the Windows sandbox".into());
-    }
     let mut options = RunOptions::new(request.cwd);
     options.timeout = request.timeout_ms.map(Duration::from_millis);
     options.network = Some(if request.network_access {
@@ -660,7 +779,61 @@ fn main() {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{git_safe_directory_environment, parent_pid};
+    use super::{
+        DEFAULT_PIPE, Input, git_safe_directory_environment, parent_pid, parse_input, probe,
+        probe_pipe, usable_features,
+    };
+
+    #[test]
+    fn read_only_is_off_unless_requested() {
+        let request = |line: &str| match parse_input(line) {
+            Input::Request(request) => request,
+            _ => panic!("not a request: {line}"),
+        };
+        assert!(!request(r#"{"command":"dir","cwd":"C:\\w"}"#).read_only);
+        assert!(request(r#"{"command":"dir","cwd":"C:\\w","read_only":true}"#).read_only);
+    }
+
+    #[test]
+    fn probe_takes_an_optional_pipe() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(probe_pipe(&args(&[])).unwrap(), DEFAULT_PIPE);
+        assert_eq!(
+            probe_pipe(&args(&["--pipe", r"\\.\pipe\other"])).unwrap(),
+            r"\\.\pipe\other"
+        );
+        assert!(probe_pipe(&args(&["--pipe"])).is_err());
+        assert!(probe_pipe(&args(&["--workspace", "C:\\w"])).is_err());
+    }
+
+    #[test]
+    fn a_feature_needs_the_broker_too() {
+        assert_eq!(usable_features(&["read-only".into()]), ["read-only"]);
+        // An older broker lists nothing; a newer one may list more.
+        assert!(usable_features(&[]).is_empty());
+        assert_eq!(
+            usable_features(&["future".into(), "read-only".into()]),
+            ["read-only"]
+        );
+    }
+
+    #[test]
+    fn probe_reports_a_broker_that_does_not_answer() {
+        let pipe = format!(r"\\.\pipe\sandbox-bridge-probe-test-{}", std::process::id());
+        let result = probe(&pipe);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["stage"], "broker");
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+    }
 
     #[test]
     fn parent_pid_is_optional_and_strict() {

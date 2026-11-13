@@ -309,6 +309,10 @@ impl ProvisionedServiceApplication {
         match message {
             ControlMessage::Hello { .. } => Ok(ControlReply::HelloAccepted {
                 protocol_version: crate::control::CONTROL_PROTOCOL_VERSION,
+                features: crate::control::CONTROL_FEATURES
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
             }),
             ControlMessage::ListPolicies => Ok(ControlReply::Policies(
                 self.catalog

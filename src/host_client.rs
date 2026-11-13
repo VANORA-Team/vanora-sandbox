@@ -372,6 +372,27 @@ impl SandboxHost {
         command: &[String],
         options: RunOptions,
     ) -> Result<WorkloadHandle, HostError> {
+        self.run_unless(command, options, || false)
+    }
+
+    /// Like [`run`](Self::run), but asks `cancelled` right before the workload
+    /// would start, and starts nothing when the answer is yes.
+    ///
+    /// A workload can be cancelled only once it exists, and getting there can
+    /// take long: the first session of a workspace on Windows writes the
+    /// workspace grant to every file. A caller whose command was cancelled
+    /// during that wait had no way to say so, so the command started and was
+    /// terminated a moment later, after it may already have changed something.
+    ///
+    /// The error for a cancelled start has the stage
+    /// [`HostErrorStage::Terminated`]. A session created for the command is
+    /// kept, idle, for the next one.
+    pub fn run_unless(
+        &self,
+        command: &[String],
+        options: RunOptions,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<WorkloadHandle, HostError> {
         validate_command(command)?;
         validate_cwd(&options.cwd)?;
         let mut inner = self.lock()?;
@@ -418,6 +439,24 @@ impl SandboxHost {
                     true,
                 ),
             };
+            // The last point at which nothing has run. Asked here, after the
+            // session exists, because creating it is the long wait.
+            if cancelled() {
+                if new_session {
+                    inner.sessions.insert(
+                        session_id,
+                        SessionState {
+                            policy_hash: resolved_profile.policy_hash.clone(),
+                            network: options.network,
+                            workload: None,
+                        },
+                    );
+                }
+                return Err(HostError::new(
+                    HostErrorStage::Terminated,
+                    "cancelled before the workload started",
+                ));
+            }
             match inner.transport.spawn(
                 session_id,
                 &tool,
@@ -1280,6 +1319,59 @@ mod tests {
         let _ = finish(&host, RunOptions::new(r"C:\workspace"));
         let next = transport.lock().unwrap().sessions;
         assert_eq!(next, 1);
+    }
+
+    #[test]
+    fn a_start_cancelled_while_the_session_was_created_spawns_nothing_and_keeps_the_session() {
+        let (host, transport) = shared_host();
+        let mut asked = 0;
+        let error = host
+            .run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || {
+                asked += 1;
+                // Asked only once the session exists: that is the long wait.
+                assert_eq!(transport.lock().unwrap().sessions, 1);
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Terminated);
+        assert_eq!(asked, 1);
+        assert_eq!(transport.lock().unwrap().spawns, 0);
+        assert_eq!(transport.lock().unwrap().terminated, 0);
+        assert_eq!(transport.lock().unwrap().releases, 0);
+
+        // The session is idle, so the next command runs in it.
+        finish(&host, RunOptions::new(r"C:\workspace"));
+        assert_eq!(transport.lock().unwrap().sessions, 1);
+        assert_eq!(transport.lock().unwrap().spawns, 1);
+        host.close().unwrap();
+        assert_eq!(transport.lock().unwrap().releases, 1);
+    }
+
+    #[test]
+    fn a_start_cancelled_in_a_reused_session_spawns_nothing_and_leaves_it_usable() {
+        let (host, transport) = shared_host();
+        let session = finish(&host, RunOptions::new(r"C:\workspace"));
+        let error = host
+            .run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || true)
+            .unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Terminated);
+        assert_eq!(transport.lock().unwrap().spawns, 1);
+        assert_eq!(finish(&host, RunOptions::new(r"C:\workspace")), session);
+        assert_eq!(transport.lock().unwrap().sessions, 1);
+        assert_eq!(transport.lock().unwrap().spawns, 2);
+    }
+
+    #[test]
+    fn a_start_that_is_not_cancelled_asks_once_and_runs() {
+        let (host, transport) = shared_host();
+        let mut asked = 0;
+        host.run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || {
+            asked += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(transport.lock().unwrap().spawns, 1);
     }
 
     #[test]

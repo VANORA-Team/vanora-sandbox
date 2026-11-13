@@ -56,6 +56,19 @@ pub struct Policy {
     pub deny_read: Vec<String>,
     #[serde(rename = "denyWrite", default)]
     pub deny_write: Vec<String>,
+    /// A session of this policy can read the write roots but not change them:
+    /// its token lacks the workspace capability. Only the session's temp
+    /// folder is writable. The roots still say where the capability's
+    /// persistent grant goes, which the session needs to read the workspace.
+    ///
+    /// Left out of the canonical JSON when false, so the hash of a policy
+    /// written before this field existed does not change.
+    #[serde(
+        rename = "readOnly",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub read_only: bool,
     pub network: NetworkPolicy,
     pub process: ProcessPolicy,
     pub environment: EnvironmentPolicy,
@@ -360,6 +373,7 @@ mod tests {
             write_roots: vec![r"C:\Repo".into(), r"C:\SandboxTemp\session".into()],
             deny_read: vec![r"C:\Users\Alice\.ssh".into()],
             deny_write: vec![r"C:\Repo\.git".into()],
+            read_only: false,
             network: NetworkPolicy {
                 mode: NetworkMode::Offline,
                 proxy_ports: vec![],
@@ -387,6 +401,25 @@ mod tests {
         let second = reordered.resolve().expect("valid policy");
         assert_eq!(first.policy_hash, second.policy_hash);
         assert_eq!(first.policy.workspace, r"C:\REPO");
+    }
+
+    #[test]
+    fn read_only_changes_the_hash_and_is_absent_when_off() {
+        let writable = policy().resolve().expect("valid policy");
+        let json = serde_json::to_value(&writable.policy).unwrap();
+        assert!(json.get("readOnly").is_none());
+        // A catalog written before the field existed still parses.
+        let parsed: Policy = serde_json::from_value(json).unwrap();
+        assert!(!parsed.read_only);
+
+        let mut read_only = policy();
+        read_only.read_only = true;
+        let read_only = read_only.resolve().expect("valid policy");
+        assert_ne!(read_only.policy_hash, writable.policy_hash);
+        // The roots stay: they place the persistent grant the session reads through.
+        assert_eq!(read_only.policy.write_roots, writable.policy.write_roots);
+        let json = serde_json::to_value(&read_only.policy).unwrap();
+        assert_eq!(json["readOnly"], true);
     }
 
     #[test]

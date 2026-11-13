@@ -105,8 +105,15 @@ writes one policy, `workspace`, for the workspace you installed with:
 The service reads the catalog at start. To change it, edit the file as an
 administrator and restart the service. Callers can only make a policy stricter:
 narrower read or write roots, a shorter timeout, a smaller output budget,
-offline. They cannot add paths, ports or environment names. A command that asks
-for a timeout longer than `timeoutMs` (30 minutes) is refused.
+offline, read-only. They cannot add paths, ports or environment names. A command
+that asks for a timeout longer than `timeoutMs` (30 minutes) is refused.
+
+A read-only session comes from the same policy. Vanora asks for one with
+`/sandbox mode read-only`, and the bridge passes it on as a constraint: the
+session's commands can read the workspace but not change it, and only their
+temp folder is writable. Add `"readOnly": true` to a policy to make every
+session of it read-only. [ARCHITECTURE.md](ARCHITECTURE.md#read-only-sessions)
+explains the mechanism and what such a session can still write.
 
 `denyWrite` and `denyRead` accept exact paths and glob patterns such as
 `C:\work\project\**\*.pem`. `denyWrite` patterns are matched inside the write
@@ -175,6 +182,7 @@ How suggestions are chosen:
 | Question | Where to look |
 | --- | --- |
 | Is the service ready? | `/sandbox status` or `sc.exe query WindowsAgentSandboxBroker` show whether it runs. A service that fails at start or in a health check stops itself with a nonzero `WIN32_EXIT_CODE`, which `/sandbox status` reports; `state\service-state.json` then says `degraded`, with an error summary. |
+| Does the service answer, and does it support read-only sessions? | `sandbox-bridge.exe --probe` (add `--pipe <name>` for a pipe other than the default). It prints one JSON line, with `"features":["read-only"]` when both the bridge and the installed service support them, and creates no session. |
 | What is enforced, and which limits apply? | `sandbox-broker.exe --print-security-posture --config <install-root>\provisioning.json` (elevated, read-only). |
 | Are sessions or permission changes left over? | `sandbox-broker.exe --audit-recovery --config ...` (elevated, read-only). |
 | What did the sandbox quarantine? | `state\quarantine\<session>\manifest.tsv` lists each moved file and where it came from. |
@@ -188,6 +196,8 @@ Reading the installation folder needs administrator rights.
 | Symptom | Cause and fix |
 | --- | --- |
 | Vanora says the sandbox is unavailable | The service is not running or not installed. Run `/sandbox status`: it says whether the service is missing, was never started since boot (installations from before automatic start; run `/sandbox upgrade` once), or stopped after an error. Start it with `sc.exe start WindowsAgentSandboxBroker` from an elevated prompt, or run `/sandbox install` if it is missing. After an error, `state\service-state.json` names the failing check. |
+| `/sandbox mode read-only` says the sandbox does not support read-only mode | The installed service is older than Vanora's bridge, or the bridge itself is. Run `/sandbox upgrade`. `sandbox-bridge.exe --probe` shows what the pair supports. |
+| Every write fails with "Access is denied" | The session is read-only. Switch back with `/sandbox mode workspace-write`. |
 | `git` fails with "detected dubious ownership" | The repository is not trusted. Run `/trust` in Vanora. |
 | `git add` or `git commit` fails with "Permission denied" on `.git` | By design. The agent should ask to run it outside the sandbox; approve it there. |
 | A tool works in your terminal but not in the sandbox ("command not found", `EPERM`) | Its folder is under your profile and not a tool root. Run `/sandbox suggest`. |
@@ -206,7 +216,11 @@ cargo test --workspace --locked --all-targets
 
 The tests run without elevation. They start real runner processes, create
 private desktops, Job objects, pipes and firewall plans with test SIDs, and
-apply workspace grants in temporary folders.
+apply workspace grants in temporary folders. `windows_workspace_grant.rs` runs
+`cmd` under the tokens of a writable and a read-only session;
+`windows_bridge.rs` runs the real bridge against a broker that only records
+what it is asked and can be made slow, for `read_only` and for a cancel that
+arrives while a session is still being created.
 
 The administrator harnesses in [`scripts`](scripts) need an elevated
 PowerShell and an installation that already has its account, password and

@@ -33,6 +33,7 @@ see [README.md](README.md#letting-sandboxed-commands-use-your-tools).
 | Dev servers (`vite`, `next dev`, `node server.js`) | Listening on a port is not allowed | Run it outside, or publish a policy that allows local binding |
 | Writing `.env` | It is in `denyWrite` | Ask the user, or approve the `write` tool's prompt |
 | Writing outside the workspace or into your profile | Only the workspace is writable | Change the working folder, or run outside |
+| Any change to the workspace in a read-only session, including builds that write next to the sources | Only the session's temp folder is writable | `/sandbox mode workspace-write`, or approve running the command outside |
 | GUI windows | The desktop is private and invisible | None |
 
 ## Fixed in recent changes

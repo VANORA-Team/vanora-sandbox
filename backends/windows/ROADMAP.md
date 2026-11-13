@@ -15,6 +15,134 @@
 
 ## 已记录阶段
 
+### 2026-11-14 只读 session（`read_only`）
+
+- 机制：只读 session 的 write-restricted token 不把 workspace SID 列入 restricting SIDs，
+  其余不变（ARCHITECTURE "Read-only sessions"）。write root 的写权限只授予 workspace
+  组，所以第二次检查对项目内的所有写都失败；读只看 normal SIDs，仍然通过；temp SID 保留，
+  session 的 temp 仍可写。
+- 传递路径：bridge 请求 `read_only` → `ConnectionKey`（模式变化即换连接和 session）→
+  `SessionConstraints.read_only` → 目录 `authorize` 把 `Policy.readOnly` 置真（只能收紧）→
+  `create_runtime` 调 `session_restricting_sids`。`readOnly` 为假时不进规范 JSON，旧策略
+  哈希不变。
+- 版本兼容：
+  - broker 在 `Hello` 回复里列出 `features`（现在只有 `read-only`）。
+  - 新 bridge 对旧 broker：不带 `read_only` 的请求不含该字段，照常工作；带的请求在 host
+    client 就被拒绝并提示升级，不会创建 session，也不会退回可写。
+  - `sandbox-bridge.exe --probe [--pipe <name>]` 输出 bridge 与 broker 都支持的 features，
+    不创建 session。旧 bridge 把 `--probe` 当用法错误（退出码 2），宿主据此视为无 feature。
+- 真实 token 实测（`tests/windows_workspace_grant.rs`，非提升）：
+  - 只读 token：能读 workspace 文件；创建、追加、建目录、重命名、删除全部失败；temp 可写。
+  - 同一 token 加上 workspace SID：以上写操作全部成功。
+- 实测确认的限制（未在本阶段修复，已写入 SECURITY "Known limits"）：
+  - 账户拥有的文件：属主改 DACL 的隐含权利对两组 SID 都成立（账户 SID 因 Git Bash 必须是
+    restricting SID），只读 session 可以 `icacls <file> /grant Everyone:F` 后写入。去掉账户
+    SID 后该操作失败，证实了来源。用户自己的文件不受影响。
+  - 向 `Everyone` 授写权限的项目目录：只读 token 能在其中建文件。
+- Codex 的做法（openai/codex `codex-rs/windows-sandbox-rs`，读源码，未运行）：
+  - 机制相同：只读 token 带专用的 read-only capability SID，不带 write root 的 capability
+    SID；write root 的写权限只授予后者。
+  - `Everyone` 可写目录：提交 `3f92ad4190`（2025-11）扫描出这类目录后，给 read-only
+    capability SID 加可继承的 deny-write ACE；提交 `549455f3ec`（2026-09）把这套扫描和 deny
+    作为未使用代码删除。现在的文档只说会提示这类目录并建议用户去掉 `Everyone` 的写权限。
+  - 账户拥有的文件：只在 token 的默认 DACL 里用 `OWNER RIGHTS: READ_CONTROL`（本仓库同样），
+    对 write root 里的文件没有处理；elevated 后端的 token 同样把沙箱用户 SID 列为
+    restricting SID。
+  - 结论：本阶段的实现与 Codex 现状一致。
+- 试验过、未采用的加固（需要先决定是否接受在用户目录上多两条持久 ACE）：在 workspace 根
+  加可继承的 `OWNER RIGHTS: allow READ_CONTROL|WRITE_DAC` 和针对只读标记 SID 的
+  deny-write，只读 token 把标记 SID 列入 restricting SIDs。实测：上述两种写入都被拒绝；
+  可写 session 仍能改自己文件的 DACL；用户自己改权限不受影响。只加 deny 不加
+  `OWNER RIGHTS` 无效（属主隐含权利先于 DACL 求值）。它挡不住可写 session 事先放好的、
+  带显式 DACL 的文件。
+- 上述加固的开销实测（本机，`%TEMP%` 下生成的目录树，release 构建，非提升；临时基准代码
+  未保留）：
+  - 一次性传播：每个文件或目录约 0.15 ms，线性。2 万文件 3.6 s，10 万文件 15.9 s；与现有
+    workspace 授权的首次写入相同（2.8 s / 14.8 s）。传播耗时取决于条目数而不是 ACE 数：
+    授权单独写 4.51 s，授权和加固合成一次写 4.51 s（3 万文件）。重复写入会再传播一次
+    （10 万文件 16.7 s），所以必须先检查再写。
+  - 每个 session：多读一次根目录 DACL，约 16 µs；token 多一个 restricting SID，创建耗时无
+    可测差异（10–13 µs）。每条命令：不增加任何工作。
+  - 文件访问（两棵相同的树交替测 41 轮，每次打开约 16–18 µs）：用户读 −0.9%，只读 token 读
+    −2.5%，可写 token 追加打开 +0.4%，都在四分位波动（约 ±3%）之内，即无可测差异。新建文件
+    同样无可测差异。
+  - 未测：真实服务（SYSTEM、session 0）、机械盘、网络盘、其他杀毒软件、备份或同步工具对
+    ACL 变更的反应。
+- workspace 授权首次写入能否加速（同一台机器，2 万文件，临时原型未保留）：
+  - 时间去向（串行逐项）：列目录 0.9 µs，打开和关闭 20 µs，读描述符 1 µs，用
+    `CreatePrivateObjectSecurityEx` 推导新描述符 7 µs，写入约 117 µs，合计约 147 µs，与
+    `SetNamedSecurityInfoW` 的 147 µs 相同。写入占约 80%。
+  - 自写的逐目录遍历（每项由 Windows 推导描述符，只写该对象）：1 个线程 2.95 s，与现状
+    2.98 s 相同；2/4/8/16 个线程 3.20/3.61/3.51/3.96 s，更慢。结果与 API 完全一致：含
+    `CREATOR OWNER`、显式 allow/deny、受保护目录和文件的 18 项逐项比对 SDDL 相同。
+  - 写入慢不是安全描述符特有的：对每个文件翻转 archive 属性同样是 135 µs/文件，8 线程
+    174 µs/文件。即瓶颈是该卷的元数据写入，且是串行的。本机系统盘是经桥接的 SSD
+    （`HIKSEMI HS-HUB-MDC1`，总线报告为 SAS），Defender 实时保护开启；写缓存状态非提升
+    读不到。换存储或缓存设置会成比例改变耗时，未测。
+  - 结论：并行或自写遍历无收益。可做的只有：所有可继承条目合成一次写入（现状已是一次；
+    `.git` 的 deny 另传播一次但只覆盖 `.git`，本机 148 和 206 项）；把这次写入挪到 Vanora
+    启动或 `/sandbox install` 时进行，不让第一条命令承担；修复性的重复遍历可跳过未变化的
+    条目（约 29 µs 对 147 µs）。
+  - 写入耗时是内核 CPU 时间，不是等磁盘：1 万个文件上，打开关闭 15.9 µs（内核 CPU
+    14.1 µs），改属性 71.4 µs（65.6 µs），重命名来回 566 µs（523 µs）。即开销在 NTFS 和
+    文件系统过滤驱动栈里，与存储硬件、写缓存无关（前一条关于存储的猜测不成立）。运行中的
+    过滤驱动只有 Windows 自带的（WdFilter、bindflt、wcifs、CldFlt、luafv、FileInfo、Wof 等），
+    没有第三方的；具体哪个驱动占多少需要提升权限做跟踪，未做。BitLocker 关闭。
+  - Codex 对 write root 的做法相同（读源码，未运行）：先检查，缺失时用带 `CI|OI` 的条目调
+    `SetSecurityInfo`，由 Windows 传播到每个已有后代，每个 write root 一个线程，setup 等它们
+    完成；read root 的授权交给后台 helper 进程，不等。所以同一棵树在同一台机器上，Codex
+    首次授权的每文件开销相同。
+  - 本机 `toolRoots` 共 92,820 项（`.rustup` 67,600），首次授权按同样的每项开销估算约
+    14 s，由 provisioner 在 Vanora 启动时后台完成，一次性。
+  - 条目几乎全是生成物：Sandbox 的 `target` 占 93,995/94,336，vanora 的 `node_modules`
+    占 26,862/29,655。之后由沙箱命令创建的文件在创建时继承授权，不产生传播开销。
+  - 传播期间的并发检查是安全的：传播进行中 `workspace_grant_is_current` 一直返回未就绪
+    （根目录最后才写入），第二个 session 会在锁上等待，不会提前放行。
+  - 首次授权期间 bridge 的行为（真实 bridge 对一个 `CreateSession` 很慢的假 broker，临时探针
+    未保留）：等待期间不输出任何事件；等待没有上限（35 s 正常完成）；命令自己的 timeout 不
+    覆盖这段等待，命令启动后才开始计时；等待中收到的 cancel 要到 session 建好才处理，而且
+    bridge 仍会先发 `Spawn` 再发 `Terminate`，即被取消的命令会被启动后立刻终止。
+  - 上一条的 cancel 问题已修：`SandboxHost::run_unless` 在发 `Spawn` 之前再问一次调用方是否
+    已取消，bridge 在这个时刻读取输入队列。创建 session 期间被取消的命令不再启动，bridge 报
+    `exit` code 1，已建好的 session 留给下一条命令。回归测试
+    `tests/windows_bridge.rs::a_command_cancelled_while_its_session_is_created_never_starts`
+    用真实 bridge 对一个扣住 `CreateSession` 的假 broker：修复前 broker 收到
+    `create_session, spawn, terminate`，修复后只收到 `create_session`。另有对照测试（运行中
+    的命令被取消仍会 `terminate`）和 host client 的三个单元测试。等待本身仍不可中断；Linux
+    bridge 的同一结构未改（那里创建 session 很快，且本机无法编译和测试 Linux 目标）。
+  - 等待的报告和超时兜底已修：
+    - 问题：Vanora 在 5 s 时把仍在等授权的命令交还为 job，文本是 "still running"，
+      `job_output` 输出为空，页脚不变，模型无从知道命令根本没开始。Vanora bridge pool 的兜底
+      计时从发请求开始（timeout + 30 s），授权超过这个时长时 pool 杀掉 bridge 并报
+      `timeout:<n>`，而命令从未运行。
+    - bridge 收到请求立即输出 `{"type":"preparing"}`，命令启动后输出 `{"type":"started"}`；
+      失败或在启动前被取消的请求没有 `started`。旧宿主忽略这两行。
+    - Vanora pool 收到 `preparing` 时取消兜底计时，收到 `started` 时从头开始计；没有这两行的
+      bridge（旧 bridge、Linux bridge）仍从请求开始计。准备阶段只有取消能结束等待，后台 job
+      的 30 分钟上限仍然有效。复用的 bridge 在准备阶段死掉时，pool 仍像以前一样换一个新
+      bridge 重试一次（`preparing` 不算已应答）；收到 `started` 之后死掉不重试，命令可能已经
+      运行，重试会运行两次。
+    - 准备超过 2 s 时，页脚显示 "Sandbox: workspace-write, preparing (first use of a folder
+      can take minutes)"；5 s 交还时文本为 "job <id> started (not running yet)" 加原因说明，
+      job 的 `waiting` 字段（`job_output`、`job_list` 可见）在命令启动后清除。
+    - 测试：`windows_bridge.rs` 断言各种请求的事件序列，慢 session 期间只有 `preparing`；
+      Vanora `sandbox-bridge-pool.test.ts` 用假计时器验证准备期不计时、从 `started` 计时、
+      无阶段的 bridge 从请求计时；`shell-tool-wait.test.ts` 验证交还文本和 `waiting` 字段。
+    - 端到端（Vanora 真实扩展、pool 和 bridge，对假 broker，假模型，临时探针未保留）：授权
+      8 s 时，页脚 2.25 s 显示 preparing，5.03 s 模型收到 "not running yet" 和原因，8.24 s
+      页脚复原，8.28 s 结果送达；3 s 时按 Escape，页脚立即复原，broker 没有收到 `Spawn`；
+      授权 40 s、命令 timeout 2 s 时，40.09 s 结果送达（exit 0），修改前 pool 会在 32 s 杀掉
+      bridge 并报超时（按代码推断，未在修改前运行）。
+  - 顺带发现的现有缺陷（未修）：`add_entries_without_propagation` 会丢掉被写对象的
+    auto-inherited 标志。实测 `ensure_parent_delete_guard` 之后 workspace 父目录的 DACL 从
+    `D:AI(...)` 变为 `D:(...)`，与函数注释不符。原因是文件系统只有在同时带
+    `SE_DACL_AUTO_INHERIT_REQ` 时才保留该标志；原型里加上请求位后标志得以保留。访问判定
+    不受影响，受影响的是工具对该目录继承状态的判断。
+- 回归：Windows backend 151 单元 + 8 bridge + 10 provisioner + 全部集成测试通过，clippy
+  对改动文件无告警，fmt 通过。
+- 未验证：升级后的真实服务中的完整只读 session（需要管理员执行 `/sandbox upgrade`）；
+  AppContainer 后端按设计拒绝只读 session。
+
 ### 2026-11-11 稳定化：实际开发流程、生命周期、TUI 审批与剩余延迟
 
 - 延迟剖析：

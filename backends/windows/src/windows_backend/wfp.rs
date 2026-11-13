@@ -912,6 +912,7 @@ mod tests {
                 write_roots: vec![],
                 deny_read: vec![],
                 deny_write: vec![],
+                read_only: false,
                 network: NetworkPolicy {
                     mode: NetworkMode::ProxyOnly,
                     proxy_ports: vec![18080],

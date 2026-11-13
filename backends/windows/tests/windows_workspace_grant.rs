@@ -13,10 +13,11 @@ use std::io::Read;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 
+use agent_sandbox::capability::CapabilityBindings;
 use agent_sandbox::windows_backend::{
     JobLimits, OwnedHandle, ProcessSpec, RestrictedToken, RestrictedTokenSpec, SpawnedProcess,
     ensure_parent_delete_guard, ensure_persistent_workspace_grant, parent_delete_guard_is_current,
-    workspace_grant_is_current,
+    session_restricting_sids, workspace_grant_is_current,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -90,8 +91,14 @@ fn icacls(path: &Path, args: &[&str]) {
 
 /// Runs `cmd /d /s /c <command>` as a sandboxed workload of `capability`.
 fn run_sandboxed(cwd: &Path, capability: &str, command: &str) -> String {
+    run_restricted(cwd, vec![own_sid(), capability.into()], command)
+}
+
+/// Runs `cmd /d /s /c <command>` with a write-restricted token whose
+/// restricting SIDs are `restricting_sids`.
+fn run_restricted(cwd: &Path, restricting_sids: Vec<String>, command: &str) -> String {
     let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
-        restricting_sids: vec![own_sid(), capability.into()],
+        restricting_sids,
         object_access_sids: Vec::new(),
     })
     .unwrap();
@@ -291,4 +298,121 @@ fn a_persistent_grant_gives_another_workspace_nothing() {
         "existing",
         "{output}"
     );
+}
+
+/// A session's capabilities for the fixture's workspace, and a temp folder
+/// that grants its writes to the temp capability, like a session's.
+fn session(fixture: &Fixture, capability: &str) -> (CapabilityBindings, PathBuf) {
+    let bindings = CapabilityBindings::new(
+        capability,
+        random_capability_sid(),
+        random_capability_sid(),
+        random_capability_sid(),
+    )
+    .unwrap();
+    let temp = fixture.root.join("temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    // icacls refuses a SID that names no account; the crate's own grant does not.
+    ensure_persistent_workspace_grant(&temp.to_string_lossy(), &bindings.temp_sid).unwrap();
+    (bindings, temp)
+}
+
+/// The commands a session tries in the workspace, and one in its temp folder.
+fn workspace_attempts(fixture: &Fixture, temp: &Path) -> String {
+    let ws = fixture.workspace.display().to_string();
+    let temp = temp.display().to_string();
+    [
+        format!(r"type {ws}\existing.txt"),
+        format!(r"echo x> {ws}\new.txt"),
+        format!(r"echo y>> {ws}\existing.txt"),
+        format!(r"mkdir {ws}\sub"),
+        format!(r"ren {ws}\existing.txt renamed.txt"),
+        format!(r"del /q {ws}\existing.txt"),
+        format!(r"echo t> {temp}\scratch.txt"),
+    ]
+    .join(" & ")
+}
+
+#[test]
+fn a_read_only_session_reads_the_workspace_and_writes_only_its_temp() {
+    let fixture = fixture();
+    let capability = random_capability_sid();
+    provision(&fixture, &capability, true);
+    let (bindings, temp) = session(&fixture, &capability);
+    let output = run_restricted(
+        &fixture.root,
+        session_restricting_sids(&own_sid(), &bindings, true),
+        &workspace_attempts(&fixture, &temp),
+    );
+
+    // Readable: a read is checked against the token's normal SIDs only.
+    assert!(output.contains("existing"), "{output}");
+    // Nothing in the workspace was created, changed, renamed or deleted.
+    assert!(!fixture.workspace.join("new.txt").exists(), "{output}");
+    assert!(!fixture.workspace.join("sub").exists(), "{output}");
+    assert!(!fixture.workspace.join("renamed.txt").exists(), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("existing.txt")).unwrap(),
+        "existing",
+        "{output}"
+    );
+    // The session's temp folder is still writable.
+    assert!(temp.join("scratch.txt").exists(), "{output}");
+}
+
+/// Control for the test above: the same session with the workspace capability
+/// writes the workspace, so the capability alone makes the difference.
+#[test]
+fn the_same_session_with_the_workspace_capability_writes() {
+    let fixture = fixture();
+    let capability = random_capability_sid();
+    provision(&fixture, &capability, true);
+    let (bindings, temp) = session(&fixture, &capability);
+    let output = run_restricted(
+        &fixture.root,
+        session_restricting_sids(&own_sid(), &bindings, false),
+        &workspace_attempts(&fixture, &temp),
+    );
+    assert!(fixture.workspace.join("new.txt").exists(), "{output}");
+    assert!(fixture.workspace.join("sub").exists(), "{output}");
+    assert!(!fixture.workspace.join("existing.txt").exists(), "{output}");
+    assert!(temp.join("scratch.txt").exists(), "{output}");
+}
+
+/// A known limit, pinned here so a change in it is noticed: the account SID is
+/// a restricting SID (Git Bash needs it), so the owner's implicit right to
+/// rewrite a DACL passes both checks. A read-only session can therefore give
+/// itself write access to a file the account owns, which in production is a
+/// file that an earlier writable session created. Files the user owns are not
+/// affected. In this fixture the user stands in for the account and owns
+/// `existing.txt`.
+#[test]
+fn a_read_only_session_can_still_rewrite_the_dacl_of_what_the_account_owns() {
+    let fixture = fixture();
+    let capability = random_capability_sid();
+    provision(&fixture, &capability, true);
+    let (bindings, _temp) = session(&fixture, &capability);
+    let file = fixture.workspace.join("existing.txt").display().to_string();
+    let icacls_exe = format!(
+        r"{}\System32\icacls.exe",
+        std::env::var("SystemRoot").unwrap()
+    );
+    let grant_then_write = format!(r"{icacls_exe} {file} /grant *S-1-1-0:F & echo y>> {file}");
+    let content = || std::fs::read_to_string(fixture.workspace.join("existing.txt")).unwrap();
+
+    // Without the account SID among the restricting SIDs the owner's right
+    // does not pass the second check, which shows where the limit comes from.
+    let without_account = session_restricting_sids(&own_sid(), &bindings, true)
+        .into_iter()
+        .filter(|sid| *sid != own_sid())
+        .collect();
+    let output = run_restricted(&fixture.root, without_account, &grant_then_write);
+    assert_eq!(content(), "existing", "{output}");
+
+    let output = run_restricted(
+        &fixture.root,
+        session_restricting_sids(&own_sid(), &bindings, true),
+        &grant_then_write,
+    );
+    assert!(content().contains('y'), "{output}");
 }

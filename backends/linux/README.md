@@ -230,8 +230,8 @@ differ:
 | Default `shell` | `powershell`; `cmd` and `bash` too | `bash`; `powershell` maps to `pwsh`; `cmd` is refused |
 | `env` names passed through | `PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI`, `RUSTUP_HOME` | `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI`, `RUSTUP_HOME` |
 | Workspace | Fixed when the service is provisioned | `workspace` field per request |
-| Readiness check | Service state (`sc.exe query`) | `--probe` |
-| `read_only` | Refused with an `error` event | Enforced |
+| Readiness check | Service state (`sc.exe query`); `--probe` only says whether the broker answers and which features it has | `--probe`, which also runs a real sandboxed command |
+| `read_only` | Enforced by the session's token, which lacks the workspace's write capability. Needs a service that lists `read-only`; `sandbox-bridge.exe --probe` reports it. Files the sandbox account owns and what `Everyone` may write stay writable. | Enforced by mounts: nothing on the host is writable. `--probe` lists `read-only`. |
 
 ## Configuration
 

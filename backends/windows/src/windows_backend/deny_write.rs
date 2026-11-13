@@ -687,6 +687,7 @@ mod tests {
             write_roots: vec![root.into()],
             deny_read: vec![],
             deny_write,
+            read_only: false,
             network: NetworkPolicy {
                 mode: NetworkMode::Offline,
                 proxy_ports: vec![],

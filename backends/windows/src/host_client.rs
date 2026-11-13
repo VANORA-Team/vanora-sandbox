@@ -26,6 +26,7 @@ pub struct WindowsHostTransport<T> {
     profile_cache: BTreeMap<String, ResolvedProfile>,
     session_policy_hash: BTreeMap<SessionId, String>,
     sidecar_child: Option<std::process::Child>,
+    read_only: bool,
 }
 
 impl WindowsHostTransport<WindowsControlPipeTransport> {
@@ -107,7 +108,20 @@ impl<T> WindowsHostTransport<T> {
             profile_cache: BTreeMap::new(),
             session_policy_hash: BTreeMap::new(),
             sidecar_child: None,
+            read_only: false,
         }
+    }
+
+    /// Makes every session of this transport read-only: the workspace and the
+    /// policy's other write roots are readable but not writable, and only the
+    /// session's temp folder can be written.
+    ///
+    /// The mode belongs to the transport, not to a command, because the host
+    /// client reuses a session by policy and network mode alone. A host that
+    /// changes mode opens a new transport, which releases the old session.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     pub fn into_inner(mut self) -> T {
@@ -249,6 +263,21 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         profile: &ResolvedProfile,
         options: &RunOptions,
     ) -> Result<SessionId, HostError> {
+        // A broker that does not list the feature would refuse the request
+        // with a decoding error; say what to do instead. Nothing here may
+        // fall back to a writable session.
+        if self.read_only
+            && !self
+                .transport
+                .features()
+                .iter()
+                .any(|feature| feature == crate::control::FEATURE_READ_ONLY)
+        {
+            return Err(HostError::new(
+                HostErrorStage::Configuration,
+                "the installed sandbox service does not support read-only sessions; upgrade it",
+            ));
+        }
         let reply = self.request(ControlMessage::CreateSession {
             agent_id: "host-client".into(),
             policy_ref: PolicyReference {
@@ -269,6 +298,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 read_roots: None,
                 write_roots: None,
                 environment_allow: None,
+                read_only: self.read_only,
             },
         })?;
         match reply {
@@ -555,5 +585,91 @@ fn map_error_for_context(error: crate::error::SandboxError, context: ErrorContex
         retryable: cleanup || matches!(error.stage, crate::error::ErrorStage::Ipc),
         backend: Some("windows".into()),
         cleanup_error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{Backend, Enforcement, Session};
+    use crate::capability::CapabilitySet;
+
+    /// A broker that records the constraints of each session it is asked for.
+    struct FakeBroker {
+        features: Vec<String>,
+        created: Vec<SessionConstraints>,
+    }
+
+    impl WindowsControlTransport for FakeBroker {
+        fn request(
+            &mut self,
+            message: ControlMessage,
+        ) -> Result<ControlReply, crate::error::SandboxError> {
+            let ControlMessage::CreateSession { constraints, .. } = message else {
+                panic!("unexpected request: {message:?}");
+            };
+            self.created.push(constraints);
+            Ok(ControlReply::Session(Session {
+                session_id: SessionId::new_v4(),
+                policy_hash: "a".repeat(64),
+                backend: Backend::WindowsElevated,
+                enforcement: Enforcement::Partial,
+                limitations: vec![],
+                capabilities: CapabilitySet::for_workspace(r"C:\Repo").unwrap(),
+                temp_path: None,
+            }))
+        }
+
+        fn features(&self) -> &[String] {
+            &self.features
+        }
+    }
+
+    fn transport(features: &[&str]) -> WindowsHostTransport<FakeBroker> {
+        WindowsHostTransport::new(FakeBroker {
+            features: features.iter().map(|name| (*name).to_owned()).collect(),
+            created: Vec::new(),
+        })
+    }
+
+    fn create(transport: &mut WindowsHostTransport<FakeBroker>) -> Result<SessionId, HostError> {
+        let profile = ResolvedProfile {
+            profile: "workspace".into(),
+            policy_id: "workspace".into(),
+            policy_hash: "a".repeat(64),
+            allowed_environment: Default::default(),
+            environment_defaults: BTreeMap::new(),
+            runtime_path: vec![],
+        };
+        transport.create_session(&profile, &RunOptions::new(r"C:\Repo"))
+    }
+
+    #[test]
+    fn sessions_are_writable_unless_the_transport_is_read_only() {
+        let mut writable = transport(&[crate::control::FEATURE_READ_ONLY]);
+        create(&mut writable).unwrap();
+        assert!(!writable.into_inner().created[0].read_only);
+
+        let mut read_only = transport(&[crate::control::FEATURE_READ_ONLY]).read_only(true);
+        create(&mut read_only).unwrap();
+        create(&mut read_only).unwrap();
+        let created = read_only.into_inner().created;
+        assert!(created.iter().all(|constraints| constraints.read_only));
+    }
+
+    #[test]
+    fn a_broker_without_the_feature_gets_no_read_only_request() {
+        // An older broker: it lists no features. Asking it would at best be
+        // refused; nothing may be created, and nothing writable instead.
+        let mut read_only = transport(&[]).read_only(true);
+        let error = create(&mut read_only).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Configuration);
+        assert!(error.message.contains("read-only"), "{}", error.message);
+        assert!(read_only.into_inner().created.is_empty());
+
+        // The same broker still serves writable sessions.
+        let mut writable = transport(&[]);
+        create(&mut writable).unwrap();
+        assert_eq!(writable.into_inner().created.len(), 1);
     }
 }

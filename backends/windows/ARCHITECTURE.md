@@ -99,6 +99,12 @@ a slow request or a long wait for output occupies only that connection.
   closes it.
 - A connection must start with `Hello`. Request sequence numbers must increase,
   and a request id may not repeat within the last 1024 requests.
+- The reply to `Hello` lists the broker's optional features, currently only
+  `read-only`. A client uses a feature only when it is listed: a broker from
+  before the feature refuses the frame that carries it, because requests may
+  not contain unknown fields. For the same reason a client leaves an optional
+  field out of a request that does not use it, so a newer bridge keeps working
+  with an older service.
 - Each session records the user SID that created it, and a request that names a
   session from any other user is refused. The connection that created a session
   also tracks it: when the connection ends for any reason, the broker releases
@@ -135,10 +141,16 @@ handshake, its deny lists and its network plan are all bound to it.
 The catalog lists, for each policy, the SIDs allowed to use it. A caller sends
 `PolicyReference { id, hash }` and optional `SessionConstraints` (narrower read
 or write roots, fewer processes, a smaller output budget, a shorter timeout,
-offline, no local binding, fewer environment names). Constraints can only make
-the policy
+offline, no local binding, fewer environment names, read-only). Constraints can
+only make the policy
 stricter. A caller can name only a policy that lists its SID, and the hash must
 match.
+
+`readOnly` is a field of the policy itself. An administrator can publish a
+policy with `"readOnly": true`, and the `read_only` constraint sets it for one
+session; nothing unsets it. The field is left out of the canonical JSON when
+false, so policies written before it existed keep their hash, and a read-only
+session has a hash of its own.
 
 ### Tools
 
@@ -181,7 +193,7 @@ verify_host -> bind_capabilities -> create_temp -> apply_acl
 | `create_temp` | Creates the temp folder, then logs the account on for this session and grants the folder to the session. |
 | `apply_acl` | Ensures the persistent workspace grants, applies `denyRead`, creates placeholders and applies `denyWrite`, and starts the read monitor. |
 | `apply_firewall` | Installs the network plan, or counts one more user of an installed one. |
-| `create_runtime` | Builds the restricted token, the window station and the desktop. |
+| `create_runtime` | Builds the restricted token (without the workspace capability for a read-only session), the window station and the desktop. |
 | `runner_handshake` | Creates the runner pipe and Job object, starts the runner suspended, assigns it to the Job, resumes it, accepts its connection and checks its first frame: session id, process id, policy hash and runner image hash. |
 
 Every stage writes what it is about to change to the recovery journal first. On
@@ -248,6 +260,64 @@ would let one session rewrite another's permissions.
 Measured with two concurrent sessions, B against A: reading A's process memory,
 writing it, terminating A's processes, enumerating A's window station, using its
 clipboard and atoms, and listing or writing A's temp folder are all refused.
+
+### Read-only sessions
+
+A read-only session is a normal session whose token does not list the workspace
+SID among its restricting SIDs. Nothing else differs.
+
+Why that is enough: the write roots grant their writes to the workspace group
+and to nobody else in the token (see [Grants that persist](#grants-that-persist)).
+A write must pass the check against the restricting SIDs, and without the
+workspace SID none of them is granted anything on the project. A read is
+checked against the normal SIDs only, where the account's membership in the
+workspace group still counts, so the project stays readable. The session's temp
+folder is granted to the temp SID, which the token keeps, so `TEMP`, `HOME` and
+`APPDATA` stay writable.
+
+```text
+writable session:   account, workspace, session, temp, network, RESTRICTED, Everyone
+read-only session:  account,            session, temp, network, RESTRICTED, Everyone
+```
+
+Measured with real tokens (`tests/windows_workspace_grant.rs`): the read-only
+token reads a workspace file and fails to create, append, make a folder, rename
+or delete in the workspace, while writing its temp folder; the same token with
+the workspace SID does all of those.
+
+The session still applies the workspace grant, the parent guard, the `.git`
+deny, `denyRead`, `denyWrite`, placeholders and quarantine, exactly as a
+writable session does. The grant is needed to read a workspace under your
+profile, where the account has no other access. The denies and placeholders
+are needed because the remaining restricting SIDs can still write some things:
+
+- **What `Everyone` or `RESTRICTED` may write.** A project folder that grants
+  `Everyone` write access is writable in a read-only session too. Measured:
+  with `Everyone: Modify` inherited from the parent, the read-only token
+  creates a file in the workspace.
+- **What the account owns.** Windows lets an object's owner read and rewrite
+  its DACL without any ACE, and for a restricted token that right must hold for
+  both SID lists. The account SID is in both (Git Bash needs it as a
+  restricting SID), and the account owns every file a sandboxed command
+  created. A read-only command can therefore grant itself write access to a
+  file that an earlier writable session created, and then write it. Measured:
+  `icacls <file> /grant Everyone:F` followed by an append succeeds on a file
+  the account owns, and fails when the account SID is not a restricting SID.
+  Files you created yourself are owned by you and are not affected.
+- **Deleting through a folder.** `FILE_DELETE_CHILD` is checked against the
+  normal SIDs only. A folder that grants it to a group the account is in
+  (`Full control` for `Users` or `Authenticated Users`; `Modify` does not
+  include it) lets any session delete that folder's entries. The workspace
+  grant never includes it, and the workspace's parent carries a deny.
+
+The token is the only place where the mode is decided: `create_runtime` calls
+`session_restricting_sids`, and refuses a read-only session on a backend other
+than the restricted token, because an AppContainer session writes through
+grants to its package SID.
+
+The mode cannot change within a session. The bridge keeps one connection per
+mode, so switching releases the old session and creates a new one (see
+[Session reuse](#session-reuse)).
 
 ### Account profile
 
@@ -505,20 +575,50 @@ costs about 20 ms. `sandbox-bridge.exe` therefore serves one Vanora process and
 keeps its connection and session between commands.
 
 **The bridge protocol.** Each input line is a request or `{"type":"cancel"}`.
-Each request ends with a `{"type":"done"}` line, after which the bridge accepts
-the next. A timeout is reported as `{"type":"timeout"}`. When stdin closes, the
+The bridge answers a request with `{"type":"preparing"}` at once and sends
+`{"type":"started"}` when the command runs; a request that fails or is
+cancelled before then gets no `started`. Between the two the bridge connects
+to the broker and creates the session, which waits for the workspace grant the
+first time a workspace is used. A command's timeout counts from `started`, so a
+host that keeps its own backstop must not count the wait; Vanora starts its
+backstop at `started` and tells the agent and the user when a command has been
+preparing for more than two seconds. Each request ends with a
+`{"type":"done"}` line, after which the bridge accepts the next. A timeout is
+reported as `{"type":"timeout"}`. When stdin closes, the
 bridge finishes the current command, releases the session and exits. With
 `--parent-pid <pid>`, the bridge also watches that process; when it exits, or
 when writing stdout fails, the bridge cancels the command and exits. Without
 this, a silent long command (a dev server) would outlive a Vanora process that
 was killed, because a closed stdin means "finish the current command".
 
+A cancel can arrive before the command exists: creating a session takes about
+100 ms, and the first session of a workspace waits for the workspace grant,
+which can take many seconds. The bridge is blocked in that call and cannot read
+its input, so the host client asks it once more right before it would send
+`Spawn` (`SandboxHost::run_unless`). A command cancelled by then is never
+started; the bridge reports `exit` with code 1, as for a command cancelled while
+running, and keeps the session for the next command. Before this check the
+bridge sent `Spawn` and then `Terminate`, so a cancelled command ran for a
+moment. The wait itself is not interrupted: the broker finishes the session it
+is creating.
+
+`sandbox-bridge.exe --probe [--pipe <name>]` runs no command. It connects to
+the broker and prints one line: `{"ok":true,"backend":"windows","features":["read-only"]}`
+when the broker answers, listing the features that both the bridge and the
+broker support, or `{"ok":false,"stage":"broker","reason":"..."}` with exit
+code 1 when it does not. A host sends `read_only` only after the probe listed
+`read-only`. A bridge from before the probe rejects the argument with exit code
+2, which a host reads as "no features"; that bridge would ignore `read_only`
+and run the command with a writable workspace.
+
 **What is reused.** `SandboxHost` reuses a session only while the policy hash and
 the network mode match, because both are fixed when the session is created. The
 working directory, the environment (including git's `safe.directory` entries)
 and the timeout travel with each command, so the first command's timeout does
-not limit later ones. The bridge reconnects when the profile, the pipe or the
-network mode changes, and the old session is released with the old connection.
+not limit later ones. The bridge reconnects when the profile, the pipe, the
+network mode or `read_only` changes, and the old session is released with the
+old connection. `read_only` belongs to the connection, not to the session
+lookup: every session a connection creates is read-only, or none is.
 Vanora keeps one bridge per concurrent command and closes bridges after 30
 seconds without a command.
 

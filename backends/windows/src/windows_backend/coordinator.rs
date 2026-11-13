@@ -908,15 +908,18 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         // and registry hives, is kept read-only by deny ACEs instead
         // (`ensure_account_profile_guard`), and workloads get a private HOME
         // and AppData in their temp.
-        let restricting_sids = vec![
-            self.account_token.sid().to_owned(),
-            bindings.workspace_sid.clone(),
-            bindings.session_sid.clone(),
-            bindings.temp_sid.clone(),
-            bindings.network_sid.clone(),
-            RESTRICTED_CODE_SID.to_owned(),
-            EVERYONE_SID.to_owned(),
-        ];
+        if policy.policy.read_only
+            && self.config.read_isolation_backend != ReadIsolationBackendKind::SnapshotAcl
+        {
+            // An AppContainer session writes through grants to its package
+            // SID, not through the workspace capability withheld below.
+            return Err(backend_error(
+                ErrorStage::TokenCreate,
+                "read-only sessions need the restricted-token backend",
+            ));
+        }
+        let restricting_sids =
+            session_restricting_sids(self.account_token.sid(), bindings, policy.policy.read_only);
         // Sessions share the account SID, so anything granted to it is open to
         // every other session. The workload's own objects (default DACL), its
         // window station and desktop are granted instead to this session's
@@ -2655,6 +2658,39 @@ impl WindowsCoordinatorBackend {
 const RESTRICTED_CODE_SID: &str = "S-1-5-12";
 const EVERYONE_SID: &str = "S-1-1-0";
 
+/// The restricting SIDs of a session's write-restricted token.
+///
+/// A write passes only if one of these is granted it. The write roots grant
+/// their writes to the workspace capability alone
+/// (`ensure_persistent_workspace_grant`), so a read-only session is a session
+/// whose token does not list that capability: the roots stay readable, because
+/// a read is checked against the token's normal SIDs only, and the account is
+/// a member of the workspace group. The session's temp folder stays writable
+/// through the temp capability.
+///
+/// Nothing else changes for a read-only session. It keeps the denyWrite
+/// entries, placeholders and quarantine of a writable one, which still matter
+/// for what the remaining SIDs can write: an object that grants Everyone, or
+/// one the account owns, whose DACL the owner may rewrite.
+pub fn session_restricting_sids(
+    account_sid: &str,
+    bindings: &CapabilityBindings,
+    read_only: bool,
+) -> Vec<String> {
+    let mut sids = vec![account_sid.to_owned()];
+    if !read_only {
+        sids.push(bindings.workspace_sid.clone());
+    }
+    sids.extend([
+        bindings.session_sid.clone(),
+        bindings.temp_sid.clone(),
+        bindings.network_sid.clone(),
+        RESTRICTED_CODE_SID.to_owned(),
+        EVERYONE_SID.to_owned(),
+    ]);
+    sids
+}
+
 /// How often `wait_event` peeks at a runner pipe while waiting.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -2734,6 +2770,31 @@ mod tests {
         set_variable(&mut values, "ProgramData", "broker".into());
         assert_eq!(values.len(), 1);
         assert_eq!(values["ProgramData"], "broker");
+    }
+
+    #[test]
+    fn a_read_only_token_lacks_only_the_workspace_capability() {
+        let bindings = CapabilityBindings::new(
+            "S-1-5-21-1-2-3-1001",
+            "S-1-5-21-1-2-3-1002",
+            "S-1-5-21-1-2-3-1003",
+            "S-1-5-21-1-2-3-1004",
+        )
+        .unwrap();
+        let account = "S-1-5-21-9-9-9-1000";
+        let writable = session_restricting_sids(account, &bindings, false);
+        let read_only = session_restricting_sids(account, &bindings, true);
+        assert!(writable.contains(&bindings.workspace_sid));
+        assert!(!read_only.contains(&bindings.workspace_sid));
+        // Everything else is what a writable session has: its temp folder,
+        // its own objects, and what programs need to start at all.
+        let rest = writable
+            .iter()
+            .filter(|sid| **sid != bindings.workspace_sid)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(read_only, rest);
+        assert!(read_only.contains(&bindings.temp_sid));
     }
 
     #[test]

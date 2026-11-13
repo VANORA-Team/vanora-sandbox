@@ -101,7 +101,7 @@ shows `Sandbox: workspace-write` when it is active.
 | --- | --- | --- |
 | `/sandbox install` | Downloads the binaries when they are not on the machine, then installs the service for the current folder as the workspace. Asks for administrator rights once. | Downloads, builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
 | `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. | Shows the configuration and re-runs the probe for the current folder, with the reason when commands cannot run. |
-| `/sandbox mode` | Sets the mode of the current session: `workspace-write` or `full-access`. `read-only` is refused. | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. |
+| `/sandbox mode` | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. `read-only` needs a service that supports it: after updating Vanora, run `/sandbox upgrade` once. | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. |
 | `/sandbox approvals` | Chooses who answers this session's outside-sandbox requests: `user` or `auto-review`. | Same. |
 | `/sandbox approve` | Lists commands auto-review denied and allows one, exactly as written, for one retry. | Same. |
 | `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. | Same as install. |
@@ -134,7 +134,7 @@ Vanora keeps its settings in `~/.vanora/agent/sandbox.json`
 | `enabled` | `true` | Use the sandbox for shell commands. |
 | `autoInstall` | `true` | When Vanora starts and the sandbox is not installed or its files are corrupted, offer to install or reinstall it. `Do not show again` in that prompt sets it to `false`. |
 | `downloadUrls` | release archives | The archive `/sandbox install` downloads when the binaries are not on the machine, per platform: `{ "win32-x64": "https://...zip", "linux-x64": "https://...tar.gz" }`. An entry replaces the built-in URL (this repository's GitHub release) for that platform; `linux-arm64` has no built-in URL. |
-| `mode` | `workspace-write` | The default for a session: `workspace-write`, `read-only` (Linux only; nothing on the host is writable) or `danger-full-access`, which turns the sandbox off. `/sandbox mode` changes it for one session. |
+| `mode` | `workspace-write` | The default for a session: `workspace-write`, `read-only` (commands can read the project but not change it; only their temp folder is writable) or `danger-full-access`, which turns the sandbox off. `/sandbox mode` changes it for one session. What a read-only session can still change on Windows is listed in [SECURITY.md](SECURITY.md#windows-2). |
 | `approvalPolicy` | `on-request` | `never` refuses every outside-sandbox request without asking (saved prefixes included) and blocks `write`/`edit` on `.git` and `.env`. |
 | `approvalsReviewer` | `user` | Who answers an outside-sandbox request while `approvalPolicy` is `on-request`: you, or `auto-review`, a reviewer model that approves routine requests and denies risky ones. `/sandbox approvals` changes it for one session. |
 | `autoReviewPolicy` | built in | Replaces the policy text the automatic reviewer decides by. |

@@ -110,6 +110,7 @@ fn listener() -> (String, ServiceControlListener, Arc<AtomicUsize>) {
         dispatched.fetch_add(1, Ordering::SeqCst);
         Ok(ControlReply::HelloAccepted {
             protocol_version: 2,
+            features: vec![],
         })
     })
     .unwrap();

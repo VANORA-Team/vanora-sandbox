@@ -52,6 +52,7 @@ who already has administrator rights.
 | Token | A write-restricted token with every privilege removed except the traverse right Windows always keeps. A write must pass two checks, one against the token's normal identities and one against a short list of restricting identities that includes the session's own random SIDs. |
 | Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. |
 | Protected files | `.git` carries an inherited deny-write for the account. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. |
+| Read-only sessions | The token of a read-only session leaves the per-workspace group out of its restricting identities. The project's allow names only that group, so every write to the project fails the second check, while reads, which use the first check only, still pass. Only the session's temp folder is writable. The protections for `.git` and `denyWrite` stay in place. |
 | Reads | Limited by the account's own Windows permissions. Your profile grants it nothing. The policy's `denyRead` entries get an explicit deny. |
 | Account profile | The sandbox account's own profile folder and registry hive are read-only for every session, so one session cannot plant a startup script (for example `cmd`'s `AutoRun`) for another. |
 | Network | Persistent Windows Filtering Platform (WFP) filters block the account at connect, accept and listen, for IPv4 and IPv6. |
@@ -70,6 +71,7 @@ who already has administrator rights.
 | File system | Every command gets a fresh mount namespace: the whole host tree bound read-only with `nosuid` and `nodev`, a private `/tmp` and `$HOME` (the session's temp folder), a fresh `/proc` and a minimal `/dev`. The original tree is detached with `pivot_root`. |
 | Project writes | The workspace and the policy's write roots are bound read-write. A write root may not contain your home folder, the sandbox's state folder or its policy file, also after resolving symbolic links. |
 | Protected files | `.git` and the policy's `denyWrite` entries (by default the project's `.env`) are bound read-only. A missing exact path gets an empty placeholder, bound read-only while a command runs; new files matching a denied pattern are quarantined when the command ends. A protected path that is a symbolic link refuses the command. |
+| Read-only sessions | The workspace is bound read-only and the policy's write roots are dropped. Nothing on the host is writable; only the session's private `/tmp` is. No placeholder is put in the workspace. |
 | Reads | Your home folder, `$XDG_RUNTIME_DIR`, `/root`, `/run`, `/mnt` and `/media` are hidden behind empty read-only tmpfs mounts; read roots (tool folders) are bound back read-only. A read root may not contain your home folder, Vanora's configuration or a credential store such as `~/.ssh`, `~/.config` or `~/.cargo/credentials.toml`. `denyRead` entries are masked. |
 | Mount safety | Every mount source and target is opened with `RESOLVE_NO_SYMLINKS` and mounted through its `/proc/self/fd` path, so a link a command plants cannot redirect a later mount. Mounts copied into the user namespace are locked: a nested namespace cannot undo them. |
 | Network | Offline sessions get a private network namespace with only a loopback interface, which also cuts off abstract Unix sockets. The host network is used only when the policy file allows it and the request asks for it. |
@@ -195,6 +197,25 @@ PowerShell and Git Bash cannot start. Anything on the machine that grants
 other process. Windows has few such locations, but some third-party software
 creates them; add them to `denyWrite` if you know of any.
 
+**A read-only session is not read-only for everything.** It removes the one
+permission that makes the project writable. What the sandbox account can write
+for another reason stays writable:
+
+- *Files an earlier sandboxed command created.* The sandbox account owns them,
+  and Windows lets an owner rewrite a file's permissions. A read-only command
+  that does this (`icacls <file> /grant Everyone:F`) can then write that file.
+  A command does not do this by accident; ordinary writes fail with "Access is
+  denied". Files you created or edited with your own tools, including Vanora's
+  `write` and `edit`, are owned by you and are not affected.
+- *Anything writable by `Everyone`* (see the previous limit), including a
+  project folder that grants `Everyone` write access.
+- *Entries of a folder that grants "delete subfolders and files"* (part of
+  `Full control`, not of `Modify`) to a group the account belongs to, such as
+  `Users` or `Authenticated Users`: they can be deleted.
+
+On Linux a read-only session has none of these gaps, because the workspace is
+mounted read-only.
+
 **The installed policy is offline and cannot listen.** A caller can only make a
 policy stricter, so Vanora's `networkAccess: true` cannot turn the network on.
 `npm install` from a registry, `git fetch` and dev servers that listen on
@@ -259,7 +280,9 @@ refused, the sandbox reports itself unavailable and runs nothing.
 - `cargo test --workspace --locked --all-targets` covers policy resolution and
   hashing, the control and runner protocols, permission snapshots and the shared
   ledger, firewall plans, recovery and input validation, and runs real runner,
-  desktop, Job, firewall and workspace-grant tests on Windows.
+  desktop, Job, firewall and workspace-grant tests on Windows. The
+  workspace-grant tests run commands under the tokens of a writable and a
+  read-only session, and pin the read-only limit for files the account owns.
 - The administrator harnesses in `backends/windows/scripts` test an installed
   service: start, stop, a killed service process and its recovery, a client over
   the control pipe, the compatibility matrix, and the firewall filters with real

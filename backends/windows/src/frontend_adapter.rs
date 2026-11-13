@@ -26,6 +26,13 @@ pub trait WindowsControlTransport {
         &mut self,
         message: ControlMessage,
     ) -> Result<ControlReply, crate::error::SandboxError>;
+
+    /// The features the broker at the other end listed (see
+    /// [`crate::control::CONTROL_FEATURES`]). None unless the transport
+    /// learned them: an unlisted feature must not be used.
+    fn features(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Production transport for the broker's authenticated named-pipe control
@@ -36,6 +43,8 @@ pub struct WindowsControlPipeTransport {
     client: NamedPipeClient,
     next_sequence: u64,
     last_reply_sequence: u64,
+    /// What the broker listed in its `Hello` reply.
+    features: Vec<String>,
 }
 
 impl WindowsControlPipeTransport {
@@ -55,17 +64,19 @@ impl WindowsControlPipeTransport {
             client,
             next_sequence: 1,
             last_reply_sequence: 0,
+            features: Vec::new(),
         };
         let reply = transport.request(ControlMessage::Hello {
             client_nonce: uuid::Uuid::new_v4(),
         })?;
-        if !matches!(reply, ControlReply::HelloAccepted { .. }) {
+        let ControlReply::HelloAccepted { features, .. } = reply else {
             return Err(crate::error::SandboxError::new(
                 crate::error::ErrorStage::Ipc,
                 "ControlPipeTransport",
                 "control endpoint did not accept Hello",
             ));
-        }
+        };
+        transport.features = features;
         Ok(transport)
     }
 }
@@ -96,6 +107,10 @@ impl WindowsControlTransport for WindowsControlPipeTransport {
         }
         self.last_reply_sequence = reply.sequence;
         Ok(reply.reply)
+    }
+
+    fn features(&self) -> &[String] {
+        &self.features
     }
 }
 
@@ -244,6 +259,9 @@ fn map_constraints(value: agent_sandbox_frontend::SessionConstraints) -> Session
         offline: value.offline,
         disable_local_binding: value.disable_local_binding,
         environment_allow: value.environment_allow,
+        // The portable contract has no read-only constraint; the host client
+        // carries it (`WindowsHostTransport::read_only`).
+        read_only: false,
     }
 }
 

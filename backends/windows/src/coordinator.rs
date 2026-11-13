@@ -584,6 +584,7 @@ mod tests {
             write_roots: vec![r"C:\Repo".into()],
             deny_read: vec![],
             deny_write: vec![],
+            read_only: false,
             network: NetworkPolicy {
                 mode: NetworkMode::Offline,
                 proxy_ports: vec![],

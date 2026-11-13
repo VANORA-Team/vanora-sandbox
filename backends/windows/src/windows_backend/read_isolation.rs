@@ -451,6 +451,7 @@ mod tests {
             write_roots: vec![root_text.clone()],
             deny_read: vec![format!(r"{}\*.secret", root_text)],
             deny_write: vec![],
+            read_only: false,
             network: NetworkPolicy {
                 mode: NetworkMode::Offline,
                 proxy_ports: vec![],

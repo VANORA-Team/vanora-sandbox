@@ -65,7 +65,8 @@ the service's pipe:
  "profile":"workspace","timeout_ms":120000,"network_access":false,"env":{},"git_safe_directories":[]}
 ```
 
-`timeout_ms` is sent only when the tool call sets a timeout.
+`timeout_ms` is sent only when the tool call sets a timeout. In a read-only
+session (`/sandbox mode read-only`) the request also carries `"read_only":true`.
 `git_safe_directories` is filled only when you trusted the repository. It makes
 sandboxed git accept a repository owned by another user without changing your
 git configuration; on Windows that is always the case, because commands run as
@@ -94,7 +95,8 @@ marks npm and Cargo offline when the network is off.
 ### 3. The first command creates a session
 
 If the bridge has no session yet, or the existing one was created for a
-different policy or network mode, the host client creates a new one.
+different policy, network mode or read-only setting, the host client creates a
+new one.
 
 **On Windows**, the host client asks the broker, which builds the session in a
 fixed order and returns it only when every step has succeeded:
@@ -115,7 +117,9 @@ fixed order and returns it only when every step has succeeded:
 5. **Apply the network plan**: firewall filters that block the sandbox account.
    They are installed once and kept while idle.
 6. **Create the runtime**: a restricted token from the session's logon, and a
-   private window station and desktop.
+   private window station and desktop. The token of a read-only session leaves
+   out the one identity the project's write permission is granted to, so its
+   commands can read the project but not change it.
 7. **Start the runner**: create its pipe and Job object, start it suspended,
    resume it, and check its first message (session id, process id, policy hash,
    image hash).
@@ -131,7 +135,8 @@ run. Nothing ever falls back to running as you.
    (`~/.config/vanora/sandbox/linux-policy.json`) and Vanora's `toolRoots`. It
    refuses a workspace or write root that contains your home folder or the
    sandbox's state, and a read root that would expose your home folder or a
-   credential store.
+   credential store. For a read-only session it drops every write root, so the
+   workspace is later bound read-only.
 2. **Resolves the roots** through their symbolic links, so every path in a later
    mount plan is canonical.
 3. **Creates the session folder** under `~/.local/state/vanora/sandbox/sessions`
@@ -210,6 +215,11 @@ Linux runner   -> bridge:  started, then exited; output on stdout/stderr pipes
 bridge -> Vanora:          {"type":"stdout","data":"..."} ... {"type":"exit","code":0} {"type":"done"}
 ```
 
+The Windows bridge also answers each request with `{"type":"preparing"}` and
+sends `{"type":"started"}` when the command runs. The session is created
+between the two, and the first session of a workspace waits for the workspace
+grant, which can take minutes, so a command's timeout counts from `started`.
+
 The bridge waits up to 500 ms for each next event.
 
 ### 6. The command ends
@@ -253,12 +263,13 @@ the session.
 | --- | --- |
 | Policy (workspace, readable and writable roots, deny lists, limits) | Command text and shell |
 | Network mode | Working directory |
-| Temp folder and `home` | Environment, including git `safe.directory` |
-| Windows: logon and its SID; desktop, Job object, runner | Timeout |
-| | Linux: a fresh set of namespaces and its mount plan |
+| Whether the session is read-only | Environment, including git `safe.directory` |
+| Temp folder and `home` | Timeout |
+| Windows: logon and its SID; token, desktop, Job object, runner | Linux: a fresh set of namespaces and its mount plan |
 
 Commands in one session share the temp folder and `home`, like commands in one
-terminal. A command with a different network mode gets a different session.
+terminal. A command with a different network mode or read-only setting gets a
+different session.
 Different Vanora processes never share a session. On Linux, a change to the
 policy file or to `toolRoots` changes the policy's hash, so the next command
 gets a new session.
@@ -267,7 +278,7 @@ gets a new session.
 
 | What happens | What the system does |
 | --- | --- |
-| You press Escape | Vanora sends `{"type":"cancel"}`. The command's tree is killed and the bridge reports `exit` with code 1; the session is reused for the next command. |
+| You press Escape | Vanora sends `{"type":"cancel"}`. The command's tree is killed and the bridge reports `exit` with code 1; the session is reused for the next command. On Windows, a command cancelled while its session is still being created is not started at all. |
 | The command exceeds the timeout the tool call set | The command is killed and the bridge reports `{"type":"timeout"}`. The session is reused. |
 | The command runs longer than the policy allows (30 minutes) | The command is killed and the bridge reports an `error`. On Windows, a tool call that asks for a longer timeout is refused up front. |
 | A denied file changed while the session was idle | Windows: the command is refused before it starts, and the host client retries once in a new session. Linux: nothing to do; each command's view is built from the current files. |
@@ -315,8 +326,8 @@ All protocols are local. None of them opens a network port.
 
 | Link | Platform | Format |
 | --- | --- | --- |
-| Vanora to bridge | Both | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `timeout_ms`, `network_access`, `env`, `git_safe_directories`, plus `pipe_name` on Windows and `workspace` on Linux; each bridge ignores the other's. `read_only` makes a Linux session read-only; the Windows bridge refuses it. `{"type":"cancel"}` cancels, and the cancelled command reports `exit` with code 1. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
-| Bridge to broker | Windows | Control protocol version 2: a 4-byte length followed by JSON, at most 1 MiB per frame. The connection starts with `Hello`; requests carry increasing sequence numbers and unique ids. |
+| Vanora to bridge | Both | One JSON object per line. Requests carry `command`, `cwd`, `shell`, `profile`, `timeout_ms`, `network_access`, `env`, `git_safe_directories`, plus `pipe_name` on Windows and `workspace` on Linux; each bridge ignores the other's. `read_only` makes the session read-only; a host sends it only when the bridge's `--probe` lists the `read-only` feature, because an older bridge ignores the field. `{"type":"cancel"}` cancels, and the cancelled command reports `exit` with code 1. The bridge answers with `stdout`, `stderr`, `exit`, `error`, `timeout` and finally `done`; it may also send `cleanup` (a session release failed) and, with `SANDBOX_BRIDGE_TIMING=1`, `timing`. |
+| Bridge to broker | Windows | Control protocol version 2: a 4-byte length followed by JSON, at most 1 MiB per frame. The connection starts with `Hello`, whose reply lists the broker's optional features (`read-only`); requests carry increasing sequence numbers and unique ids. |
 | Broker to runner | Windows | Runner IPC version 1, with the same framing. The runner's first frame proves which process it is; both directions use strictly increasing sequences. |
 | Bridge to runner | Linux | Runner protocol version 1 over a `SOCK_SEQPACKET` socketpair on descriptor 3: one JSON spec (at most 128 KiB) with the mount plan, program, environment and limits; the runner answers `started`, then `exited` or `error`. Output travels on the command's own stdout and stderr pipes. |
 

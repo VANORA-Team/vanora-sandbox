@@ -46,7 +46,7 @@ pub use control::{
 };
 pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
-    WindowsCoordinatorConfig,
+    WindowsCoordinatorConfig, session_restricting_sids,
 };
 pub use desktop::PrivateDesktop;
 pub use firewall::{FirewallRuleInventory, NetFwBackend};

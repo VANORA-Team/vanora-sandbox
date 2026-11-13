@@ -116,6 +116,7 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
         write_roots: vec![],
         deny_read: vec![],
         deny_write: vec![],
+        read_only: false,
         network: NetworkPolicy {
             mode: NetworkMode::ProxyOnly,
             proxy_ports: vec![18080],

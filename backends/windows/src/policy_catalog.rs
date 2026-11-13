@@ -40,6 +40,14 @@ pub struct SessionConstraints {
     #[serde(default)]
     pub disable_local_binding: bool,
     pub environment_allow: Option<Vec<String>>,
+    /// Makes the session read-only (see [`Policy::read_only`]).
+    ///
+    /// Sent only when set: a broker from before this field refuses a frame
+    /// that carries it, and must keep accepting every other session. A client
+    /// that wants a read-only session first checks that the broker's `Hello`
+    /// reply lists [`crate::control::FEATURE_READ_ONLY`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -461,6 +469,10 @@ impl AuthorizedPolicyCatalog {
             }
             policy.environment.allow = names.clone();
         }
+        // Stricter only: a caller cannot make a read-only grant writable.
+        if constraints.read_only {
+            policy.read_only = true;
+        }
         policy.resolve()
     }
     pub fn snapshots(&self) -> impl Iterator<Item = &PolicySnapshot> {
@@ -494,6 +506,7 @@ mod tests {
                     write_roots: vec![r"C:\Repo".into()],
                     deny_read: vec![],
                     deny_write: vec![],
+                    read_only: false,
                     network: NetworkPolicy {
                         mode: NetworkMode::ProxyOnly,
                         proxy_ports: vec![18080],
@@ -571,6 +584,7 @@ mod tests {
                     offline: true,
                     disable_local_binding: true,
                     environment_allow: Some(vec!["TEMP".into()]),
+                    read_only: false,
                 },
             )
             .unwrap();
@@ -636,6 +650,62 @@ mod tests {
             assert!(catalog.authorize(&reference, SID, &constraints).is_err());
         }
     }
+    #[test]
+    fn read_only_is_a_constraint_that_cannot_be_undone() {
+        let catalog = input().resolve(&ControlPlaneProtection::default()).unwrap();
+        let descriptor = catalog.list(SID).remove(0);
+        let reference = PolicyReference {
+            id: descriptor.id,
+            hash: descriptor.hash,
+        };
+        let read_only = catalog
+            .authorize(
+                &reference,
+                SID,
+                &SessionConstraints {
+                    read_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(read_only.policy.read_only);
+        // Its own identity: a session is never reused across the two modes.
+        assert_ne!(read_only.policy_hash, reference.hash);
+        assert_eq!(read_only.policy.write_roots, [r"C:\REPO"]);
+
+        // A grant the administrator made read-only stays read-only.
+        let mut published = input();
+        published.policies[0].policy.read_only = true;
+        let catalog = published
+            .resolve(&ControlPlaneProtection::default())
+            .unwrap();
+        let descriptor = catalog.list(SID).remove(0);
+        let snapshot = catalog
+            .authorize(
+                &PolicyReference {
+                    id: descriptor.id,
+                    hash: descriptor.hash,
+                },
+                SID,
+                &SessionConstraints::default(),
+            )
+            .unwrap();
+        assert!(snapshot.policy.read_only);
+    }
+
+    #[test]
+    fn an_unset_read_only_constraint_is_not_sent() {
+        // A broker from before the field refuses unknown fields.
+        let json = serde_json::to_value(SessionConstraints::default()).unwrap();
+        assert!(json.get("read_only").is_none());
+        let json = serde_json::to_value(SessionConstraints {
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(json["read_only"], true);
+    }
+
     #[test]
     fn control_plane_cannot_be_registered_as_workspace_or_read_grant() {
         let protection = ControlPlaneProtection::new(

@@ -281,6 +281,7 @@ fn plan(sid: &str, ports: Vec<u16>, binding: bool, mode: NetworkMode) -> Firewal
             write_roots: vec![],
             deny_read: vec![],
             deny_write: vec![],
+            read_only: false,
             network: NetworkPolicy {
                 mode,
                 proxy_ports: ports,
