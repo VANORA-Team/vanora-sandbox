@@ -4,6 +4,7 @@ usage: protocol-e2e.py <bridge> <workspace> <state-home>
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -62,8 +63,9 @@ def finish(bridge):
 bridge = start({"SANDBOX_BRIDGE_TIMING": "1"})
 send(bridge, req("echo out; echo err >&2; exit 7"))
 events = until_done(bridge)
-check("output, then exit with the code, then timing, then done",
-      kinds(events) == ["stdout", "stderr", "exit", "timing", "done"] and events[2].get("code") == 7, events)
+check("preparing, started, output, then exit with the code, then timing, then done",
+      kinds(events) == ["preparing", "started", "stdout", "stderr", "exit", "timing", "done"]
+      and events[4].get("code") == 7, events)
 finish(bridge)
 
 bridge = start()
@@ -76,20 +78,22 @@ check("missing command: error, then done", kinds(events) == ["error", "done"], e
 send(bridge, json.dumps({"type": "cancel"}))
 send(bridge, req("echo after; echo kept > /tmp/kept"))
 events = until_done(bridge)
-check("a cancel while idle produces nothing; the next request runs", kinds(events) == ["stdout", "exit", "done"], events)
+check("a cancel while idle produces nothing; the next request runs",
+      kinds(events) == ["preparing", "started", "stdout", "exit", "done"], events)
 send(bridge, req("sleep 30"))
 time.sleep(0.5)
 began = time.time()
 send(bridge, json.dumps({"type": "cancel"}))
 events = until_done(bridge)
 check("cancel while running: exit 1, then done (as on Windows)",
-      kinds(events) == ["exit", "done"] and events[0].get("code") == 1 and time.time() - began < 2, events)
+      kinds(events) == ["preparing", "started", "exit", "done"] and events[2].get("code") == 1
+      and time.time() - began < 2, events)
 send(bridge, req("cat /tmp/kept", timeout_ms=1000))
 events = until_done(bridge)
 check("the session survives a cancel (its /tmp is kept)", stdout(events) == "kept\n", events)
 send(bridge, req("sleep 30", timeout_ms=800))
 events = until_done(bridge)
-check("timeout: timeout, then done", kinds(events) == ["timeout", "done"], events)
+check("timeout: timeout, then done", kinds(events) == ["preparing", "started", "timeout", "done"], events)
 send(bridge, req("cat /tmp/kept"))
 events = until_done(bridge)
 check("the session survives a timeout", stdout(events) == "kept\n", events)
@@ -101,10 +105,11 @@ events = until_done(bridge)
 check("stdin reads end of file instead of hanging", stdout(events) == "eof\n", events)
 send(bridge, req("x", shell="nonexistent-shell"))
 events = until_done(bridge)
-check("an unregistered shell: error, then done", kinds(events) == ["error", "done"], events)
+check("an unregistered shell: error without started, then done", kinds(events) == ["preparing", "error", "done"], events)
 send(bridge, json.dumps({"command": "pwd", "cwd": "/etc", "workspace": workspace}))
 events = until_done(bridge)
-check("a cwd outside the workspace: error, then done", kinds(events) == ["error", "done"], events)
+check("a cwd outside the workspace: error without started, then done",
+      kinds(events) == ["preparing", "error", "done"], events)
 send(bridge, req("cat /tmp/kept 2>/dev/null || echo fresh", network_access=True))
 events = until_done(bridge)
 check("another network mode gets another session", stdout(events) == "fresh\n", events)
@@ -140,6 +145,36 @@ if created:
     os.remove(os.path.join(workspace, "ro-probe.txt"))
 check("read_only refuses workspace writes but keeps /tmp; a writable request follows in a new session",
       read_only == "refused\ntmp-ok\n" and writable == "wrote\ntmp-ok\n" and created, [read_only, writable])
+
+# A cancel that arrives while the sandbox is built: the command never starts.
+# A denyWrite pattern and a large folder make the build take tens of ms; the
+# request and the cancel are written together.
+config_home = os.path.join(state_home, "cancel-config")
+os.makedirs(os.path.join(config_home, "vanora/sandbox"), exist_ok=True)
+with open(os.path.join(config_home, "vanora/sandbox/linux-policy.json"), "w") as policy:
+    json.dump({"denyWrite": [".env", "*.pem"]}, policy)
+many = os.path.join(workspace, "cancel-many")
+for n in range(300):
+    folder = os.path.join(many, str(n))
+    os.makedirs(folder, exist_ok=True)
+    for m in range(100):
+        open(os.path.join(folder, str(m)), "w").close()
+marker = os.path.join(workspace, "cancel-ran")
+bridge = start({"XDG_CONFIG_HOME": config_home})
+bridge.stdin.write(req("touch cancel-ran") + "\n" + json.dumps({"type": "cancel"}) + "\n")
+bridge.stdin.flush()
+events = until_done(bridge)
+ran = os.path.exists(marker)
+send(bridge, req("echo next"))
+after = until_done(bridge)
+finish(bridge)
+shutil.rmtree(many)
+if ran:
+    os.remove(marker)
+check("a cancel while the sandbox is built: no started, exit 1, then done",
+      kinds(events) == ["preparing", "exit", "done"] and events[1].get("code") == 1, events)
+check("a cancel while the sandbox is built: the command never ran", not ran)
+check("the next request runs after a cancelled start", stdout(after) == "next\n", after)
 
 # The host stops reading: the bridge cancels and exits.
 bridge = start()

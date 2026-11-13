@@ -473,6 +473,50 @@ fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
 }
 
 #[test]
+fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_session() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"denyWrite": [".env", "*.pem"]}"#);
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    let env_file = fixture.workspace.join(".env");
+    let mut asked = 0;
+    let started = engine
+        .spawn_unless(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), "touch ran".into()],
+            &fixture.workspace,
+            &environment,
+            None,
+            &mut || {
+                asked += 1;
+                // The sandbox is planned: the `.env` placeholder is in place.
+                assert!(env_file.exists());
+                true
+            },
+        )
+        .unwrap();
+    assert!(started.is_none());
+    assert_eq!(asked, 1);
+    assert!(!fixture.workspace.join("ran").exists());
+    assert!(!env_file.exists(), "the placeholder must be released");
+    let out = run(&mut engine, session, "echo again", &fixture.workspace, None);
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (Some(0), "again\n"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_symlinked_protected_path_refuses_the_command() {
     let Some(fixture) = Fixture::new() else {
         return;

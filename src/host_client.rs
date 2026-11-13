@@ -283,6 +283,30 @@ pub trait HostTransport: Send {
         tty: bool,
         timeout: Option<Duration>,
     ) -> Result<WorkloadId, HostError>;
+    /// Like [`spawn`](Self::spawn), but asks `cancelled` at the last point
+    /// before the workload starts, and returns `Ok(None)` without starting
+    /// it when the answer is yes. The session stays idle and usable.
+    ///
+    /// A transport that does long work in `spawn` before the workload starts
+    /// (the Linux backend builds the sandbox there) asks after that work.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_unless(
+        &mut self,
+        session_id: SessionId,
+        executable: &ToolDescriptor,
+        argv: &[String],
+        cwd: &std::path::Path,
+        environment: &BTreeMap<String, String>,
+        tty: bool,
+        timeout: Option<Duration>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<WorkloadId>, HostError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        self.spawn(session_id, executable, argv, cwd, environment, tty, timeout)
+            .map(Some)
+    }
     fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError>;
     fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError>;
     fn close_stdin(&mut self, session_id: SessionId) -> Result<(), HostError>;
@@ -439,25 +463,10 @@ impl SandboxHost {
                     true,
                 ),
             };
-            // The last point at which nothing has run. Asked here, after the
-            // session exists, because creating it is the long wait.
-            if cancelled() {
-                if new_session {
-                    inner.sessions.insert(
-                        session_id,
-                        SessionState {
-                            policy_hash: resolved_profile.policy_hash.clone(),
-                            network: options.network,
-                            workload: None,
-                        },
-                    );
-                }
-                return Err(HostError::new(
-                    HostErrorStage::Terminated,
-                    "cancelled before the workload started",
-                ));
-            }
-            match inner.transport.spawn(
+            // The transport asks at the last point at which nothing has run:
+            // after the session exists, because creating it is the long wait
+            // on Windows, and after the sandbox is built on Linux.
+            match inner.transport.spawn_unless(
                 session_id,
                 &tool,
                 command,
@@ -465,8 +474,25 @@ impl SandboxHost {
                 &environment,
                 options.tty,
                 options.timeout,
+                &mut cancelled,
             ) {
-                Ok(workload_id) => break (session_id, workload_id),
+                Ok(Some(workload_id)) => break (session_id, workload_id),
+                Ok(None) => {
+                    if new_session {
+                        inner.sessions.insert(
+                            session_id,
+                            SessionState {
+                                policy_hash: resolved_profile.policy_hash.clone(),
+                                network: options.network,
+                                workload: None,
+                            },
+                        );
+                    }
+                    return Err(HostError::new(
+                        HostErrorStage::Terminated,
+                        "cancelled before the workload started",
+                    ));
+                }
                 // The broker re-checks a reused session before each spawn and
                 // refuses it when something the session relied on changed
                 // while it was idle: a denied file was replaced, a denyWrite

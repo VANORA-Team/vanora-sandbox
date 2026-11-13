@@ -215,10 +215,15 @@ Linux runner   -> bridge:  started, then exited; output on stdout/stderr pipes
 bridge -> Vanora:          {"type":"stdout","data":"..."} ... {"type":"exit","code":0} {"type":"done"}
 ```
 
-The Windows bridge also answers each request with `{"type":"preparing"}` and
-sends `{"type":"started"}` when the command runs. The session is created
-between the two, and the first session of a workspace waits for the workspace
-grant, which can take minutes, so a command's timeout counts from `started`.
+Both bridges also answer each request with `{"type":"preparing"}` and send
+`{"type":"started"}` when the command runs, and a command's timeout counts from
+`started`. On Windows the session is created between the two, and the first
+session of a workspace waits for the workspace grant, which can take minutes.
+On Linux the sandbox is built between the two, which takes a few milliseconds,
+or longer with a `denyWrite` pattern. A cancel that arrives in between keeps
+the command from starting (`SandboxHost::run_unless`): the host client asks
+right before the command would start, which on Linux is after the sandbox is
+built.
 
 The bridge waits up to 500 ms for each next event.
 

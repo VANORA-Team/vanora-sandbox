@@ -89,7 +89,8 @@ The first command in a burst of agent activity creates a *session*: a private
 temp folder and home, the policy and the network mode (on Windows also a
 logon, permissions, firewall filters, a desktop and a runner). Later commands
 reuse it, so a short command takes about 60 ms on Windows and about 5 ms on
-Linux. A session is closed after 30 seconds without a command.
+Linux (with the default `denyWrite`; a pattern such as `*.pem` adds a walk of
+the project, see the [Linux README](backends/linux/README.md#denywrite-patterns)). A session is closed after 30 seconds without a command.
 [ARCHITECTURE.md](ARCHITECTURE.md) follows one command through all of this.
 
 ## Using it from Vanora

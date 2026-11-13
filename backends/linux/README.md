@@ -215,13 +215,21 @@ The request fields are those of the Windows bridge. On Linux:
 The bridge closes the command's stdin right away, so a command that reads stdin
 sees end of file instead of waiting for its timeout.
 
-The events and their order are those of the Windows bridge: `stdout` and
-`stderr` while the command runs, then `exit` with its code (or `error`, or
-`timeout`), with `SANDBOX_BRIDGE_TIMING=1` a `timing` line, and finally `done`.
+The events and their order are those of the Windows bridge: `preparing` as
+soon as a request arrives, `started` when the command runs, `stdout` and
+`stderr` while it runs, then `exit` with its code (or `error`, or `timeout`),
+with `SANDBOX_BRIDGE_TIMING=1` a `timing` line, and finally `done`. Between
+`preparing` and `started` the bridge builds the sandbox, which takes a few
+milliseconds (more with a `denyWrite` pattern, see
+[Performance](#performance)); a request that fails there gets `error` and no
+`started`. A command's timeout counts from `started`.
+
 A cancelled command reports `exit` with code 1, as the Windows runner does for
-a terminated Job object. A command ended by a signal reports `128 + n`, as a
-shell does. `scripts/protocol-e2e.py` checks all of this. Where the two bridges
-differ:
+a terminated Job object. A cancel that arrives while the sandbox is being built
+is checked once more right before the runner starts, so the command never
+starts; it too reports `exit` with code 1, and the session serves the next
+command. A command ended by a signal reports `128 + n`, as a shell does.
+`scripts/protocol-e2e.py` checks all of this. Where the two bridges differ:
 
 | Behaviour | Windows `sandbox-bridge.exe` | `linux-sandbox-bridge` |
 | --- | --- | --- |
@@ -263,7 +271,7 @@ session.
 | `writeRoots` | `[]` | Writable folders besides the workspace. None may contain your home folder, the sandbox state folder or this file. |
 | `hiddenRoots` | as above | Folders replaced by an empty read-only folder. Your home folder and `$XDG_RUNTIME_DIR` are always added. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox. |
-| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. `.git` in the workspace is always protected. |
+| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. `.git` in the workspace is always protected. A pattern costs a walk of the writable folders before and after every command; see [Performance](#performance). |
 | `network` | `offline` | `unrestricted` lets requests with `network_access` use the host network. |
 | `maxProcesses` | 4096 | `RLIMIT_NPROC` inside the sandbox. Linux counts threads, so this is higher than the Windows process limit. |
 | `maxOutputBytes`, `timeoutMs` | 64 MiB, 30 min | The command is ended when it exceeds either. |
@@ -348,6 +356,26 @@ Two fixes came out of these measurements:
   the placeholder marker covers the operating-system crash it no longer does
   (see [Crash recovery](#crash-recovery)). One client: 15.7 ms to 5.2 ms.
 
+### `denyWrite` patterns
+
+The figures above use the default `denyWrite`, `[".env"]`, which has no
+pattern. A pattern such as `*.pem` makes every command walk the writable
+folders twice: before it starts, to protect existing matches, and after it
+ends, to quarantine new ones. Every existing match is also mounted read-only
+on its own. The walk lists each entry once and costs about 1.3 µs per entry
+(release build, same machine, warm cache). For a workspace of 42,000 entries
+(Vanora's checkout with `node_modules` and a debug `target`) that is 57 ms per
+walk, so a command took about 115 ms longer. The cost grows with the number of
+entries: generated folders such as `node_modules` and `target` dominate it.
+
+The walk skips what cannot hold a new match. A folder outside every pattern's
+literal start is never entered: `certs/*.pem` walks only `certs`, and on the
+workspace above cost under 0.1 ms instead of 57 ms. The contents of `.git`, of
+other protected folders and of matching folders are skipped too, because they
+are mounted read-only as a whole. A pattern that starts with `*` can match in
+any folder, so it walks all of them. Prefer patterns that start with the
+folder that holds the files.
+
 Reproduce with:
 
 ```sh
@@ -377,5 +405,5 @@ does. Each takes the bridge, a workspace under your home folder and a scratch
 | --- | --- |
 | `scripts/crash-e2e.py <bridge> <workspace> <user-workspace> <state>` | 26 checks: `kill -9` and `SIGTERM` of the bridge, killing the monitor or the sandbox's PID 1, the `--parent-pid` host exiting, and an operating system crash that loses the journal. No process or runner survives, placeholders are removed, and a user's `.env` in another workspace is untouched. |
 | `scripts/isolation-e2e.py <bridge> <workspace> <state> <clients>` | 15 isolation facts per session plus host-side checks, alone or under concurrent load (`20`): writes, `.git`/`.env`, hidden folders, network, processes, escapes, keyring, and other sessions' files and processes. |
-| `scripts/protocol-e2e.py <bridge> <workspace> <state>` | 19 protocol behaviours: those shared with the Windows bridge, and `read_only`. |
+| `scripts/protocol-e2e.py <bridge> <workspace> <state>` | 22 protocol behaviours: those shared with the Windows bridge (including `preparing`/`started` and a cancel while the sandbox is built), and `read_only`. |
 | `scripts/bridge-bench.py` | The performance figures above. |

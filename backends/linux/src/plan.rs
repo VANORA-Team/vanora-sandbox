@@ -183,7 +183,7 @@ impl DenyScan {
             }
         }
         if !scan.patterns.is_empty() {
-            let matches = scan.pattern_matches(roots)?;
+            let matches = scan.pattern_matches(roots, &scan.existing)?;
             scan.existing.extend(matches);
             scan.existing.sort();
             scan.existing.dedup();
@@ -194,12 +194,43 @@ impl DenyScan {
     /// Files and folders below the write roots that match a pattern.
     /// Symbolic links are neither followed nor reported: a link carries no
     /// content of its own.
-    pub fn pattern_matches(&self, roots: &Roots) -> Result<BTreeSet<PathBuf>, String> {
+    ///
+    /// Walking is the cost of a pattern, paid twice per command, so the walk
+    /// skips what cannot hold a new match: a folder outside every pattern's
+    /// literal start (`certs/*.pem` walks `certs` only), and the contents of
+    /// a folder in `read_only` or of a matching folder, which are mounted
+    /// read-only as a whole.
+    pub fn pattern_matches(
+        &self,
+        roots: &Roots,
+        read_only: &[PathBuf],
+    ) -> Result<BTreeSet<PathBuf>, String> {
         let mut found = BTreeSet::new();
         if self.patterns.is_empty() {
             return Ok(found);
         }
-        let mut pending: Vec<PathBuf> = roots.write.iter().map(|(_, root)| root.clone()).collect();
+        let read_only: BTreeSet<&PathBuf> = read_only.iter().collect();
+        let prefixes: Vec<&str> = self
+            .patterns
+            .iter()
+            .map(|pattern| &pattern[..pattern.find(['*', '?']).unwrap_or(pattern.len())])
+            .collect();
+        // Every path below `dir` starts with `dir/`, and every match with its
+        // pattern's literal start, so a match below `dir` needs one of the
+        // two to start with the other.
+        let reachable = |dir: &Path| {
+            let mut inside = dir.to_string_lossy().into_owned();
+            inside.push('/');
+            prefixes
+                .iter()
+                .any(|prefix| inside.starts_with(prefix) || prefix.starts_with(inside.as_str()))
+        };
+        let mut pending: Vec<PathBuf> = roots
+            .write
+            .iter()
+            .map(|(_, root)| root.clone())
+            .filter(|root| reachable(root))
+            .collect();
         while let Some(dir) = pending.pop() {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
@@ -223,9 +254,8 @@ impl DenyScan {
                     .iter()
                     .any(|pattern| glob_match(pattern, &text))
                 {
-                    found.insert(path.clone());
-                }
-                if file_type.is_dir() {
+                    found.insert(path);
+                } else if file_type.is_dir() && !read_only.contains(&path) && reachable(&path) {
                     pending.push(path);
                 }
             }
@@ -238,7 +268,7 @@ impl DenyScan {
     pub fn created_since(&self, roots: &Roots) -> Result<Vec<PathBuf>, String> {
         let before: BTreeSet<&PathBuf> = self.existing.iter().collect();
         let mut created: Vec<PathBuf> = self
-            .pattern_matches(roots)?
+            .pattern_matches(roots, &self.existing)?
             .into_iter()
             .filter(|path| !before.contains(path))
             .collect();
@@ -529,6 +559,51 @@ mod tests {
                 workspace.join("missing/.env"),
                 workspace.join("sub/new.pem")
             ]
+        );
+    }
+
+    #[test]
+    fn pattern_walk_skips_what_cannot_hold_a_new_match() {
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_write = vec!["certs/*.pem".into(), "*.key".into()];
+        let (temp, policy, roots) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+        for dir in ["certs/deep", "other", "vault.key", ".git/objects"] {
+            fs::create_dir_all(workspace.join(dir)).unwrap();
+        }
+        for file in [
+            "certs/a.pem",
+            "certs/deep/b.pem",
+            "other/c.pem",
+            "other/d.key",
+            "vault.key/inner.key",
+            ".git/objects/e.key",
+        ] {
+            fs::write(workspace.join(file), b"x").unwrap();
+        }
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        // `.git` and a matching folder are read-only as a whole, so nothing
+        // inside them is listed; `other/c.pem` is outside `certs`.
+        assert_eq!(
+            deny.existing,
+            [
+                "certs/a.pem",
+                "certs/deep/b.pem",
+                ".git",
+                "other/d.key",
+                "vault.key"
+            ]
+            .map(|path| workspace.join(path))
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        fs::write(workspace.join("other/f.pem"), b"x").unwrap();
+        fs::write(workspace.join("certs/deep/g.pem"), b"x").unwrap();
+        assert_eq!(
+            deny.created_since(&roots).unwrap(),
+            vec![workspace.join("certs/deep/g.pem")]
         );
     }
 

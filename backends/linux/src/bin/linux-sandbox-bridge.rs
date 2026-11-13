@@ -3,8 +3,12 @@
 //! Speaks the same protocol as the Windows `sandbox-bridge.exe`, so a host
 //! drives both the same way. One bridge serves one host process and runs one
 //! command at a time. It keeps its session between commands, so the session's
-//! `/tmp` and `$HOME` persist. Input lines are requests or `{"type":"cancel"}`.
-//! Each request ends with a `{"type":"done"}` line. When stdin closes, the
+//! `/tmp` and `$HOME` persist. Input lines are requests or `{"type":"cancel"}`,
+//! which ends the running command, or keeps a command from starting when it
+//! arrives while its sandbox is still being built. The bridge answers a
+//! request with `{"type":"preparing"}` at once and with `{"type":"started"}`
+//! when the command runs; a request that fails before its command runs gets
+//! no `started`. Each request ends with a `{"type":"done"}` line. When stdin closes, the
 //! bridge finishes the running command, releases its session and exits. With
 //! `--parent-pid <pid>`, the bridge cancels the running command and exits
 //! when that process exits.
@@ -292,6 +296,8 @@ mod bridge {
             network_access: request.network_access,
             read_only: request.read_only,
         };
+        // A host that times the command must not count building the sandbox.
+        emit("preparing", None, None);
         let mut timing = Timing::new();
         let (command, options) = match prepare(request) {
             Ok(prepared) => prepared,
@@ -313,14 +319,30 @@ mod bridge {
             }
         }
         let host = &connection.as_ref().expect("connected above").host;
-        let mut workload = match host.run(&command, options.clone()) {
+        // A cancel that arrives while the sandbox is built waits in the
+        // input. The host asks for it right before the runner would start,
+        // so a cancelled command never starts.
+        let mut state = InputState::Open;
+        let mut cancelled = false;
+        let started = host.run_unless(&command, options.clone(), || {
+            cancelled |= take_input(input, queued, &mut state);
+            cancelled
+        });
+        let mut workload = match started {
             Ok(workload) => workload,
+            // Nothing ran. Report what a command cancelled while running
+            // reports; the session serves the next one.
+            Err(_) if cancelled => {
+                emit("exit", None, Some(1));
+                return state;
+            }
             Err(error) => {
                 emit_error(error.to_string());
                 return InputState::Open;
             }
         };
         timing.run = Some(timing.received.elapsed());
+        emit("started", None, None);
         // The host sends no stdin: a command that reads it sees end of file
         // instead of waiting until its timeout.
         let _ = workload.close_stdin();
@@ -332,6 +354,41 @@ mod bridge {
             }
         }
         state
+    }
+
+    /// Takes what arrived on the input since the last look and returns
+    /// whether the current request is cancelled: by a cancel line, by the
+    /// host process being gone, or by nobody reading the output any more,
+    /// which also set `state` to closed. Other lines wait in `queued`, in
+    /// order.
+    fn take_input(
+        input: &mpsc::Receiver<Input>,
+        queued: &mut VecDeque<Input>,
+        state: &mut InputState,
+    ) -> bool {
+        let mut cancel = false;
+        loop {
+            match input.try_recv() {
+                Ok(Input::Cancel) => cancel = true,
+                // End of input is handled in order, after any requests
+                // queued before it; the current command continues.
+                Ok(Input::Closed) => queued.push_back(Input::Closed),
+                // The reader sends `Closed` before it stops.
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Ok(Input::HostGone) => {
+                    *state = InputState::Closed;
+                    cancel = true;
+                    break;
+                }
+                Ok(other) => queued.push_back(other),
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if output_closed() {
+            *state = InputState::Closed;
+            cancel = true;
+        }
+        cancel
     }
 
     /// Forwards one workload's events until it ends. Returns the input state
@@ -348,28 +405,7 @@ mod bridge {
         let mut ending: Option<Instant> = None;
         let mut reported = false;
         loop {
-            let mut cancel = false;
-            loop {
-                match input.try_recv() {
-                    Ok(Input::Cancel) => cancel = true,
-                    // End of input is handled in order, after any requests
-                    // queued before it; the running command continues.
-                    Ok(Input::Closed) => queued.push_back(Input::Closed),
-                    // The reader sends `Closed` before it stops.
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                    Ok(Input::HostGone) => {
-                        state = InputState::Closed;
-                        cancel = true;
-                        break;
-                    }
-                    Ok(other) => queued.push_back(other),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            if output_closed() {
-                state = InputState::Closed;
-                cancel = true;
-            }
+            let cancel = take_input(input, queued, &mut state);
             if cancel && ending.is_none() {
                 ending = Some(Instant::now());
                 if workload.cancel("cancelled by host").is_err() {

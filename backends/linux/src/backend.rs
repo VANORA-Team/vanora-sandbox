@@ -239,6 +239,33 @@ impl LinuxSandbox {
         environment: &BTreeMap<String, String>,
         timeout: Option<Duration>,
     ) -> Result<(WorkloadId, u32), SandboxError> {
+        self.spawn_unless(
+            session_id,
+            executable,
+            argv,
+            cwd,
+            environment,
+            timeout,
+            &mut || false,
+        )
+        .map(|started| started.expect("never cancelled"))
+    }
+
+    /// Like [`spawn`](Self::spawn), but asks `cancelled` once the sandbox is
+    /// planned, right before the runner starts, and returns `Ok(None)` with
+    /// nothing started when the answer is yes. Planning walks the write
+    /// roots when `denyWrite` has a pattern, which takes the longest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_unless(
+        &mut self,
+        session_id: SessionId,
+        executable: &Path,
+        argv: &[String],
+        cwd: &Path,
+        environment: &BTreeMap<String, String>,
+        timeout: Option<Duration>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(WorkloadId, u32)>, SandboxError> {
         let runner = self.config.runner.clone();
         let host = self.host.clone();
         let session = self.session_mut(session_id)?;
@@ -263,6 +290,12 @@ impl LinuxSandbox {
                 return Err(error);
             }
         };
+        // Nothing has run, and a cancel must not turn into an error: the
+        // host would retry in a new session.
+        if cancelled() {
+            let _ = session.dir.release_placeholders();
+            return Ok(None);
+        }
         let policy_timeout = Duration::from_millis(session.policy.policy.process.timeout_ms);
         let limit = timeout.map_or(policy_timeout, |requested| requested.min(policy_timeout));
         let started = start_runner(
@@ -277,7 +310,7 @@ impl LinuxSandbox {
                 active.deny = Some((deny, roots));
                 let pid = active.process_id;
                 session.workload = Some(active);
-                Ok((workload, pid))
+                Ok(Some((workload, pid)))
             }
             Err(message) => {
                 let _ = session.dir.release_placeholders();
@@ -1438,20 +1471,52 @@ impl HostTransport for LinuxHostTransport {
                 "pseudo-terminals are not supported by the Linux sandbox",
             ));
         }
+        self.spawn_unless(
+            session_id,
+            executable,
+            argv,
+            cwd,
+            environment,
+            tty,
+            timeout,
+            &mut || false,
+        )
+        .map(|started| started.expect("never cancelled"))
+    }
+
+    fn spawn_unless(
+        &mut self,
+        session_id: SessionId,
+        executable: &ToolDescriptor,
+        argv: &[String],
+        cwd: &Path,
+        environment: &BTreeMap<String, String>,
+        tty: bool,
+        timeout: Option<Duration>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<WorkloadId>, HostError> {
+        if tty {
+            return Err(HostError::new(
+                HostErrorStage::WorkloadStartFailed,
+                "pseudo-terminals are not supported by the Linux sandbox",
+            ));
+        }
         let mut full = Vec::with_capacity(argv.len() + executable.prefix_args.len());
         full.push(executable.command_name.clone());
         full.extend(executable.prefix_args.iter().cloned());
         full.extend(argv.iter().skip(1).cloned());
+        // Building the sandbox is the wait here, so the engine asks after it.
         self.engine
-            .spawn(
+            .spawn_unless(
                 session_id,
                 &executable.absolute_executable,
                 &full,
                 cwd,
                 environment,
                 timeout,
+                cancelled,
             )
-            .map(|(workload, _)| workload)
+            .map(|started| started.map(|(workload, _)| workload))
             .map_err(host_error)
     }
 

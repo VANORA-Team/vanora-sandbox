@@ -597,7 +597,10 @@ which can take many seconds. The bridge is blocked in that call and cannot read
 its input, so the host client asks it once more right before it would send
 `Spawn` (`SandboxHost::run_unless`). A command cancelled by then is never
 started; the bridge reports `exit` with code 1, as for a command cancelled while
-running, and keeps the session for the next command. Before this check the
+running, and keeps the session for the next command. The question goes through
+`HostTransport::spawn_unless`; the Windows transport keeps its default, which
+asks before `Spawn`, and the Linux transport asks after building the sandbox,
+its longest step. The Linux bridge uses the same check. Before this check the
 bridge sent `Spawn` and then `Terminate`, so a cancelled command ran for a
 moment. The wait itself is not interrupted: the broker finishes the session it
 is creating.
