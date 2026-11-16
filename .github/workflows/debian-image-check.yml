@@ -1,0 +1,27 @@
+name: Debian custom image check
+on:
+  push:
+    branches: [codex/debian-image-verify-20261117]
+    paths: [.github/workflows/debian-image-check.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: [self-hosted, linux, x64, debian-13]
+    steps:
+      - name: Check preinstalled tools
+        shell: bash
+        run: |
+          set -eu
+          . /etc/os-release
+          test "$VERSION_ID" = 13
+          node --version
+          npm --version
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          docker --version
+          rg --version | head -1
+          fd --version
+          v=$(node --version | sed s/^v//)
+          test -f /opt/hostedtoolcache/node/$v/x64.complete
+          test -x /opt/hostedtoolcache/node/$v/x64/bin/node
