@@ -30,3 +30,21 @@ jobs:
           if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Unexpected architecture" }
           Get-PSDrive C
           Write-Host "Windows Server 2025 x64 runner verified"
+      - name: Verify Rust MSVC and preinstalled tools
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          & rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc unavailable" }
+          & cargo --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo unavailable" }
+          'fn main() { println!("rust-msvc-ok"); }' | Set-Content -Encoding ascii smoke.rs
+          & rustc --target x86_64-pc-windows-msvc smoke.rs -o smoke.exe
+          if ($LASTEXITCODE -ne 0) { throw "MSVC build failed" }
+          & .\smoke.exe
+          if ($LASTEXITCODE -ne 0) { throw "Executable failed" }
+          & node --version
+          if ($LASTEXITCODE -ne 0) { throw "Node unavailable" }
+          & "C:\Program Files\Git\bin\bash.exe" -lc "echo git-bash-ok"
+          if ($LASTEXITCODE -ne 0) { throw "Git Bash unavailable" }
+
