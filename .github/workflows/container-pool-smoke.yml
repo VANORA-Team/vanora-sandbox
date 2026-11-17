@@ -1,0 +1,43 @@
+name: Container runner pool smoke test
+on:
+  push:
+    branches: [codex/container-pool-check-20261117]
+    paths: [.github/workflows/container-pool-smoke.yml]
+permissions: {}
+jobs:
+  verify:
+    name: Verify container ${{ matrix.slot }} (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { slot: 1, image: docker-debian13, os: debian, version: '13', delay: 150 }
+          - { slot: 2, image: docker-ubuntu2404, os: ubuntu, version: '24.04', delay: 150 }
+          - { slot: 3, image: docker-debian13, os: debian, version: '13', delay: 150 }
+          - { slot: 4, image: docker-ubuntu2404, os: ubuntu, version: '24.04', delay: 240 }
+          - { slot: 5, image: docker-debian13, os: debian, version: '13', delay: 45 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.image }}']
+    timeout-minutes: 15
+    steps:
+      - name: Verify root in a remapped user namespace and image
+        shell: bash
+        env:
+          EXPECTED_OS: '${{ matrix.os }}'
+          EXPECTED_VERSION: '${{ matrix.version }}'
+          DELAY: '${{ matrix.delay }}'
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = "$EXPECTED_OS"
+          test "$VERSION_ID" = "$EXPECTED_VERSION"
+          test "$(id -u)" = 0
+          awk '$1 == 0 && $2 != 0 && $3 >= 65536 { good=1 } END { exit !good }' /proc/self/uid_map
+          test ! -S /var/run/docker.sock
+          if curl --silent --fail --max-time 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 30' http://169.254.169.254/latest/api/token; then
+            echo 'Unexpected access to host instance metadata' >&2
+            exit 1
+          fi
+          node --version
+          cargo --version
+          echo "Runner: $RUNNER_NAME; image: $ID $VERSION_ID"
+          sleep "$DELAY"
