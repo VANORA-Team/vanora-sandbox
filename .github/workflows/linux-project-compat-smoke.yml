@@ -1,0 +1,95 @@
+name: Linux project runner compatibility
+on:
+  push:
+    branches: [codex/linux-project-compat-20261118]
+    paths: [.github/workflows/linux-project-compat-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debian instance
+            labels: [self-hosted, linux, x64, debian-13]
+            container: false
+          - name: Debian container
+            labels: [self-hosted, linux, x64, docker-debian13]
+            container: true
+          - name: Ubuntu container
+            labels: [self-hosted, linux, x64, docker-ubuntu2404]
+            container: true
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout test project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check project tools
+        env:
+          IS_CONTAINER: ${{ matrix.container }}
+        run: |
+          set -euo pipefail
+          node --version | grep '^v22\.'
+          npm --version
+          test "$(pnpm --version)" = 9.15.9
+          go version | grep 'go1.27.4'
+          rustup target list --installed | grep -qx x86_64-unknown-linux-musl
+          cargo fmt --version
+          cargo clippy --version
+          gh --version | head -1
+          git lfs version
+          pkg-config --exists cairo pangocairo
+          command -v musl-gcc
+          command -v sshd
+          sudo -n true
+          if [ "$IS_CONTAINER" = true ]; then
+            test "$(id -u)" = 0
+            awk '$1 == 0 && $2 != 0 && $3 >= 65536 { good=1 } END { exit !good }' /proc/self/uid_map
+            test ! -S /var/run/docker.sock
+            if curl --silent --fail --max-time 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 30' http://169.254.169.254/latest/api/token; then
+              echo 'Unexpected access to instance metadata' >&2
+              exit 1
+            fi
+          else
+            test "$(id -u)" != 0
+          fi
+      - name: Check Node 24 cache
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.2'
+          check-latest: false
+      - name: Check Python 3.12 cache
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.10'
+          check-latest: false
+      - name: Check Go 1.27 cache
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache: false
+      - name: Verify runtime execution
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v24.22.2
+          python -c 'import ssl, sqlite3, ctypes, bz2, lzma; print("python-cache-ok")'
+          go version | grep 'go1.27.4'
+      - name: Build project musl binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p linux-agent-sandbox --bin linux-sandbox-bridge --bin linux-sandbox-runner
+          for binary in linux-sandbox-bridge linux-sandbox-runner; do
+            file "target/x86_64-unknown-linux-musl/release/$binary"
+            if readelf -d "target/x86_64-unknown-linux-musl/release/$binary" | grep -q NEEDED; then
+              echo "$binary is not statically linked" >&2
+              exit 1
+            fi
+          done
