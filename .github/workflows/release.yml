@@ -129,7 +129,39 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends musl-tools binutils
 
-      - name: Install the Rust toolchain
+      - name: Configure Windows Rust paths
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { 'C:\cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { 'C:\rustup' }
+          $cargoBin = Join-Path $cargoHome 'bin'
+          if (-not (Test-Path (Join-Path $cargoBin 'rustup.exe'))) {
+            throw "Rustup was not found in $cargoBin"
+          }
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$cargoBin`n", $utf8)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CARGO_HOME=$cargoHome`nRUSTUP_HOME=$rustupHome`n", $utf8)
+
+      - name: Install the Rust toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install the Rust toolchain (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal --no-self-update
@@ -138,14 +170,41 @@ jobs:
           rustc --version --verbose
           cargo --version
 
-      - name: Build
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bins = @()
+          foreach ($bin in ($env:BINARIES -split '\s+')) { $bins += @('--bin', $bin) }
+          & cargo build --release --locked --target $env:TARGET -p $env:PACKAGE @bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           bins=()
           for bin in $BINARIES; do bins+=(--bin "$bin"); done
           cargo build --release --locked --target "$TARGET" -p "$PACKAGE" "${bins[@]}"
 
-      - name: Package
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "agent-sandbox-$env:TAG-$env:ARTIFACT"
+          $destination = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force -Path $destination | Out-Null
+          foreach ($bin in ($env:BINARIES -split '\s+')) {
+            Copy-Item (Join-Path "target/$env:TARGET/release" "$bin$env:EXE") -Destination $destination
+          }
+          Copy-Item LICENSE, README.md -Destination $destination
+          Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
+          Get-Item (Join-Path 'dist' "$name.zip")
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           name="agent-sandbox-$TAG-$ARTIFACT"
