@@ -35,7 +35,7 @@ env:
 jobs:
   prepare:
     name: Resolve the release tag
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, docker-debian13]
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -81,7 +81,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - artifact: win32-x64
+          - artifact: [self-hosted, windows, x64, windows-2025]
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             package: windows-agent-sandbox
