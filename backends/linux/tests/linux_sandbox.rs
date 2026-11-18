@@ -97,6 +97,7 @@ fn run(
             &["bash".into(), "-c".into(), script.into()],
             cwd,
             &environment,
+            false,
             timeout,
         )
         .unwrap();
@@ -422,6 +423,7 @@ fn timeouts_termination_and_limits_end_the_workload() {
             &["bash".into(), "-c".into(), "sleep 60".into()],
             &fixture.workspace,
             &BTreeMap::new(),
+            false,
             None,
         )
         .unwrap();
@@ -495,6 +497,7 @@ fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_sessio
             &["bash".into(), "-c".into(), "touch ran".into()],
             &fixture.workspace,
             &environment,
+            false,
             None,
             &mut || {
                 asked += 1;
@@ -536,6 +539,7 @@ fn a_symlinked_protected_path_refuses_the_command() {
             &["bash".into(), "-c".into(), "true".into()],
             &fixture.workspace,
             &BTreeMap::new(),
+            false,
             None,
         )
         .unwrap_err();
@@ -642,6 +646,7 @@ fn concurrent_sessions_share_a_placeholder_until_the_last_command_ends() {
                 &["bash".into(), "-c".into(), script.into()],
                 &fixture.workspace,
                 &BTreeMap::new(),
+                false,
                 None,
             )
             .unwrap();

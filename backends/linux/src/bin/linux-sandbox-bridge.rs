@@ -693,6 +693,7 @@ mod probe {
                         &["sh".into(), "-c".into(), "exit 0".into()],
                         &folder,
                         &BTreeMap::new(),
+                        false,
                         Some(Duration::from_secs(15)),
                     )
                     .map_err(|error| error.message)?;

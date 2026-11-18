@@ -414,6 +414,11 @@ unsafe fn exec_child(
 ) -> i32 {
     unsafe {
         libc::setsid();
+        // When the host gave the runner a pseudo-terminal, make it the
+        // command's controlling terminal so job control and ^C work.
+        if libc::isatty(0) == 1 {
+            let _ = libc::ioctl(0, libc::TIOCSCTTY, 0);
+        }
         // Rust ignores SIGPIPE at startup and ignored signals survive exec:
         // restore the defaults so `yes | head` ends as it does in a shell.
         for signal in 1..32 {

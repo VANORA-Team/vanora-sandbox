@@ -25,6 +25,7 @@ use agent_sandbox_frontend::{
     SpawnRequest, Workload, WorkloadId,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -237,6 +238,7 @@ impl LinuxSandbox {
         argv: &[String],
         cwd: &Path,
         environment: &BTreeMap<String, String>,
+        tty: bool,
         timeout: Option<Duration>,
     ) -> Result<(WorkloadId, u32), SandboxError> {
         self.spawn_unless(
@@ -245,6 +247,7 @@ impl LinuxSandbox {
             argv,
             cwd,
             environment,
+            tty,
             timeout,
             &mut || false,
         )
@@ -263,6 +266,7 @@ impl LinuxSandbox {
         argv: &[String],
         cwd: &Path,
         environment: &BTreeMap<String, String>,
+        tty: bool,
         timeout: Option<Duration>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(WorkloadId, u32)>, SandboxError> {
@@ -303,6 +307,7 @@ impl LinuxSandbox {
             &spec,
             workload,
             session.policy.policy.process.max_output_bytes,
+            tty,
         );
         match started {
             Ok(mut active) => {
@@ -388,6 +393,36 @@ impl LinuxSandbox {
 
     pub fn close_stdin(&mut self, session_id: SessionId) -> Result<(), SandboxError> {
         self.active(session_id)?.stdin = None;
+        Ok(())
+    }
+
+    /// Applies a terminal window size to the running pseudo-terminal. A
+    /// non-PTY workload ignores the request.
+    pub fn resize(
+        &mut self,
+        session_id: SessionId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(), SandboxError> {
+        let workload = self.active(session_id)?;
+        let Some(pty) = workload.pty.as_ref() else {
+            return Ok(());
+        };
+        let size = libc::winsize {
+            ws_row: rows.max(1),
+            ws_col: cols.max(1),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        if unsafe { libc::ioctl(pty.as_raw_fd(), libc::TIOCSWINSZ, &size) } != 0 {
+            return Err(sandbox_error(
+                ErrorStage::Workload,
+                format!(
+                    "cannot resize the pseudo-terminal: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -630,6 +665,7 @@ struct ActiveWorkload {
     events: Receiver<Internal>,
     pending: VecDeque<SandboxEvent>,
     stdin: Option<Sender<Vec<u8>>>,
+    pty: Option<Arc<File>>,
     killer: Arc<Killer>,
     /// The caller's timeout or the policy's, whichever ends first.
     deadline: Option<Instant>,
@@ -638,11 +674,58 @@ struct ActiveWorkload {
     finished: bool,
 }
 
+/// Opens a pseudo-terminal pair for a command whose host needs terminal
+/// input and window-size changes.
+fn open_pty() -> Result<(Arc<File>, OwnedFd), String> {
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master < 0 {
+        return Err(format!(
+            "cannot open a pseudo-terminal: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(master) };
+        return Err(format!("cannot configure a pseudo-terminal: {error}"));
+    }
+    let mut name = [0 as libc::c_char; 128];
+    if unsafe { libc::ptsname_r(master, name.as_mut_ptr(), name.len()) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(master) };
+        return Err(format!("cannot name a pseudo-terminal: {error}"));
+    }
+    let slave = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave < 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(master) };
+        return Err(format!("cannot open the pseudo-terminal slave: {error}"));
+    }
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = libc::ioctl(slave, libc::TIOCSWINSZ, &size);
+    }
+    Ok((Arc::new(unsafe { File::from_raw_fd(master) }), unsafe {
+        OwnedFd::from_raw_fd(slave)
+    }))
+}
+
 fn start_runner(
     runner: &Path,
     spec: &RunnerSpec,
     workload: WorkloadId,
     max_output_bytes: u64,
+    tty: bool,
 ) -> Result<ActiveWorkload, String> {
     let bytes =
         serde_json::to_vec(spec).map_err(|error| format!("cannot encode the spec: {error}"))?;
@@ -668,12 +751,34 @@ fn start_runner(
     let (host_end, runner_end) =
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let runner_fd = runner_end.as_raw_fd();
+    let (pty_master, pty_slave) = if tty {
+        let (master, slave) = open_pty()?;
+        (Some(master), Some(slave))
+    } else {
+        (None, None)
+    };
     let mut command = Command::new(runner);
-    command
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.env_clear();
+    if let Some(slave) = pty_slave.as_ref() {
+        let stdin = slave
+            .try_clone()
+            .map_err(|error| format!("cannot duplicate the pseudo-terminal: {error}"))?;
+        let stdout = slave
+            .try_clone()
+            .map_err(|error| format!("cannot duplicate the pseudo-terminal: {error}"))?;
+        let stderr = slave
+            .try_clone()
+            .map_err(|error| format!("cannot duplicate the pseudo-terminal: {error}"))?;
+        command
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+    } else {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
@@ -754,25 +859,22 @@ fn start_runner(
     }));
     let output_bytes = Arc::new(AtomicU64::new(0));
     let (drained_sender, drained) = mpsc::channel::<()>();
-    let mut readers = 0;
-    for (pipe, is_stdout) in [
-        (
-            child
-                .stdout
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-            true,
-        ),
-        (
-            child
-                .stderr
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-            false,
-        ),
-    ] {
-        let Some(mut pipe) = pipe else { continue };
-        readers += 1;
+    let mut pipes: Vec<(Box<dyn Read + Send>, bool)> = Vec::new();
+    if let Some(master) = pty_master.as_ref() {
+        let reader = master
+            .try_clone()
+            .map_err(|error| format!("cannot read the pseudo-terminal: {error}"))?;
+        pipes.push((Box::new(reader), true));
+    } else {
+        if let Some(stdout) = child.stdout.take() {
+            pipes.push((Box::new(stdout), true));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pipes.push((Box::new(stderr), false));
+        }
+    }
+    let readers = pipes.len();
+    for (mut pipe, is_stdout) in pipes {
         let sender = sender.clone();
         let drained = drained_sender.clone();
         let output_bytes = Arc::clone(&output_bytes);
@@ -815,7 +917,22 @@ fn start_runner(
     drop(drained_sender);
 
     let (stdin_sender, stdin_receiver) = mpsc::channel::<Vec<u8>>();
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(master) = pty_master.as_ref() {
+        let mut writer = master
+            .try_clone()
+            .map_err(|error| format!("cannot write to the pseudo-terminal: {error}"))?;
+        std::thread::spawn(move || {
+            while let Ok(bytes) = stdin_receiver.recv() {
+                if writer
+                    .write_all(&bytes)
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    } else if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             while let Ok(bytes) = stdin_receiver.recv() {
                 if stdin
@@ -879,6 +996,7 @@ fn start_runner(
         events,
         pending: VecDeque::new(),
         stdin: Some(stdin_sender),
+        pty: pty_master,
         killer,
         deadline: None,
         ended_by: None,
@@ -1301,6 +1419,7 @@ impl SandboxBackend for LinuxBackend {
             &request.argv,
             Path::new(&request.cwd),
             &request.environment,
+            request.tty,
             None,
         )?;
         Ok(Workload {
@@ -1465,12 +1584,6 @@ impl HostTransport for LinuxHostTransport {
         tty: bool,
         timeout: Option<Duration>,
     ) -> Result<WorkloadId, HostError> {
-        if tty {
-            return Err(HostError::new(
-                HostErrorStage::WorkloadStartFailed,
-                "pseudo-terminals are not supported by the Linux sandbox",
-            ));
-        }
         self.spawn_unless(
             session_id,
             executable,
@@ -1495,12 +1608,6 @@ impl HostTransport for LinuxHostTransport {
         timeout: Option<Duration>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<WorkloadId>, HostError> {
-        if tty {
-            return Err(HostError::new(
-                HostErrorStage::WorkloadStartFailed,
-                "pseudo-terminals are not supported by the Linux sandbox",
-            ));
-        }
         let mut full = Vec::with_capacity(argv.len() + executable.prefix_args.len());
         full.push(executable.command_name.clone());
         full.extend(executable.prefix_args.iter().cloned());
@@ -1513,6 +1620,7 @@ impl HostTransport for LinuxHostTransport {
                 &full,
                 cwd,
                 environment,
+                tty,
                 timeout,
                 cancelled,
             )
@@ -1534,9 +1642,10 @@ impl HostTransport for LinuxHostTransport {
         self.engine.close_stdin(session_id).map_err(host_error)
     }
 
-    /// There is no terminal to resize.
-    fn resize(&mut self, _session_id: SessionId, _rows: u16, _cols: u16) -> Result<(), HostError> {
-        Ok(())
+    fn resize(&mut self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), HostError> {
+        self.engine
+            .resize(session_id, rows, cols)
+            .map_err(host_error)
     }
 
     fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), HostError> {
