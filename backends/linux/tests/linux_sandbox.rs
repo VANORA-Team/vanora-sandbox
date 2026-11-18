@@ -671,3 +671,163 @@ fn concurrent_sessions_share_a_placeholder_until_the_last_command_ends() {
     assert!(out.stdout.contains("still-refused"), "{out:?}");
     assert!(!env.exists(), "the last command removes it");
 }
+
+/// A command whose host needs a terminal: input written to the pseudo-terminal
+/// reaches the program, which runs with a controlling terminal and the window
+/// size the host set, and whose streams arrive merged on stdout.
+#[test]
+fn a_pseudo_terminal_carries_input_a_controlling_terminal_and_a_window_size() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let sh = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("sh")
+        .unwrap();
+    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    // The program waits for its first line, so the resize below lands before
+    // `stty size` runs.
+    let script = "\
+        read line
+        test -t 0 && test -t 1 && echo tty
+        stty size
+        echo ctty > /dev/tty && echo ctty-ok
+        echo got:$line
+        echo merged >&2";
+    engine
+        .spawn(
+            session,
+            &sh,
+            &["sh".into(), "-c".into(), script.into()],
+            &fixture.workspace,
+            &environment,
+            true,
+            Some(Duration::from_secs(30)),
+        )
+        .unwrap();
+    assert!(
+        engine.resize(session, 0, 0).is_err(),
+        "a zero-sized terminal must be refused"
+    );
+    engine.resize(session, 40, 100).unwrap();
+    engine.write_stdin(session, b"hello\n").unwrap();
+    let out = collect(|| engine.poll_event(session).unwrap());
+    for expected in ["tty", "40 100", "ctty-ok", "got:hello"] {
+        assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
+    }
+    // A terminal merges stderr into stdout and echoes the input.
+    assert!(out.stdout.contains("merged"), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.code, Some(0), "{out:?}");
+    engine.release_session(session).unwrap();
+}
+
+/// A terminal has no end of input: closing the host's writer leaves the
+/// command running, so it must be terminated (see the Terminals section of
+/// `backends/linux/README.md`).
+#[test]
+fn a_pseudo_terminal_stays_open_when_the_host_closes_stdin() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let sh = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("sh")
+        .unwrap();
+    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    engine
+        .spawn(
+            session,
+            &sh,
+            &["sh".into(), "-c".into(), "cat".into()],
+            &fixture.workspace,
+            &environment,
+            true,
+            Some(Duration::from_secs(30)),
+        )
+        .unwrap();
+    engine.write_stdin(session, b"first\n").unwrap();
+    engine.close_stdin(session).unwrap();
+    assert!(
+        engine.write_stdin(session, b"second\n").is_err(),
+        "writing after close_stdin must fail"
+    );
+    // `cat` reads until end of file, which a terminal does not give it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut output = String::new();
+    while Instant::now() < deadline {
+        match engine.poll_event(session).unwrap() {
+            SandboxEvent::Stdout { bytes, .. } | SandboxEvent::Stderr { bytes, .. } => {
+                output.push_str(&String::from_utf8_lossy(&bytes))
+            }
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. } => {
+                panic!("closing stdin must not end a terminal workload: {output}")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        output.contains("first"),
+        "no output before the end: {output}"
+    );
+    engine.terminate(session, "test").unwrap();
+    let out = collect(|| engine.poll_event(session).unwrap());
+    assert_eq!(
+        (out.code, out.failure.as_deref()),
+        (Some(1), None),
+        "{out:?}"
+    );
+    engine.release_session(session).unwrap();
+}
+
+/// A terminal start that fails must report the failure and leave the session
+/// usable, without a runner left behind.
+#[test]
+fn a_pseudo_terminal_refuses_an_executable_that_cannot_start() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    let error = engine
+        .spawn(
+            session,
+            Path::new("/nonexistent/vanora-missing"),
+            &["vanora-missing".into()],
+            &fixture.workspace,
+            &environment,
+            true,
+            Some(Duration::from_secs(30)),
+        )
+        .unwrap_err();
+    assert!(error.message.contains("cannot start"), "{error:?}");
+    engine.release_session(session).unwrap();
+}
+
+/// Pipes keep the two streams apart; only a terminal merges them.
+#[test]
+fn pipes_keep_stdout_and_stderr_apart() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        "echo out; echo err >&2",
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert_eq!(out.stdout, "out\n", "{out:?}");
+    assert_eq!(out.stderr, "err\n", "{out:?}");
+    engine.release_session(session).unwrap();
+}

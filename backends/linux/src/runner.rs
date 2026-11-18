@@ -413,11 +413,18 @@ unsafe fn exec_child(
     env: &[*const libc::c_char],
 ) -> i32 {
     unsafe {
-        libc::setsid();
-        // When the host gave the runner a pseudo-terminal, make it the
-        // command's controlling terminal so job control and ^C work.
-        if libc::isatty(0) == 1 {
-            let _ = libc::ioctl(0, libc::TIOCSCTTY, 0);
+        // A command on a pseudo-terminal needs a session and a controlling
+        // terminal for job control and /dev/tty. A command on pipes keeps its
+        // old best-effort behaviour, including for a terminal it did not ask
+        // for.
+        let terminal = libc::isatty(0) == 1;
+        // `setsid` returns the new session id, so only a negative result is
+        // an error.
+        if libc::setsid() < 0 && terminal {
+            return *libc::__errno_location();
+        }
+        if terminal && libc::ioctl(0, libc::TIOCSCTTY, 0) != 0 {
+            return *libc::__errno_location();
         }
         // Rust ignores SIGPIPE at startup and ignored signals survive exec:
         // restore the defaults so `yes | head` ends as it does in a shell.

@@ -229,8 +229,11 @@ impl LinuxSandbox {
     }
 
     /// Starts `argv` with `executable` in an idle session. `argv[0]` is the
-    /// tool name the program sees. Returns once the program runs, or with the
-    /// reason the sandbox could not be built or the program not started.
+    /// tool name the program sees. With `tty`, the command gets a
+    /// pseudo-terminal instead of pipes, so its output arrives as stdout.
+    /// Returns once the program runs, or with the reason the sandbox could
+    /// not be built or the program not started.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &mut self,
         session_id: SessionId,
@@ -397,20 +400,26 @@ impl LinuxSandbox {
     }
 
     /// Applies a terminal window size to the running pseudo-terminal. A
-    /// non-PTY workload ignores the request.
+    /// workload without one ignores the request.
     pub fn resize(
         &mut self,
         session_id: SessionId,
         rows: u16,
         cols: u16,
     ) -> Result<(), SandboxError> {
+        if rows == 0 || cols == 0 {
+            return Err(sandbox_error(
+                ErrorStage::Configuration,
+                "terminal dimensions must be non-zero",
+            ));
+        }
         let workload = self.active(session_id)?;
         let Some(pty) = workload.pty.as_ref() else {
             return Ok(());
         };
         let size = libc::winsize {
-            ws_row: rows.max(1),
-            ws_col: cols.max(1),
+            ws_row: rows,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -665,7 +674,7 @@ struct ActiveWorkload {
     events: Receiver<Internal>,
     pending: VecDeque<SandboxEvent>,
     stdin: Option<Sender<Vec<u8>>>,
-    pty: Option<Arc<File>>,
+    pty: Option<File>,
     killer: Arc<Killer>,
     /// The caller's timeout or the policy's, whichever ends first.
     deadline: Option<Instant>,
@@ -675,8 +684,9 @@ struct ActiveWorkload {
 }
 
 /// Opens a pseudo-terminal pair for a command whose host needs terminal
-/// input and window-size changes.
-fn open_pty() -> Result<(Arc<File>, OwnedFd), String> {
+/// input and window-size changes. The master stays with the host; the slave
+/// becomes the runner's standard input, output and error.
+fn open_pty() -> Result<(File, OwnedFd), String> {
     let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if master < 0 {
         return Err(format!(
@@ -690,10 +700,14 @@ fn open_pty() -> Result<(Arc<File>, OwnedFd), String> {
         return Err(format!("cannot configure a pseudo-terminal: {error}"));
     }
     let mut name = [0 as libc::c_char; 128];
-    if unsafe { libc::ptsname_r(master, name.as_mut_ptr(), name.len()) } != 0 {
-        let error = std::io::Error::last_os_error();
+    // `ptsname_r` returns the error number instead of setting errno.
+    let named = unsafe { libc::ptsname_r(master, name.as_mut_ptr(), name.len()) };
+    if named != 0 {
         unsafe { libc::close(master) };
-        return Err(format!("cannot name a pseudo-terminal: {error}"));
+        return Err(format!(
+            "cannot name a pseudo-terminal: {}",
+            std::io::Error::from_raw_os_error(named)
+        ));
     }
     let slave = unsafe {
         libc::open(
@@ -715,7 +729,7 @@ fn open_pty() -> Result<(Arc<File>, OwnedFd), String> {
     unsafe {
         let _ = libc::ioctl(slave, libc::TIOCSWINSZ, &size);
     }
-    Ok((Arc::new(unsafe { File::from_raw_fd(master) }), unsafe {
+    Ok((unsafe { File::from_raw_fd(master) }, unsafe {
         OwnedFd::from_raw_fd(slave)
     }))
 }
@@ -732,7 +746,7 @@ fn start_runner(
     if bytes.len() > MAX_SPEC_BYTES {
         return Err("the command, environment and mount plan are too large".into());
     }
-    let mut fds = [0; 2];
+    let mut fds: [libc::c_int; 2] = [0; 2];
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -748,8 +762,9 @@ fn start_runner(
         ));
     }
     // SAFETY: socketpair returned two new descriptors.
-    let (host_end, runner_end) =
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let [host_fd, control_fd] = fds;
+    let host_end = unsafe { OwnedFd::from_raw_fd(host_fd) };
+    let runner_end = unsafe { OwnedFd::from_raw_fd(control_fd) };
     let runner_fd = runner_end.as_raw_fd();
     let (pty_master, pty_slave) = if tty {
         let (master, slave) = open_pty()?;
@@ -861,10 +876,16 @@ fn start_runner(
     let (drained_sender, drained) = mpsc::channel::<()>();
     let mut pipes: Vec<(Box<dyn Read + Send>, bool)> = Vec::new();
     if let Some(master) = pty_master.as_ref() {
-        let reader = master
-            .try_clone()
-            .map_err(|error| format!("cannot read the pseudo-terminal: {error}"))?;
-        pipes.push((Box::new(reader), true));
+        // The child is running: a failure here must still end it.
+        match master.try_clone() {
+            Ok(reader) => pipes.push((Box::new(reader), true)),
+            Err(error) => {
+                return fail(
+                    &mut child,
+                    format!("cannot read the pseudo-terminal: {error}"),
+                );
+            }
+        }
     } else {
         if let Some(stdout) = child.stdout.take() {
             pipes.push((Box::new(stdout), true));
@@ -918,9 +939,15 @@ fn start_runner(
 
     let (stdin_sender, stdin_receiver) = mpsc::channel::<Vec<u8>>();
     if let Some(master) = pty_master.as_ref() {
-        let mut writer = master
-            .try_clone()
-            .map_err(|error| format!("cannot write to the pseudo-terminal: {error}"))?;
+        let mut writer = match master.try_clone() {
+            Ok(writer) => writer,
+            Err(error) => {
+                return fail(
+                    &mut child,
+                    format!("cannot write to the pseudo-terminal: {error}"),
+                );
+            }
+        };
         std::thread::spawn(move || {
             while let Ok(bytes) = stdin_receiver.recv() {
                 if writer
@@ -1190,7 +1217,8 @@ pub fn linux_capabilities() -> BackendCapabilities {
         "reads-outside-hidden-folders-follow-the-user-permissions",
         "unix-sockets-outside-hidden-folders-stay-connectable",
         "max-processes-counts-threads",
-        "no-pseudoconsole",
+        "a-pseudo-terminal-merges-stderr-into-stdout",
+        "closing-stdin-does-not-end-a-pseudo-terminal",
     ];
     BackendCapabilities {
         backend: BackendKind::Linux,
@@ -1200,6 +1228,7 @@ pub fn linux_capabilities() -> BackendCapabilities {
             Capability::ReadIsolation,
             Capability::NetworkIsolation,
             Capability::ProcessTreeIsolation,
+            Capability::Pseudoconsole,
             Capability::CrashRecovery,
         ],
         limitations: limitations.iter().map(|value| (*value).into()).collect(),
@@ -1386,12 +1415,6 @@ impl SandboxBackend for LinuxBackend {
     }
 
     fn spawn(&mut self, request: SpawnRequest) -> Result<Workload, SandboxError> {
-        if request.tty {
-            return Err(SandboxError::unsupported(
-                BackendKind::Linux,
-                "pseudo-terminals are not supported",
-            ));
-        }
         let engine = self.engine()?;
         let policy = engine.session_policy(request.session_id)?;
         let name = request

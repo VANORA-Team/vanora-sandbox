@@ -213,7 +213,9 @@ The request fields are those of the Windows bridge. On Linux:
 | `pipe_name`, `broker_path`, `trusted_config` | Accepted and ignored; there is no broker. |
 
 The bridge closes the command's stdin right away, so a command that reads stdin
-sees end of file instead of waiting for its timeout.
+sees end of file instead of waiting for its timeout. The bridge request has no
+field for stdin or for a terminal; a host that embeds the crate gets both (see
+[Terminals](#terminals)).
 
 The events and their order are those of the Windows bridge: `preparing` as
 soon as a request arrives, `started` when the command runs, `stdout` and
@@ -240,6 +242,30 @@ command. A command ended by a signal reports `128 + n`, as a shell does.
 | Workspace | Fixed when the service is provisioned | `workspace` field per request |
 | Readiness check | Service state (`sc.exe query`); `--probe` only says whether the broker answers and which features it has | `--probe`, which also runs a real sandboxed command |
 | `read_only` | Enforced by the session's token, which lacks the workspace's write capability. Needs a service that lists `read-only`; `sandbox-bridge.exe --probe` reports it. Files the sandbox account owns and what `Everyone` may write stay writable. | Enforced by mounts: nothing on the host is writable. `--probe` lists `read-only`. |
+
+## Terminals
+
+The bridge always runs a command on pipes. A host that embeds the crate
+(`LinuxHostTransport`, or `SandboxHost` over it) can ask for a terminal
+instead:
+
+- `tty: true` gives the command a pseudo-terminal. The engine opens the pair
+  with `posix_openpt`; the runner's standard input, output and error become the
+  slave, and the command becomes a session leader with `TIOCSCTTY`, so job
+  control and `^C` work as in a shell. A terminal that cannot be made the
+  controlling terminal refuses the command instead of running it without job
+  control.
+- A terminal merges stderr into stdout, echoes what the host writes, and turns
+  `\n` into `\r\n`: a workload reports what a terminal shows, not the bytes
+  the program wrote.
+- `write_stdin` writes to the terminal. `close_stdin` only stops the host from
+  writing, because a pseudo-terminal cannot be half-closed: it is not end of
+  input. A program that reads until end of file needs a `^D` (`0x04` byte) or
+  an end to the workload through its timeout or `terminate`.
+- `resize(rows, cols)` applies `TIOCSWINSZ`; both dimensions must be non-zero.
+  A workload without a terminal ignores the request.
+
+The isolation is the same with a terminal as with pipes.
 
 ## Configuration
 
@@ -301,7 +327,9 @@ and `manifest.tsv` there records where each one came from.
   Windows.
 - **The parent of a workspace under `/tmp` is the session's private `/tmp`.**
   A command can write there, but the host's `/tmp` is untouched.
-- **No pseudo-terminal.** `tty: true` is refused, and `resize` does nothing.
+- **A terminal is not a pipe.** With `tty: true`, stderr is part of stdout,
+  input is echoed and line endings are translated (see [Terminals](#terminals)).
+  The isolation is unchanged.
 - **Placeholder markers need user extended attributes.** On a file system
   without them, a placeholder is identified by its journal alone, so after an
   operating system crash one may be left behind as an empty file. ext4, tmpfs
@@ -393,8 +421,10 @@ The unit tests cover policy resolution, mount planning, placeholders (including
 orphans identified by their marker and user files that must survive),
 quarantine and recovery. `tests/linux_sandbox.rs` runs real sandboxes: write
 and read isolation, `.git`/`.env` protection, process-tree cleanup, offline
-networking, timeouts and limits, quarantine, symbolic-link refusal, concurrent
-sessions sharing a placeholder, and the portable `SandboxBackend` contract.
+networking, timeouts and limits, quarantine, symbolic-link refusal,
+pseudo-terminals (input, controlling terminal, window size and the end of input
+they do not have) beside pipes that keep the streams apart, concurrent sessions
+sharing a placeholder, and the portable `SandboxBackend` contract.
 These tests skip, with a message, when the kernel refuses user namespaces.
 
 Release acceptance harnesses run the release bridge from outside, as Vanora
