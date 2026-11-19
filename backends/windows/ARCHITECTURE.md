@@ -152,6 +152,49 @@ session; nothing unsets it. The field is left out of the canonical JSON when
 false, so policies written before it existed keep their hash, and a read-only
 session has a hash of its own.
 
+### Workspaces opened at run time
+
+`OpenWorkspace { profile, cwd, root }` asks for the workspace of a command in
+`cwd` under the published policy `profile`.
+
+1. **The transport checks the folders.** Before dispatch, the connection
+   thread turns the request into `CheckedWorkspace`, a message that cannot be
+   decoded from a client frame (`#[serde(skip_deserializing)]`), so only the
+   transport can build it. For `root` and then `cwd`, it resolves the folder's
+   real path (`canonical_directory`: no reparse point on any component, and
+   `GetFinalPathNameByHandleW` must return the same path, which also refuses
+   short names), reads the folder's owner, DACL and label as SYSTEM, and calls
+   `AccessCheck` with the impersonation token captured from the request for
+   `WRITE_DAC`. A folder whose permissions the caller could change itself is
+   one it could have granted the sandbox access to; anything else is refused.
+2. **The catalog decides** (`AuthorizedPolicyCatalog::open_workspace`). The
+   innermost workspace of `profile`, or of a grant derived from it, that
+   contains `cwd` wins. Otherwise the first candidate that contains `cwd`,
+   passed the transport's check, passes `WorkspaceRules` (no drive root,
+   network path, system folder, profiles folder, whole profile, or a profile's
+   `AppData` or credential folder) and overlaps no workspace of the caller
+   becomes a new grant: the published policy with every root and deny entry
+   below the published workspace moved below the folder. Its id is
+   `<profile>.<16 hex digits of the folder's SHA-256>`, so it is stable across
+   restarts, and `ControlPlaneProtection` checks it like a published grant.
+3. **The application records it.** Under the catalog's write lock it decides
+   again (another connection may have opened an overlapping folder), appends
+   the folder to `state\workspaces.json` (written to a temporary file and
+   renamed), and only then inserts the grant. A grant never exists without its
+   record, so uninstall finds every folder that may hold a workspace grant.
+
+At start the service reads `workspaces.json` with the same trust checks as the
+catalog and re-derives each recorded folder whose real path is unchanged and
+which still passes the rules. A folder that is gone or now refused stays
+recorded for uninstall but gets no grant. An unreadable record counts as empty.
+
+The opened workspace's grants are the same as the published one's: a
+`AgentSandbox-<key>` group, its persistent write grant, the parent guard and
+the `.git` deny, written by the first session. Because the account is a
+permanent member of every workspace group, and reads are checked against
+normal SIDs only, every session can read every workspace; writes still need
+the session's own workspace SID as a restricting SID.
+
 ### Tools
 
 The first argument of a command must be a registered tool: a command name mapped
@@ -765,6 +808,7 @@ The full history of measurements is in [ROADMAP.md](ROADMAP.md).
 | Service host and SCM | [`src/service_host.rs`](src/service_host.rs), [`src/service_state.rs`](src/service_state.rs), [`src/service_diagnostics.rs`](src/service_diagnostics.rs) |
 | Service application | [`src/windows_backend/service_application.rs`](src/windows_backend/service_application.rs) |
 | Policy and catalog | [`src/policy.rs`](src/policy.rs), [`src/policy_catalog.rs`](src/policy_catalog.rs) |
+| Workspaces opened at run time | [`src/workspace.rs`](src/workspace.rs), [`src/windows_backend/workspace_access.rs`](src/windows_backend/workspace_access.rs) |
 | Session stages | [`src/coordinator.rs`](src/coordinator.rs), [`src/windows_backend/coordinator.rs`](src/windows_backend/coordinator.rs) |
 | Account, logons, token, profile | [`src/windows_backend/account.rs`](src/windows_backend/account.rs), [`src/windows_backend/token.rs`](src/windows_backend/token.rs), [`src/windows_backend/profile.rs`](src/windows_backend/profile.rs) |
 | Capabilities | [`src/windows_backend/local_group.rs`](src/windows_backend/local_group.rs) |

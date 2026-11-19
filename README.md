@@ -37,7 +37,7 @@ anything runs outside it, lives in the Vanora repository under
 
 Reads are not limited to a list of folders. On Windows they are limited by the
 sandbox account's own permissions: anything a standard local user can read,
-the sandbox can read too. On Linux the sandbox hides your home folder, `/root`,
+the sandbox can read too, and so are all your workspaces (see below). On Linux the sandbox hides your home folder, `/root`,
 `/run`, `/mnt` and `/media`, and everything else you can read stays readable.
 [SECURITY.md](SECURITY.md) explains exactly what is enforced on each platform
 and where the limits are.
@@ -93,6 +93,17 @@ Linux (with the default `denyWrite`; a pattern such as `*.pem` adds a walk of
 the project, see the [Linux README](backends/linux/README.md#denywrite-patterns)). A session is closed after 30 seconds without a command.
 [ARCHITECTURE.md](ARCHITECTURE.md) follows one command through all of this.
 
+The writable folder of a command is its *workspace*. On Linux it is the folder
+Vanora runs in, sent with every request. On Windows the bridge works it out
+from the command's folder: the workspace that already contains the folder, or
+else a new one, which is the root of the git repository the folder is in, or
+the folder itself. The service opens a new workspace only for a folder whose
+permissions you could change yourself, and never for a drive root, a system
+folder, a whole profile or a profile's `AppData` and credential folders. The
+first command in a new workspace waits while the sandbox is granted access to
+every file in it. Workspaces stay until uninstall, and every session can read
+all of them; [SECURITY.md](SECURITY.md#windows-2) has the details.
+
 ## Using it from Vanora
 
 Vanora uses the sandbox automatically once it is installed. The status line
@@ -100,13 +111,13 @@ shows `Sandbox: workspace-write` when it is active.
 
 | Command | Windows | Linux |
 | --- | --- | --- |
-| `/sandbox install` | Downloads the binaries when they are not on the machine, then installs the service for the current folder as the workspace. Asks for administrator rights once. | Downloads, builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
+| `/sandbox install` | Downloads the binaries when they are not on the machine, then installs the service. Asks for administrator rights once. Each project folder becomes a workspace the first time a command runs in it, without another prompt. | Downloads, builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
 | `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. | Shows the configuration and re-runs the probe for the current folder, with the reason when commands cannot run. |
 | `/sandbox mode` | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. `read-only` needs a service that supports it: after updating Vanora, run `/sandbox upgrade` once. | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. |
 | `/sandbox approvals` | Chooses who answers this session's outside-sandbox requests: `user` or `auto-review`. | Same. |
 | `/sandbox approve` | Lists commands auto-review denied and allows one, exactly as written, for one retry. | Same. |
 | `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. | Same as install. |
-| `/sandbox reinstall` | Rebuilds the whole installation, for example to move it to another workspace. Running commands are stopped. | Same as install. |
+| `/sandbox reinstall` | Rebuilds the whole installation. Running commands are stopped; workspaces stay. | Same as install. |
 | `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals, and a downloaded runtime. | Deletes `sandbox.json` and a downloaded runtime; there is no service or account. The quarantine is kept. |
 | `/sandbox suggest` | Proposes tool folders under your profile (Scoop, Cargo, pnpm) that sandboxed commands need. | Proposes `PATH` folders under your home folder (`~/.cargo/bin`, `~/.nvm/versions/node/<v>`, `~/.local/bin`) and `~/.rustup` with Cargo. |
 | `/sandbox sync` | Applies `toolRoots` after you edit `sandbox.json` by hand. | Checks `toolRoots`; they apply from the next command. |

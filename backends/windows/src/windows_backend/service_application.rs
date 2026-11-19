@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::api::SpawnRequest;
@@ -11,7 +12,8 @@ use crate::ipc::IpcFrame;
 use crate::policy::normalize_windows_path;
 use crate::policy_catalog::{
     AuthorizedPolicyCatalog, ControlPlaneProtection, PolicyCatalog, PolicyReference,
-    RuntimeProfileDescriptor, RuntimeStatus, SessionConstraints,
+    RuntimeProfileDescriptor, RuntimeStatus, SessionConstraints, WorkspaceChoice,
+    WorkspaceDescriptor,
 };
 use crate::provisioning::ProvisioningState;
 use crate::service_config::ProvisioningConfig;
@@ -21,11 +23,17 @@ use crate::windows_backend::{
     AccountPassword, LocalGroupCapabilityProvisioner, SandboxAccount, WfpBackend,
     WindowsCoordinatorBackend, WindowsCoordinatorConfig,
 };
+use crate::workspace::{OpenedWorkspace, WorkspaceCandidate, WorkspaceRegistry, WorkspaceRules};
 
 pub struct ProvisionedServiceApplication {
     config: ProvisioningConfig,
     provisioner: Option<SessionProvisioner<WindowsCoordinatorBackend>>,
-    catalog: Option<AuthorizedPolicyCatalog>,
+    /// Written only when a workspace is opened; every other request reads.
+    catalog: RwLock<Option<AuthorizedPolicyCatalog>>,
+    workspace_rules: Option<WorkspaceRules>,
+    /// The folders opened as workspaces, as recorded in `workspaces.json`.
+    /// Taken only while the catalog's write lock is held.
+    opened: Mutex<WorkspaceRegistry>,
     sessions: Mutex<BTreeMap<SessionId, OwnedSession>>,
 }
 struct OwnedSession {
@@ -57,14 +65,7 @@ impl ProvisionedServiceApplication {
                 "invalid administrator policy catalog",
             )
         })?;
-        let canonical = |path: &std::path::Path| -> Result<String, SandboxError> {
-            let directory = super::canonical_directory(path)?;
-            normalize_windows_path(
-                directory
-                    .to_str()
-                    .ok_or_else(|| service_error("protected path is not Unicode"))?,
-            )
-        };
+        let canonical = canonical_path;
         let mut read_protected = Vec::new();
         let source_path = self.config.source_path.as_ref().ok_or_else(|| {
             SandboxError::new(
@@ -130,13 +131,146 @@ impl ProvisionedServiceApplication {
         }
         Ok(catalog)
     }
+
+    /// `workspaces.json`, next to the policy catalog.
+    fn workspace_registry_path(&self) -> PathBuf {
+        self.config
+            .policy_catalog_path
+            .with_file_name("workspaces.json")
+    }
+
+    /// Reads the record of opened workspaces and makes each one usable again
+    /// whose folder still exists under its real path and still passes the
+    /// rules. The others stay recorded, so uninstall still removes their
+    /// grants. An unreadable record counts as empty.
+    fn reopen_workspaces(
+        &self,
+        catalog: &mut AuthorizedPolicyCatalog,
+        rules: &WorkspaceRules,
+    ) -> WorkspaceRegistry {
+        let path = self.workspace_registry_path();
+        if !path.exists() {
+            return WorkspaceRegistry::default();
+        }
+        let registry = super::read_trusted_file(&path, 1024 * 1024)
+            .and_then(|bytes| WorkspaceRegistry::parse(&bytes))
+            .unwrap_or_default();
+        for opened in &registry.workspaces {
+            if canonical_path(Path::new(&opened.path)).ok().as_ref() != Some(&opened.path) {
+                continue;
+            }
+            if let Ok(grant) = catalog.reopen_workspace(opened, rules) {
+                catalog.insert_workspace(grant);
+            }
+        }
+        registry
+    }
+
+    /// Opens a workspace for a checked [`ControlMessage::OpenWorkspace`], or
+    /// returns the one that contains `cwd`.
+    fn open_workspace(
+        &self,
+        peer: &ControlPeerIdentity,
+        profile: &str,
+        cwd: &str,
+        candidates: &[WorkspaceCandidate],
+    ) -> Result<WorkspaceDescriptor, SandboxError> {
+        let rules = self
+            .workspace_rules
+            .as_ref()
+            .ok_or_else(|| service_error("service application is not ready"))?;
+        let cwd = normalize_windows_path(cwd)?;
+        let decide = |catalog: &AuthorizedPolicyCatalog| {
+            catalog.open_workspace(&peer.user_sid, profile, &cwd, candidates, rules)
+        };
+        if let WorkspaceChoice::Existing(found) = self.with_catalog(decide)? {
+            return Ok(found);
+        }
+        // Decide again under the write lock: another connection may have
+        // opened the same or an overlapping folder meanwhile.
+        let mut guard = self
+            .catalog
+            .write()
+            .map_err(|_| service_error("policy catalog lock is poisoned"))?;
+        let catalog = guard
+            .as_mut()
+            .ok_or_else(|| service_error("policy catalog is unavailable"))?;
+        let opened = match decide(catalog)? {
+            WorkspaceChoice::Existing(found) => return Ok(found),
+            WorkspaceChoice::New(opened) => *opened,
+        };
+        // Recorded before any session can grant access below it, so uninstall
+        // finds every folder that may hold a grant.
+        self.record_workspace(OpenedWorkspace {
+            template: opened.template.clone(),
+            user_sid: opened.user_sid.clone(),
+            path: opened.snapshot.policy.workspace.clone(),
+        })?;
+        let descriptor = opened.descriptor();
+        catalog.insert_workspace(opened);
+        Ok(descriptor)
+    }
+
+    fn record_workspace(&self, workspace: OpenedWorkspace) -> Result<(), SandboxError> {
+        let mut opened = self
+            .opened
+            .lock()
+            .map_err(|_| service_error("workspace registry lock is poisoned"))?;
+        let mut next = opened.clone();
+        if !next.record(workspace) {
+            return Ok(());
+        }
+        let path = self.workspace_registry_path();
+        let staged = path.with_extension("json.tmp");
+        std::fs::write(&staged, next.to_json()?)
+            .and_then(|()| std::fs::rename(&staged, &path))
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&staged);
+                service_error(format!("cannot record the opened workspace: {error}"))
+            })?;
+        *opened = next;
+        Ok(())
+    }
+
+    fn with_catalog<T>(
+        &self,
+        operation: impl FnOnce(&AuthorizedPolicyCatalog) -> Result<T, SandboxError>,
+    ) -> Result<T, SandboxError> {
+        let guard = self
+            .catalog
+            .read()
+            .map_err(|_| service_error("policy catalog lock is poisoned"))?;
+        operation(
+            guard
+                .as_ref()
+                .ok_or_else(|| service_error("policy catalog is unavailable"))?,
+        )
+    }
+
+    /// Whether `profile` is a policy listed for the caller.
+    fn lists_profile(
+        &self,
+        peer: &ControlPeerIdentity,
+        profile: &str,
+    ) -> Result<bool, SandboxError> {
+        self.with_catalog(|catalog| {
+            Ok(!profile.trim().is_empty()
+                && catalog
+                    .list(&peer.user_sid)
+                    .iter()
+                    .any(|policy| policy.id == profile))
+        })
+    }
+
     pub fn from_config(config: ProvisioningConfig) -> Result<Self, SandboxError> {
         config.validate()?;
         Ok(Self {
             config,
             provisioner: None,
             sessions: Mutex::new(BTreeMap::new()),
-            catalog: None,
+            catalog: RwLock::new(None),
+            workspace_rules: None,
+            opened: Mutex::new(WorkspaceRegistry::default()),
         })
     }
 
@@ -147,11 +281,8 @@ impl ProvisionedServiceApplication {
         peer: &ControlPeerIdentity,
         agent_id: &str,
     ) -> Result<ProvisionedSession, SandboxError> {
-        let snapshot = self
-            .catalog
-            .as_ref()
-            .ok_or_else(|| service_error("policy catalog is unavailable"))?
-            .authorize(reference, &peer.user_sid, constraints)?;
+        let snapshot =
+            self.with_catalog(|catalog| catalog.authorize(reference, &peer.user_sid, constraints))?;
         self.provisioner
             .as_ref()
             .ok_or_else(|| service_error("service application is not ready"))?
@@ -314,22 +445,11 @@ impl ProvisionedServiceApplication {
                     .map(|name| (*name).to_owned())
                     .collect(),
             }),
-            ControlMessage::ListPolicies => Ok(ControlReply::Policies(
-                self.catalog
-                    .as_ref()
-                    .ok_or_else(|| service_error("policy catalog is unavailable"))?
-                    .list(&peer.user_sid),
-            )),
+            ControlMessage::ListPolicies => self
+                .with_catalog(|catalog| Ok(catalog.list(&peer.user_sid)))
+                .map(ControlReply::Policies),
             ControlMessage::ListTools { profile } => {
-                if profile.trim().is_empty()
-                    || !self
-                        .catalog
-                        .as_ref()
-                        .ok_or_else(|| service_error("policy catalog is unavailable"))?
-                        .list(&peer.user_sid)
-                        .iter()
-                        .any(|policy| policy.id == profile)
-                {
+                if !self.lists_profile(peer, &profile)? {
                     return Err(SandboxError::new(
                         ErrorStage::PolicyAuthorize,
                         "ToolProfile",
@@ -342,15 +462,7 @@ impl ProvisionedServiceApplication {
                 profile,
                 command_name,
             } => {
-                if profile.trim().is_empty()
-                    || !self
-                        .catalog
-                        .as_ref()
-                        .ok_or_else(|| service_error("policy catalog is unavailable"))?
-                        .list(&peer.user_sid)
-                        .iter()
-                        .any(|policy| policy.id == profile)
-                {
+                if !self.lists_profile(peer, &profile)? {
                     return Err(SandboxError::new(
                         ErrorStage::PolicyAuthorize,
                         "ToolProfile",
@@ -395,13 +507,7 @@ impl ProvisionedServiceApplication {
                     })
             }
             ControlMessage::GetRuntimeStatus { runtime_profile_id } => {
-                if self
-                    .catalog
-                    .as_ref()
-                    .ok_or_else(|| service_error("policy catalog is unavailable"))?
-                    .list(&peer.user_sid)
-                    .is_empty()
-                {
+                if self.with_catalog(|catalog| Ok(catalog.list(&peer.user_sid).is_empty()))? {
                     return Err(SandboxError::new(
                         ErrorStage::PolicyAuthorize,
                         "RuntimeProfile",
@@ -464,6 +570,21 @@ impl ProvisionedServiceApplication {
                 self.release_session(session_id)?;
                 Ok(ControlReply::Accepted)
             }
+            // The control transport checks the caller's access to the folders
+            // first; a request that reaches the application unchecked came
+            // from somewhere else and is refused.
+            ControlMessage::OpenWorkspace { .. } => Err(SandboxError::new(
+                ErrorStage::PolicyAuthorize,
+                "Workspace",
+                "a workspace request must be checked by the control transport",
+            )),
+            ControlMessage::CheckedWorkspace {
+                profile,
+                cwd,
+                candidates,
+            } => self
+                .open_workspace(peer, &profile, &cwd, &candidates)
+                .map(ControlReply::Workspace),
         }
     }
 
@@ -472,15 +593,7 @@ impl ProvisionedServiceApplication {
         peer: &ControlPeerIdentity,
         profile: &str,
     ) -> Result<(), SandboxError> {
-        if profile.trim().is_empty()
-            || !self
-                .catalog
-                .as_ref()
-                .ok_or_else(|| service_error("policy catalog is unavailable"))?
-                .list(&peer.user_sid)
-                .iter()
-                .any(|policy| policy.id == profile)
-        {
+        if !self.lists_profile(peer, profile)? {
             return Err(SandboxError::new(
                 ErrorStage::PolicyAuthorize,
                 "RuntimeProfile",
@@ -502,7 +615,9 @@ impl ServiceApplication for ProvisionedServiceApplication {
         if self.provisioner.is_some() {
             return Err(service_error("service application is already started"));
         }
-        let catalog = self.load_catalog()?;
+        let mut catalog = self.load_catalog()?;
+        let rules = super::workspace_access::workspace_rules()?;
+        let opened = self.reopen_workspaces(&mut catalog, &rules);
         for bundle in &self.config.runtime_bundles {
             bundle
                 .verify_files()
@@ -593,12 +708,22 @@ impl ServiceApplication for ProvisionedServiceApplication {
             coordinator,
         );
         self.provisioner = Some(provisioner);
-        self.catalog = Some(catalog);
+        *self
+            .catalog
+            .get_mut()
+            .map_err(|_| service_error("policy catalog lock is poisoned"))? = Some(catalog);
+        self.workspace_rules = Some(rules);
+        *self
+            .opened
+            .get_mut()
+            .map_err(|_| service_error("workspace registry lock is poisoned"))? = opened;
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), SandboxError> {
-        self.catalog.take();
+        if let Ok(catalog) = self.catalog.get_mut() {
+            catalog.take();
+        }
         let Some(provisioner) = self.provisioner.take() else {
             return Ok(());
         };
@@ -660,4 +785,15 @@ const READ_EVENT_WAIT: Duration = Duration::from_millis(500);
 
 fn service_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Setup, "ProvisionedServiceApplication", message)
+}
+
+/// The real path of the existing directory `path`, normalized. Fails for a
+/// path with a junction or link on it.
+fn canonical_path(path: &Path) -> Result<String, SandboxError> {
+    let directory = super::canonical_directory(path)?;
+    normalize_windows_path(
+        directory
+            .to_str()
+            .ok_or_else(|| service_error("protected path is not Unicode"))?,
+    )
 }

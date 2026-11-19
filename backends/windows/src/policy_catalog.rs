@@ -4,6 +4,9 @@ use crate::error::{ErrorStage, SandboxError};
 use crate::policy::{
     NetworkMode, Policy, PolicySnapshot, is_same_or_child, normalize_windows_path,
 };
+use crate::workspace::{
+    MAX_OPENED_WORKSPACES, OpenedWorkspace, WorkspaceCandidate, WorkspaceRules,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -282,10 +285,54 @@ impl ControlPlaneProtection {
 struct ResolvedGrant {
     snapshot: PolicySnapshot,
     allowed_user_sids: BTreeSet<String>,
+    /// The published grant this one was derived from, for a workspace opened
+    /// at run time; `None` for a grant the administrator published.
+    template: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct AuthorizedPolicyCatalog {
     grants: BTreeMap<String, ResolvedGrant>,
+    protection: ControlPlaneProtection,
+}
+
+/// A workspace a caller may create sessions in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDescriptor {
+    /// The policy to reference in `CreateSession`.
+    pub id: String,
+    pub hash: String,
+    /// The workspace folder, normalized.
+    pub workspace: String,
+}
+
+/// What [`AuthorizedPolicyCatalog::open_workspace`] decided.
+#[derive(Debug, Clone)]
+pub enum WorkspaceChoice {
+    /// A workspace of the caller already contains the working directory.
+    Existing(WorkspaceDescriptor),
+    /// A folder to open: the grant to insert with
+    /// [`AuthorizedPolicyCatalog::insert_workspace`] once it is recorded.
+    New(Box<OpenedGrant>),
+}
+
+/// The derived grant of a folder being opened.
+#[derive(Debug, Clone)]
+pub struct OpenedGrant {
+    pub id: String,
+    pub template: String,
+    pub user_sid: String,
+    pub snapshot: PolicySnapshot,
+}
+
+impl OpenedGrant {
+    pub fn descriptor(&self) -> WorkspaceDescriptor {
+        WorkspaceDescriptor {
+            id: self.id.clone(),
+            hash: self.snapshot.policy_hash.clone(),
+            workspace: self.snapshot.policy.workspace.clone(),
+        }
+    }
 }
 impl PolicyCatalog {
     pub fn resolve(
@@ -338,6 +385,7 @@ impl PolicyCatalog {
                     ResolvedGrant {
                         snapshot,
                         allowed_user_sids: callers,
+                        template: None,
                     },
                 )
                 .is_some()
@@ -345,7 +393,10 @@ impl PolicyCatalog {
                 return Err(denied("duplicate catalog policy ID"));
             }
         }
-        Ok(AuthorizedPolicyCatalog { grants })
+        Ok(AuthorizedPolicyCatalog {
+            grants,
+            protection: protection.clone(),
+        })
     }
 }
 impl AuthorizedPolicyCatalog {
@@ -478,6 +529,214 @@ impl AuthorizedPolicyCatalog {
     pub fn snapshots(&self) -> impl Iterator<Item = &PolicySnapshot> {
         self.grants.values().map(|grant| &grant.snapshot)
     }
+
+    /// Decides the workspace of a command that `user_sid` runs in `cwd` under
+    /// `profile`, a published policy.
+    ///
+    /// The innermost workspace of `profile`, or of a grant derived from it,
+    /// that contains `cwd` wins. Otherwise the first candidate that may be
+    /// opened becomes a new workspace: it must contain `cwd`, the transport
+    /// must have found that the caller may change its permissions, and it
+    /// must pass `rules` and overlap no workspace of the caller.
+    ///
+    /// The error says why `cwd` itself was refused, then why each other
+    /// candidate was, such as "C:\Users\me cannot be a sandbox workspace: it
+    /// is a whole user profile". Paths are named as the caller wrote them.
+    pub fn open_workspace(
+        &self,
+        user_sid: &str,
+        profile: &str,
+        cwd: &str,
+        candidates: &[WorkspaceCandidate],
+        rules: &WorkspaceRules,
+    ) -> Result<WorkspaceChoice, SandboxError> {
+        let template = self.published(profile, user_sid)?;
+        let normalized_cwd = normalize_windows_path(cwd)?;
+        if let Some(found) = self.workspace_containing(user_sid, profile, &normalized_cwd) {
+            return Ok(WorkspaceChoice::Existing(found));
+        }
+        let mut own = None;
+        let mut others = Vec::new();
+        for candidate in candidates {
+            let path = normalize_windows_path(&candidate.path);
+            let reason = match &path {
+                Err(error) => error.message.clone(),
+                Ok(path) => {
+                    let refusal = if is_same_or_child(&normalized_cwd, path) {
+                        candidate.refusal.clone().or_else(|| rules.refusal(path))
+                    } else {
+                        Some("it does not contain the working directory".to_owned())
+                    };
+                    match refusal {
+                        Some(reason) => reason,
+                        None => match self.derive_workspace(profile, template, user_sid, path) {
+                            Ok(opened) => return Ok(WorkspaceChoice::New(Box::new(opened))),
+                            Err(error) => error.message,
+                        },
+                    }
+                }
+            };
+            if path.as_ref().is_ok_and(|path| *path == normalized_cwd) {
+                own = Some(reason);
+            } else {
+                others.push(format!("nor can {}: {reason}", candidate.path));
+            }
+        }
+        let reasons = std::iter::once(own.unwrap_or_else(|| "no folder was proposed".into()))
+            .chain(others)
+            .collect::<Vec<_>>();
+        Err(denied(format!(
+            "{cwd} cannot be a sandbox workspace: {}",
+            reasons.join("; ")
+        )))
+    }
+
+    /// Derives the grant of a folder recorded as opened, as the service does
+    /// when it starts. The caller checks first that the folder still exists
+    /// under its real path.
+    pub fn reopen_workspace(
+        &self,
+        opened: &OpenedWorkspace,
+        rules: &WorkspaceRules,
+    ) -> Result<OpenedGrant, SandboxError> {
+        let template = self.published(&opened.template, &opened.user_sid)?;
+        let path = normalize_windows_path(&opened.path)?;
+        if let Some(reason) = rules.refusal(&path) {
+            return Err(denied(reason));
+        }
+        self.derive_workspace(&opened.template, template, &opened.user_sid, &path)
+    }
+
+    /// Makes an opened workspace usable: it is listed and authorized for its
+    /// caller from now on.
+    pub fn insert_workspace(&mut self, opened: OpenedGrant) {
+        self.grants.insert(
+            opened.id,
+            ResolvedGrant {
+                snapshot: opened.snapshot,
+                allowed_user_sids: BTreeSet::from([opened.user_sid]),
+                template: Some(opened.template),
+            },
+        );
+    }
+
+    /// A grant the administrator published for `user_sid`.
+    fn published(&self, id: &str, user_sid: &str) -> Result<&ResolvedGrant, SandboxError> {
+        self.grants
+            .get(id)
+            .filter(|grant| grant.template.is_none() && grant.allowed_user_sids.contains(user_sid))
+            .ok_or_else(|| denied("workspace profile is not a published policy of this caller"))
+    }
+
+    fn workspace_containing(
+        &self,
+        user_sid: &str,
+        profile: &str,
+        cwd: &str,
+    ) -> Option<WorkspaceDescriptor> {
+        self.grants
+            .iter()
+            .filter(|(id, grant)| {
+                grant.allowed_user_sids.contains(user_sid)
+                    && (id.as_str() == profile || grant.template.as_deref() == Some(profile))
+                    && is_same_or_child(cwd, &grant.snapshot.policy.workspace)
+            })
+            .max_by_key(|(_, grant)| grant.snapshot.policy.workspace.len())
+            .map(|(id, grant)| WorkspaceDescriptor {
+                id: id.clone(),
+                hash: grant.snapshot.policy_hash.clone(),
+                workspace: grant.snapshot.policy.workspace.clone(),
+            })
+    }
+
+    /// The published policy of `template_id` with `path` in place of its
+    /// workspace: every root and deny entry below the published workspace
+    /// moves below `path`, the others stay.
+    fn derive_workspace(
+        &self,
+        template_id: &str,
+        template: &ResolvedGrant,
+        user_sid: &str,
+        path: &str,
+    ) -> Result<OpenedGrant, SandboxError> {
+        if self
+            .grants
+            .values()
+            .filter(|grant| grant.template.is_some())
+            .count()
+            >= MAX_OPENED_WORKSPACES
+        {
+            return Err(denied(
+                "the sandbox has opened as many workspaces as it keeps; reinstall it to start over",
+            ));
+        }
+        // A workspace inside another would share its folders, and the outer
+        // workspace's sessions could write what the inner one denies.
+        if let Some(other) = self
+            .grants
+            .values()
+            .filter(|grant| grant.allowed_user_sids.contains(user_sid))
+            .map(|grant| &grant.snapshot.policy.workspace)
+            .find(|workspace| {
+                is_same_or_child(workspace, path) || is_same_or_child(path, workspace)
+            })
+        {
+            return Err(denied(format!("it overlaps the workspace {other}")));
+        }
+        let published = &template.snapshot.policy;
+        let rebase = |paths: &[String]| {
+            paths
+                .iter()
+                .map(|value| rebase_path(value, &published.workspace, path))
+                .collect::<Vec<_>>()
+        };
+        let mut policy = published.clone();
+        policy.workspace = path.to_owned();
+        policy.read_roots = rebase(&published.read_roots);
+        policy.write_roots = rebase(&published.write_roots);
+        policy.deny_read = rebase(&published.deny_read);
+        policy.deny_write = rebase(&published.deny_write);
+        let snapshot = policy.resolve()?;
+        if std::iter::once(&snapshot.policy.workspace)
+            .chain(&snapshot.policy.read_roots)
+            .chain(&snapshot.policy.write_roots)
+            .any(|root| root.contains(['*', '?']))
+        {
+            return Err(denied("allow roots must be concrete paths"));
+        }
+        self.protection.verify(&snapshot)?;
+        let digest = sha2::Sha256::digest(path.as_bytes());
+        let id = format!(
+            "{template_id}.{}",
+            digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        if !valid_id(&id) {
+            return Err(denied("workspace profile name is too long to derive from"));
+        }
+        Ok(OpenedGrant {
+            id,
+            template: template_id.to_owned(),
+            user_sid: user_sid.to_owned(),
+            snapshot,
+        })
+    }
+}
+
+/// `path` moved from below `from` to below `to`; unchanged when it is not
+/// below `from`. All three are normalized policy paths.
+fn rebase_path(path: &str, from: &str, to: &str) -> String {
+    if !is_same_or_child(path, from) {
+        return path.to_owned();
+    }
+    let rest = path[from.len()..].trim_start_matches('\\');
+    if rest.is_empty() {
+        to.to_owned()
+    } else {
+        format!("{to}\\{rest}")
+    }
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -486,7 +745,7 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
-fn denied(message: &str) -> SandboxError {
+fn denied(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::PolicyAuthorize, "PolicyCatalog", message)
 }
 
@@ -736,5 +995,261 @@ mod tests {
         catalog.policies[0].policy.read_roots = vec![r"C:\Service\state-sibling".into()];
         catalog.policies[0].policy.write_roots = catalog.policies[0].policy.read_roots.clone();
         assert!(catalog.resolve(&protection).is_ok());
+    }
+
+    fn rules() -> WorkspaceRules {
+        WorkspaceRules {
+            profiles: r"C:\USERS".into(),
+            system: vec![r"C:\WINDOWS".into()],
+        }
+    }
+
+    /// The published `repo` policy as the installer writes it: the workspace,
+    /// the Windows folder to read, and the workspace's `.env` denied.
+    fn published() -> AuthorizedPolicyCatalog {
+        let mut catalog = input();
+        let policy = &mut catalog.policies[0].policy;
+        policy.read_roots.push(r"C:\Windows".into());
+        policy.deny_write = vec![r"C:\Repo\.env".into()];
+        catalog
+            .resolve(
+                &ControlPlaneProtection::new(vec![r"C:\Service\state".into()], vec![]).unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn candidate(path: &str) -> WorkspaceCandidate {
+        WorkspaceCandidate {
+            path: path.into(),
+            refusal: None,
+        }
+    }
+
+    fn open(
+        catalog: &AuthorizedPolicyCatalog,
+        cwd: &str,
+        candidates: &[WorkspaceCandidate],
+    ) -> Result<WorkspaceChoice, SandboxError> {
+        catalog.open_workspace(SID, "repo", cwd, candidates, &rules())
+    }
+
+    #[test]
+    fn rebase_moves_only_paths_below_the_workspace() {
+        assert_eq!(
+            rebase_path(r"C:\REPO\.ENV", r"C:\REPO", r"D:\W"),
+            r"D:\W\.ENV"
+        );
+        assert_eq!(rebase_path(r"C:\REPO", r"C:\REPO", r"D:\W"), r"D:\W");
+        assert_eq!(
+            rebase_path(r"C:\REPOSITORY", r"C:\REPO", r"D:\W"),
+            r"C:\REPOSITORY"
+        );
+        assert_eq!(
+            rebase_path(r"C:\WINDOWS", r"C:\REPO", r"D:\W"),
+            r"C:\WINDOWS"
+        );
+    }
+
+    #[test]
+    fn a_folder_in_a_workspace_uses_it_and_another_folder_is_opened() {
+        let mut catalog = published();
+        let Ok(WorkspaceChoice::Existing(found)) =
+            open(&catalog, r"C:\REPO\SRC", &[candidate(r"C:\Repo\src")])
+        else {
+            panic!("the published workspace contains the folder");
+        };
+        assert_eq!(found.id, "repo");
+        assert_eq!(found.workspace, r"C:\REPO");
+
+        let Ok(WorkspaceChoice::New(opened)) = open(
+            &catalog,
+            r"C:\OTHER\APP",
+            &[candidate(r"C:\Other"), candidate(r"C:\Other\app")],
+        ) else {
+            panic!("the first candidate is opened");
+        };
+        let policy = &opened.snapshot.policy;
+        assert_eq!(policy.workspace, r"C:\OTHER");
+        assert_eq!(policy.read_roots, [r"C:\OTHER", r"C:\WINDOWS"]);
+        assert_eq!(policy.write_roots, [r"C:\OTHER"]);
+        assert_eq!(policy.deny_write, [r"C:\OTHER\.ENV"]);
+        // Everything else is the published policy's.
+        let template = &catalog.grants["repo"].snapshot.policy;
+        assert_eq!(policy.network, template.network);
+        assert_eq!(policy.process, template.process);
+        assert_eq!(policy.environment, template.environment);
+        assert!(opened.id.starts_with("repo.") && valid_id(&opened.id));
+
+        let descriptor = opened.descriptor();
+        catalog.insert_workspace(*opened);
+        assert!(
+            catalog
+                .list(SID)
+                .iter()
+                .any(|policy| policy.id == descriptor.id)
+        );
+        assert!(catalog.list("S-1-5-21-9").is_empty());
+        let reference = PolicyReference {
+            id: descriptor.id.clone(),
+            hash: descriptor.hash.clone(),
+        };
+        assert!(
+            catalog
+                .authorize(&reference, SID, &SessionConstraints::default())
+                .is_ok()
+        );
+        assert!(
+            catalog
+                .authorize(&reference, "S-1-5-21-9", &SessionConstraints::default())
+                .is_err()
+        );
+        // A later command below it gets the same workspace.
+        let Ok(WorkspaceChoice::Existing(found)) = open(&catalog, r"C:\OTHER\APP\SUB", &[]) else {
+            panic!("the opened workspace contains the folder");
+        };
+        assert_eq!(found, descriptor);
+        // An opened workspace is no template for further ones.
+        assert!(
+            catalog
+                .open_workspace(
+                    SID,
+                    &descriptor.id,
+                    r"C:\THIRD",
+                    &[candidate(r"C:\Third")],
+                    &rules()
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn refused_candidates_fall_back_and_are_explained() {
+        let mut catalog = published();
+        // A whole profile is refused; the folder below it is opened instead.
+        let Ok(WorkspaceChoice::New(opened)) = open(
+            &catalog,
+            r"C:\USERS\ALICE\PROJECT",
+            &[
+                candidate(r"C:\Users\Alice"),
+                candidate(r"C:\Users\Alice\project"),
+            ],
+        ) else {
+            panic!("the second candidate is opened");
+        };
+        assert_eq!(opened.snapshot.policy.workspace, r"C:\USERS\ALICE\PROJECT");
+
+        let locked = WorkspaceCandidate {
+            path: r"C:\Locked".into(),
+            refusal: Some("you may not change its permissions".into()),
+        };
+        let error = open(&catalog, r"C:\LOCKED", &[locked]).unwrap_err();
+        assert!(
+            error.message.contains("you may not change its permissions"),
+            "{}",
+            error.message
+        );
+        for (cwd, path) in [
+            // It does not contain the working directory.
+            (r"C:\ELSEWHERE", r"C:\Other"),
+            (r"C:\WINDOWS\TEMP", r"C:\Windows\Temp"),
+            (r"C:\", r"C:\"),
+            // The broker's own state.
+            (r"C:\SERVICE\STATE\X", r"C:\Service\state\x"),
+        ] {
+            assert!(open(&catalog, cwd, &[candidate(path)]).is_err(), "{path}");
+        }
+        assert!(open(&catalog, r"C:\OTHER", &[]).is_err());
+
+        // A folder that contains a workspace would share its files.
+        catalog.insert_workspace(*opened);
+        let error = open(&catalog, r"C:\USERS\ALICE\X", &[]).unwrap_err();
+        assert!(error.message.contains("no folder"), "{}", error.message);
+        for (cwd, path) in [
+            (r"C:\DATA", r"C:\Data"),
+            (r"C:\USERS\ALICE\PROJECTS", r"C:\Users\Alice\projects"),
+        ] {
+            assert!(open(&catalog, cwd, &[candidate(path)]).is_ok(), "{path}");
+        }
+        let mut nested = published();
+        let Ok(WorkspaceChoice::New(inner)) =
+            open(&nested, r"C:\OTHER\APP", &[candidate(r"C:\Other\app")])
+        else {
+            panic!("the inner folder is opened");
+        };
+        nested.insert_workspace(*inner);
+        let error = open(&nested, r"C:\OTHER", &[candidate(r"C:\Other")]).unwrap_err();
+        assert!(error.message.contains("overlaps"), "{}", error.message);
+
+        // Only a caller of the published policy may open workspaces from it.
+        assert!(
+            catalog
+                .open_workspace(
+                    "S-1-5-21-9",
+                    "repo",
+                    r"C:\OTHER",
+                    &[candidate(r"C:\Other")],
+                    &rules()
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_folder_as_written_and_each_reason() {
+        let catalog = published();
+        let refuse = |cwd: &str, candidates: &[WorkspaceCandidate]| {
+            catalog
+                .open_workspace(SID, "repo", cwd, candidates, &rules())
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(
+            refuse(r"C:\Users\Alice", &[candidate(r"C:\Users\Alice")]),
+            r"C:\Users\Alice cannot be a sandbox workspace: it is a whole user profile"
+        );
+        // The repository root is proposed first; the folder itself is named first.
+        assert_eq!(
+            refuse(
+                r"C:\Users\Alice\AppData\x",
+                &[
+                    candidate(r"C:\Users\Alice"),
+                    candidate(r"C:\Users\Alice\AppData\x")
+                ]
+            ),
+            r"C:\Users\Alice\AppData\x cannot be a sandbox workspace: the profile's AppData folder holds credentials or program state; nor can C:\Users\Alice: it is a whole user profile"
+        );
+    }
+
+    #[test]
+    fn recorded_workspaces_reopen_with_the_same_identity_and_rules() {
+        let catalog = published();
+        let recorded = OpenedWorkspace {
+            template: "repo".into(),
+            user_sid: SID.into(),
+            path: r"C:\OTHER".into(),
+        };
+        let reopened = catalog.reopen_workspace(&recorded, &rules()).unwrap();
+        let Ok(WorkspaceChoice::New(opened)) =
+            open(&catalog, r"C:\OTHER", &[candidate(r"C:\Other")])
+        else {
+            panic!("the folder is opened");
+        };
+        assert_eq!(reopened.id, opened.id);
+        assert_eq!(reopened.snapshot.policy_hash, opened.snapshot.policy_hash);
+        for path in [r"C:\Users\Alice", r"C:\Repo\inner"] {
+            let recorded = OpenedWorkspace {
+                path: path.into(),
+                ..recorded.clone()
+            };
+            assert!(
+                catalog.reopen_workspace(&recorded, &rules()).is_err(),
+                "{path}"
+            );
+        }
+        let recorded = OpenedWorkspace {
+            template: "missing".into(),
+            ..recorded
+        };
+        assert!(catalog.reopen_workspace(&recorded, &rules()).is_err());
     }
 }

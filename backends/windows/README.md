@@ -36,6 +36,7 @@ C:\ProgramData\Vanora\Sandbox\
   state\
     setup.json          setup marker: account names, runner hash, firewall rule version
     policies.json       the policy catalog (see below)
+    workspaces.json     the folders the broker opened as workspaces (see below)
     password.dpapi      the runtime account's password, encrypted for this machine
     recovery.json       the recovery journal of open sessions
     service-state.json  starting / ready / degraded / stopping / stopped
@@ -56,7 +57,8 @@ All paths given to the installer must be absolute.
 
 - **Install** creates the accounts, the folder, the policy for the given
   workspace and the service, then starts it. `--pipe` and `--service-name`
-  override the defaults.
+  override the defaults. Other folders become workspaces when commands run in
+  them (see [Workspaces](#workspaces)).
 - **Upgrade** stops the service, replaces the broker and runner, records the new
   runner hash, adds environment names that newer versions of the host client
   send to the policy, sets the service to start at boot (installations from
@@ -64,13 +66,14 @@ All paths given to the installer must be absolute.
   come back, it restores the previous binaries. Accounts, the password, the
   policy and the recovery state are kept. Upgrade refuses to run while sessions
   are open; Vanora closes its bridges first.
-- **Reinstall** rebuilds the managed state. Use it to move the sandbox to
-  another workspace: the old workspace's grant, parent guard and `.git` deny are
-  removed. It first stops the service and waits for its runners to exit, which
-  ends running commands, and refuses if the recovery journal still has open
-  sessions afterwards.
-- **Uninstall** stops and deletes the service, revokes the workspace and tool
-  root permissions, and deletes the accounts and the folder. It refuses while
+- **Reinstall** rebuilds the managed state. When it is given another
+  `--workspace` than before, the old one's grant, parent guard and `.git` deny
+  are removed. Workspaces the broker opened stay. It first stops the service and
+  waits for its runners to exit, which ends running commands, and refuses if the
+  recovery journal still has open sessions afterwards.
+- **Uninstall** stops and deletes the service, revokes the permissions of the
+  installed workspace, of every workspace in `workspaces.json` and of the tool
+  roots, and deletes the accounts and the folder. It refuses while
   the recovery journal still has open sessions; `--force` overrides that, but not
   while a runner process is still alive. In Vanora, `/sandbox uninstall` also
   deletes `sandbox.json`.
@@ -108,16 +111,50 @@ narrower read or write roots, a shorter timeout, a smaller output budget,
 offline, read-only. They cannot add paths, ports or environment names. A command
 that asks for a timeout longer than `timeoutMs` (30 minutes) is refused.
 
+`denyWrite` and `denyRead` accept exact paths and glob patterns such as
+`C:\work\project\**\*.pem`. `denyWrite` patterns are matched inside the write
+roots, `denyRead` patterns inside the read roots.
+
+### Workspaces
+
+The policy names one workspace, but commands may run in other folders too. The
+bridge asks the broker for the workspace of each command's folder. The broker
+returns the workspace that contains the folder; when none does, it opens a new
+one: the root of the git repository the folder is in, or else the folder
+itself. A new workspace gets the published policy with its folder in place of
+the published workspace, so `C:\work\other` gets `readRoots`
+`["C:\\work\\other", "C:\\Windows"]`, `writeRoots` `["C:\\work\\other"]` and
+`denyWrite` `["C:\\work\\other\\.env"]`, and everything else unchanged. Its
+first command waits for the workspace grant, like the installed workspace's
+first command.
+
+The broker opens a folder only when:
+
+- you may change the folder's permissions yourself (checked with the token
+  your request arrives with), so the broker grants nothing you could not;
+- the path is the folder's real path: no junction or link on it, and no short
+  (8.3) names;
+- it is not a drive root, a network path, the Windows folder, a Program Files
+  folder, ProgramData, the profiles folder, a whole profile, or inside a
+  profile's `AppData`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`,
+  `.config`, `.pki` or `.vanora` folder;
+- it overlaps no other workspace and none of the service's own folders.
+
+Otherwise the command gets an error that lists each reason, and Vanora offers to
+run it outside the sandbox. Opened folders are recorded in
+`state\workspaces.json` before a session uses them; the service opens them
+again when it starts, and uninstall removes their grants. The broker keeps at
+most 256. Every session can read every workspace, see
+[SECURITY.md](../../SECURITY.md#windows-2).
+
+### Read-only sessions
+
 A read-only session comes from the same policy. Vanora asks for one with
 `/sandbox mode read-only`, and the bridge passes it on as a constraint: the
 session's commands can read the workspace but not change it, and only their
 temp folder is writable. Add `"readOnly": true` to a policy to make every
 session of it read-only. [ARCHITECTURE.md](ARCHITECTURE.md#read-only-sessions)
 explains the mechanism and what such a session can still write.
-
-`denyWrite` and `denyRead` accept exact paths and glob patterns such as
-`C:\work\project\**\*.pem`. `denyWrite` patterns are matched inside the write
-roots, `denyRead` patterns inside the read roots.
 
 ## Letting sandboxed commands use your tools
 

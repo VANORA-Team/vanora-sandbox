@@ -50,7 +50,8 @@ who already has administrator rights.
 | --- | --- |
 | Identity | Commands run as the dedicated local account `VanoraSandboxRuntime`, never as you. Each session logs that account on separately, so each session has its own logon SID. |
 | Token | A write-restricted token with every privilege removed except the traverse right Windows always keeps. A write must pass two checks, one against the token's normal identities and one against a short list of restricting identities that includes the session's own random SIDs. |
-| Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. |
+| Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. A session's token lists only its own workspace's group among its restricting identities, so a session can write only its own project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. |
+| Workspaces | The installer publishes a policy for one folder. A command in another folder makes the broker open that folder as a workspace, with the published policy moved to it. The broker opens a folder only when the caller's own token may change the folder's permissions, so it grants nothing the caller could not grant itself; when the path is the folder's real path, with no junction or link on it; and when the folder is not a drive root, a system folder, the profiles folder, a whole profile, a profile's `AppData` or credential folder (`.ssh`, `.aws`, `.vanora` and others), the broker's own folders, or overlapping another workspace. |
 | Protected files | `.git` carries an inherited deny-write for the account. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. |
 | Read-only sessions | The token of a read-only session leaves the per-workspace group out of its restricting identities. The project's allow names only that group, so every write to the project fails the second check, while reads, which use the first check only, still pass. Only the session's temp folder is writable. The protections for `.git` and `denyWrite` stay in place. |
 | Reads | Limited by the account's own Windows permissions. Your profile grants it nothing. The policy's `denyRead` entries get an explicit deny. |
@@ -60,7 +61,7 @@ who already has administrator rights.
 | Desktop | Each session gets its own non-interactive window station and desktop, so the clipboard, global atoms and windows are private to it. |
 | Sessions | Session objects (processes, threads, temp folder, window station, desktop) are granted only to that session's own logon SID and its random SIDs. Another session can neither read nor change them. |
 | Callers | The broker impersonates the client at the other end of the named pipe, reads its user SID and integrity level, and admits only the configured user at medium integrity or higher. Request bodies cannot claim an identity. |
-| Policy | The administrator's catalog is the authority. A caller names a policy by id and hash and can only make it stricter. |
+| Policy | The administrator's catalog is the authority. A caller names a policy by id and hash and can only make it stricter. A workspace it opens gets the published policy with the folder in place of the published workspace, and nothing else changes. |
 | Recovery | Every change is journalled before it is made. A restarted broker restores or removes what a crashed one left and does not accept work until that is done. |
 
 ### Linux
@@ -180,6 +181,13 @@ explicit denies. Anything a standard local user can read, the sandbox can read,
 for example most of `C:\Program Files` and folders like `C:\Data` that grant
 `Users` read access. Put denies on sensitive paths outside your profile, or keep
 them where `Users` has no access.
+
+**Every workspace is readable from every session.** The sandbox account is a
+permanent member of each workspace's group, and Windows checks reads against a
+token's normal identities only. A command in one project can therefore read
+every other folder the broker opened as a workspace, including files such as
+`.env` that are only protected from writes. Writes stay limited to the
+session's own workspace. Opened workspaces keep their grants until uninstall.
 
 **Git Bash can see and signal Git Bash in another session.** All sessions run
 as the same account. Each session has its own logon, but the account's own SID

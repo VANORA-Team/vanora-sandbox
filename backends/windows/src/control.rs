@@ -12,8 +12,9 @@ use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::{IpcFrame, MAX_FRAME_LEN};
 use crate::policy_catalog::{
     PolicyDescriptor, PolicyReference, RegisteredTool, RuntimeProfileDescriptor, RuntimeStatus,
-    SessionConstraints,
+    SessionConstraints, WorkspaceDescriptor,
 };
+use crate::workspace::WorkspaceCandidate;
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
@@ -25,6 +26,9 @@ pub const FEATURE_READ_ONLY: &str = "read-only";
 /// reply. A feature is an addition a client must not use unless it is listed:
 /// an older broker refuses the frame, or would ignore the addition.
 pub const CONTROL_FEATURES: &[&str] = &[FEATURE_READ_ONLY];
+
+/// Longest path accepted in a workspace request, in bytes.
+const MAX_WORKSPACE_PATH_LEN: usize = 32_767;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +108,25 @@ pub enum ControlMessage {
     ReleaseSession {
         session_id: SessionId,
     },
+    /// Asks for the workspace of a command in `cwd` under the published
+    /// policy `profile`. A workspace that contains `cwd` is returned; when
+    /// none does, the broker opens `root`, or else `cwd` itself, as a new
+    /// workspace. The reply is [`ControlReply::Workspace`].
+    OpenWorkspace {
+        profile: String,
+        cwd: String,
+        root: String,
+    },
+    /// An `OpenWorkspace` request after the control transport checked, with
+    /// the caller's own token, whether the caller may change the permissions
+    /// of each candidate folder. Only the broker builds it: a client frame
+    /// that names it does not decode.
+    #[serde(skip_deserializing)]
+    CheckedWorkspace {
+        profile: String,
+        cwd: String,
+        candidates: Vec<WorkspaceCandidate>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +151,7 @@ pub enum ControlReply {
     Status(Session),
     Accepted,
     Error(SandboxError),
+    Workspace(WorkspaceDescriptor),
 }
 impl ControlMessage {
     pub fn session_id(&self) -> Option<SessionId> {
@@ -349,6 +373,20 @@ fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
             Err(control_error("runtime profile id is invalid"))
         }
         ControlMessage::CreateSession { policy_ref, .. } => policy_ref.validate(),
+        ControlMessage::OpenWorkspace { profile, cwd, root } => {
+            if profile.trim().is_empty() || profile.contains(['\0', '\r', '\n']) {
+                return Err(control_error("workspace profile is invalid"));
+            }
+            for path in [cwd, root] {
+                if path.trim().is_empty()
+                    || path.len() > MAX_WORKSPACE_PATH_LEN
+                    || path.contains(['\0', '\r', '\n'])
+                {
+                    return Err(control_error("workspace path is invalid"));
+                }
+            }
+            Ok(())
+        }
         ControlMessage::Spawn(request) if request.session_id.is_nil() => {
             Err(control_error("spawn session id must be non-nil"))
         }
@@ -589,6 +627,72 @@ mod tests {
             .unwrap();
         assert!(!String::from_utf8_lossy(&writable).contains("read_only"));
         assert!(String::from_utf8_lossy(&encoded).contains("read_only"));
+    }
+
+    #[test]
+    fn a_workspace_request_round_trips_and_its_checked_form_never_decodes() {
+        let open = |profile: &str, cwd: &str, root: &str| {
+            ControlFrame::new(
+                1,
+                Uuid::new_v4(),
+                ControlMessage::OpenWorkspace {
+                    profile: profile.into(),
+                    cwd: cwd.into(),
+                    root: root.into(),
+                },
+            )
+        };
+        let frame = open("workspace", r"C:\Repo\src", r"C:\Repo");
+        assert_eq!(
+            ControlFrame::decode(&frame.encode().unwrap()).unwrap(),
+            frame
+        );
+        for frame in [
+            open("", r"C:\Repo", r"C:\Repo"),
+            open("workspace", "", r"C:\Repo"),
+            open("workspace", "C:\\Repo\nC:\\Other", r"C:\Repo"),
+            open(
+                "workspace",
+                r"C:\Repo",
+                &"a".repeat(MAX_WORKSPACE_PATH_LEN + 1),
+            ),
+        ] {
+            assert!(frame.encode().is_err(), "{frame:?}");
+        }
+
+        // A client cannot claim that the broker checked its folders.
+        let checked = ControlFrame {
+            version: CONTROL_PROTOCOL_VERSION,
+            sequence: 1,
+            request_id: Uuid::new_v4(),
+            message: ControlMessage::CheckedWorkspace {
+                profile: "workspace".into(),
+                cwd: r"C:\Other".into(),
+                candidates: vec![WorkspaceCandidate {
+                    path: r"C:\Other".into(),
+                    refusal: None,
+                }],
+            },
+        };
+        let bytes = serde_json::to_vec(&checked).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("checked_workspace"));
+        let mut encoded = (bytes.len() as u32).to_le_bytes().to_vec();
+        encoded.extend_from_slice(&bytes);
+        assert!(ControlFrame::decode(&encoded).is_err());
+
+        let reply = ControlReplyFrame::new(
+            1,
+            Uuid::new_v4(),
+            ControlReply::Workspace(WorkspaceDescriptor {
+                id: "workspace.0123456789abcdef".into(),
+                hash: "a".repeat(64),
+                workspace: r"C:\OTHER".into(),
+            }),
+        );
+        assert_eq!(
+            ControlReplyFrame::decode(&reply.encode().unwrap()).unwrap(),
+            reply
+        );
     }
 
     #[test]

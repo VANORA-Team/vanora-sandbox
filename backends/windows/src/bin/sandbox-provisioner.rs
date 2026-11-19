@@ -801,6 +801,23 @@ fn provisioned_workspace(state: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The folders the broker opened as workspaces at run time, recorded in
+/// `state\workspaces.json`. Empty when the record is missing or unreadable.
+#[cfg(windows)]
+fn opened_workspaces(state: &Path) -> Vec<PathBuf> {
+    fs::read(state.join("workspaces.json"))
+        .ok()
+        .and_then(|bytes| agent_sandbox::workspace::WorkspaceRegistry::parse(&bytes).ok())
+        .map(|registry| {
+            registry
+                .workspaces
+                .into_iter()
+                .map(|opened| PathBuf::from(opened.path))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Removes what the broker keeps on `workspace` across sessions: the workspace
 /// capability group's grant on the workspace and the account's delete guard on
 /// its parent. Sessions no longer remove them, so uninstall and a change of
@@ -1523,7 +1540,11 @@ fn uninstall(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    if let Some(workspace) = provisioned_workspace(&install_root.join("state")) {
+    let state = install_root.join("state");
+    for workspace in provisioned_workspace(&state)
+        .into_iter()
+        .chain(opened_workspaces(&state))
+    {
         revoke_workspace_grants(&workspace, sid.as_deref())?;
     }
     if let Err(error) = agent_sandbox::service_host::uninstall_service(&service_name) {

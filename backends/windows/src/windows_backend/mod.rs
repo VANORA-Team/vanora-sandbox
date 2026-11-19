@@ -28,6 +28,7 @@ mod service_application;
 mod token;
 mod trusted_file;
 mod wfp;
+mod workspace_access;
 
 pub use account::{AccountPassword, AccountToken, SandboxAccount};
 pub use acl::{
@@ -63,6 +64,7 @@ pub use service_application::ProvisionedServiceApplication;
 pub use token::{AppContainerToken, RestrictedToken, RestrictedTokenSpec};
 pub(crate) use trusted_file::{canonical_directory, open_trusted_file, read_trusted_file};
 pub use wfp::{WfpBackend, WfpLayerFacts};
+pub(crate) use workspace_access::check_workspace_request;
 
 use crate::error::{ErrorStage, SandboxError};
 use windows_sys::Win32::Foundation::GetLastError;

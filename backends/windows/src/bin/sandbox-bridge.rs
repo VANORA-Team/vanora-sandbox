@@ -25,9 +25,15 @@
 //! `--probe [--pipe <name>]` runs no command: it connects to the broker and
 //! prints one JSON line saying whether it answers and which optional features
 //! (such as `read-only`) both sides support.
+//!
+//! The command's folder (`cwd`) decides its workspace. The broker returns
+//! the workspace that contains the folder, or opens a new one: the root of
+//! the git repository the folder is in, or else the folder itself.
 
 #[cfg(windows)]
 use agent_sandbox::host_client::WindowsHostTransport;
+#[cfg(windows)]
+use agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
 #[cfg(windows)]
 use agent_sandbox_frontend::SandboxEvent;
 #[cfg(windows)]
@@ -276,32 +282,55 @@ struct ConnectionKey {
 struct Connection {
     key: ConnectionKey,
     host: SandboxHost,
+    /// The workspace the broker chose for the connection's first command,
+    /// normalized.
+    workspace: String,
 }
 
 #[cfg(windows)]
 impl Connection {
-    fn open(key: ConnectionKey) -> Result<Self, String> {
+    /// Connects to the broker and asks it for the workspace of a command in
+    /// `cwd`, whose policy the connection's sessions then use.
+    fn open(key: ConnectionKey, cwd: &str) -> Result<Self, String> {
         let text = |error: agent_sandbox_frontend::host_client::HostError| error.to_string();
-        let (config, transport) = if let Some(pipe) = &key.pipe_name {
-            (
-                SandboxHostConfig::service(key.profile.clone(), pipe.clone()).map_err(text)?,
-                WindowsHostTransport::connect_service(pipe).map_err(text)?,
-            )
-        } else if let (Some(broker), Some(config)) = (&key.broker_path, &key.trusted_config) {
-            let (broker, config) = (std::path::Path::new(broker), std::path::Path::new(config));
-            (
-                SandboxHostConfig::sidecar(key.profile.clone(), broker, config).map_err(text)?,
-                WindowsHostTransport::connect_sidecar(broker, config, None).map_err(text)?,
-            )
-        } else {
-            return Err("bridge requires pipe_name or broker_path/trusted_config".into());
+        let sidecar = key
+            .broker_path
+            .as_deref()
+            .zip(key.trusted_config.as_deref())
+            .map(|(broker, config)| (std::path::Path::new(broker), std::path::Path::new(config)));
+        let transport = match (&key.pipe_name, sidecar) {
+            (Some(pipe), _) => WindowsHostTransport::connect_service(pipe).map_err(text)?,
+            (None, Some((broker, config))) => {
+                WindowsHostTransport::connect_sidecar(broker, config, None).map_err(text)?
+            }
+            (None, None) => {
+                return Err("bridge requires pipe_name or broker_path/trusted_config".into());
+            }
         };
         // The mode is fixed for the connection: every session it creates is
         // read-only, or none is.
-        let transport = transport.read_only(key.read_only);
+        let mut transport = transport.read_only(key.read_only);
+        let opened = transport
+            .open_workspace(&key.profile, cwd, &workspace_root(cwd))
+            .map_err(text)?;
+        let config = match (&key.pipe_name, sidecar) {
+            (Some(pipe), _) => SandboxHostConfig::service(opened.id, pipe.clone()),
+            (None, Some((broker, config))) => SandboxHostConfig::sidecar(opened.id, broker, config),
+            (None, None) => unreachable!("the transport above needs a pipe or a sidecar"),
+        }
+        .map_err(text)?;
         let host =
             SandboxHost::connect_with_transport(config, Box::new(transport)).map_err(text)?;
-        Ok(Self { key, host })
+        Ok(Self {
+            key,
+            host,
+            workspace: opened.workspace,
+        })
+    }
+
+    /// Whether a command in `cwd` belongs to this connection's workspace.
+    fn serves(&self, cwd: &str) -> bool {
+        normalize_windows_path(cwd).is_ok_and(|cwd| is_same_or_child(&cwd, &self.workspace))
     }
 
     /// Releases the session. A failure is reported but changes nothing for
@@ -407,6 +436,7 @@ fn serve(
         network_access: request.network_access,
         read_only: request.read_only,
     };
+    let cwd = request.cwd.clone();
     // A host that times the command must not count the session's creation.
     emit("preparing", None, None);
     let mut timing = Timing::new();
@@ -420,11 +450,14 @@ fn serve(
     let mut fresh = false;
     let mut state = InputState::Open;
     let workload = loop {
-        if connection.as_ref().is_none_or(|current| current.key != key) {
+        if connection
+            .as_ref()
+            .is_none_or(|current| current.key != key || !current.serves(&cwd))
+        {
             if let Some(old) = connection.take() {
                 old.close();
             }
-            match Connection::open(key.clone()) {
+            match Connection::open(key.clone(), &cwd) {
                 Ok(opened) => {
                     *connection = Some(opened);
                     fresh = true;
@@ -651,6 +684,20 @@ impl Timing {
     }
 }
 
+/// The folder to open as the workspace of a command in `cwd` when no
+/// workspace contains it yet: the root of the git repository `cwd` is in, so
+/// that commands anywhere in the repository share one workspace, or else
+/// `cwd` itself. The broker falls back to `cwd` when it refuses the root.
+#[cfg(windows)]
+fn workspace_root(cwd: &str) -> String {
+    let cwd = std::path::Path::new(cwd);
+    cwd.ancestors()
+        .find(|folder| folder.join(".git").exists())
+        .unwrap_or(cwd)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Turns a request into the shell command line and run options.
 #[cfg(windows)]
 fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
@@ -781,8 +828,32 @@ fn main() {
 mod tests {
     use super::{
         DEFAULT_PIPE, Input, git_safe_directory_environment, parent_pid, parse_input, probe,
-        probe_pipe, usable_features,
+        probe_pipe, usable_features, workspace_root,
     };
+
+    #[test]
+    fn the_workspace_root_is_the_enclosing_repository_or_the_folder() {
+        let base = std::env::temp_dir().join(format!("bridge-workspace-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let inner = repo.join("src").join("lib");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let root = |path: &std::path::Path| workspace_root(&path.to_string_lossy());
+        // Only meaningful when %TEMP% is in no repository itself.
+        if base.ancestors().all(|folder| !folder.join(".git").exists()) {
+            assert_eq!(root(&inner), inner.to_string_lossy());
+            assert_eq!(root(&plain), plain.to_string_lossy());
+        }
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(root(&inner), repo.to_string_lossy());
+        assert_eq!(root(&repo), repo.to_string_lossy());
+        // A worktree or submodule has a `.git` file instead.
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert_eq!(root(&inner), repo.to_string_lossy());
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn read_only_is_off_unless_requested() {

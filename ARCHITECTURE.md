@@ -92,6 +92,22 @@ command starts with. It sets `CI=1`, turns off git's terminal prompts and pager,
 points npm, Cargo and Python state at folders inside the working directory, and
 marks npm and Cargo offline when the network is off.
 
+**On Windows** the request names no workspace: when the bridge connects, it
+asks the broker for the workspace of the command's folder (`OpenWorkspace`).
+The broker answers with the workspace that contains the folder: the one the
+service was installed for, or one opened earlier. When none does, it opens a
+new one: the root of the git repository the folder is in, as the bridge
+proposes, or else the folder itself. Before it opens a folder, the broker
+checks with the caller's own token that the caller may change the folder's
+permissions, that the path has no junction or link on it, and that the folder
+is not a drive root, a system folder, a whole profile, a profile's `AppData` or
+credential folder, the service's own folders, or overlapping another workspace.
+The new workspace's policy is the installed one with the folder in place of the
+installed workspace, and the broker records the folder in
+`state\workspaces.json` before any session uses it. The bridge keeps the
+connection for later commands in the same workspace and opens a new one for a
+command elsewhere.
+
 ### 3. The first command creates a session
 
 If the bridge has no session yet, or the existing one was created for a
@@ -304,6 +320,10 @@ On Windows the broker is a boundary between users:
 - **Which policy**: the caller names a policy from the administrator's catalog
   by id and hash. It can make the policy stricter (lower limits, narrower roots,
   offline), never looser.
+- **Which folder**: a caller can open another folder as a workspace only when
+  its own token may change the folder's permissions, so the broker grants the
+  sandbox nothing the caller could not grant itself. The folder gets the
+  published policy, moved to it; the caller chooses nothing else.
 - **Which program**: the first argument must be a tool the installer
   registered: `bash`, `powershell`, `cmd`, `node` or `git`. The registry decides
   which program starts. What that program then runs is limited by the sandbox
@@ -336,9 +356,10 @@ All protocols are local. None of them opens a network port.
 | Broker to runner | Windows | Runner IPC version 1, with the same framing. The runner's first frame proves which process it is; both directions use strictly increasing sequences. |
 | Bridge to runner | Linux | Runner protocol version 1 over a `SOCK_SEQPACKET` socketpair on descriptor 3: one JSON spec (at most 128 KiB) with the mount plan, program, environment and limits; the runner answers `started`, then `exited` or `error`. Output travels on the command's own stdout and stderr pipes. |
 
-The control messages the Windows bridge uses are `Hello`, `ListPolicies`,
-`ListTools`, `ResolveTool`, `CreateSession`, `Spawn`, `ReadEvent`, `WriteStdin`,
-`CloseStdin`, `Resize`, `Terminate`, `GetStatus` and `ReleaseSession`. The ways
+The control messages the Windows bridge uses are `Hello`, `OpenWorkspace`,
+`ListPolicies`, `ListTools`, `ResolveTool`, `CreateSession`, `Spawn`,
+`ReadEvent`, `WriteStdin`, `CloseStdin`, `Resize`, `Terminate`, `GetStatus` and
+`ReleaseSession`. The ways
 the two bridges differ for a client (stdin handling, shells, environment names)
 are listed in the
 [Linux backend guide](backends/linux/README.md#using-the-bridge).

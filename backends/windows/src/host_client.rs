@@ -17,7 +17,9 @@ use crate::api::{Environment, SpawnRequest};
 use crate::control::{ControlMessage, ControlReply};
 use crate::frontend_adapter::{WindowsControlPipeTransport, WindowsControlTransport};
 use crate::ipc::{IpcFrame, IpcMessage};
-use crate::policy_catalog::{PolicyReference, RegisteredTool, SessionConstraints};
+use crate::policy_catalog::{
+    PolicyReference, RegisteredTool, SessionConstraints, WorkspaceDescriptor,
+};
 
 #[derive(Debug)]
 pub struct WindowsHostTransport<T> {
@@ -130,6 +132,30 @@ impl<T> WindowsHostTransport<T> {
             let _ = child.wait();
         }
         self.transport
+    }
+}
+
+impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
+    /// Asks the broker for the workspace of a command in `cwd` under the
+    /// published policy `profile`: the one that contains `cwd`, or else
+    /// `root`, or `cwd` itself, opened as a new one. The returned policy id is
+    /// the profile to run the command under.
+    pub fn open_workspace(
+        &mut self,
+        profile: &str,
+        cwd: &str,
+        root: &str,
+    ) -> Result<WorkspaceDescriptor, HostError> {
+        match self.request(ControlMessage::OpenWorkspace {
+            profile: profile.into(),
+            cwd: cwd.into(),
+            root: root.into(),
+        })? {
+            ControlReply::Workspace(workspace) => Ok(workspace),
+            other => Err(protocol_error(format!(
+                "expected workspace reply, received {other:?}"
+            ))),
+        }
     }
 }
 
@@ -594,10 +620,12 @@ mod tests {
     use crate::api::{Backend, Enforcement, Session};
     use crate::capability::CapabilitySet;
 
-    /// A broker that records the constraints of each session it is asked for.
+    /// A broker that records the constraints of each session and each
+    /// workspace request it is asked for.
     struct FakeBroker {
         features: Vec<String>,
         created: Vec<SessionConstraints>,
+        workspaces: Vec<(String, String, String)>,
     }
 
     impl WindowsControlTransport for FakeBroker {
@@ -605,19 +633,29 @@ mod tests {
             &mut self,
             message: ControlMessage,
         ) -> Result<ControlReply, crate::error::SandboxError> {
-            let ControlMessage::CreateSession { constraints, .. } = message else {
-                panic!("unexpected request: {message:?}");
-            };
-            self.created.push(constraints);
-            Ok(ControlReply::Session(Session {
-                session_id: SessionId::new_v4(),
-                policy_hash: "a".repeat(64),
-                backend: Backend::WindowsElevated,
-                enforcement: Enforcement::Partial,
-                limitations: vec![],
-                capabilities: CapabilitySet::for_workspace(r"C:\Repo").unwrap(),
-                temp_path: None,
-            }))
+            match message {
+                ControlMessage::CreateSession { constraints, .. } => {
+                    self.created.push(constraints);
+                    Ok(ControlReply::Session(Session {
+                        session_id: SessionId::new_v4(),
+                        policy_hash: "a".repeat(64),
+                        backend: Backend::WindowsElevated,
+                        enforcement: Enforcement::Partial,
+                        limitations: vec![],
+                        capabilities: CapabilitySet::for_workspace(r"C:\Repo").unwrap(),
+                        temp_path: None,
+                    }))
+                }
+                ControlMessage::OpenWorkspace { profile, cwd, root } => {
+                    self.workspaces.push((profile, cwd, root));
+                    Ok(ControlReply::Workspace(WorkspaceDescriptor {
+                        id: "workspace.0123456789abcdef".into(),
+                        hash: "b".repeat(64),
+                        workspace: r"C:\OTHER".into(),
+                    }))
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
         }
 
         fn features(&self) -> &[String] {
@@ -629,7 +667,25 @@ mod tests {
         WindowsHostTransport::new(FakeBroker {
             features: features.iter().map(|name| (*name).to_owned()).collect(),
             created: Vec::new(),
+            workspaces: Vec::new(),
         })
+    }
+
+    #[test]
+    fn a_workspace_request_names_the_profile_folder_and_root() {
+        let mut broker = transport(&[]);
+        let opened = broker
+            .open_workspace("workspace", r"C:\Other\app", r"C:\Other")
+            .unwrap();
+        assert_eq!(opened.id, "workspace.0123456789abcdef");
+        assert_eq!(
+            broker.into_inner().workspaces,
+            [(
+                "workspace".to_owned(),
+                r"C:\Other\app".to_owned(),
+                r"C:\Other".to_owned()
+            )]
+        );
     }
 
     fn create(transport: &mut WindowsHostTransport<FakeBroker>) -> Result<SessionId, HostError> {

@@ -1010,8 +1010,8 @@ fn serve_connection(connection: ControlConnection, dispatch: &dyn ControlDispatc
     // A read error is the end of the connection: the client closed its
     // handle, its process exited, or the server is stopping.
     while let Ok(frame) = connection.read_frame() {
-        let peer = match connection.authenticate_read_peer() {
-            Ok(peer) => peer,
+        let (peer, token) = match connection.authenticate_read_peer() {
+            Ok(authenticated) => authenticated,
             Err(_) => break,
         };
         if let Some(first) = &first_identity {
@@ -1062,6 +1062,16 @@ fn serve_connection(connection: ControlConnection, dispatch: &dyn ControlDispatc
             let releases_session = match &frame.message {
                 ControlMessage::ReleaseSession { session_id } => Some(*session_id),
                 _ => None,
+            };
+            // Whether the caller may open a folder as a workspace depends on
+            // what it may do to the folder itself, which only its own token
+            // tells; the application never sees the token.
+            let frame = ControlFrame {
+                message: crate::windows_backend::check_workspace_request(
+                    frame.message,
+                    token.raw(),
+                ),
+                ..frame
             };
             let result = dispatch.dispatch(&peer, frame);
             if let (true, Ok(ControlReply::Session(session))) = (creates_session, &result) {

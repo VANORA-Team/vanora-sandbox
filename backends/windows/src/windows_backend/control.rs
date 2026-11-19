@@ -241,13 +241,20 @@ impl ControlConnection {
         self.client_pid
     }
 
-    pub fn authenticate_read_peer(&self) -> Result<ControlPeerIdentity, SandboxError> {
+    /// Authenticates the client behind the last message read. Returns its
+    /// identity and its impersonation token, which checks the caller's own
+    /// access, as [`super::check_workspace_request`] does.
+    pub fn authenticate_read_peer(
+        &self,
+    ) -> Result<(ControlPeerIdentity, super::OwnedHandle), SandboxError> {
         // Capture the effective security context attached to the last message,
         // then restore broker identity before authorization or dispatch.
         let token = super::impersonation::capture_pipe_client(self.pipe.raw())?;
-        self.server
+        let identity = self
+            .server
             .authenticator
-            .authenticate_token(self.client_pid, token.raw())
+            .authenticate_token(self.client_pid, token.raw())?;
+        Ok((identity, token))
     }
 
     /// Waits for the next request without a deadline: a connection ends when

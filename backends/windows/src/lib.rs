@@ -37,6 +37,7 @@ pub mod setup;
 
 #[cfg(windows)]
 pub mod windows_backend;
+pub mod workspace;
 
 #[cfg(windows)]
 pub mod frontend_adapter;
