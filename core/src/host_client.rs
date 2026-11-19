@@ -6,6 +6,11 @@
 //! in-process engine. This keeps platform details (SIDs, ACLs, tokens and WFP
 //! filters on Windows; namespaces and mounts on Linux), runner pipes and
 //! recovery outside the stable API.
+//!
+//! This crate cannot pick a transport, because backends depend on it and not
+//! the other way round. `agent_sandbox::Sandbox` picks the one for the build
+//! target; a backend's own binaries call
+//! [`SandboxHost::connect_with_transport`] directly.
 
 use crate::{
     BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, LauncherKind, SandboxEvent,
@@ -21,13 +26,16 @@ pub const HOST_CLIENT_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportMode {
-    Service {
-        pipe_name: String,
-    },
+    /// Windows: an installed broker service on a named pipe.
+    Service { pipe_name: String },
+    /// Windows: a broker started for this host on a private pipe.
     Sidecar {
         broker_path: PathBuf,
         trusted_config: PathBuf,
     },
+    /// Linux: no broker; the engine runs in this process, bound to one
+    /// workspace.
+    InProcess { workspace: PathBuf },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,6 +83,22 @@ impl SandboxHostConfig {
                 broker_path,
                 trusted_config,
             },
+            broker: BrokerLaunchOptions::default(),
+        })
+    }
+
+    pub fn in_process(
+        profile: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+    ) -> Result<Self, HostError> {
+        let workspace = workspace.into();
+        if !workspace.is_absolute() {
+            return Err(HostError::configuration("workspace must be absolute"));
+        }
+        validate_text(&workspace.to_string_lossy())?;
+        Ok(Self {
+            profile: validate_profile(profile.into())?,
+            transport: TransportMode::InProcess { workspace },
             broker: BrokerLaunchOptions::default(),
         })
     }
@@ -316,12 +340,18 @@ pub trait HostTransport: Send {
     fn close(&mut self) -> Result<(), HostError>;
 }
 
+/// How long a terminated workload may take to report its end before its
+/// session is given up. The Windows runner waits up to 10 s for the process
+/// tree itself; the bridges wait as long.
+const END_WAIT: Duration = Duration::from_secs(20);
+
 struct HostInner {
     config: SandboxHostConfig,
     transport: Box<dyn HostTransport>,
     capabilities: BackendCapabilities,
     sessions: BTreeMap<SessionId, SessionState>,
     closed: bool,
+    end_wait: Duration,
 }
 
 #[derive(Debug)]
@@ -336,7 +366,98 @@ struct WorkloadState {
     workload_id: WorkloadId,
     started: Instant,
     timeout: Option<Duration>,
-    terminal: bool,
+    /// Its end (`Exited` or `Failed`) was read.
+    ended: bool,
+    /// When the host asked the backend to end it: on a cancel, a timeout, or
+    /// when its last handle was dropped. Its end may still be unread, and a
+    /// backend keeps the session busy until it is: the Windows broker refuses
+    /// the next spawn, and the end would otherwise be read as the next
+    /// workload's.
+    ending: Option<Instant>,
+}
+
+impl WorkloadState {
+    fn running(&self) -> bool {
+        !self.ended && self.ending.is_none()
+    }
+}
+
+impl Drop for HostInner {
+    /// A host nobody can reach any more is closed, so its sessions and a
+    /// sidecar broker do not outlive it. Every workload handle holds the
+    /// host, so this runs only after the last of them was dropped.
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+impl HostInner {
+    fn close(&mut self) -> Result<(), HostError> {
+        if self.closed {
+            return Ok(());
+        }
+        let ids: Vec<_> = self.sessions.keys().copied().collect();
+        let mut first_error = None;
+        for session_id in ids {
+            let active = self
+                .sessions
+                .get(&session_id)
+                .and_then(|state| state.workload.as_ref())
+                .is_some_and(WorkloadState::running);
+            if active {
+                if let Err(error) = self.transport.terminate(session_id, "host closed") {
+                    first_error.get_or_insert(error);
+                }
+            }
+            if let Err(error) = self.transport.release_session(session_id) {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.sessions.clear();
+        self.closed = true;
+        if let Err(error) = self.transport.close() {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The state of workload `workload_id` while it is still its session's
+    /// current workload.
+    fn workload_mut(
+        &mut self,
+        session_id: SessionId,
+        workload_id: WorkloadId,
+    ) -> Option<&mut WorkloadState> {
+        self.sessions
+            .get_mut(&session_id)
+            .and_then(|state| state.workload.as_mut())
+            .filter(|workload| workload.workload_id == workload_id)
+    }
+
+    /// Reads the rest of a terminated workload's events up to its end, so
+    /// its session can run another workload. Queued events are read however
+    /// many there are; the wait for new ones ends `end_wait` after the
+    /// workload was terminated. Returns whether the end arrived.
+    fn finish(&mut self, session_id: SessionId, terminated: Instant) -> bool {
+        let deadline = terminated + self.end_wait;
+        loop {
+            match self.transport.read_event(session_id) {
+                Ok(SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }) => {
+                    if let Some(workload) = self
+                        .sessions
+                        .get_mut(&session_id)
+                        .and_then(|state| state.workload.as_mut())
+                    {
+                        workload.ended = true;
+                    }
+                    return true;
+                }
+                Ok(SandboxEvent::NoEvent) if Instant::now() >= deadline => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -351,9 +472,9 @@ impl fmt::Debug for SandboxHost {
 }
 
 impl SandboxHost {
-    /// Construct a host with a platform transport.  `connect` is the common
-    /// entry point for adapters; the root crate intentionally does not spawn
-    /// privileged processes or open unauthenticated sockets itself.
+    /// Construct a host with a platform transport. This crate never spawns
+    /// privileged processes or opens sockets itself; the transport comes from
+    /// a backend, chosen by `agent_sandbox::Sandbox` or by the caller.
     pub fn connect_with_transport(
         config: SandboxHostConfig,
         mut transport: Box<dyn HostTransport>,
@@ -372,18 +493,9 @@ impl SandboxHost {
                 capabilities,
                 sessions: BTreeMap::new(),
                 closed: false,
+                end_wait: END_WAIT,
             })),
         })
-    }
-
-    /// The platform-specific adapter supplies the authenticated transport.
-    /// This method is intentionally fail-closed until such an adapter is
-    /// linked; it never falls back to the current user's token or TCP.
-    pub fn connect(_config: SandboxHostConfig) -> Result<Self, HostError> {
-        Err(HostError::new(
-            HostErrorStage::BrokerUnavailable,
-            "no authenticated local broker transport is linked for this platform",
-        ))
     }
 
     pub fn capabilities(&self) -> Result<BackendCapabilities, HostError> {
@@ -436,33 +548,65 @@ impl SandboxHost {
         // A session is reused only with the same policy and network mode: the
         // broker fixes both when it creates the session. Everything else
         // (cwd, environment, timeout) travels with each spawn.
-        let mut reused = match inner.sessions.iter().find(|(_, state)| {
-            state.policy_hash == resolved_profile.policy_hash && state.network == options.network
-        }) {
-            Some((_, state))
-                if state
-                    .workload
-                    .as_ref()
-                    .is_some_and(|workload| !workload.terminal) =>
-            {
+        let candidate = inner
+            .sessions
+            .iter()
+            .find(|(_, state)| {
+                state.policy_hash == resolved_profile.policy_hash
+                    && state.network == options.network
+            })
+            .map(|(session_id, state)| {
+                let previous = state.workload.as_ref().map(|workload| {
+                    (
+                        workload.running(),
+                        workload.ending.filter(|_| !workload.ended),
+                    )
+                });
+                (*session_id, previous)
+            });
+        let mut reused = match candidate {
+            Some((_, Some((true, _)))) => {
                 return Err(HostError::new(
                     HostErrorStage::WorkloadStartFailed,
                     "session already has an active workload",
                 ));
             }
-            Some((session_id, _)) => Some(*session_id),
+            // The previous workload was terminated but its end is unread.
+            // Read it first; a session whose workload never ends is replaced.
+            Some((session_id, Some((false, Some(terminated))))) => {
+                if inner.finish(session_id, terminated) {
+                    Some(session_id)
+                } else {
+                    let _ = cleanup_session(
+                        &mut inner,
+                        session_id,
+                        HostError::new(
+                            HostErrorStage::CleanupFailed,
+                            "terminated workload did not end",
+                        ),
+                    );
+                    None
+                }
+            }
+            Some((session_id, _)) => Some(session_id),
             None => None,
         };
+        // Set once the workload was sent to the backend. From then on a broken
+        // connection leaves open whether it started.
+        let mut sent = false;
+        let unsure = |sent: bool, error: HostError| if sent { sent_error(error) } else { error };
         let (session_id, workload_id) = loop {
             let (session_id, new_session) = match reused.take() {
                 Some(session_id) => (session_id, false),
                 None => (
                     inner
                         .transport
-                        .create_session(&resolved_profile, &options)?,
+                        .create_session(&resolved_profile, &options)
+                        .map_err(|error| unsure(sent, error))?,
                     true,
                 ),
             };
+            sent = true;
             // The transport asks at the last point at which nothing has run:
             // after the session exists, because creating it is the long wait
             // on Windows, and after the sandbox is built on Linux.
@@ -505,7 +649,9 @@ impl SandboxHost {
                         HostError::new(HostErrorStage::WorkloadStartFailed, "stale session"),
                     );
                 }
-                Err(error) => return Err(cleanup_session(&mut inner, session_id, error)),
+                Err(error) => {
+                    return Err(cleanup_session(&mut inner, session_id, sent_error(error)));
+                }
             }
         };
         if let Some(stdin) = &options.stdin {
@@ -517,7 +663,7 @@ impl SandboxHost {
                 .and_then(|()| inner.transport.close_stdin(session_id))
             {
                 let _ = inner.transport.terminate(session_id, "stdin failed");
-                return Err(cleanup_session(&mut inner, session_id, error));
+                return Err(cleanup_session(&mut inner, session_id, sent_error(error)));
             }
         }
         inner.sessions.insert(
@@ -529,7 +675,8 @@ impl SandboxHost {
                     workload_id,
                     started: Instant::now(),
                     timeout: options.timeout,
-                    terminal: false,
+                    ended: false,
+                    ending: None,
                 }),
             },
         );
@@ -537,37 +684,19 @@ impl SandboxHost {
             host: self.clone(),
             session_id,
             workload_id,
+            _guard: Arc::new(WorkloadGuard {
+                host: self.clone(),
+                session_id,
+                workload_id,
+            }),
         })
     }
 
+    /// Terminates running workloads, releases every session and closes the
+    /// transport. Dropping the last clone of a host, and of its workload
+    /// handles, closes it too, ignoring failures.
     pub fn close(&self) -> Result<(), HostError> {
-        let mut inner = self.lock()?;
-        if inner.closed {
-            return Ok(());
-        }
-        let ids: Vec<_> = inner.sessions.keys().copied().collect();
-        let mut first_error = None;
-        for session_id in ids {
-            let active = inner
-                .sessions
-                .get(&session_id)
-                .and_then(|state| state.workload.as_ref())
-                .is_some_and(|workload| !workload.terminal);
-            if active {
-                if let Err(error) = inner.transport.terminate(session_id, "host closed") {
-                    first_error.get_or_insert(error);
-                }
-            }
-            if let Err(error) = inner.transport.release_session(session_id) {
-                first_error.get_or_insert(error);
-            }
-        }
-        inner.sessions.clear();
-        inner.closed = true;
-        if let Err(error) = inner.transport.close() {
-            first_error.get_or_insert(error);
-        }
-        first_error.map_or(Ok(()), Err)
+        self.lock()?.close()
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, HostInner>, HostError> {
@@ -577,11 +706,45 @@ impl SandboxHost {
     }
 }
 
+/// A running workload. Clones share it, so one thread can read events while
+/// another cancels.
+///
+/// When the last clone is dropped before the workload's end was read, the
+/// workload is terminated: an abandoned command, such as a dev server, does
+/// not run on without an owner. Its remaining events are read before its
+/// session runs another workload.
 #[derive(Clone)]
 pub struct WorkloadHandle {
     host: SandboxHost,
     pub session_id: SessionId,
     pub workload_id: WorkloadId,
+    _guard: Arc<WorkloadGuard>,
+}
+
+/// Terminates its workload when the last [`WorkloadHandle`] clone is dropped
+/// while the workload still runs.
+struct WorkloadGuard {
+    host: SandboxHost,
+    session_id: SessionId,
+    workload_id: WorkloadId,
+}
+
+impl Drop for WorkloadGuard {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.host.inner.lock() else {
+            return;
+        };
+        if inner.closed {
+            return;
+        }
+        match inner.workload_mut(self.session_id, self.workload_id) {
+            Some(workload) if workload.running() => workload.ending = Some(Instant::now()),
+            _ => return,
+        }
+        let _ = inner
+            .transport
+            .terminate(self.session_id, "workload handle dropped");
+    }
 }
 
 impl fmt::Debug for WorkloadHandle {
@@ -596,7 +759,7 @@ impl fmt::Debug for WorkloadHandle {
 impl WorkloadHandle {
     pub fn next_event(&mut self) -> Result<SandboxEvent, HostError> {
         let mut inner = self.host.lock()?;
-        let (workload_id, started, timeout, terminal) = {
+        let (workload_id, started, timeout, running) = {
             let state = inner.sessions.get(&self.session_id).ok_or_else(|| {
                 HostError::new(HostErrorStage::Transport, "session is no longer available")
             })?;
@@ -607,7 +770,7 @@ impl WorkloadHandle {
                 workload.workload_id,
                 workload.started,
                 workload.timeout,
-                workload.terminal,
+                workload.running(),
             )
         };
         if workload_id != self.workload_id {
@@ -617,14 +780,10 @@ impl WorkloadHandle {
             ));
         }
         if let Some(timeout) = timeout {
-            if started.elapsed() >= timeout && !terminal {
+            if started.elapsed() >= timeout && running {
                 let _ = inner.transport.terminate(self.session_id, "timeout");
-                if let Some(workload) = inner
-                    .sessions
-                    .get_mut(&self.session_id)
-                    .and_then(|state| state.workload.as_mut())
-                {
-                    workload.terminal = true;
+                if let Some(workload) = inner.workload_mut(self.session_id, self.workload_id) {
+                    workload.ending = Some(Instant::now());
                 }
                 return Err(HostError::new(
                     HostErrorStage::Timeout,
@@ -637,15 +796,27 @@ impl WorkloadHandle {
             event,
             SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
         ) {
-            if let Some(workload) = inner
-                .sessions
-                .get_mut(&self.session_id)
-                .and_then(|state| state.workload.as_mut())
-            {
-                workload.terminal = true;
+            if let Some(workload) = inner.workload_mut(self.session_id, self.workload_id) {
+                workload.ended = true;
             }
         }
         Ok(event)
+    }
+
+    /// The host, locked, while this handle's workload is its session's
+    /// current one and its end was not read.
+    fn lock_unended(&self) -> Result<std::sync::MutexGuard<'_, HostInner>, HostError> {
+        let mut inner = self.host.lock()?;
+        if inner
+            .workload_mut(self.session_id, self.workload_id)
+            .is_none_or(|workload| workload.ended)
+        {
+            return Err(HostError::new(
+                HostErrorStage::Transport,
+                "workload is no longer running",
+            ));
+        }
+        Ok(inner)
     }
 
     pub fn events(&mut self) -> WorkloadEvents<'_> {
@@ -656,14 +827,13 @@ impl WorkloadHandle {
     }
 
     pub fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), HostError> {
-        self.host
-            .lock()?
+        self.lock_unended()?
             .transport
             .write_stdin(self.session_id, bytes)
     }
 
     pub fn close_stdin(&mut self) -> Result<(), HostError> {
-        self.host.lock()?.transport.close_stdin(self.session_id)
+        self.lock_unended()?.transport.close_stdin(self.session_id)
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), HostError> {
@@ -672,30 +842,35 @@ impl WorkloadHandle {
                 "terminal dimensions must be non-zero",
             ));
         }
-        self.host
-            .lock()?
+        self.lock_unended()?
             .transport
             .resize(self.session_id, rows, cols)
     }
 
+    /// Terminates the workload. Its end still arrives as an event; a caller
+    /// may read it, or leave it, and it is read before the session runs
+    /// another workload. Cancelling a workload that already ended does
+    /// nothing.
     pub fn cancel(&mut self, reason: &str) -> Result<(), HostError> {
         let mut inner = self.host.lock()?;
-        let result = inner.transport.terminate(self.session_id, reason);
-        if let Some(state) = inner.sessions.get_mut(&self.session_id) {
-            if let Some(workload) = &mut state.workload {
-                workload.terminal = true;
+        match inner.workload_mut(self.session_id, self.workload_id) {
+            Some(workload) if !workload.ended => {
+                workload.ending.get_or_insert_with(Instant::now);
             }
+            _ => return Ok(()),
         }
-        result
+        inner.transport.terminate(self.session_id, reason)
     }
 
+    /// Terminates the workload if it still runs and releases its session.
+    /// A handle whose session already serves a newer workload releases
+    /// nothing.
     pub fn release(self) -> Result<(), HostError> {
         let mut inner = self.host.lock()?;
-        let active = inner
-            .sessions
-            .get(&self.session_id)
-            .and_then(|state| state.workload.as_ref())
-            .is_some_and(|workload| !workload.terminal);
+        let Some(workload) = inner.workload_mut(self.session_id, self.workload_id) else {
+            return Ok(());
+        };
+        let active = workload.running();
         let terminate_error = if active {
             inner
                 .transport
@@ -737,17 +912,8 @@ impl Iterator for WorkloadEvents<'_> {
     }
 }
 
-pub fn run_command(
-    config: SandboxHostConfig,
-    command: &[String],
-    options: RunOptions,
-) -> Result<RunResult, HostError> {
-    let host = SandboxHost::connect(config)?;
-    run_command_on_host(host, command, options)
-}
-
-/// Convenience API for a platform binding that has already connected an
-/// authenticated transport.
+/// Runs one command to completion on an authenticated transport and closes
+/// the host.
 pub fn run_command_with_transport(
     config: SandboxHostConfig,
     transport: Box<dyn HostTransport>,
@@ -803,6 +969,30 @@ pub struct RunResult {
     /// Keep that failure attached to the result instead of replacing the
     /// workload's stdout/stderr/exit status.
     pub cleanup_error: Option<HostError>,
+}
+
+/// An error that arrived after the workload was sent to the backend.
+///
+/// A broken connection then leaves open whether the workload started: the
+/// broker may have received the spawn and started it before the reply was
+/// lost. Callers reconnect and try again on [`HostErrorStage::Transport`] and
+/// [`HostErrorStage::BrokerUnavailable`] (the bridges and `agent_sandbox`
+/// do), which could run the command twice, so such an error is reported as
+/// [`HostErrorStage::WorkloadStartFailed`] instead. Whatever started was
+/// ended: the broker releases a connection's sessions when it closes.
+fn sent_error(mut error: HostError) -> HostError {
+    if matches!(
+        error.stage,
+        HostErrorStage::Transport | HostErrorStage::BrokerUnavailable
+    ) {
+        error.stage = HostErrorStage::WorkloadStartFailed;
+        error.retryable = false;
+        error.message = format!(
+            "the connection failed after the workload was sent, so it may have started: {}",
+            error.message
+        );
+    }
+    error
 }
 
 fn cleanup_session(inner: &mut HostInner, session_id: SessionId, error: HostError) -> HostError {
@@ -1140,6 +1330,19 @@ mod tests {
     }
 
     #[test]
+    fn in_process_config_needs_an_absolute_workspace() {
+        assert_eq!(
+            SandboxHostConfig::in_process("workspace", "relative")
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
+        let workspace = std::env::temp_dir();
+        let config = SandboxHostConfig::in_process("workspace", workspace.clone()).unwrap();
+        assert_eq!(config.transport, TransportMode::InProcess { workspace });
+    }
+
+    #[test]
     fn multi_line_scripts_are_accepted_as_arguments() {
         let host = host(MockTransport::new());
         let script = "cat <<'EOF'\r\nline one\nline two\nEOF".to_owned();
@@ -1466,5 +1669,327 @@ mod tests {
                 .stage,
             HostErrorStage::Configuration
         );
+    }
+
+    /// Behaves like the Windows broker: a workload runs until it is
+    /// terminated (or at once, with `exits`), and its session stays busy,
+    /// refusing another spawn, until the workload's end was read.
+    #[derive(Default)]
+    struct Broker {
+        sessions: usize,
+        spawns: usize,
+        releases: usize,
+        terminated: usize,
+        /// Sessions whose workload's end is unread, and whether it was
+        /// terminated.
+        busy: BTreeMap<SessionId, bool>,
+        /// Workloads end by themselves.
+        exits: bool,
+        /// A terminated workload never reports its end.
+        never_ends: bool,
+        /// Output a terminated workload still reports before its end.
+        queued: usize,
+        /// The connection breaks right after the broker received a spawn,
+        /// before its reply: the workload may run, the reply is lost.
+        cut_after_spawn: bool,
+        cut: bool,
+    }
+
+    impl Broker {
+        fn connected(&self) -> Result<(), HostError> {
+            if self.cut {
+                return Err(HostError::new(
+                    HostErrorStage::Transport,
+                    "the pipe is broken",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct SharedBroker(Arc<Mutex<Broker>>);
+
+    impl HostTransport for SharedBroker {
+        fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+            MockTransport::new().capabilities()
+        }
+        fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+            MockTransport::new().resolve_profile(profile)
+        }
+        fn resolve_tool(&mut self, profile: &str, name: &str) -> Result<ToolDescriptor, HostError> {
+            MockTransport::new().resolve_tool(profile, name)
+        }
+        fn create_session(
+            &mut self,
+            _profile: &ResolvedProfile,
+            _options: &RunOptions,
+        ) -> Result<SessionId, HostError> {
+            let mut broker = self.0.lock().unwrap();
+            broker.connected()?;
+            broker.sessions += 1;
+            Ok(SessionId::new_v4())
+        }
+        fn spawn(
+            &mut self,
+            session_id: SessionId,
+            _executable: &ToolDescriptor,
+            _argv: &[String],
+            _cwd: &std::path::Path,
+            _environment: &BTreeMap<String, String>,
+            _tty: bool,
+            _timeout: Option<Duration>,
+        ) -> Result<WorkloadId, HostError> {
+            let mut broker = self.0.lock().unwrap();
+            broker.connected()?;
+            if broker.busy.contains_key(&session_id) {
+                return Err(HostError::new(
+                    HostErrorStage::Transport,
+                    "a workload is already active",
+                ));
+            }
+            broker.busy.insert(session_id, false);
+            broker.spawns += 1;
+            if broker.cut_after_spawn {
+                broker.cut = true;
+                return Err(HostError::new(
+                    HostErrorStage::Transport,
+                    "the pipe is broken",
+                ));
+            }
+            Ok(WorkloadId::new_v4())
+        }
+        fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError> {
+            let mut broker = self.0.lock().unwrap();
+            let exits = broker.exits;
+            let never_ends = broker.never_ends;
+            let Some(&terminated) = broker.busy.get(&session_id) else {
+                return Ok(SandboxEvent::NoEvent);
+            };
+            if terminated && broker.queued > 0 {
+                broker.queued -= 1;
+                return Ok(SandboxEvent::Stdout {
+                    workload_id: WorkloadId::nil(),
+                    bytes: b"late".to_vec(),
+                });
+            }
+            if (terminated && !never_ends) || (!terminated && exits) {
+                broker.busy.remove(&session_id);
+                return Ok(SandboxEvent::Exited {
+                    workload_id: WorkloadId::nil(),
+                    code: Some(u32::from(terminated)),
+                });
+            }
+            Ok(SandboxEvent::NoEvent)
+        }
+        fn write_stdin(&mut self, _session_id: SessionId, _bytes: &[u8]) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn close_stdin(&mut self, _session_id: SessionId) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn resize(
+            &mut self,
+            _session_id: SessionId,
+            _rows: u16,
+            _cols: u16,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn terminate(&mut self, session_id: SessionId, _reason: &str) -> Result<(), HostError> {
+            let mut broker = self.0.lock().unwrap();
+            broker.terminated += 1;
+            if let Some(terminated) = broker.busy.get_mut(&session_id) {
+                *terminated = true;
+            }
+            Ok(())
+        }
+        fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
+            let mut broker = self.0.lock().unwrap();
+            broker.releases += 1;
+            broker.busy.remove(&session_id);
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn broker_host(broker: Broker) -> (SandboxHost, Arc<Mutex<Broker>>) {
+        let broker = Arc::new(Mutex::new(broker));
+        let host = SandboxHost::connect_with_transport(
+            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            Box::new(SharedBroker(Arc::clone(&broker))),
+        )
+        .unwrap();
+        (host, broker)
+    }
+
+    fn start(host: &SandboxHost) -> WorkloadHandle {
+        host.run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
+            .unwrap()
+    }
+
+    /// Sessions created, spawns, releases and terminations so far.
+    fn counts(broker: &Arc<Mutex<Broker>>) -> (usize, usize, usize, usize) {
+        let broker = broker.lock().unwrap();
+        (
+            broker.sessions,
+            broker.spawns,
+            broker.releases,
+            broker.terminated,
+        )
+    }
+
+    #[test]
+    fn a_cancelled_workload_is_finished_before_its_session_runs_the_next() {
+        let (host, broker) = broker_host(Broker::default());
+        let mut first = start(&host);
+        first.cancel("test").unwrap();
+        // The broker still counts the cancelled workload as running: without
+        // reading its end, this spawn would be refused and cost a session.
+        let second = start(&host);
+        assert_eq!(second.session_id, first.session_id);
+        assert_eq!(counts(&broker), (1, 2, 0, 1));
+    }
+
+    #[test]
+    fn dropping_the_last_handle_terminates_a_running_workload() {
+        let (host, broker) = broker_host(Broker::default());
+        let first = start(&host);
+        let session = first.session_id;
+        let clone = first.clone();
+        drop(first);
+        assert_eq!(counts(&broker).3, 0, "a clone still holds the workload");
+        drop(clone);
+        assert_eq!(counts(&broker).3, 1);
+        // The abandoned workload no longer blocks its session.
+        assert_eq!(start(&host).session_id, session);
+        assert_eq!(counts(&broker).0, 1);
+    }
+
+    #[test]
+    fn dropping_a_handle_after_the_end_terminates_nothing() {
+        let (host, broker) = broker_host(Broker {
+            exits: true,
+            ..Broker::default()
+        });
+        let mut workload = start(&host);
+        while !matches!(workload.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
+        drop(workload);
+        assert_eq!(counts(&broker).3, 0);
+    }
+
+    #[test]
+    fn a_timed_out_workload_is_finished_before_its_session_runs_the_next() {
+        let (host, broker) = broker_host(Broker::default());
+        let mut options = RunOptions::new(std::env::temp_dir());
+        options.timeout = Some(Duration::ZERO);
+        let mut first = host.run(&["tool".into()], options).unwrap();
+        assert_eq!(
+            first.next_event().unwrap_err().stage,
+            HostErrorStage::Timeout
+        );
+        let second = start(&host);
+        assert_eq!(second.session_id, first.session_id);
+        assert_eq!(counts(&broker), (1, 2, 0, 1));
+    }
+
+    #[test]
+    fn queued_output_is_read_however_long_after_the_cancel() {
+        let (host, broker) = broker_host(Broker {
+            queued: 3,
+            ..Broker::default()
+        });
+        host.inner.lock().unwrap().end_wait = Duration::ZERO;
+        let mut first = start(&host);
+        first.cancel("test").unwrap();
+        assert_eq!(start(&host).session_id, first.session_id);
+        assert_eq!(counts(&broker).0, 1);
+    }
+
+    #[test]
+    fn a_session_whose_workload_never_ends_is_replaced() {
+        let (host, broker) = broker_host(Broker {
+            never_ends: true,
+            ..Broker::default()
+        });
+        host.inner.lock().unwrap().end_wait = Duration::from_millis(20);
+        let mut first = start(&host);
+        first.cancel("test").unwrap();
+        let second = start(&host);
+        assert_ne!(second.session_id, first.session_id);
+        // Two sessions, two spawns, the stuck session released.
+        assert_eq!(counts(&broker), (2, 2, 1, 1));
+    }
+
+    #[test]
+    fn a_stale_handle_cannot_touch_the_next_workload_of_its_session() {
+        let (host, broker) = broker_host(Broker::default());
+        let mut first = start(&host);
+        first.cancel("test").unwrap();
+        let mut second = start(&host);
+        first.cancel("again").unwrap();
+        assert!(first.write_stdin(b"x").is_err());
+        assert!(first.resize(24, 80).is_err());
+        first.release().unwrap();
+        assert_eq!(counts(&broker), (1, 2, 0, 1));
+        second.write_stdin(b"x").unwrap();
+    }
+
+    #[test]
+    fn a_running_workload_still_blocks_a_second_one() {
+        let (host, _) = broker_host(Broker::default());
+        let _first = start(&host);
+        assert_eq!(
+            host.run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::WorkloadStartFailed
+        );
+    }
+
+    #[test]
+    fn a_connection_lost_after_the_spawn_is_not_reported_as_safe_to_retry() {
+        let (host, broker) = broker_host(Broker {
+            cut_after_spawn: true,
+            ..Broker::default()
+        });
+        let error = host
+            .run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
+            .unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
+        assert!(!error.retryable);
+        assert_eq!(counts(&broker).1, 1);
+    }
+
+    #[test]
+    fn a_reused_session_lost_after_the_spawn_is_not_reported_as_safe_to_retry() {
+        let (host, broker) = broker_host(Broker {
+            exits: true,
+            ..Broker::default()
+        });
+        let mut first = start(&host);
+        while !matches!(first.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
+        broker.lock().unwrap().cut_after_spawn = true;
+        // The spawn in the reused session is lost with the connection. The
+        // retry in a new session fails to create it, and that failure must
+        // not read as a broken connection either: the command may run.
+        let error = host
+            .run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
+            .unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
+        assert_eq!(counts(&broker).1, 2);
+    }
+
+    #[test]
+    fn dropping_the_last_reference_closes_the_host() {
+        let (host, broker) = broker_host(Broker::default());
+        let workload = start(&host);
+        drop(host);
+        assert_eq!(counts(&broker).2, 0, "the handle keeps the host open");
+        drop(workload);
+        // The handle terminated its workload, then the host released its
+        // session.
+        assert_eq!(counts(&broker), (1, 1, 1, 1));
     }
 }

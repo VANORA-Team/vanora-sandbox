@@ -1,13 +1,13 @@
 [package]
 name = "windows-agent-sandbox"
-version = "0.1.1"
-edition = "2024"
-rust-version = "1.85"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Fail-closed policy and runner protocol for a Windows Agent sandbox"
-license = "GPL-3.0-or-later"
+license.workspace = true
 
 [lib]
-name = "agent_sandbox"
+name = "windows_agent_sandbox"
 path = "src/lib.rs"
 
 [[bin]]
@@ -31,7 +31,7 @@ name = "scm-lifecycle-fixture"
 path = "tests/fixtures/scm_lifecycle.rs"
 
 [dependencies]
-agent-sandbox-frontend = { package = "agent-sandbox", path = "../.." }
+agent-sandbox-core.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

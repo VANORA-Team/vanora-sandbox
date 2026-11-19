@@ -3,20 +3,20 @@
 #![cfg(windows)]
 // Match the library API: SandboxError deliberately carries structured metadata.
 #![allow(clippy::result_large_err)]
-use agent_sandbox::control::{
-    ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply, ControlReplyFrame,
-};
-use agent_sandbox::ipc::{IpcFrame, IpcMessage};
-use agent_sandbox::service_host::ServiceControlListener;
-use agent_sandbox::windows_backend::{
-    ControlPipeServer, NamedPipeServer, NamedPipeSpec, OwnedHandle,
-};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use windows_agent_sandbox::control::{
+    ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply, ControlReplyFrame,
+};
+use windows_agent_sandbox::ipc::{IpcFrame, IpcMessage};
+use windows_agent_sandbox::service_host::ServiceControlListener;
+use windows_agent_sandbox::windows_backend::{
+    ControlPipeServer, NamedPipeServer, NamedPipeSpec, OwnedHandle,
+};
 use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};

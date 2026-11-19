@@ -28,7 +28,7 @@ pub use backend::{
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported {
-    use agent_sandbox_frontend::*;
+    use agent_sandbox_core::*;
 
     const REASON: &str = "the Linux backend runs only on Linux";
 

@@ -1,11 +1,11 @@
 //! Trusted SCM timing fixture. No workload execution or privileged policy API.
 #[cfg(windows)]
 fn main() {
-    use agent_sandbox::service_host::{
+    use std::path::PathBuf;
+    use windows_agent_sandbox::service_host::{
         ServiceApplication, ServiceHostConfig, install_service, run_service, uninstall_service,
     };
-    use agent_sandbox::{ErrorStage, SandboxError};
-    use std::path::PathBuf;
+    use windows_agent_sandbox::{ErrorStage, SandboxError};
     #[derive(serde::Deserialize)]
     struct Config {
         state_path: PathBuf,

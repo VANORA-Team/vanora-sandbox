@@ -91,7 +91,7 @@ pub struct RegisteredTool {
     #[serde(default)]
     pub runtime_profile_id: Option<String>,
     #[serde(default)]
-    pub launcher_kind: agent_sandbox_frontend::LauncherKind,
+    pub launcher_kind: agent_sandbox_core::LauncherKind,
 }
 
 /// Stable, redacted runtime projection exposed through the authenticated
@@ -105,7 +105,7 @@ pub struct RuntimeLauncherProjection {
     #[serde(default)]
     pub prefix_args: Vec<String>,
     #[serde(default)]
-    pub kind: agent_sandbox_frontend::LauncherKind,
+    pub kind: agent_sandbox_core::LauncherKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +171,7 @@ impl RegisteredTool {
 
 impl RuntimeProfileDescriptor {
     pub fn from_profile(
-        profile: &agent_sandbox_frontend::RuntimeProfile,
+        profile: &agent_sandbox_core::RuntimeProfile,
     ) -> Result<Self, SandboxError> {
         profile.validate().map_err(|message| denied(&message))?;
         let runtime_root_identities = profile

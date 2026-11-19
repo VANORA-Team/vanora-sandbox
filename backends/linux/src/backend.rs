@@ -15,10 +15,10 @@ use crate::spec::{
     MAX_SPEC_BYTES, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage, RunnerSpec,
 };
 use crate::state::{SessionDir, StateDir};
-use agent_sandbox_frontend::host_client::{
+use agent_sandbox_core::host_client::{
     HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, ToolDescriptor,
 };
-use agent_sandbox_frontend::{
+use agent_sandbox_core::{
     BackendCapabilities, BackendKind, Capability, CreateSessionRequest, Enforcement, ErrorStage,
     LauncherKind, NetworkMode, PolicySource, SandboxBackend, SandboxError, SandboxEvent,
     SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, Session, SessionId,
@@ -1510,6 +1510,14 @@ impl LinuxHostTransport {
 
     pub fn open(workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
         let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+        Self::open_with(config, workspace)
+    }
+
+    /// Like [`open`](Self::open), with the engine's locations given.
+    pub fn open_with(
+        config: LinuxSandboxConfig,
+        workspace: impl Into<PathBuf>,
+    ) -> Result<Self, HostError> {
         let engine = LinuxSandbox::open(config).map_err(host_error)?;
         Self::new(engine, workspace)
     }

@@ -6,19 +6,6 @@
 //! the broker-owned provisioning state.
 
 #[cfg(windows)]
-use agent_sandbox::capability::CapabilitySet;
-#[cfg(windows)]
-use agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
-#[cfg(windows)]
-use agent_sandbox::service_config::ProvisioningConfig;
-#[cfg(windows)]
-use agent_sandbox::setup::{SETUP_SCHEMA_VERSION, SetupMarker, SetupSnapshot};
-#[cfg(windows)]
-use agent_sandbox::windows_backend::{
-    READ_ROOT_PERMISSIONS, ensure_attribute_read_grant, has_inheritable_allow_ace,
-    lookup_local_account_sid, protect_machine, remove_attribute_read_grant,
-};
-#[cfg(windows)]
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use serde_json::{Value, json};
@@ -32,6 +19,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use windows_agent_sandbox::capability::CapabilitySet;
+#[cfg(windows)]
+use windows_agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
+#[cfg(windows)]
+use windows_agent_sandbox::service_config::ProvisioningConfig;
+#[cfg(windows)]
+use windows_agent_sandbox::setup::{SETUP_SCHEMA_VERSION, SetupMarker, SetupSnapshot};
+#[cfg(windows)]
+use windows_agent_sandbox::windows_backend::{
+    READ_ROOT_PERMISSIONS, ensure_attribute_read_grant, has_inheritable_allow_ace,
+    lookup_local_account_sid, protect_machine, remove_attribute_read_grant,
+};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 #[cfg(windows)]
@@ -807,7 +807,7 @@ fn provisioned_workspace(state: &Path) -> Option<PathBuf> {
 fn opened_workspaces(state: &Path) -> Vec<PathBuf> {
     fs::read(state.join("workspaces.json"))
         .ok()
-        .and_then(|bytes| agent_sandbox::workspace::WorkspaceRegistry::parse(&bytes).ok())
+        .and_then(|bytes| windows_agent_sandbox::workspace::WorkspaceRegistry::parse(&bytes).ok())
         .map(|registry| {
             registry
                 .workspaces
@@ -838,10 +838,12 @@ fn revoke_workspace_grants(workspace: &Path, account_sid: Option<&str>) -> Resul
     }
     if let Some(account_sid) = account_sid {
         // The broker's read-only guard on the workspace's git metadata.
-        for target in agent_sandbox::git_metadata::git_metadata(workspace).unwrap_or_default() {
+        for target in
+            windows_agent_sandbox::git_metadata::git_metadata(workspace).unwrap_or_default()
+        {
             let path = match &target {
-                agent_sandbox::git_metadata::GitMetadata::Directory(path)
-                | agent_sandbox::git_metadata::GitMetadata::File(path) => path,
+                windows_agent_sandbox::git_metadata::GitMetadata::Directory(path)
+                | windows_agent_sandbox::git_metadata::GitMetadata::File(path) => path,
             };
             icacls(path, &["/remove:d".into(), format!("*{account_sid}")])?;
         }
@@ -1212,7 +1214,7 @@ fn upgrade(args: &[String]) -> Result<(), String> {
     let broker = PathBuf::from(required_argument(args, "--broker")?);
     let runner_source = PathBuf::from(required_argument(args, "--runner")?);
     let service_name = argument(args, "--service-name").unwrap_or_else(|| SERVICE_NAME.into());
-    agent_sandbox::service_host::validate_service_name(&service_name)
+    windows_agent_sandbox::service_host::validate_service_name(&service_name)
         .map_err(|error| error.to_string())?;
     if !broker.is_absolute() || !runner_source.is_absolute() {
         return Err("broker and runner must be absolute".into());
@@ -1280,7 +1282,7 @@ fn upgrade(args: &[String]) -> Result<(), String> {
             .write_atomic(&marker_path)
             .map_err(|error| error.to_string())?;
 
-        agent_sandbox::service_host::configure_automatic_start(&service_name)
+        windows_agent_sandbox::service_host::configure_automatic_start(&service_name)
             .map_err(|error| error.to_string())?;
         start_service_and_wait_ready(&service_name, &config.service_state)?;
         service_stopped = false;
@@ -1464,9 +1466,9 @@ fn provision(args: &[String]) -> Result<(), String> {
     let config_path = install_root.join("provisioning.json");
     write_json(&config_path, &config)?;
     if reinstall {
-        let _ = agent_sandbox::service_host::uninstall_service(&service_name);
+        let _ = windows_agent_sandbox::service_host::uninstall_service(&service_name);
     }
-    agent_sandbox::service_host::install_service(
+    windows_agent_sandbox::service_host::install_service(
         &service_name,
         "Vanora Agent Sandbox Broker",
         &broker_staged,
@@ -1547,12 +1549,12 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     {
         revoke_workspace_grants(&workspace, sid.as_deref())?;
     }
-    if let Err(error) = agent_sandbox::service_host::uninstall_service(&service_name) {
+    if let Err(error) = windows_agent_sandbox::service_host::uninstall_service(&service_name) {
         if error.win32_error != Some(1060) {
             return Err(error.to_string());
         }
     }
-    agent_sandbox::windows_backend::WfpBackend::new("VanoraAgentSandbox")
+    windows_agent_sandbox::windows_backend::WfpBackend::new("VanoraAgentSandbox")
         .and_then(|firewall| firewall.cleanup_empty_namespace())
         .map_err(|error| error.to_string())?;
     if let Some(sid) = &sid {
@@ -1585,7 +1587,7 @@ fn uninstall(args: &[String]) -> Result<(), String> {
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let result = if args.iter().any(|arg| arg == "--cleanup-empty-firewall") {
-        agent_sandbox::windows_backend::WfpBackend::new("VanoraAgentSandbox")
+        windows_agent_sandbox::windows_backend::WfpBackend::new("VanoraAgentSandbox")
             .and_then(|firewall| firewall.cleanup_empty_namespace())
             .map_err(|error| error.to_string())
     } else if let Some(sid) = argument(&args, "--revoke-batch-right") {

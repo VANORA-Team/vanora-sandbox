@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use agent_sandbox_frontend::{
+use agent_sandbox_core::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, PolicySource,
     SandboxBackend as FrontendBackend, SandboxError as FrontendError, SandboxEvent,
     SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, Session, SessionId,
@@ -167,7 +167,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
 
     fn create_session(
         &mut self,
-        request: agent_sandbox_frontend::CreateSessionRequest,
+        request: agent_sandbox_core::CreateSessionRequest,
     ) -> Result<Session, FrontendError> {
         let PolicySource::Registered { id, hash } = request.policy else {
             return Err(FrontendError::unsupported(
@@ -249,7 +249,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
     }
 }
 
-fn map_constraints(value: agent_sandbox_frontend::SessionConstraints) -> SessionConstraints {
+fn map_constraints(value: agent_sandbox_core::SessionConstraints) -> SessionConstraints {
     SessionConstraints {
         read_roots: value.read_roots,
         write_roots: value.write_roots,
@@ -479,20 +479,20 @@ mod tests {
     #[test]
     fn inline_policy_is_rejected_before_transport() {
         let mut backend = WindowsFrontendBackend::new(FakeTransport::default());
-        let request = agent_sandbox_frontend::CreateSessionRequest {
+        let request = agent_sandbox_core::CreateSessionRequest {
             agent_id: "agent".into(),
-            policy: PolicySource::Inline(agent_sandbox_frontend::Policy {
+            policy: PolicySource::Inline(agent_sandbox_core::Policy {
                 workspace: "C:\\workspace".into(),
                 read_roots: vec!["C:\\workspace".into()],
                 write_roots: vec!["C:\\workspace".into()],
                 deny_read: vec![],
                 deny_write: vec![],
-                network: agent_sandbox_frontend::NetworkPolicy {
-                    mode: agent_sandbox_frontend::NetworkMode::Offline,
+                network: agent_sandbox_core::NetworkPolicy {
+                    mode: agent_sandbox_core::NetworkMode::Offline,
                     proxy_ports: vec![],
                     allow_local_binding: false,
                 },
-                process: agent_sandbox_frontend::ProcessLimits {
+                process: agent_sandbox_core::ProcessLimits {
                     max_processes: 1,
                     max_output_bytes: 1024,
                     timeout_ms: 1000,
@@ -500,7 +500,7 @@ mod tests {
                 },
                 environment_allow: vec![],
             }),
-            constraints: agent_sandbox_frontend::SessionConstraints::default(),
+            constraints: agent_sandbox_core::SessionConstraints::default(),
         };
         let error = backend.create_session(request).expect_err("inline policy");
         assert_eq!(error.stage, ErrorStage::Unsupported);
@@ -548,13 +548,13 @@ mod tests {
             requests: 0,
         });
         let session = backend
-            .create_session(agent_sandbox_frontend::CreateSessionRequest {
+            .create_session(agent_sandbox_core::CreateSessionRequest {
                 agent_id: "agent".into(),
                 policy: PolicySource::Registered {
                     id: "workspace".into(),
                     hash: "a".repeat(64),
                 },
-                constraints: agent_sandbox_frontend::SessionConstraints::default(),
+                constraints: agent_sandbox_core::SessionConstraints::default(),
             })
             .expect("registered session");
         assert_eq!(session.backend, BackendKind::Windows);

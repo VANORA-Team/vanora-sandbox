@@ -208,13 +208,93 @@ There is nothing to install beyond the two binaries; this is what
 `/sandbox install` runs. The [Linux backend guide](backends/linux/README.md)
 covers the policy file, the bridge, crash recovery, limits and tests.
 
+## Using it as a library
+
+Rust code depends on one crate:
+
+```toml
+[dependencies]
+agent-sandbox = "0.2"
+```
+
+The same code runs on every platform:
+
+```rust
+use agent_sandbox::{Command, Sandbox, SandboxConfig, SandboxEvent};
+
+let sandbox = Sandbox::open(SandboxConfig::new("/path/to/project"))?;
+
+// Collect everything:
+let output = sandbox.output(&Command::shell("cargo test"))?;
+
+// Or stream events:
+let mut run = sandbox.run(&Command::new(["git", "status"]).cwd("crates/app"))?;
+for event in run.events() {
+    if let SandboxEvent::Stdout { bytes, .. } = event? {
+        print!("{}", String::from_utf8_lossy(&bytes));
+    }
+}
+sandbox.close()?;
+```
+
+`agent-sandbox` links the backend for the build target (`windows-agent-sandbox`,
+`linux-agent-sandbox`, or `macos-agent-sandbox`, which refuses everything) and
+makes the platform decisions itself:
+
+- `Sandbox::open` connects to the installed broker service and opens the folder
+  as a workspace on Windows, and starts the in-process engine on Linux. A
+  platform that cannot sandbox returns an error; nothing runs unsandboxed.
+- `Command::shell` uses the platform's shell (PowerShell on Windows, bash
+  elsewhere); `Command::new` runs a registered tool by name. Commands are
+  offline unless `network` asks for more and the policy allows it.
+- What a platform enforces is data: `Sandbox::capabilities`.
+- A sandbox keeps its sessions between commands, one command at a time. A
+  handle can be cloned to cancel from another thread. A cancelled, timed-out or
+  dropped command is ended, and its end is read before its session runs the
+  next command; a connection that broke while the sandbox was idle (a broker
+  restart) is opened again once. A command is never sent twice: when the
+  connection breaks after the broker may have received it, the command fails
+  with `WorkloadStartFailed` instead, and the broker ends whatever started.
+- `tests/windows_real_broker.rs` runs these cases against the installed
+  Windows service:
+  `cargo test -p agent-sandbox --test windows_real_broker -- --ignored --test-threads=1`
+  (add `AGENT_SANDBOX_RESTART_BROKER=1` to include a service restart, which
+  asks for administrator rights).
+- Overrides named after a platform (`broker_pipe`, `sidecar_broker`, `runner`)
+  are optional and ignored elsewhere, so portable code may set them.
+
+Two modules are deliberately not portable: `agent_sandbox::platform` is the
+selected backend crate, and `agent_sandbox::contract` is the contract the
+backends implement, for a program that brings its own transport.
+
+The crates depend in one direction:
+
+```text
+downstream code
+      │
+      v
+agent-sandbox ───────────> backends/<target os>
+      │                            │
+      └────> agent-sandbox-core <──┘
+```
+
+`agent-sandbox-core` is internal: it holds what the facade and the backends
+share (`SandboxBackend`, `HostTransport`, `SandboxHost`, `RunOptions`,
+`WorkloadHandle`, policy and event types, and the shell and git handling of a
+command request) and depends on no backend.
+
 ## Repository layout
 
 ```text
-src/                         shared types and the host client used by both bridges
+src/                         agent-sandbox, the public crate
+  lib.rs                     Sandbox, SandboxConfig and Command; selects the backend
+  host_client_ffi.rs         C ABI around an open Sandbox
+core/src/                    agent-sandbox-core, the contract shared with the backends
   lib.rs                     the portable backend contract (SandboxBackend) and policy types
   host_client.rs             sessions, reuse, timeouts and events (SandboxHost)
+  command.rs                 a request's shell command line and git configuration
   environment.rs             the environment a command starts with
+  runtime.rs                 administrator-owned runtime profiles and launchers
 backends/windows/
   src/bin/sandbox-bridge.rs  the process Vanora talks to
   src/bin/sandbox-broker.rs  the Windows service

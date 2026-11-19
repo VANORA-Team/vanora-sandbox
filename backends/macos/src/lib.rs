@@ -2,7 +2,7 @@
 //!
 //! This package is intentionally fail-closed until a sandbox-exec, token,
 //! filesystem and network implementation can satisfy the portable model.
-use agent_sandbox_frontend::*;
+use agent_sandbox_core::*;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosBackend;

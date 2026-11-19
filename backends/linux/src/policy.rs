@@ -7,9 +7,7 @@
 //! which every session hides. A caller can only narrow the resolved policy
 //! (see [`ResolvedPolicy::narrow`]), never widen it.
 
-use agent_sandbox_frontend::{
-    NetworkMode, NetworkPolicy, Policy, ProcessLimits, SessionConstraints,
-};
+use agent_sandbox_core::{NetworkMode, NetworkPolicy, Policy, ProcessLimits, SessionConstraints};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -453,7 +451,7 @@ impl ResolvedPolicy {
     }
 
     /// Builds a policy from a frontend [`Policy`] supplied inline through the
-    /// [`agent_sandbox_frontend::SandboxBackend`] API. The same validation
+    /// [`agent_sandbox_core::SandboxBackend`] API. The same validation
     /// applies as for the configuration file.
     pub fn from_inline(policy: &Policy, host: &HostContext) -> Result<Self, String> {
         let config = LinuxPolicyConfig {

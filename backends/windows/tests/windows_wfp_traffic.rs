@@ -2,17 +2,19 @@
 //! persistent WFP namespace. All packets remain on loopback/the host itself.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
-use agent_sandbox::firewall::{FirewallBackend, FirewallPlan};
-use agent_sandbox::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy};
-use agent_sandbox::windows_backend::{
-    JobLimits, JobObject, OwnedHandle, WfpBackend, apply_read_root,
-};
 use serde_json::{Value, json};
 use std::mem::size_of;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
+use windows_agent_sandbox::firewall::{FirewallBackend, FirewallPlan};
+use windows_agent_sandbox::policy::{
+    EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy,
+};
+use windows_agent_sandbox::windows_backend::{
+    JobLimits, JobObject, OwnedHandle, WfpBackend, apply_read_root,
+};
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
     NERR_UserNotFound, NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetInfo, UF_NORMAL_ACCOUNT,

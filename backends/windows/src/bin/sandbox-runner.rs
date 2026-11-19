@@ -3,12 +3,12 @@
 
 #[cfg(windows)]
 fn main() {
-    use agent_sandbox::ipc::{IpcFrame, IpcMessage, RunnerIdentity};
-    use agent_sandbox::runner_runtime;
-    use agent_sandbox::windows_backend::NamedPipeClient;
     use std::env;
     use std::process;
     use uuid::Uuid;
+    use windows_agent_sandbox::ipc::{IpcFrame, IpcMessage, RunnerIdentity};
+    use windows_agent_sandbox::runner_runtime;
+    use windows_agent_sandbox::windows_backend::NamedPipeClient;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     let args = env::args().collect::<Vec<_>>();

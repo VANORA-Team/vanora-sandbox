@@ -1,14 +1,28 @@
 [workspace]
-members = [".", "backends/windows", "backends/linux", "backends/macos"]
+members = [".", "core", "backends/windows", "backends/linux", "backends/macos"]
 resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+
+# Dependency direction: backends -> core; agent-sandbox -> core and the backend
+# for the build target. Downstream code depends on agent-sandbox only.
+[workspace.dependencies]
+agent-sandbox-core = { path = "core", version = "0.2.0" }
+windows-agent-sandbox = { path = "backends/windows", version = "0.2.0" }
+linux-agent-sandbox = { path = "backends/linux", version = "0.2.0" }
+macos-agent-sandbox = { path = "backends/macos", version = "0.2.0" }
 
 [package]
 name = "agent-sandbox"
-version = "0.1.1"
-edition = "2024"
-rust-version = "1.85"
-description = "Cross-platform Agent sandbox frontend and backend contract"
-license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Cross-platform Agent sandbox: the portable contract and the backend for the build target"
+license.workspace = true
 
 [lib]
 name = "agent_sandbox"
@@ -19,8 +33,23 @@ name = "agent-sandbox"
 path = "src/bin/agent-sandbox.rs"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
+agent-sandbox-core.workspace = true
 serde_json = "1.0"
-uuid = { version = "1.18", features = ["serde", "v4"] }
-sha2 = "0.10"
-base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-agent-sandbox.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-agent-sandbox.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+macos-agent-sandbox.workspace = true
+
+# tests/windows_sandbox.rs: the fake broker admits only the test's own user.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

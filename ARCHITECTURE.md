@@ -364,6 +364,20 @@ the two bridges differ for a client (stdin handling, shells, environment names)
 are listed in the
 [Linux backend guide](backends/linux/README.md#using-the-bridge).
 
+## Crates
+
+| Crate | Folder | Depends on | Job |
+| --- | --- | --- | --- |
+| `agent-sandbox-core` | `core/` | nothing in this workspace | The contract: `SandboxBackend`, `HostTransport`, the host client (`SandboxHost`, `RunOptions`, `WorkloadHandle`), policy, event and runtime types, and how a request's shell and git trust become a command line and environment (`command`), shared by the facade and both bridges. Internal. |
+| `windows-agent-sandbox` | `backends/windows/` | core | The Windows broker, runner, provisioner and bridge, and `WindowsHostTransport`. |
+| `linux-agent-sandbox` | `backends/linux/` | core | The Linux engine, runner and bridge, and `LinuxHostTransport`. |
+| `macos-agent-sandbox` | `backends/macos/` | core | A placeholder that refuses every operation. |
+| `agent-sandbox` | repository root | core, and the backend for the build target | The only public crate, the same on every platform: `Sandbox`, `SandboxConfig` and `Command`. It opens the backend's transport (the broker and `OpenWorkspace` on Windows, the in-process engine on Linux) and turns commands into the command lines the bridges build. `platform` and `contract` expose the backend and core for code that wants them. |
+
+A backend never depends on `agent-sandbox`, so the facade can link it without
+a cycle. The bridges are binaries of their backend crate and call
+`SandboxHost::connect_with_transport` with their own transport.
+
 ## Where to go next
 
 - [SECURITY.md](SECURITY.md) for the threat model and the known limits on each

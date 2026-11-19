@@ -1,12 +1,14 @@
 //! Real low-box token/access checks; no administrator privileges are required.
 #![cfg(windows)]
-use agent_sandbox::windows_backend::{AppContainerProfile, JobLimits, ProcessSpec, SpawnedProcess};
 use std::io::Read;
 use std::os::windows::io::FromRawHandle;
+use windows_agent_sandbox::windows_backend::{
+    AppContainerProfile, JobLimits, ProcessSpec, SpawnedProcess,
+};
 
 #[test]
 fn acl_snapshot_refuses_a_replaced_object() {
-    use agent_sandbox::windows_backend::AclSnapshot;
+    use windows_agent_sandbox::windows_backend::AclSnapshot;
     let base = std::env::temp_dir().join(format!("sandbox-acl-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).unwrap();
     let path = base.join("target.txt");
@@ -62,10 +64,10 @@ fn creates_and_distinguishes_appcontainer_and_lpac_tokens() {
 
 #[test]
 fn lpac_enforces_access_for_files_created_after_launch() {
-    use agent_sandbox::windows_backend::apply_read_root;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+    use windows_agent_sandbox::windows_backend::apply_read_root;
     let base = std::env::temp_dir().join(format!("sandbox-lpac-{}", uuid::Uuid::new_v4()));
     let allowed = base.join("allowed");
     let outside = base.join("outside");
@@ -90,7 +92,7 @@ fn lpac_enforces_access_for_files_created_after_launch() {
     apply_read_root(&allowed.to_string_lossy(), profile.sid()).unwrap();
     let initial_allowed = allowed.join("initial.txt");
     let initial_outside = outside.join("initial.txt");
-    agent_sandbox::windows_backend::apply_app_container_write_root(
+    windows_agent_sandbox::windows_backend::apply_app_container_write_root(
         &outside.to_string_lossy(),
         "S-1-1-0",
     )
@@ -98,7 +100,8 @@ fn lpac_enforces_access_for_files_created_after_launch() {
     std::fs::write(&initial_allowed, b"allowed").unwrap();
     std::fs::write(&initial_outside, b"secret").unwrap();
     let image = image.to_string_lossy().into_owned();
-    let source = agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
+    let source =
+        windows_agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
     let mut process = SpawnedProcess::spawn_app_container(
         &source,
         &ProcessSpec {
@@ -149,7 +152,7 @@ fn lpac_enforces_access_for_files_created_after_launch() {
         probe("write", &allowed.join("unexpected-write.txt")),
         "denied:5"
     );
-    agent_sandbox::windows_backend::apply_app_container_write_root(
+    windows_agent_sandbox::windows_backend::apply_app_container_write_root(
         &allowed.to_string_lossy(),
         profile.sid(),
     )
@@ -173,9 +176,9 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
     // explicit package read root. A copied cmd.exe is intentionally not used
     // here: its system runtime dependency chain needs ambient ALL APPLICATION
     // PACKAGES access and correctly fails closed under LPAC.
-    use agent_sandbox::api::{Environment, SpawnRequest};
-    use agent_sandbox::ipc::{IpcFrame, IpcMessage};
-    use agent_sandbox::windows_backend::{
+    use windows_agent_sandbox::api::{Environment, SpawnRequest};
+    use windows_agent_sandbox::ipc::{IpcFrame, IpcMessage};
+    use windows_agent_sandbox::windows_backend::{
         AppContainerIdentity, NamedPipeServer, NamedPipeSpec, OwnedHandle, apply_read_root,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -229,10 +232,12 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
         tty: false,
         desktop: None,
         job_limits: JobLimits::default(),
-        app_container: Some(agent_sandbox::windows_backend::AppContainerProcessSpec {
-            sid: profile.sid().into(),
-            less_privileged: false,
-        }),
+        app_container: Some(
+            windows_agent_sandbox::windows_backend::AppContainerProcessSpec {
+                sid: profile.sid().into(),
+                less_privileged: false,
+            },
+        ),
     })
     .unwrap();
     // A startup/transport regression must not leave a hidden fixture process running.
@@ -315,7 +320,7 @@ fn appcontainer_runner_connects_and_children_keep_lowbox_identity() {
 }
 #[test]
 fn restricted_primary_token_can_launch_verified_appcontainer() {
-    use agent_sandbox::windows_backend::{RestrictedToken, RestrictedTokenSpec};
+    use windows_agent_sandbox::windows_backend::{RestrictedToken, RestrictedTokenSpec};
     let profile = AppContainerProfile::create(uuid::Uuid::new_v4()).unwrap();
     let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
         restricting_sids: vec!["S-1-1-0".into()],
@@ -339,10 +344,12 @@ fn restricted_primary_token_can_launch_verified_appcontainer() {
             tty: false,
             desktop: None,
             job_limits: JobLimits::default(),
-            app_container: Some(agent_sandbox::windows_backend::AppContainerProcessSpec {
-                sid: profile.sid().into(),
-                less_privileged: false,
-            }),
+            app_container: Some(
+                windows_agent_sandbox::windows_backend::AppContainerProcessSpec {
+                    sid: profile.sid().into(),
+                    less_privileged: false,
+                },
+            ),
         },
     )
     .unwrap();
@@ -371,7 +378,8 @@ fn existing_profile_is_not_adopted_or_deleted_by_another_lease() {
 
 #[test]
 fn appcontainer_token_source_cannot_launch_without_package_identity() {
-    let source = agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
+    let source =
+        windows_agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
     let root = std::env::var("SystemRoot").unwrap();
     let shell = format!(r"{root}\System32\cmd.exe");
     let error = SpawnedProcess::spawn_app_container(

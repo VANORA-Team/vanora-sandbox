@@ -42,7 +42,7 @@ struct OwnedSession {
 }
 
 impl ProvisionedServiceApplication {
-    fn runtime_profiles(&self) -> Vec<agent_sandbox_frontend::RuntimeProfile> {
+    fn runtime_profiles(&self) -> Vec<agent_sandbox_core::RuntimeProfile> {
         self.config
             .runtime_profiles
             .iter()

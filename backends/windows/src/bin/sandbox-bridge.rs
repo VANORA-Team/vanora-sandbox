@@ -31,13 +31,11 @@
 //! the git repository the folder is in, or else the folder itself.
 
 #[cfg(windows)]
-use agent_sandbox::host_client::WindowsHostTransport;
+use agent_sandbox_core::SandboxEvent;
 #[cfg(windows)]
-use agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
+use agent_sandbox_core::command::{DEFAULT_SHELL, git_safe_directory_environment, shell_argv};
 #[cfg(windows)]
-use agent_sandbox_frontend::SandboxEvent;
-#[cfg(windows)]
-use agent_sandbox_frontend::host_client::{
+use agent_sandbox_core::host_client::{
     HostErrorStage, RunOptions, SandboxHost, SandboxHostConfig, WorkloadHandle,
 };
 #[cfg(windows)]
@@ -50,6 +48,10 @@ use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use windows_agent_sandbox::host_client::WindowsHostTransport;
+#[cfg(windows)]
+use windows_agent_sandbox::policy::{is_same_or_child, normalize_windows_path};
 
 #[cfg(windows)]
 #[derive(Debug, Deserialize)]
@@ -81,45 +83,7 @@ struct Request {
 
 #[cfg(windows)]
 fn default_shell() -> String {
-    "powershell".into()
-}
-
-/// The broker policy allows `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` only
-/// for `n` below this limit: a repository root and the repositories under it.
-#[cfg(windows)]
-const MAX_GIT_SAFE_DIRECTORIES: usize = 2;
-
-/// Returns git's command-scope configuration that marks `values` as
-/// `safe.directory`.
-///
-/// Sandboxed commands run as the sandbox account, so git refuses a repository
-/// that the user owns ("dubious ownership"). Git reads `safe.directory` only
-/// from protected configuration, which includes `GIT_CONFIG_COUNT`,
-/// `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`, and never from the
-/// repository's own config. `GIT_CONFIG_COUNT` is always set, so entries
-/// inherited from the host environment are ignored.
-#[cfg(windows)]
-fn git_safe_directory_environment(
-    values: &[String],
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    if values.len() > MAX_GIT_SAFE_DIRECTORIES {
-        return Err(format!(
-            "at most {MAX_GIT_SAFE_DIRECTORIES} git safe directories are supported"
-        ));
-    }
-    let mut environment = std::collections::BTreeMap::new();
-    for (index, value) in values.iter().enumerate() {
-        let path = value.strip_suffix("/*").unwrap_or(value);
-        if value.contains(['\0', '\r', '\n']) || !std::path::Path::new(path).is_absolute() {
-            return Err(format!(
-                "git safe directory must be an absolute path: {value}"
-            ));
-        }
-        environment.insert(format!("GIT_CONFIG_KEY_{index}"), "safe.directory".into());
-        environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.clone());
-    }
-    environment.insert("GIT_CONFIG_COUNT".into(), values.len().to_string());
-    Ok(environment)
+    DEFAULT_SHELL.into()
 }
 
 /// How long a cancelled or timed-out workload may take to report its end
@@ -220,7 +184,7 @@ const DEFAULT_PIPE: &str = r"\\.\pipe\agent-sandbox-control";
 /// Optional request fields this bridge implements. A field works only when
 /// the broker lists the feature too, so `--probe` reports the intersection.
 #[cfg(windows)]
-const BRIDGE_FEATURES: [&str; 1] = [agent_sandbox::control::FEATURE_READ_ONLY];
+const BRIDGE_FEATURES: [&str; 1] = [windows_agent_sandbox::control::FEATURE_READ_ONLY];
 
 /// `--probe [--pipe <name>]`: the pipe to ask.
 #[cfg(windows)]
@@ -249,7 +213,7 @@ fn usable_features(broker: &[String]) -> Vec<&'static str> {
 /// which a host reads as "no features".
 #[cfg(windows)]
 fn probe(pipe: &str) -> serde_json::Value {
-    use agent_sandbox::{WindowsControlPipeTransport, WindowsControlTransport};
+    use windows_agent_sandbox::{WindowsControlPipeTransport, WindowsControlTransport};
     match WindowsControlPipeTransport::connect(pipe) {
         Ok(transport) => serde_json::json!({
             "ok": true,
@@ -292,7 +256,7 @@ impl Connection {
     /// Connects to the broker and asks it for the workspace of a command in
     /// `cwd`, whose policy the connection's sessions then use.
     fn open(key: ConnectionKey, cwd: &str) -> Result<Self, String> {
-        let text = |error: agent_sandbox_frontend::host_client::HostError| error.to_string();
+        let text = |error: agent_sandbox_core::host_client::HostError| error.to_string();
         let sidecar = key
             .broker_path
             .as_deref()
@@ -654,7 +618,7 @@ impl Timing {
 
     fn observe(
         &mut self,
-        event: &Result<SandboxEvent, agent_sandbox_frontend::host_client::HostError>,
+        event: &Result<SandboxEvent, agent_sandbox_core::host_client::HostError>,
     ) {
         self.reads += 1;
         let now = Some(self.received.elapsed());
@@ -704,9 +668,9 @@ fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
     let mut options = RunOptions::new(request.cwd);
     options.timeout = request.timeout_ms.map(Duration::from_millis);
     options.network = Some(if request.network_access {
-        agent_sandbox_frontend::NetworkMode::Unrestricted
+        agent_sandbox_core::NetworkMode::Unrestricted
     } else {
-        agent_sandbox_frontend::NetworkMode::Offline
+        agent_sandbox_core::NetworkMode::Offline
     });
     let shell = request
         .env
@@ -737,31 +701,7 @@ fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
     options.environment.extend(git_safe_directory_environment(
         &request.git_safe_directories,
     )?);
-    let shell_name = std::path::Path::new(&shell)
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or(&shell)
-        .to_ascii_lowercase();
-    let command = if shell_name == "powershell" || shell_name == "pwsh" {
-        vec![
-            shell,
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            request.command,
-        ]
-    } else if shell_name == "cmd" {
-        vec![
-            shell,
-            "/d".into(),
-            "/s".into(),
-            "/c".into(),
-            request.command,
-        ]
-    } else {
-        vec![shell, "-c".into(), request.command]
-    };
-    Ok((command, options))
+    Ok((shell_argv(&shell, request.command)?, options))
 }
 
 #[cfg(windows)]
@@ -803,7 +743,7 @@ fn emit_error(message: String) {
 }
 
 #[cfg(windows)]
-fn emit_cleanup_error(error: &agent_sandbox_frontend::host_client::HostError) {
+fn emit_cleanup_error(error: &agent_sandbox_core::host_client::HostError) {
     let value = serde_json::json!({
         "type": "cleanup",
         "status": "failed",
@@ -811,8 +751,8 @@ fn emit_cleanup_error(error: &agent_sandbox_frontend::host_client::HostError) {
         "message": error.message,
         "recovery_required": matches!(
             error.stage,
-            agent_sandbox_frontend::host_client::HostErrorStage::CleanupFailed
-                | agent_sandbox_frontend::host_client::HostErrorStage::RecoveryRequired
+            agent_sandbox_core::host_client::HostErrorStage::CleanupFailed
+                | agent_sandbox_core::host_client::HostErrorStage::RecoveryRequired
         ),
     });
     write_line(&value);
@@ -827,8 +767,8 @@ fn main() {
 #[cfg(all(test, windows))]
 mod tests {
     use super::{
-        DEFAULT_PIPE, Input, git_safe_directory_environment, parent_pid, parse_input, probe,
-        probe_pipe, usable_features, workspace_root,
+        DEFAULT_PIPE, Input, parent_pid, parse_input, probe, probe_pipe, usable_features,
+        workspace_root,
     };
 
     #[test]
@@ -921,34 +861,5 @@ mod tests {
         assert!(parent_pid(args(&["--parent-pid", "x"])).is_err());
         assert!(parent_pid(args(&["--parent-pid", "42", "extra"])).is_err());
         assert!(parent_pid(args(&["--other"])).is_err());
-    }
-
-    #[test]
-    fn git_safe_directories_become_command_scope_config() {
-        let environment =
-            git_safe_directory_environment(&["C:/Data/repo".into(), "C:/Data/repo/*".into()])
-                .unwrap();
-        assert_eq!(environment["GIT_CONFIG_COUNT"], "2");
-        assert_eq!(environment["GIT_CONFIG_KEY_0"], "safe.directory");
-        assert_eq!(environment["GIT_CONFIG_VALUE_0"], "C:/Data/repo");
-        assert_eq!(environment["GIT_CONFIG_KEY_1"], "safe.directory");
-        assert_eq!(environment["GIT_CONFIG_VALUE_1"], "C:/Data/repo/*");
-    }
-
-    #[test]
-    fn untrusted_folders_reset_inherited_git_config() {
-        let environment = git_safe_directory_environment(&[]).unwrap();
-        assert_eq!(environment.len(), 1);
-        assert_eq!(environment["GIT_CONFIG_COUNT"], "0");
-    }
-
-    #[test]
-    fn git_safe_directories_are_absolute_and_bounded() {
-        assert!(git_safe_directory_environment(&["repo".into()]).is_err());
-        assert!(git_safe_directory_environment(&["*".into()]).is_err());
-        assert!(git_safe_directory_environment(&["C:/repo\n".into()]).is_err());
-        assert!(
-            git_safe_directory_environment(&["C:/a".into(), "C:/b".into(), "C:/c".into()]).is_err()
-        );
     }
 }

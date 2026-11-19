@@ -8,7 +8,7 @@
 
 use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, is_same_or_child};
 use crate::spec::MountOp;
-use agent_sandbox_frontend::NetworkMode;
+use agent_sandbox_core::NetworkMode;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

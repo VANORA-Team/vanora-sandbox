@@ -20,10 +20,10 @@
 
 #[cfg(target_os = "linux")]
 mod bridge {
-    use agent_sandbox_frontend::SandboxEvent;
-    use agent_sandbox_frontend::host_client::{
-        HostError, HostErrorStage, RunOptions, SandboxHost, SandboxHostConfig, TransportMode,
-        WorkloadHandle,
+    use agent_sandbox_core::SandboxEvent;
+    use agent_sandbox_core::command::{DEFAULT_SHELL, git_safe_directory_environment, shell_argv};
+    use agent_sandbox_core::host_client::{
+        HostError, HostErrorStage, RunOptions, SandboxHost, SandboxHostConfig, WorkloadHandle,
     };
     use linux_agent_sandbox::LinuxHostTransport;
     use serde::Deserialize;
@@ -55,12 +55,8 @@ mod bridge {
     }
 
     fn default_shell() -> String {
-        "bash".into()
+        DEFAULT_SHELL.into()
     }
-
-    /// The policy allows `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` only for
-    /// `n` below this limit.
-    const MAX_GIT_SAFE_DIRECTORIES: usize = 2;
 
     /// Variables a request may pass through. Everything else the command
     /// sees is composed by the host client and the backend.
@@ -74,33 +70,6 @@ mod bridge {
         "CI",
         "RUSTUP_HOME",
     ];
-
-    /// Git's command-scope configuration marking `values` as
-    /// `safe.directory`. A sandboxed git sees the repository's files owned by
-    /// "nobody" when the repository belongs to someone else, and
-    /// `GIT_CONFIG_COUNT` is always set so inherited entries are ignored.
-    pub fn git_safe_directory_environment(
-        values: &[String],
-    ) -> Result<BTreeMap<String, String>, String> {
-        if values.len() > MAX_GIT_SAFE_DIRECTORIES {
-            return Err(format!(
-                "at most {MAX_GIT_SAFE_DIRECTORIES} git safe directories are supported"
-            ));
-        }
-        let mut environment = BTreeMap::new();
-        for (index, value) in values.iter().enumerate() {
-            let path = value.strip_suffix("/*").unwrap_or(value);
-            if value.contains(['\0', '\r', '\n']) || !std::path::Path::new(path).is_absolute() {
-                return Err(format!(
-                    "git safe directory must be an absolute path: {value}"
-                ));
-            }
-            environment.insert(format!("GIT_CONFIG_KEY_{index}"), "safe.directory".into());
-            environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.clone());
-        }
-        environment.insert("GIT_CONFIG_COUNT".into(), values.len().to_string());
-        Ok(environment)
-    }
 
     /// How long a cancelled or timed-out workload may take to report its end
     /// before the bridge releases the session, which kills the sandbox.
@@ -203,16 +172,8 @@ mod bridge {
             let transport = LinuxHostTransport::open(&key.workspace)
                 .map_err(|error| error.to_string())?
                 .read_only(key.read_only);
-            let config = SandboxHostConfig {
-                profile: key.profile.clone(),
-                // The host client keeps the transport mode for diagnostics
-                // only; the Linux engine runs in-process.
-                transport: TransportMode::Sidecar {
-                    broker_path: "/proc/self/exe".into(),
-                    trusted_config: "/dev/null".into(),
-                },
-                broker: Default::default(),
-            };
+            let config = SandboxHostConfig::in_process(key.profile.clone(), key.workspace.as_str())
+                .map_err(|error| error.to_string())?;
             let host = SandboxHost::connect_with_transport(config, Box::new(transport))
                 .map_err(|error| error.to_string())?;
             Ok(Self { key, host })
@@ -513,9 +474,9 @@ mod bridge {
         let mut options = RunOptions::new(&request.cwd);
         options.timeout = request.timeout_ms.map(Duration::from_millis);
         options.network = Some(if request.network_access {
-            agent_sandbox_frontend::NetworkMode::Unrestricted
+            agent_sandbox_core::NetworkMode::Unrestricted
         } else {
-            agent_sandbox_frontend::NetworkMode::Offline
+            agent_sandbox_core::NetworkMode::Offline
         });
         let shell = request
             .env
@@ -535,25 +496,7 @@ mod bridge {
         options.environment.extend(git_safe_directory_environment(
             &request.git_safe_directories,
         )?);
-        // The policy resolves the tool by name; a path names nothing more.
-        let shell_name = std::path::Path::new(&shell)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or(&shell)
-            .trim_end_matches(".exe")
-            .to_ascii_lowercase();
-        let command = match shell_name.as_str() {
-            "powershell" | "pwsh" => vec![
-                "pwsh".into(),
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                request.command,
-            ],
-            "cmd" => return Err("cmd is not available on Linux; use bash".into()),
-            _ => vec![shell_name, "-c".into(), request.command],
-        };
-        Ok((command, options))
+        Ok((shell_argv(&shell, request.command)?, options))
     }
 
     fn emit(kind: &str, data: Option<&str>, code: Option<i64>) {
@@ -613,7 +556,7 @@ mod bridge {
 /// JSON line; exits 0 when ready, 1 otherwise.
 #[cfg(target_os = "linux")]
 mod probe {
-    use agent_sandbox_frontend::{NetworkMode, SandboxEvent};
+    use agent_sandbox_core::{NetworkMode, SandboxEvent};
     use linux_agent_sandbox::plan::Roots;
     use linux_agent_sandbox::policy::{LinuxPolicyConfig, ResolvedPolicy};
     use linux_agent_sandbox::{LinuxSandbox, LinuxSandboxConfig, namespaces_available};
@@ -753,7 +696,7 @@ fn main() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::bridge::{Input, git_safe_directory_environment, parent_pid, parse_input, prepare};
+    use super::bridge::{Input, parent_pid, parse_input, prepare};
 
     fn request(line: &str) -> super::bridge::Request {
         match parse_input(line) {
@@ -788,7 +731,7 @@ mod tests {
         assert_eq!(options.timeout, Some(std::time::Duration::from_millis(5)));
         assert_eq!(
             options.network,
-            Some(agent_sandbox_frontend::NetworkMode::Offline)
+            Some(agent_sandbox_core::NetworkMode::Offline)
         );
         let (argv, _) = prepare(request(
             r#"{"command":"ls","cwd":"/w","shell":"powershell"}"#,
@@ -816,15 +759,5 @@ mod tests {
         assert!(!options.environment.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!options.environment.contains_key("VANORA_SANDBOX_SHELL"));
         assert_eq!(options.environment["GIT_CONFIG_COUNT"], "0");
-    }
-
-    #[test]
-    fn git_safe_directories_are_absolute_and_bounded() {
-        let environment =
-            git_safe_directory_environment(&["/data/repo".into(), "/data/repo/*".into()]).unwrap();
-        assert_eq!(environment["GIT_CONFIG_COUNT"], "2");
-        assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/data/repo/*");
-        assert!(git_safe_directory_environment(&["repo".into()]).is_err());
-        assert!(git_safe_directory_environment(&["/a".into(), "/b".into(), "/c".into()]).is_err());
     }
 }

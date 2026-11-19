@@ -1,10 +1,11 @@
 //! Small panic-safe C ABI around the high-level host client.
 //!
 //! The ABI intentionally has no constructor that accepts a token, SID, pipe
-//! name or policy path.  A platform binding links an authenticated transport
-//! and then hands the opaque host handle to these polling functions.
+//! name or policy path.  A binding opens a [`Sandbox`] in Rust and hands the
+//! opaque handle to these polling functions.
 
-use crate::{SandboxEvent, SandboxHost};
+use crate::contract::host_client::HOST_CLIENT_PROTOCOL_VERSION;
+use crate::{Command, Sandbox, SandboxEvent, WorkloadHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[repr(C)]
@@ -24,14 +25,14 @@ pub struct HostBuffer {
 
 #[repr(C)]
 pub struct HostHandle {
-    pub(crate) host: SandboxHost,
-    pub(crate) workload: Option<crate::WorkloadHandle>,
+    pub(crate) sandbox: Sandbox,
+    pub(crate) workload: Option<WorkloadHandle>,
 }
 
 impl HostHandle {
-    pub fn from_host(host: SandboxHost) -> Self {
+    pub fn from_sandbox(sandbox: Sandbox) -> Self {
         Self {
-            host,
+            sandbox,
             workload: None,
         }
     }
@@ -55,7 +56,7 @@ pub unsafe extern "C" fn agent_sandbox_host_abi_version(out: *mut HostAbiVersion
             *out = HostAbiVersion {
                 abi_major: HOST_ABI_MAJOR,
                 abi_minor: HOST_ABI_MINOR,
-                protocol_version: crate::host_client::HOST_CLIENT_PROTOCOL_VERSION,
+                protocol_version: HOST_CLIENT_PROTOCOL_VERSION,
             };
         }
         0
@@ -76,7 +77,7 @@ pub unsafe extern "C" fn agent_sandbox_host_free(handle: *mut HostHandle) -> i32
         }
         // SAFETY: handles are only returned by this ABI and are consumed once.
         let handle = unsafe { Box::from_raw(handle) };
-        handle.host.close().map_or(1, |_| 0)
+        handle.sandbox.close().map_or(1, |_| 0)
     }));
     result.unwrap_or(-2)
 }
@@ -125,8 +126,9 @@ pub unsafe extern "C" fn agent_sandbox_host_next_event(
     result.unwrap_or(-2)
 }
 
-/// Start one workload from a UTF-8 JSON argv array and UTF-8 absolute cwd.
-/// The command remains argv-shaped; no shell parsing is performed.
+/// Start one workload from a UTF-8 JSON argv array and a UTF-8 cwd, absolute
+/// or relative to the workspace. The command remains argv-shaped; no shell
+/// parsing is performed. It runs offline and without a timeout.
 ///
 /// # Safety
 /// `handle` must be valid; `command_ptr`/`cwd_ptr` must reference readable
@@ -161,9 +163,7 @@ pub unsafe extern "C" fn agent_sandbox_host_run_json(
         };
         // SAFETY: handle is validated non-null.
         let handle = unsafe { &mut *handle };
-        let mut options = crate::RunOptions::new(cwd);
-        options.timeout = None;
-        match handle.host.run(&command, options) {
+        match handle.sandbox.run(&Command::new(command).cwd(cwd)) {
             Ok(workload) => {
                 handle.workload = Some(workload);
                 0
@@ -217,10 +217,7 @@ mod tests {
         };
         assert_eq!(unsafe { agent_sandbox_host_abi_version(&mut version) }, 0);
         assert_eq!(version.abi_major, HOST_ABI_MAJOR);
-        assert_eq!(
-            version.protocol_version,
-            crate::host_client::HOST_CLIENT_PROTOCOL_VERSION
-        );
+        assert_eq!(version.protocol_version, HOST_CLIENT_PROTOCOL_VERSION);
     }
 
     #[test]

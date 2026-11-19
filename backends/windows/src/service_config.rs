@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ErrorStage, SandboxError};
 use crate::policy_catalog::RegisteredTool;
 use crate::read_isolation::ReadIsolationBackendKind;
-use agent_sandbox_frontend::{RuntimeBundleManifest, RuntimeProfile};
+use agent_sandbox_core::{RuntimeBundleManifest, RuntimeProfile};
 
 pub const PROVISIONING_CONFIG_SCHEMA: u32 = 2;
 
@@ -290,7 +290,7 @@ mod tests {
                 policy_compatible: true,
                 prefix_args: vec![],
                 runtime_profile_id: None,
-                launcher_kind: agent_sandbox_frontend::LauncherKind::Direct,
+                launcher_kind: agent_sandbox_core::LauncherKind::Direct,
             });
         config
             .validate()

@@ -1,12 +1,12 @@
 //! Real broker bootstrap/dispatcher failures without privileged SCM mutations.
 #![cfg(windows)]
-use agent_sandbox::service_config::ProvisioningConfig;
-use agent_sandbox::service_diagnostics::{ServiceDiagnosticRecord, ServiceEvent};
-use agent_sandbox::service_state::{ServiceLifecycle, ServiceState};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use uuid::Uuid;
+use windows_agent_sandbox::service_config::ProvisioningConfig;
+use windows_agent_sandbox::service_diagnostics::{ServiceDiagnosticRecord, ServiceEvent};
+use windows_agent_sandbox::service_state::{ServiceLifecycle, ServiceState};
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {

@@ -1,15 +1,15 @@
 [package]
 name = "macos-agent-sandbox"
-version = "0.1.1"
-edition = "2024"
-rust-version = "1.85"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "macOS backend placeholder for the Agent Sandbox contract"
-license = "GPL-3.0-or-later"
+license.workspace = true
 
 [lib]
 name = "macos_agent_sandbox"
 path = "src/lib.rs"
 
 [dependencies]
-agent-sandbox-frontend = { package = "agent-sandbox", path = "../.." }
+agent-sandbox-core.workspace = true
 

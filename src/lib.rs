@@ -1,501 +1,985 @@
-//! Cross-platform Agent sandbox frontend.
+//! Cross-platform Agent sandbox.
 //!
-//! This crate owns the portable control contract. Platform backends implement
-//! [`SandboxBackend`] and translate these values into native service, token,
-//! filesystem, network, desktop and process primitives. The frontend never
-//! accepts platform-specific handles, SIDs, ACL masks or executable paths as
-//! authority from an Agent.
+//! This is the only crate downstream code depends on, and its root API is the
+//! same on every platform: open a [`Sandbox`] for a project folder, run
+//! [`Command`]s in it, and read their [`SandboxEvent`]s.
+//!
+//! ```no_run
+//! use agent_sandbox::{Command, NetworkMode, Sandbox, SandboxConfig};
+//!
+//! let sandbox = Sandbox::open(SandboxConfig::new("/path/to/project"))?;
+//! let output = sandbox.output(&Command::shell("cargo test").network(NetworkMode::Offline))?;
+//! println!("exit code {:?}", output.code);
+//! # Ok::<(), agent_sandbox::HostError>(())
+//! ```
+//!
+//! The crate links the backend for the build target and makes every platform
+//! decision itself:
+//!
+//! | Target  | Backend                 | How a sandbox opens                                         |
+//! | ------- | ----------------------- | ----------------------------------------------------------- |
+//! | Windows | `windows-agent-sandbox` | connects to the installed broker service and opens the folder as a workspace |
+//! | Linux   | `linux-agent-sandbox`   | starts the in-process engine for the folder (unprivileged namespaces) |
+//! | macOS   | `macos-agent-sandbox`   | fails: no backend yet                                       |
+//!
+//! Opening is fail-closed: a platform that cannot sandbox returns an error, and
+//! nothing ever falls back to running a command unsandboxed. What a platform
+//! can enforce is data, not a platform check: ask
+//! [`Sandbox::capabilities`].
+//!
+//! Two modules are deliberately not portable. [`platform`] is the selected
+//! backend crate, for native entry points; [`contract`] is the contract the
+//! backends implement, for a program that supplies its own transport.
+//! Portable code needs neither.
 
-use serde::{Deserialize, Serialize};
+use agent_sandbox_core::command::{git_safe_directory_environment, shell_argv};
+use agent_sandbox_core::{RunOptions, SandboxHost};
 use std::collections::BTreeMap;
 use std::fmt;
-use uuid::Uuid;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-pub mod environment;
-pub mod host_client;
+pub use agent_sandbox_core::command::DEFAULT_SHELL;
+pub use agent_sandbox_core::{
+    BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, HostError,
+    HostErrorStage, NetworkMode, SandboxError, SandboxEvent, SecurityAssurance, SecurityDomain,
+    SecurityGuarantee, SecurityModel, SessionId, WorkloadEvents, WorkloadHandle, WorkloadId,
+};
+
 pub mod host_client_ffi;
-pub mod runtime;
 
-pub use environment::{EnvironmentPolicy, EnvironmentSnapshot};
-pub use host_client::{
-    BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, RegisteredToolRegistry,
-    ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
-    TransportMode, WorkloadEvents, WorkloadHandle, run_command, run_command_with_transport,
+/// The contract the backends implement: [`contract::SandboxBackend`],
+/// [`contract::HostTransport`], [`contract::SandboxHost`] and the policy
+/// types. Not portable; [`Sandbox`] covers what portable code needs.
+pub use agent_sandbox_core as contract;
+
+/// The selected backend crate. Not portable: its types differ per platform.
+#[cfg(windows)]
+pub use windows_agent_sandbox as platform;
+
+/// The selected backend crate. Not portable: its types differ per platform.
+#[cfg(target_os = "linux")]
+pub use linux_agent_sandbox as platform;
+
+/// The selected backend crate. Not portable: its types differ per platform.
+#[cfg(target_os = "macos")]
+pub use macos_agent_sandbox as platform;
+
+/// The backend this build links.
+pub const PLATFORM_BACKEND: BackendKind = if cfg!(windows) {
+    BackendKind::Windows
+} else if cfg!(target_os = "linux") {
+    BackendKind::Linux
+} else if cfg!(target_os = "macos") {
+    BackendKind::Macos
+} else {
+    BackendKind::Other
 };
-pub use runtime::{
-    LauncherKind, LauncherRule, ResolvedLaunch, RuntimeBundleManifest, RuntimeProfile,
-    standard_runtime_profiles,
-};
 
-pub type SessionId = Uuid;
-pub type WorkloadId = Uuid;
+/// The control pipe of a default Windows installation.
+const DEFAULT_BROKER_PIPE: &str = r"\\.\pipe\agent-sandbox-control";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BackendKind {
-    Windows,
-    Linux,
-    Macos,
-    Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Enforcement {
-    Partial,
-    Strong,
-    Unavailable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Capability {
-    FilesystemWriteIsolation,
-    ReadIsolation,
-    NetworkIsolation,
-    ProcessTreeIsolation,
-    InteractiveDesktop,
-    Pseudoconsole,
-    AuthenticatedControl,
-    CrashRecovery,
-}
-
-/// Portable security domains. A backend reports these as an explicit model so
-/// callers can make the same fail-closed decision on Windows, Linux and macOS
-/// without inspecting native token, ACL, provider or handle details.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SecurityDomain {
-    Identity,
-    FilesystemWrite,
-    FilesystemRead,
-    Network,
-    ProcessTree,
-    InteractiveDesktop,
-    ControlTransport,
-    CrashRecovery,
-    RuntimeDependencies,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SecurityAssurance {
-    Strong,
-    Partial,
-    Unavailable,
-    FailClosed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecurityGuarantee {
-    pub domain: SecurityDomain,
-    pub assurance: SecurityAssurance,
-    pub mechanism: String,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecurityModel {
-    pub model_version: u32,
-    pub guarantees: Vec<SecurityGuarantee>,
-    pub fail_closed_boundaries: Vec<String>,
-}
-
-impl SecurityModel {
-    pub const MODEL_VERSION: u32 = 1;
-
-    pub fn unavailable(reason: impl Into<String>) -> Self {
-        let reason = reason.into();
-        let domains = [
-            SecurityDomain::Identity,
-            SecurityDomain::FilesystemWrite,
-            SecurityDomain::FilesystemRead,
-            SecurityDomain::Network,
-            SecurityDomain::ProcessTree,
-            SecurityDomain::InteractiveDesktop,
-            SecurityDomain::ControlTransport,
-            SecurityDomain::CrashRecovery,
-            SecurityDomain::RuntimeDependencies,
-        ];
-        Self {
-            model_version: Self::MODEL_VERSION,
-            guarantees: domains
-                .into_iter()
-                .map(|domain| SecurityGuarantee {
-                    domain,
-                    assurance: SecurityAssurance::Unavailable,
-                    mechanism: "no platform backend selected".into(),
-                    limitations: vec![reason.clone()],
-                })
-                .collect(),
-            fail_closed_boundaries: vec![reason],
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackendCapabilities {
-    pub backend: BackendKind,
-    pub enforcement: Enforcement,
-    pub capabilities: Vec<Capability>,
-    pub limitations: Vec<String>,
-    pub protocol_version: u32,
-    pub security: SecurityModel,
-}
-
-impl BackendCapabilities {
-    pub const PROTOCOL_VERSION: u32 = 1;
-
-    pub fn unavailable(backend: BackendKind, limitation: impl Into<String>) -> Self {
-        let limitation = limitation.into();
-        Self {
-            backend,
-            enforcement: Enforcement::Unavailable,
-            capabilities: Vec::new(),
-            limitations: vec![limitation.clone()],
-            protocol_version: Self::PROTOCOL_VERSION,
-            security: SecurityModel::unavailable(limitation),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkPolicy {
-    pub mode: NetworkMode,
-    pub proxy_ports: Vec<u16>,
-    pub allow_local_binding: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NetworkMode {
-    Offline,
-    ProxyOnly,
-    Unrestricted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProcessLimits {
-    pub max_processes: u32,
-    pub max_output_bytes: u64,
-    pub timeout_ms: u64,
-    pub tty: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Policy {
-    pub workspace: String,
-    pub read_roots: Vec<String>,
-    pub write_roots: Vec<String>,
-    pub deny_read: Vec<String>,
-    pub deny_write: Vec<String>,
-    pub network: NetworkPolicy,
-    pub process: ProcessLimits,
-    pub environment_allow: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SessionConstraints {
-    /// Optional narrowing of administrator-registered read roots. A backend
-    /// must reject roots outside the registered grant; an omitted value keeps
-    /// the grant's read roots unchanged.
-    pub read_roots: Option<Vec<String>>,
-    /// Optional narrowing of administrator-registered write roots.
-    pub write_roots: Option<Vec<String>>,
-    pub max_processes: Option<u32>,
-    pub max_output_bytes: Option<u64>,
-    pub timeout_ms: Option<u64>,
-    pub offline: bool,
-    pub disable_local_binding: bool,
-    pub environment_allow: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateSessionRequest {
-    pub agent_id: String,
-    /// A backend may accept an inline policy only when its trusted policy
-    /// authority allows it. Service backends should normally use a registered
-    /// policy reference so the frontend cannot smuggle ACL/network authority.
-    pub policy: PolicySource,
-    #[serde(default)]
-    pub constraints: SessionConstraints,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum PolicySource {
-    Inline(Policy),
-    Registered { id: String, hash: String },
-}
-
-impl From<Policy> for PolicySource {
-    fn from(policy: Policy) -> Self {
-        Self::Inline(policy)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Session {
-    pub session_id: SessionId,
-    pub policy_hash: String,
-    pub backend: BackendKind,
-    pub enforcement: Enforcement,
-    pub limitations: Vec<String>,
-    /// Backend-owned diagnostics are intentionally returned as names and
-    /// statuses only. SIDs, handles, ACL masks and credentials stay private.
-    pub metadata: BTreeMap<String, String>,
-    /// Effective security model for this session. This is the portable view
-    /// of backend restrictions; native identities and handles remain private.
-    pub security: SecurityModel,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpawnRequest {
-    pub session_id: SessionId,
-    pub argv: Vec<String>,
-    pub cwd: String,
-    pub environment: BTreeMap<String, String>,
-    pub tty: bool,
-}
-
-/// Fully resolved, immutable spawn input shared by platform adapters.  The
-/// Agent supplies only `command` and `argv`; executable and prefix arguments
-/// are populated after broker-authorized runtime resolution.
+/// What a [`Sandbox`] serves and how it reaches its backend.
+///
+/// Only the workspace is required. The settings named after a platform are
+/// optional overrides with working defaults; other platforms ignore them, so
+/// portable code may set them unconditionally.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpawnContext {
-    pub command: String,
-    pub executable: std::path::PathBuf,
-    pub argv_prefix: Vec<String>,
-    pub cwd: std::path::PathBuf,
-    pub environment: BTreeMap<String, String>,
-    pub runtime_profile_id: String,
-    pub policy_hash: String,
-    pub timeout: Option<std::time::Duration>,
-    pub tty: bool,
-    pub stdin_open: bool,
+pub struct SandboxConfig {
+    workspace: PathBuf,
+    profile: String,
+    read_only: bool,
+    broker: Broker,
+    runner: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Workload {
-    pub workload_id: WorkloadId,
-    pub process_id: Option<u32>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Broker {
+    Service {
+        pipe_name: String,
+    },
+    Sidecar {
+        broker: PathBuf,
+        trusted_config: PathBuf,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", tag = "type", content = "payload")]
-pub enum SandboxEvent {
-    Started {
-        workload_id: WorkloadId,
-        process_id: u32,
-    },
-    Stdout {
-        workload_id: WorkloadId,
-        bytes: Vec<u8>,
-    },
-    Stderr {
-        workload_id: WorkloadId,
-        bytes: Vec<u8>,
-    },
-    Exited {
-        workload_id: WorkloadId,
-        code: Option<u32>,
-    },
-    Failed {
-        workload_id: WorkloadId,
-        error: SandboxError,
-    },
-    NoEvent,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxError {
-    pub stage: ErrorStage,
-    pub message: String,
-    pub backend: Option<BackendKind>,
-    pub retryable: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ErrorStage {
-    Configuration,
-    Authorization,
-    Session,
-    Workload,
-    Transport,
-    Recovery,
-    Unsupported,
-}
-
-impl SandboxError {
-    pub fn unsupported(backend: BackendKind, message: impl Into<String>) -> Self {
+impl SandboxConfig {
+    /// A sandbox for the project folder `workspace`, which must be absolute.
+    /// Commands may write inside it; the policy decides what else they see.
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            stage: ErrorStage::Unsupported,
-            message: message.into(),
-            backend: Some(backend),
-            retryable: false,
+            workspace: workspace.into(),
+            profile: "workspace".into(),
+            read_only: false,
+            broker: Broker::Service {
+                pipe_name: DEFAULT_BROKER_PIPE.into(),
+            },
+            runner: None,
         }
+    }
+
+    /// The administrator-published policy to run under. Default `workspace`.
+    pub fn profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = profile.into();
+        self
+    }
+
+    /// Makes every command read-only: the workspace stays readable but not
+    /// writable, and only the session's temporary folder can be written.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Windows: the pipe of the installed broker service, instead of the
+    /// default installation's. Other platforms ignore it.
+    pub fn broker_pipe(mut self, pipe_name: impl Into<String>) -> Self {
+        self.broker = Broker::Service {
+            pipe_name: pipe_name.into(),
+        };
+        self
+    }
+
+    /// Windows: start `broker` for this sandbox, with the administrator's
+    /// `trusted_config`, instead of using the installed service. Other
+    /// platforms ignore it.
+    pub fn sidecar_broker(
+        mut self,
+        broker: impl Into<PathBuf>,
+        trusted_config: impl Into<PathBuf>,
+    ) -> Self {
+        self.broker = Broker::Sidecar {
+            broker: broker.into(),
+            trusted_config: trusted_config.into(),
+        };
+        self
+    }
+
+    /// Linux: the `linux-sandbox-runner` to use, instead of the one next to
+    /// the current executable or in `$VANORA_SANDBOX_RUNNER`. Other platforms
+    /// ignore it.
+    pub fn runner(mut self, runner: impl Into<PathBuf>) -> Self {
+        self.runner = Some(runner.into());
+        self
     }
 }
 
-impl fmt::Display for SandboxError {
+/// A command to run in a [`Sandbox`].
+///
+/// The program is a registered tool name, never a path; the sandbox policy
+/// decides which executable it means. Commands are offline unless
+/// [`network`](Self::network) asks for more and the policy allows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    program: Program,
+    cwd: Option<PathBuf>,
+    environment: BTreeMap<String, String>,
+    network: NetworkMode,
+    timeout: Option<Duration>,
+    stdin: Option<Vec<u8>>,
+    tty: bool,
+    git_safe_directories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Program {
+    Argv(Vec<String>),
+    Shell {
+        shell: Option<String>,
+        script: String,
+    },
+}
+
+impl Command {
+    /// Runs a registered tool: `argv[0]` is its name, such as `git` or
+    /// `node`, and the rest are literal arguments. No shell parses them.
+    pub fn new<I, S>(argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::with_program(Program::Argv(argv.into_iter().map(Into::into).collect()))
+    }
+
+    /// Runs `script` in the platform's default shell, [`DEFAULT_SHELL`]:
+    /// PowerShell on Windows, bash elsewhere. The script's syntax is the
+    /// caller's: no library can make bash syntax run in PowerShell.
+    pub fn shell(script: impl Into<String>) -> Self {
+        Self::with_program(Program::Shell {
+            shell: None,
+            script: script.into(),
+        })
+    }
+
+    /// Runs `script` in the shell named `shell`, such as `bash`, `sh`,
+    /// `pwsh` or (on Windows) `cmd`. The shell must be a registered tool.
+    pub fn shell_with(shell: impl Into<String>, script: impl Into<String>) -> Self {
+        Self::with_program(Program::Shell {
+            shell: Some(shell.into()),
+            script: script.into(),
+        })
+    }
+
+    fn with_program(program: Program) -> Self {
+        Self {
+            program,
+            cwd: None,
+            environment: BTreeMap::new(),
+            network: NetworkMode::Offline,
+            timeout: None,
+            stdin: None,
+            tty: false,
+            git_safe_directories: Vec::new(),
+        }
+    }
+
+    /// The folder to run in. A relative folder is inside the workspace; the
+    /// default is the workspace itself.
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Sets an environment variable. The policy decides which names may be
+    /// set; another name fails the command with
+    /// [`HostErrorStage::PolicyDenied`].
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.environment.insert(name.into(), value.into());
+        self
+    }
+
+    /// The network the command asks for. Default [`NetworkMode::Offline`];
+    /// the policy may grant less than asked, never more.
+    pub fn network(mut self, network: NetworkMode) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Ends the command after `timeout`, counted from when it starts.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Writes `stdin` to the command and then closes its input.
+    pub fn stdin(mut self, stdin: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(stdin.into());
+        self
+    }
+
+    /// Runs the command in a pseudo-terminal. A platform without one refuses
+    /// the command; [`Capability::Pseudoconsole`] says which.
+    pub fn tty(mut self, tty: bool) -> Self {
+        self.tty = tty;
+        self
+    }
+
+    /// Lets git use these repositories although the sandbox does not run as
+    /// their owner. Each is an absolute folder, optionally ending in `/*` for
+    /// the repositories under it; at most two. Name only repositories the
+    /// user trusts: git then honors their configuration.
+    pub fn git_safe_directories<I, S>(mut self, folders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.git_safe_directories = folders.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// What a finished command wrote and how it ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The exit code, when the platform reports one.
+    pub code: Option<u32>,
+}
+
+/// Opens the backend's transport for a sandbox: the host and the workspace
+/// the backend serves.
+type Opener = dyn Fn() -> Result<(SandboxHost, PathBuf), HostError> + Send + Sync;
+
+/// The host a sandbox runs commands on, replaced when its connection breaks.
+struct Connection {
+    host: SandboxHost,
+    /// Counts replacements, so clones that saw the same failure replace the
+    /// connection once.
+    generation: u64,
+    closed: bool,
+}
+
+/// A sandbox for one workspace. Clones share it.
+///
+/// Commands of one sandbox run one at a time; a second [`run`](Self::run)
+/// while one is running fails with [`HostErrorStage::WorkloadStartFailed`].
+/// Open another sandbox to run commands in parallel.
+///
+/// A sandbox keeps its sessions between commands. A cancelled, timed-out or
+/// abandoned command is finished before its session runs the next one, and
+/// a connection that broke while the sandbox was idle, as when the Windows
+/// broker restarts, is opened again once.
+#[derive(Clone)]
+pub struct Sandbox {
+    connection: Arc<Mutex<Connection>>,
+    workspace: PathBuf,
+    reopen: Arc<Opener>,
+}
+
+impl fmt::Debug for Sandbox {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.stage, self.message)
+        f.debug_struct("Sandbox")
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
     }
 }
 
-impl std::error::Error for SandboxError {}
+impl Sandbox {
+    /// Opens a sandbox through the build target's backend.
+    ///
+    /// The first sandbox of a workspace can take long: on Windows the broker
+    /// grants the sandbox account access to every file of a new workspace.
+    pub fn open(config: SandboxConfig) -> Result<Self, HostError> {
+        if !config.workspace.is_absolute() {
+            return Err(HostError::configuration("workspace must be absolute"));
+        }
+        Self::with_opener(Arc::new(move || open_platform(&config)))
+    }
 
-/// Native backend contract used by the portable frontend.
-pub trait SandboxBackend {
-    fn capabilities(&self) -> BackendCapabilities;
-    fn create_session(&mut self, request: CreateSessionRequest) -> Result<Session, SandboxError>;
-    fn spawn(&mut self, request: SpawnRequest) -> Result<Workload, SandboxError>;
-    fn poll_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, SandboxError>;
-    fn write_stdin(&mut self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), SandboxError>;
-    fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), SandboxError>;
-    fn release_session(&mut self, session_id: SessionId) -> Result<(), SandboxError>;
-}
+    fn with_opener(reopen: Arc<Opener>) -> Result<Self, HostError> {
+        let (host, workspace) = reopen()?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(Connection {
+                host,
+                generation: 0,
+                closed: false,
+            })),
+            workspace,
+            reopen,
+        })
+    }
 
-/// Thin frontend coordinator. Policy validation and authorization belong in
-/// the selected backend's trusted broker; this type only enforces the common
-/// session/workload ownership shape at the API boundary.
-#[derive(Debug)]
-pub struct AgentSandbox<B> {
-    backend: B,
-    sessions: BTreeMap<SessionId, Session>,
-}
+    fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 
-impl<B: SandboxBackend> AgentSandbox<B> {
-    pub fn new(backend: B) -> Self {
-        Self {
-            backend,
-            sessions: BTreeMap::new(),
+    /// Replaces the connection of generation `failed`, unless the sandbox
+    /// was closed. When a clone already replaced it, its replacement is used.
+    fn reconnect(&self, failed: u64) -> Option<Result<SandboxHost, HostError>> {
+        let mut connection = self.connection();
+        if connection.closed {
+            return None;
+        }
+        if connection.generation != failed {
+            return Some(Ok(connection.host.clone()));
+        }
+        let host = match (self.reopen)() {
+            Ok((host, _)) => host,
+            Err(error) => return Some(Err(error)),
+        };
+        // The old connection is not closed here: the failure may not have
+        // been the connection's (a broker refusal can read as one), and a
+        // workload of another clone may still run on it. It closes when its
+        // last workload handle is dropped.
+        connection.host = host.clone();
+        connection.generation += 1;
+        Some(Ok(host))
+    }
+
+    /// The workspace this sandbox serves: the folder given to
+    /// [`open`](Self::open), or one the backend already serves that contains
+    /// it, as the backend reports it.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// What the backend enforces, as portable data.
+    pub fn capabilities(&self) -> Result<BackendCapabilities, HostError> {
+        self.connection().host.capabilities()
+    }
+
+    /// Starts `command` and returns its handle, which yields its events.
+    pub fn run(&self, command: &Command) -> Result<WorkloadHandle, HostError> {
+        self.run_unless(command, || false)
+    }
+
+    /// Like [`run`](Self::run), but asks `cancelled` right before the command
+    /// would start, after the possibly long session setup, and starts nothing
+    /// when the answer is yes. That error has the stage
+    /// [`HostErrorStage::Terminated`].
+    pub fn run_unless(
+        &self,
+        command: &Command,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<WorkloadHandle, HostError> {
+        let (argv, options) = self.prepare(command)?;
+        let (host, generation) = {
+            let connection = self.connection();
+            (connection.host.clone(), connection.generation)
+        };
+        match host.run_unless(&argv, options.clone(), &mut cancelled) {
+            // The connection broke while the sandbox was idle, as when the
+            // Windows broker restarts, and its sessions are gone. Open the
+            // workspace again and try once more, as the bridges do.
+            Err(error)
+                if matches!(
+                    error.stage,
+                    HostErrorStage::Transport | HostErrorStage::BrokerUnavailable
+                ) =>
+            {
+                match self.reconnect(generation) {
+                    Some(Ok(host)) => host.run_unless(&argv, options, &mut cancelled),
+                    Some(Err(reopen_error)) => Err(reopen_error),
+                    None => Err(error),
+                }
+            }
+            result => result,
         }
     }
 
-    pub fn capabilities(&self) -> BackendCapabilities {
-        self.backend.capabilities()
-    }
-
-    pub fn create_session(
-        &mut self,
-        request: CreateSessionRequest,
-    ) -> Result<Session, SandboxError> {
-        let session = self.backend.create_session(request)?;
-        self.sessions.insert(session.session_id, session.clone());
-        Ok(session)
-    }
-
-    pub fn spawn(&mut self, request: SpawnRequest) -> Result<Workload, SandboxError> {
-        self.require_session(request.session_id)?;
-        self.backend.spawn(request)
-    }
-
-    pub fn poll_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, SandboxError> {
-        self.require_session(session_id)?;
-        self.backend.poll_event(session_id)
-    }
-
-    pub fn write_stdin(
-        &mut self,
-        session_id: SessionId,
-        bytes: Vec<u8>,
-    ) -> Result<(), SandboxError> {
-        self.require_session(session_id)?;
-        self.backend.write_stdin(session_id, bytes)
-    }
-
-    pub fn terminate(&mut self, session_id: SessionId, reason: &str) -> Result<(), SandboxError> {
-        self.require_session(session_id)?;
-        self.backend.terminate(session_id, reason)
-    }
-
-    pub fn release_session(&mut self, session_id: SessionId) -> Result<(), SandboxError> {
-        self.require_session(session_id)?;
-        self.backend.release_session(session_id)?;
-        self.sessions.remove(&session_id);
-        Ok(())
-    }
-
-    fn require_session(&self, session_id: SessionId) -> Result<(), SandboxError> {
-        if self.sessions.contains_key(&session_id) {
-            Ok(())
-        } else {
-            Err(SandboxError {
-                stage: ErrorStage::Session,
-                message: "unknown session".into(),
-                backend: Some(self.backend.capabilities().backend),
-                retryable: false,
-            })
+    /// Runs `command` to its end and collects its output.
+    ///
+    /// A command that runs past its timeout fails with
+    /// [`HostErrorStage::Timeout`], whether the host or the backend noticed
+    /// first.
+    pub fn output(&self, command: &Command) -> Result<Output, HostError> {
+        let mut workload = self.run(command)?;
+        let started = std::time::Instant::now();
+        let mut output = Output::default();
+        loop {
+            match workload.next_event()? {
+                SandboxEvent::Stdout { bytes, .. } => output.stdout.extend(bytes),
+                SandboxEvent::Stderr { bytes, .. } => output.stderr.extend(bytes),
+                SandboxEvent::Exited { code, .. } => {
+                    output.code = code;
+                    return Ok(output);
+                }
+                SandboxEvent::Failed { error, .. } => {
+                    // The Windows runner enforces the same timeout and may
+                    // report it before the host does.
+                    let stage = if command
+                        .timeout
+                        .is_some_and(|timeout| started.elapsed() >= timeout)
+                    {
+                        HostErrorStage::Timeout
+                    } else {
+                        HostErrorStage::WorkloadStartFailed
+                    };
+                    let mut failure = HostError::new(stage, error.message);
+                    failure.retryable = error.retryable;
+                    return Err(failure);
+                }
+                SandboxEvent::Started { .. } | SandboxEvent::NoEvent => {}
+            }
         }
     }
+
+    /// Ends running commands and releases the sandbox's sessions. Dropping
+    /// the last clone and the last command handle does the same.
+    pub fn close(&self) -> Result<(), HostError> {
+        let mut connection = self.connection();
+        connection.closed = true;
+        connection.host.close()
+    }
+
+    fn prepare(&self, command: &Command) -> Result<(Vec<String>, RunOptions), HostError> {
+        let argv = match &command.program {
+            Program::Argv(argv) => argv.clone(),
+            Program::Shell { shell, script } => {
+                shell_argv(shell.as_deref().unwrap_or(DEFAULT_SHELL), script.as_str())
+                    .map_err(HostError::configuration)?
+            }
+        };
+        let cwd = match &command.cwd {
+            Some(cwd) if cwd.is_absolute() => cwd.clone(),
+            Some(cwd) => self.workspace.join(cwd),
+            None => self.workspace.clone(),
+        };
+        let mut options = RunOptions::new(cwd);
+        options.tty = command.tty;
+        options.network = Some(command.network);
+        options.timeout = command.timeout;
+        options.stdin = command.stdin.clone();
+        options.environment = command.environment.clone();
+        options.environment.extend(
+            git_safe_directory_environment(&command.git_safe_directories)
+                .map_err(HostError::configuration)?,
+        );
+        Ok((argv, options))
+    }
+}
+
+#[cfg(windows)]
+fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
+    use agent_sandbox_core::SandboxHostConfig;
+    use platform::WindowsHostTransport;
+    let transport = match &config.broker {
+        Broker::Service { pipe_name } => WindowsHostTransport::connect_service(pipe_name)?,
+        Broker::Sidecar {
+            broker,
+            trusted_config,
+        } => WindowsHostTransport::connect_sidecar(broker, trusted_config, None)?,
+    };
+    let mut transport = transport.read_only(config.read_only);
+    let folder = config
+        .workspace
+        .to_str()
+        .ok_or_else(|| HostError::configuration("workspace is not valid Unicode"))?;
+    // The broker returns the workspace that contains the folder, or opens the
+    // folder as a new one, and names the policy to run under.
+    let opened = transport.open_workspace(&config.profile, folder, folder)?;
+    let host_config = match &config.broker {
+        Broker::Service { pipe_name } => SandboxHostConfig::service(opened.id, pipe_name.clone()),
+        Broker::Sidecar {
+            broker,
+            trusted_config,
+        } => SandboxHostConfig::sidecar(opened.id, broker, trusted_config),
+    }?;
+    let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
+    Ok((host, PathBuf::from(opened.workspace)))
+}
+
+#[cfg(target_os = "linux")]
+fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
+    use agent_sandbox_core::SandboxHostConfig;
+    use platform::{LinuxHostTransport, LinuxSandboxConfig};
+    let mut locations = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+    if let Some(runner) = &config.runner {
+        locations.runner = runner.clone();
+    }
+    let transport = LinuxHostTransport::open_with(locations, config.workspace.clone())?
+        .read_only(config.read_only);
+    let host_config = SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
+    let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
+    Ok((host, config.workspace.clone()))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn open_platform(_config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
+    Err(HostError::new(
+        HostErrorStage::BrokerUnavailable,
+        "no sandbox backend can run commands on this platform",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_sandbox_core::{
+        HostTransport, ResolvedProfile, SandboxHostConfig, ToolDescriptor, runtime::LauncherKind,
+    };
+    use std::collections::VecDeque;
 
-    #[test]
-    fn frontend_rejects_workload_operations_for_unknown_session() {
-        let backend = UnavailableBackend;
-        let mut frontend = AgentSandbox::new(backend);
-        let error = frontend
-            .poll_event(Uuid::new_v4())
-            .expect_err("unknown session");
-        assert_eq!(error.stage, ErrorStage::Session);
+    /// What the fake backend saw, and the events it will report.
+    #[derive(Default)]
+    struct Seen {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        environment: BTreeMap<String, String>,
+        network: Option<NetworkMode>,
+        timeout: Option<Duration>,
+        events: VecDeque<SandboxEvent>,
+        /// Connections opened.
+        opens: usize,
+        spawns: usize,
+        terminated: usize,
+        /// How long each event read takes.
+        slow_reads: Duration,
     }
 
-    #[derive(Debug)]
-    struct UnavailableBackend;
+    /// A backend whose connection is `broken` fails every request as a
+    /// restarted broker does.
+    #[derive(Default, Clone, Copy)]
+    struct Behavior {
+        /// Fails every request, as a connection to a restarted broker does.
+        broken: bool,
+        /// Breaks right after the broker received a spawn, before its reply.
+        cut_after_spawn: bool,
+        /// Refuses networked sessions with an error that reads like a broken
+        /// connection although the connection is fine.
+        refuse_online: bool,
+    }
 
-    impl SandboxBackend for UnavailableBackend {
-        fn capabilities(&self) -> BackendCapabilities {
-            BackendCapabilities::unavailable(BackendKind::Other, "no backend selected")
+    struct FakeTransport {
+        seen: Arc<Mutex<Seen>>,
+        behavior: Behavior,
+    }
+
+    impl FakeTransport {
+        fn connected(&self) -> Result<(), HostError> {
+            if self.behavior.broken {
+                return Err(HostError::new(
+                    HostErrorStage::Transport,
+                    "the broker closed the connection",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl HostTransport for FakeTransport {
+        fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+            let mut capabilities = BackendCapabilities::unavailable(PLATFORM_BACKEND, "fake");
+            capabilities.protocol_version = contract::host_client::HOST_CLIENT_PROTOCOL_VERSION;
+            Ok(capabilities)
+        }
+        fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+            self.connected()?;
+            Ok(ResolvedProfile {
+                profile: profile.into(),
+                policy_id: profile.into(),
+                policy_hash: "hash".into(),
+                allowed_environment: [
+                    "CI",
+                    "GIT_CONFIG_COUNT",
+                    "GIT_CONFIG_KEY_0",
+                    "GIT_CONFIG_VALUE_0",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                environment_defaults: BTreeMap::new(),
+                runtime_path: Vec::new(),
+            })
+        }
+        fn resolve_tool(&mut self, _: &str, name: &str) -> Result<ToolDescriptor, HostError> {
+            Ok(ToolDescriptor {
+                tool_id: name.into(),
+                command_name: name.into(),
+                absolute_executable: std::env::temp_dir().join(name),
+                version: None,
+                runtime_roots: Vec::new(),
+                policy_compatible: true,
+                prefix_args: Vec::new(),
+                runtime_profile_id: None,
+                launcher_kind: LauncherKind::Direct,
+            })
         }
         fn create_session(
             &mut self,
-            _request: CreateSessionRequest,
-        ) -> Result<Session, SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
+            _: &ResolvedProfile,
+            options: &RunOptions,
+        ) -> Result<SessionId, HostError> {
+            self.connected()?;
+            if self.behavior.refuse_online && options.network == Some(NetworkMode::Unrestricted) {
+                return Err(HostError::new(
+                    HostErrorStage::BrokerUnavailable,
+                    "the broker refused the session",
+                ));
+            }
+            self.seen.lock().unwrap().network = options.network;
+            Ok(SessionId::new_v4())
         }
-        fn spawn(&mut self, _request: SpawnRequest) -> Result<Workload, SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
-        }
-        fn poll_event(&mut self, _session_id: SessionId) -> Result<SandboxEvent, SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
-        }
-        fn write_stdin(
+        fn spawn(
             &mut self,
-            _session_id: SessionId,
-            _bytes: Vec<u8>,
-        ) -> Result<(), SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
+            _: SessionId,
+            _: &ToolDescriptor,
+            argv: &[String],
+            cwd: &Path,
+            environment: &BTreeMap<String, String>,
+            _: bool,
+            timeout: Option<Duration>,
+        ) -> Result<WorkloadId, HostError> {
+            self.connected()?;
+            let mut seen = self.seen.lock().unwrap();
+            seen.spawns += 1;
+            if self.behavior.cut_after_spawn {
+                self.behavior.broken = true;
+                return Err(HostError::new(
+                    HostErrorStage::Transport,
+                    "the pipe broke before the reply",
+                ));
+            }
+            seen.argv = argv.to_vec();
+            seen.cwd = cwd.to_path_buf();
+            seen.environment = environment.clone();
+            seen.timeout = timeout;
+            Ok(WorkloadId::new_v4())
         }
-        fn terminate(&mut self, _session_id: SessionId, _reason: &str) -> Result<(), SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
+        fn read_event(&mut self, _: SessionId) -> Result<SandboxEvent, HostError> {
+            let slow = self.seen.lock().unwrap().slow_reads;
+            std::thread::sleep(slow);
+            Ok(self
+                .seen
+                .lock()
+                .unwrap()
+                .events
+                .pop_front()
+                .unwrap_or(SandboxEvent::NoEvent))
         }
-        fn release_session(&mut self, _session_id: SessionId) -> Result<(), SandboxError> {
-            Err(SandboxError::unsupported(
-                BackendKind::Other,
-                "no backend selected",
-            ))
+        fn write_stdin(&mut self, _: SessionId, _: &[u8]) -> Result<(), HostError> {
+            Ok(())
         }
+        fn close_stdin(&mut self, _: SessionId) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn resize(&mut self, _: SessionId, _: u16, _: u16) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn terminate(&mut self, _: SessionId, _: &str) -> Result<(), HostError> {
+            self.connected()?;
+            self.seen.lock().unwrap().terminated += 1;
+            Ok(())
+        }
+        fn release_session(&mut self, _: SessionId) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn sandbox(events: impl IntoIterator<Item = SandboxEvent>) -> (Sandbox, Arc<Mutex<Seen>>) {
+        sandbox_with(events, |_| Behavior::default())
+    }
+
+    /// A sandbox whose `n`th connection (from 0) is broken when `broken(n)`.
+    fn sandbox_with(
+        events: impl IntoIterator<Item = SandboxEvent>,
+        behavior: impl Fn(usize) -> Behavior + Send + Sync + 'static,
+    ) -> (Sandbox, Arc<Mutex<Seen>>) {
+        let workspace = std::env::temp_dir().join("agent-sandbox-facade-test");
+        let seen = Arc::new(Mutex::new(Seen {
+            events: events.into_iter().collect(),
+            ..Seen::default()
+        }));
+        let shared = Arc::clone(&seen);
+        let sandbox = Sandbox::with_opener(Arc::new(move || {
+            let opened = {
+                let mut seen = shared.lock().unwrap();
+                seen.opens += 1;
+                seen.opens - 1
+            };
+            let transport = FakeTransport {
+                seen: Arc::clone(&shared),
+                behavior: behavior(opened),
+            };
+            let host = SandboxHost::connect_with_transport(
+                SandboxHostConfig::in_process("workspace", &workspace)?,
+                Box::new(transport),
+            )?;
+            Ok((host, workspace.clone()))
+        }))
+        .unwrap();
+        (sandbox, seen)
+    }
+
+    fn exited(code: u32) -> SandboxEvent {
+        SandboxEvent::Exited {
+            workload_id: WorkloadId::nil(),
+            code: Some(code),
+        }
+    }
+
+    #[test]
+    fn a_shell_command_uses_the_default_shell_in_the_workspace_offline() {
+        let (sandbox, seen) = sandbox([exited(0)]);
+        sandbox.output(&Command::shell("echo hi")).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.argv, shell_argv(DEFAULT_SHELL, "echo hi").unwrap());
+        assert_eq!(seen.cwd, sandbox.workspace());
+        assert_eq!(seen.network, Some(NetworkMode::Offline));
+        // Inherited git configuration is always reset.
+        assert_eq!(seen.environment["GIT_CONFIG_COUNT"], "0");
+    }
+
+    #[test]
+    fn a_command_carries_its_folder_environment_timeout_and_git_trust() {
+        let (sandbox, seen) = sandbox([exited(0)]);
+        let repo = sandbox.workspace().to_string_lossy().into_owned();
+        let command = Command::new(["git", "status"])
+            .cwd("src")
+            .env("CI", "1")
+            .network(NetworkMode::Unrestricted)
+            .timeout(Duration::from_secs(5))
+            .git_safe_directories([repo.clone()]);
+        sandbox.output(&command).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.argv, ["git", "status"]);
+        assert_eq!(seen.cwd, sandbox.workspace().join("src"));
+        assert_eq!(seen.environment["CI"], "1");
+        assert_eq!(seen.environment["GIT_CONFIG_VALUE_0"], repo);
+        assert_eq!(seen.network, Some(NetworkMode::Unrestricted));
+        assert_eq!(seen.timeout, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn output_collects_both_streams_and_the_exit_code() {
+        let (sandbox, _) = sandbox([
+            SandboxEvent::Stdout {
+                workload_id: WorkloadId::nil(),
+                bytes: b"out ".to_vec(),
+            },
+            SandboxEvent::NoEvent,
+            SandboxEvent::Stderr {
+                workload_id: WorkloadId::nil(),
+                bytes: b"err".to_vec(),
+            },
+            SandboxEvent::Stdout {
+                workload_id: WorkloadId::nil(),
+                bytes: b"more".to_vec(),
+            },
+            exited(3),
+        ]);
+        let output = sandbox.output(&Command::new(["tool"])).unwrap();
+        assert_eq!(output.stdout, b"out more");
+        assert_eq!(output.stderr, b"err");
+        assert_eq!(output.code, Some(3));
+    }
+
+    #[test]
+    fn a_failed_workload_is_an_error() {
+        let (sandbox, _) = sandbox([SandboxEvent::Failed {
+            workload_id: WorkloadId::nil(),
+            error: SandboxError::unsupported(PLATFORM_BACKEND, "no such tool"),
+        }]);
+        let error = sandbox.output(&Command::new(["tool"])).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
+        assert_eq!(error.message, "no such tool");
+    }
+
+    #[test]
+    fn invalid_requests_fail_before_anything_runs() {
+        let (sandbox, seen) = sandbox([exited(0)]);
+        let too_many = Command::new(["git"]).git_safe_directories(["a", "b", "c"]);
+        assert_eq!(
+            sandbox.run(&too_many).unwrap_err().stage,
+            HostErrorStage::Configuration
+        );
+        assert_eq!(
+            sandbox
+                .run(&Command::shell_with("", "x"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Configuration
+        );
+        assert!(seen.lock().unwrap().argv.is_empty());
+    }
+
+    #[test]
+    fn opening_needs_an_absolute_workspace_and_fails_closed() {
+        let error = Sandbox::open(SandboxConfig::new("relative")).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Configuration);
+        // No broker answers on this pipe, and the Linux runner is missing:
+        // opening fails on every platform instead of running unsandboxed.
+        let config = SandboxConfig::new(std::env::temp_dir())
+            .broker_pipe(format!(
+                r"\\.\pipe\agent-sandbox-absent-{}",
+                std::process::id()
+            ))
+            .runner(std::env::temp_dir().join("absent-linux-sandbox-runner"));
+        assert!(Sandbox::open(config).is_err());
+    }
+
+    #[test]
+    fn a_connection_that_broke_while_idle_is_opened_again_once() {
+        let (sandbox, seen) = sandbox_with([exited(0)], |opened| Behavior {
+            broken: opened == 0,
+            ..Behavior::default()
+        });
+        let output = sandbox.output(&Command::new(["tool"])).unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(seen.lock().unwrap().opens, 2);
+        // The new connection serves the next command without opening again.
+        seen.lock().unwrap().events.push_back(exited(0));
+        sandbox.output(&Command::new(["tool"])).unwrap();
+        assert_eq!(seen.lock().unwrap().opens, 2);
+    }
+
+    #[test]
+    fn a_connection_that_stays_broken_fails_after_one_more_try() {
+        let (sandbox, seen) = sandbox_with([exited(0)], |_| Behavior {
+            broken: true,
+            ..Behavior::default()
+        });
+        let error = sandbox.run(&Command::new(["tool"])).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Transport);
+        assert_eq!(seen.lock().unwrap().opens, 2);
+    }
+
+    #[test]
+    fn a_closed_sandbox_is_not_opened_again() {
+        let (sandbox, seen) = sandbox([exited(0)]);
+        sandbox.close().unwrap();
+        assert_eq!(
+            sandbox.run(&Command::new(["tool"])).unwrap_err().stage,
+            HostErrorStage::Transport
+        );
+        assert_eq!(seen.lock().unwrap().opens, 1);
+    }
+
+    #[test]
+    fn a_refused_command_is_not_a_broken_connection() {
+        let (sandbox, seen) = sandbox([exited(0)]);
+        let command = Command::new(["tool"]).env("NOT_ALLOWED", "x");
+        assert_eq!(
+            sandbox.run(&command).unwrap_err().stage,
+            HostErrorStage::PolicyDenied
+        );
+        assert_eq!(seen.lock().unwrap().opens, 1);
+    }
+
+    #[test]
+    fn a_command_whose_spawn_reply_was_lost_is_not_sent_again() {
+        let (sandbox, seen) = sandbox_with([exited(0)], |opened| Behavior {
+            cut_after_spawn: opened == 0,
+            ..Behavior::default()
+        });
+        let error = sandbox.run(&Command::new(["tool"])).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
+        // The broker may have started it, so it is not sent on a new
+        // connection.
+        assert_eq!(seen.lock().unwrap().spawns, 1);
+        assert_eq!(seen.lock().unwrap().opens, 1);
+        // The next command finds the connection broken before sending
+        // anything, so it reconnects and runs.
+        assert_eq!(
+            sandbox.output(&Command::new(["tool"])).unwrap().code,
+            Some(0)
+        );
+        assert_eq!(seen.lock().unwrap().opens, 2);
+        assert_eq!(seen.lock().unwrap().spawns, 2);
+    }
+
+    #[test]
+    fn reconnecting_leaves_a_workload_on_the_old_connection_running() {
+        let (sandbox, seen) = sandbox_with([], |opened| Behavior {
+            refuse_online: opened == 0,
+            ..Behavior::default()
+        });
+        let mut offline = sandbox.run(&Command::new(["server"])).unwrap();
+        // This refusal reads like a broken connection, so the sandbox opens
+        // a new one; the offline command on the first must keep running.
+        let online = sandbox
+            .run(&Command::new(["fetch"]).network(NetworkMode::Unrestricted))
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().opens, 2);
+        assert_eq!(seen.lock().unwrap().terminated, 0);
+        offline.write_stdin(b"still here").unwrap();
+        // Each handle still ends its own workload when dropped.
+        drop(online);
+        drop(offline);
+        assert_eq!(seen.lock().unwrap().terminated, 2);
+    }
+
+    #[test]
+    fn a_failure_the_backend_reports_after_the_timeout_is_a_timeout() {
+        let failed = SandboxEvent::Failed {
+            workload_id: WorkloadId::nil(),
+            error: SandboxError::unsupported(PLATFORM_BACKEND, "runner timeout"),
+        };
+        let (sandbox, seen) = sandbox([failed]);
+        // The host checks the timeout before each read; the read that brings
+        // the backend's failure ends after the timeout.
+        seen.lock().unwrap().slow_reads = Duration::from_millis(50);
+        let command = Command::new(["tool"]).timeout(Duration::from_millis(20));
+        let error = sandbox.output(&command).unwrap_err();
+        assert_eq!(error.stage, HostErrorStage::Timeout);
+        assert_eq!(error.message, "runner timeout");
     }
 }

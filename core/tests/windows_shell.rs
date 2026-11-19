@@ -1,7 +1,7 @@
 //! Executes the shared argv-to-shell boundary with real Windows processes.
 #![cfg(windows)]
 
-use agent_sandbox::{LauncherKind, runtime::windows_command_shell};
+use agent_sandbox_core::{LauncherKind, runtime::windows_command_shell};
 use std::{path::PathBuf, process::Command};
 
 fn run(command: &[String], path: Option<&str>) -> std::process::Output {

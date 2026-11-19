@@ -13,8 +13,8 @@ use std::io::Read;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 
-use agent_sandbox::capability::CapabilityBindings;
-use agent_sandbox::windows_backend::{
+use windows_agent_sandbox::capability::CapabilityBindings;
+use windows_agent_sandbox::windows_backend::{
     JobLimits, OwnedHandle, ProcessSpec, RestrictedToken, RestrictedTokenSpec, SpawnedProcess,
     ensure_parent_delete_guard, ensure_persistent_workspace_grant, parent_delete_guard_is_current,
     session_restricting_sids, workspace_grant_is_current,

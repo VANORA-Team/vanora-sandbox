@@ -1,7 +1,7 @@
 //! Native desktop security tests; no desktop is displayed or switched.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
-use agent_sandbox::windows_backend::{OwnedHandle, PrivateDesktop};
+use windows_agent_sandbox::windows_backend::{OwnedHandle, PrivateDesktop};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -59,13 +59,13 @@ fn case_grant_and_restore() {
     assert!(desktop.participant_descriptor().unwrap().is_none());
 }
 
-use agent_sandbox::windows_backend::{
-    AppContainerProcessSpec, AppContainerProfile, JobLimits, ProcessSpec, RestrictedToken,
-    RestrictedTokenSpec, SpawnedProcess, apply_read_root,
-};
 use std::io::Read;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
+use windows_agent_sandbox::windows_backend::{
+    AppContainerProcessSpec, AppContainerProfile, JobLimits, ProcessSpec, RestrictedToken,
+    RestrictedTokenSpec, SpawnedProcess, apply_read_root,
+};
 struct Fixture(PathBuf, bool);
 impl Fixture {
     fn compile() -> Self {
@@ -139,7 +139,8 @@ fn run_native_probe(app_container: bool) -> (&'static str, u32) {
     };
     let mut process = if app_container {
         let source =
-            agent_sandbox::windows_backend::AppContainerToken::from_current_process().unwrap();
+            windows_agent_sandbox::windows_backend::AppContainerToken::from_current_process()
+                .unwrap();
         SpawnedProcess::spawn_app_container(&source, &spec).unwrap()
     } else {
         SpawnedProcess::spawn(&token, &spec).unwrap()
@@ -217,7 +218,7 @@ fn case_recovery() {
     }
 }
 
-fn create_test_desktop(name: &str) -> Result<PrivateDesktop, agent_sandbox::SandboxError> {
+fn create_test_desktop(name: &str) -> Result<PrivateDesktop, windows_agent_sandbox::SandboxError> {
     if std::env::var("SANDBOX_DESKTOP_CHILD_MODE").as_deref() == Ok("anonymous") {
         PrivateDesktop::create_for_current_logon(name)
     } else {
@@ -355,7 +356,8 @@ fn execute_case(case: &str) {
     let process =
         unsafe { OwnedHandle::from_raw(info.hProcess, "CreateProcessWithLogonW").unwrap() };
     let thread = unsafe { OwnedHandle::from_raw(info.hThread, "CreateProcessWithLogonW").unwrap() };
-    let job = agent_sandbox::windows_backend::JobObject::create(JobLimits::default()).unwrap();
+    let job =
+        windows_agent_sandbox::windows_backend::JobObject::create(JobLimits::default()).unwrap();
     job.assign(&process).unwrap();
     assert_ne!(unsafe { ResumeThread(thread.raw()) }, u32::MAX);
     let wait = unsafe { WaitForSingleObject(process.raw(), 20000) };

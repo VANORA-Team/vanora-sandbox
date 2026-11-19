@@ -6,12 +6,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use agent_sandbox::api::{Environment, SpawnRequest};
-use agent_sandbox::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
-use agent_sandbox::windows_backend::{
+use uuid::Uuid;
+use windows_agent_sandbox::api::{Environment, SpawnRequest};
+use windows_agent_sandbox::ipc::{IpcEventValidator, IpcFrame, IpcMessage};
+use windows_agent_sandbox::windows_backend::{
     JobLimits, JobObject, NamedPipeServer, NamedPipeSpec, OwnedHandle,
 };
-use uuid::Uuid;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -382,8 +382,8 @@ fn conpty_input_close_and_timeout_release_console() {
 
 #[test]
 fn required_compatibility_cases_run_through_pipe_and_conpty() {
-    use agent_sandbox::compatibility::compatibility_matrix;
     use serde_json::json;
+    use windows_agent_sandbox::compatibility::compatibility_matrix;
     let mut runner = Runner::new(1024 * 1024, 15_000);
     let mut results = Vec::new();
     let mut failures = Vec::new();

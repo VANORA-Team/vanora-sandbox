@@ -4,12 +4,12 @@
 //! authenticated control-pipe messages.  Token, ACL, WFP, desktop and runner
 //! authority remain in the broker/service.
 
-use agent_sandbox_frontend::SpawnContext;
-use agent_sandbox_frontend::host_client::{
+use agent_sandbox_core::SpawnContext;
+use agent_sandbox_core::host_client::{
     HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, SandboxHost,
     SandboxHostConfig, ToolDescriptor,
 };
-use agent_sandbox_frontend::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
+use agent_sandbox_core::{BackendCapabilities, SandboxEvent, SessionId, WorkloadId};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -162,21 +162,21 @@ impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
 impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T> {
     fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
         Ok(BackendCapabilities {
-            backend: agent_sandbox_frontend::BackendKind::Windows,
-            enforcement: agent_sandbox_frontend::Enforcement::Strong,
+            backend: agent_sandbox_core::BackendKind::Windows,
+            enforcement: agent_sandbox_core::Enforcement::Strong,
             capabilities: vec![
-                agent_sandbox_frontend::Capability::FilesystemWriteIsolation,
-                agent_sandbox_frontend::Capability::ReadIsolation,
-                agent_sandbox_frontend::Capability::NetworkIsolation,
-                agent_sandbox_frontend::Capability::ProcessTreeIsolation,
-                agent_sandbox_frontend::Capability::InteractiveDesktop,
-                agent_sandbox_frontend::Capability::Pseudoconsole,
-                agent_sandbox_frontend::Capability::AuthenticatedControl,
-                agent_sandbox_frontend::Capability::CrashRecovery,
+                agent_sandbox_core::Capability::FilesystemWriteIsolation,
+                agent_sandbox_core::Capability::ReadIsolation,
+                agent_sandbox_core::Capability::NetworkIsolation,
+                agent_sandbox_core::Capability::ProcessTreeIsolation,
+                agent_sandbox_core::Capability::InteractiveDesktop,
+                agent_sandbox_core::Capability::Pseudoconsole,
+                agent_sandbox_core::Capability::AuthenticatedControl,
+                agent_sandbox_core::Capability::CrashRecovery,
             ],
             limitations: vec![],
-            protocol_version: agent_sandbox_frontend::host_client::HOST_CLIENT_PROTOCOL_VERSION,
-            security: agent_sandbox_frontend::SecurityModel::unavailable(
+            protocol_version: agent_sandbox_core::host_client::HOST_CLIENT_PROTOCOL_VERSION,
+            security: agent_sandbox_core::SecurityModel::unavailable(
                 "broker supplied security details are intentionally opaque",
             ),
         })
@@ -318,7 +318,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 timeout_ms: None,
                 offline: matches!(
                     options.network,
-                    Some(agent_sandbox_frontend::NetworkMode::Offline)
+                    Some(agent_sandbox_core::NetworkMode::Offline)
                 ),
                 disable_local_binding: false,
                 read_roots: None,
@@ -540,10 +540,10 @@ impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
                 self.active.remove(&session_id);
                 SandboxEvent::Failed {
                     workload_id,
-                    error: agent_sandbox_frontend::SandboxError {
-                        stage: agent_sandbox_frontend::ErrorStage::Workload,
+                    error: agent_sandbox_core::SandboxError {
+                        stage: agent_sandbox_core::ErrorStage::Workload,
                         message: error.message,
-                        backend: Some(agent_sandbox_frontend::BackendKind::Windows),
+                        backend: Some(agent_sandbox_core::BackendKind::Windows),
                         retryable: false,
                     },
                 }

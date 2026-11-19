@@ -1,6 +1,6 @@
 //! Real process-instance recovery checks against children owned by this test.
 #![cfg(windows)]
-use agent_sandbox::windows_backend::{
+use windows_agent_sandbox::windows_backend::{
     JobLimits, ProcessSpec, SpawnedProcess, reap_recorded_process,
 };
 fn sleeper() -> SpawnedProcess {
@@ -113,9 +113,9 @@ fn suspended_launch_has_no_user_side_effect_until_resumed() {
 
 #[test]
 fn job_quiescence_waits_for_descendants_after_root_has_exited() {
-    use agent_sandbox::windows_backend::OwnedHandle;
     use std::io::{BufRead, BufReader};
     use std::os::windows::io::FromRawHandle;
+    use windows_agent_sandbox::windows_backend::OwnedHandle;
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,

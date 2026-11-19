@@ -9,16 +9,16 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_sandbox::api::{Backend, Enforcement, Session, SessionId};
-use agent_sandbox::capability::CapabilitySet;
-use agent_sandbox::control::{
+use uuid::Uuid;
+use windows_agent_sandbox::api::{Backend, Enforcement, Session, SessionId};
+use windows_agent_sandbox::capability::CapabilitySet;
+use windows_agent_sandbox::control::{
     ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply, ControlReplyFrame,
 };
-use agent_sandbox::error::SandboxError;
-use agent_sandbox::policy_catalog::{PolicyReference, SessionConstraints};
-use agent_sandbox::service_host::{ControlDispatch, ServiceControlListener};
-use agent_sandbox::windows_backend::{ControlPipeServer, OwnedHandle};
-use uuid::Uuid;
+use windows_agent_sandbox::error::SandboxError;
+use windows_agent_sandbox::policy_catalog::{PolicyReference, SessionConstraints};
+use windows_agent_sandbox::service_host::{ControlDispatch, ServiceControlListener};
+use windows_agent_sandbox::windows_backend::{ControlPipeServer, OwnedHandle};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};

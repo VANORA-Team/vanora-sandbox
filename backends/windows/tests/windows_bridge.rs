@@ -14,18 +14,21 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use agent_sandbox::api::{Backend, Enforcement, Session};
-use agent_sandbox::capability::CapabilitySet;
-use agent_sandbox::control::{
+use uuid::Uuid;
+use windows_agent_sandbox::api::{Backend, Enforcement, Session};
+use windows_agent_sandbox::capability::CapabilitySet;
+use windows_agent_sandbox::control::{
     CONTROL_PROTOCOL_VERSION, ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply,
     FEATURE_READ_ONLY,
 };
-use agent_sandbox::error::SandboxError;
-use agent_sandbox::ipc::{IpcFrame, IpcMessage};
-use agent_sandbox::policy_catalog::{PolicyDescriptor, RegisteredTool, SessionConstraints};
-use agent_sandbox::service_host::ServiceControlListener;
-use agent_sandbox::windows_backend::{ControlPipeServer, OwnedHandle};
-use uuid::Uuid;
+use windows_agent_sandbox::error::SandboxError;
+use windows_agent_sandbox::ipc::{IpcFrame, IpcMessage};
+use windows_agent_sandbox::policy::normalize_windows_path;
+use windows_agent_sandbox::policy_catalog::{
+    PolicyDescriptor, RegisteredTool, SessionConstraints, WorkspaceDescriptor,
+};
+use windows_agent_sandbox::service_host::ServiceControlListener;
+use windows_agent_sandbox::windows_backend::{ControlPipeServer, OwnedHandle};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -138,6 +141,16 @@ impl FakeBroker {
                             hash: "a".repeat(64),
                         }])
                     }
+                    // The pipe turns `OpenWorkspace` into `CheckedWorkspace`.
+                    // Every folder is its own workspace under the one policy,
+                    // named normalized as the real broker names it.
+                    ControlMessage::CheckedWorkspace { cwd, .. } => {
+                        ControlReply::Workspace(WorkspaceDescriptor {
+                            id: "workspace".into(),
+                            hash: "a".repeat(64),
+                            workspace: normalize_windows_path(&cwd)?,
+                        })
+                    }
                     ControlMessage::ListTools { .. } => ControlReply::Tools(vec![]),
                     ControlMessage::ResolveTool { command_name, .. } => {
                         ControlReply::Tool(RegisteredTool {
@@ -149,7 +162,7 @@ impl FakeBroker {
                             policy_compatible: true,
                             prefix_args: vec![],
                             runtime_profile_id: None,
-                            launcher_kind: agent_sandbox_frontend::LauncherKind::Direct,
+                            launcher_kind: agent_sandbox_core::LauncherKind::Direct,
                         })
                     }
                     ControlMessage::CreateSession { constraints, .. } => {

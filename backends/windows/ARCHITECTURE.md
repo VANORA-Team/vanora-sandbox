@@ -802,8 +802,8 @@ The full history of measurements is in [ROADMAP.md](ROADMAP.md).
 | Topic | Files |
 | --- | --- |
 | Bridge | [`src/bin/sandbox-bridge.rs`](src/bin/sandbox-bridge.rs) |
-| Host client and the Windows adapter | [`../../src/host_client.rs`](../../src/host_client.rs), [`src/host_client.rs`](src/host_client.rs) |
-| Command environment | [`../../src/environment.rs`](../../src/environment.rs) |
+| Host client and the Windows adapter | [`../../core/src/host_client.rs`](../../core/src/host_client.rs), [`src/host_client.rs`](src/host_client.rs) |
+| Command environment | [`../../core/src/environment.rs`](../../core/src/environment.rs) |
 | Control protocol | [`src/control.rs`](src/control.rs) |
 | Service host and SCM | [`src/service_host.rs`](src/service_host.rs), [`src/service_state.rs`](src/service_state.rs), [`src/service_diagnostics.rs`](src/service_diagnostics.rs) |
 | Service application | [`src/windows_backend/service_application.rs`](src/windows_backend/service_application.rs) |

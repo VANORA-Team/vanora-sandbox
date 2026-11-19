@@ -9,18 +9,20 @@ fn main() {
         .get(1)
         .is_some_and(|role| role == "--profile-guardian")
     {
-        if let Err(error) = agent_sandbox::windows_backend::run_profile_guardian(&role_args[2..]) {
+        if let Err(error) =
+            windows_agent_sandbox::windows_backend::run_profile_guardian(&role_args[2..])
+        {
             eprintln!(
                 "sandbox-broker profile guardian: {:?}",
-                agent_sandbox::service_diagnostics::FailureSummary::from(&error)
+                windows_agent_sandbox::service_diagnostics::FailureSummary::from(&error)
             );
             std::process::exit(78);
         }
         return;
     }
     if std::env::args().any(|argument| argument == "--print-compatibility-matrix") {
-        let matrix = agent_sandbox::compatibility::compatibility_matrix();
-        agent_sandbox::compatibility::validate_matrix(&matrix)
+        let matrix = windows_agent_sandbox::compatibility::compatibility_matrix();
+        windows_agent_sandbox::compatibility::validate_matrix(&matrix)
             .expect("built-in compatibility matrix must be valid");
         println!(
             "{}",
@@ -28,13 +30,13 @@ fn main() {
         );
         return;
     }
-    use agent_sandbox::service_config::ProvisioningConfig;
-    use agent_sandbox::service_host::{
+    use std::path::PathBuf;
+    use windows_agent_sandbox::service_config::ProvisioningConfig;
+    use windows_agent_sandbox::service_host::{
         DEFAULT_SERVICE_NAME, ServiceHostConfig, install_service, run_service, uninstall_service,
         validate_service_name,
     };
-    use agent_sandbox::windows_backend::ProvisionedServiceApplication;
-    use std::path::PathBuf;
+    use windows_agent_sandbox::windows_backend::ProvisionedServiceApplication;
 
     let args = std::env::args().collect::<Vec<_>>();
     if args.iter().any(|argument| argument == "--sidecar") {
@@ -57,7 +59,7 @@ fn main() {
                 eprintln!("sandbox-broker: --sidecar requires a numeric --parent-pid");
                 std::process::exit(78);
             });
-        if let Err(error) = agent_sandbox::service_host::run_sidecar(
+        if let Err(error) = windows_agent_sandbox::service_host::run_sidecar(
             std::path::Path::new(&config),
             &pipe,
             parent_pid,
@@ -109,7 +111,7 @@ fn main() {
                 std::process::exit(78);
             }
         };
-        let registry = match agent_sandbox::recovery::RecoveryRegistry::load_trusted(
+        let registry = match windows_agent_sandbox::recovery::RecoveryRegistry::load_trusted(
             &config.recovery_registry,
         ) {
             Ok(registry) => registry,
@@ -136,15 +138,16 @@ fn main() {
                 std::process::exit(78);
             }
         };
-        let registry = match agent_sandbox::capability_registry::CapabilityRegistry::load_trusted(
-            &config.capability_registry,
-        ) {
-            Ok(registry) => registry,
-            Err(error) => {
-                eprintln!("sandbox-broker capability audit: {error}");
-                std::process::exit(78);
-            }
-        };
+        let registry =
+            match windows_agent_sandbox::capability_registry::CapabilityRegistry::load_trusted(
+                &config.capability_registry,
+            ) {
+                Ok(registry) => registry,
+                Err(error) => {
+                    eprintln!("sandbox-broker capability audit: {error}");
+                    std::process::exit(78);
+                }
+            };
         println!(
             "{}",
             serde_json::to_string_pretty(&registry.audit_summary()).expect("serialize audit")
@@ -163,9 +166,9 @@ fn main() {
                 std::process::exit(78);
             }
         };
-        let matrix = agent_sandbox::compatibility::compatibility_matrix();
+        let matrix = windows_agent_sandbox::compatibility::compatibility_matrix();
         let mxc_status = if config.read_isolation_backend
-            == agent_sandbox::read_isolation::ReadIsolationBackendKind::Mxc
+            == windows_agent_sandbox::read_isolation::ReadIsolationBackendKind::Mxc
         {
             "required-and-unavailable-fail-closed"
         } else {
@@ -179,8 +182,8 @@ fn main() {
         let posture = serde_json::json!({
             "schema_version": 1,
             "runtime_version": config.runtime_version,
-            "control_protocol_version": agent_sandbox::control::CONTROL_PROTOCOL_VERSION,
-            "runner_protocol_version": agent_sandbox::ipc::PROTOCOL_VERSION,
+            "control_protocol_version": windows_agent_sandbox::control::CONTROL_PROTOCOL_VERSION,
+            "runner_protocol_version": windows_agent_sandbox::ipc::PROTOCOL_VERSION,
             "read_isolation_backend": config.read_isolation_backend.as_str(),
             "app_container_less_privileged": config.app_container_less_privileged,
             "lpac_runtime_root_count": config.lpac_runtime_roots.len(),
@@ -244,10 +247,10 @@ fn main() {
     }
     if args.iter().any(|argument| argument == "--service") {
         let config_path = argument("--config").unwrap_or_else(default_config);
-        use agent_sandbox::service_diagnostics::{
+        use windows_agent_sandbox::service_diagnostics::{
             FailureSummary, ServiceDiagnostics, ServiceEvent,
         };
-        use agent_sandbox::service_state::ServiceLifecycle;
+        use windows_agent_sandbox::service_state::ServiceLifecycle;
         let bootstrap = match ServiceDiagnostics::bootstrap(&config_path) {
             Ok(diagnostics) => diagnostics,
             Err(error) => {
@@ -315,8 +318,8 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     if std::env::args().any(|argument| argument == "--print-compatibility-matrix") {
-        let matrix = agent_sandbox::compatibility::compatibility_matrix();
-        agent_sandbox::compatibility::validate_matrix(&matrix)
+        let matrix = windows_agent_sandbox::compatibility::compatibility_matrix();
+        windows_agent_sandbox::compatibility::validate_matrix(&matrix)
             .expect("built-in compatibility matrix must be valid");
         println!(
             "{}",

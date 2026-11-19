@@ -2,7 +2,7 @@
 //! metadata checks use an unassigned SID and clean their unique namespace.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
-use agent_sandbox::windows_backend::NetFwBackend;
+use windows_agent_sandbox::windows_backend::NetFwBackend;
 #[test]
 fn firewall_rule_enumerator_reads_a_fresh_broker_group() {
     let backend = NetFwBackend::new(format!(
@@ -28,7 +28,7 @@ fn elevated() -> bool {
         0
     );
     let token = unsafe {
-        agent_sandbox::windows_backend::OwnedHandle::from_raw(raw, "OpenProcessToken(test)")
+        windows_agent_sandbox::windows_backend::OwnedHandle::from_raw(raw, "OpenProcessToken(test)")
             .unwrap()
     };
     let mut value = 0u32;
@@ -49,9 +49,10 @@ fn elevated() -> bool {
 }
 #[test]
 fn wfp_layer_schema_or_explicit_privilege_gate_is_recorded() {
-    let result = agent_sandbox::windows_backend::WfpBackend::new("AgentSandbox-schema-test")
-        .unwrap()
-        .inspect_layers();
+    let result =
+        windows_agent_sandbox::windows_backend::WfpBackend::new("AgentSandbox-schema-test")
+            .unwrap()
+            .inspect_layers();
     let report = match result {
         Ok(facts) => {
             assert_eq!(facts.len(), 6);
@@ -75,7 +76,7 @@ fn wfp_layer_schema_or_explicit_privilege_gate_is_recorded() {
 }
 #[test]
 fn detached_rule_uses_sddl_and_rejects_invalid_address_or_port_combinations() {
-    use agent_sandbox::firewall::{FirewallAction, FirewallDirection, FirewallRuleSpec};
+    use windows_agent_sandbox::firewall::{FirewallAction, FirewallDirection, FirewallRuleSpec};
     let backend = NetFwBackend::new("AgentSandbox-detached-test").unwrap();
     let rule = FirewallRuleSpec {
         name: "AgentSandbox-detached".into(),
@@ -98,8 +99,8 @@ fn detached_rule_uses_sddl_and_rejects_invalid_address_or_port_combinations() {
 }
 #[test]
 fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
-    use agent_sandbox::firewall::{FirewallBackend, FirewallPlan};
-    use agent_sandbox::policy::{
+    use windows_agent_sandbox::firewall::{FirewallBackend, FirewallPlan};
+    use windows_agent_sandbox::policy::{
         EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy,
     };
     let random = uuid::Uuid::new_v4().as_u128();
@@ -135,9 +136,9 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
     let stale_sid = format!("{}-2147483646", sid.rsplit_once('-').unwrap().0);
     let stale_plan = FirewallPlan::from_policy(&policy, &stale_sid).unwrap();
     let group = format!("AgentSandbox-native-test-{}", uuid::Uuid::new_v4());
-    let backend = agent_sandbox::windows_backend::WfpBackend::new(&group).unwrap();
+    let backend = windows_agent_sandbox::windows_backend::WfpBackend::new(&group).unwrap();
     let foreign_group = format!("{group}-foreign");
-    let foreign = agent_sandbox::windows_backend::WfpBackend::new(&foreign_group).unwrap();
+    let foreign = windows_agent_sandbox::windows_backend::WfpBackend::new(&foreign_group).unwrap();
     let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(std::path::Path::parent)
@@ -152,13 +153,14 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
                 let namespace = previous["namespace"].as_str().unwrap();
                 let suffix = namespace.strip_prefix("AgentSandbox-native-test-").unwrap();
                 uuid::Uuid::parse_str(suffix).unwrap();
-                let old = agent_sandbox::windows_backend::WfpBackend::new(namespace).unwrap();
+                let old =
+                    windows_agent_sandbox::windows_backend::WfpBackend::new(namespace).unwrap();
                 old.reconcile_stale(&Default::default()).unwrap();
                 old.cleanup_empty_namespace().unwrap();
                 if let Some(other) = previous["foreign_namespace"].as_str() {
                     assert_eq!(other, format!("{namespace}-foreign"));
                     let old_foreign =
-                        agent_sandbox::windows_backend::WfpBackend::new(other).unwrap();
+                        windows_agent_sandbox::windows_backend::WfpBackend::new(other).unwrap();
                     old_foreign.reconcile_stale(&Default::default()).unwrap();
                     old_foreign.cleanup_empty_namespace().unwrap();
                 }
@@ -176,7 +178,7 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
             // Closing the original engine/backend is not a revocation. A new
             // backend must observe both persistent policies and preserve the
             // independent provider's objects during stale reconciliation.
-            let restarted = agent_sandbox::windows_backend::WfpBackend::new(&group)?;
+            let restarted = windows_agent_sandbox::windows_backend::WfpBackend::new(&group)?;
             restarted.verify(&plan)?;
             restarted.verify(&stale_plan)?;
             let report = restarted.reconcile_stale(&std::collections::BTreeSet::from([plan
@@ -185,8 +187,8 @@ fn wfp_persistent_metadata_roundtrip_uses_an_unassigned_sid() {
             if report.removed_rule_names.len() != stale_plan.filters()?.len() + 1
                 || restarted.verify(&stale_plan).is_ok()
             {
-                return Err(agent_sandbox::error::SandboxError::new(
-                    agent_sandbox::error::ErrorStage::Firewall,
+                return Err(windows_agent_sandbox::error::SandboxError::new(
+                    windows_agent_sandbox::error::ErrorStage::Firewall,
                     "WFP metadata test",
                     "stale policy was not fully removed",
                 ));

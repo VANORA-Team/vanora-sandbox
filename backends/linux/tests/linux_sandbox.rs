@@ -4,7 +4,7 @@
 //! kernel refuses them, as in some containers.
 #![cfg(target_os = "linux")]
 
-use agent_sandbox_frontend::{
+use agent_sandbox_core::{
     CreateSessionRequest, NetworkMode, NetworkPolicy, Policy, PolicySource, ProcessLimits,
     SandboxBackend, SandboxEvent, SessionConstraints, SpawnRequest,
 };
@@ -557,10 +557,7 @@ fn the_portable_backend_runs_an_inline_policy() {
     ResolvedPolicy::resolve(&LinuxPolicyConfig::default(), &fixture.workspace, &host).unwrap();
     let mut backend = LinuxBackend::new(fixture.config.clone());
     let capabilities = backend.capabilities();
-    assert_eq!(
-        capabilities.backend,
-        agent_sandbox_frontend::BackendKind::Linux
-    );
+    assert_eq!(capabilities.backend, agent_sandbox_core::BackendKind::Linux);
     let session = backend
         .create_session(CreateSessionRequest {
             agent_id: "test".into(),
@@ -589,7 +586,7 @@ fn the_portable_backend_runs_an_inline_policy() {
             },
         })
         .unwrap();
-    assert_eq!(session.backend, agent_sandbox_frontend::BackendKind::Linux);
+    assert_eq!(session.backend, agent_sandbox_core::BackendKind::Linux);
     let refused = backend.spawn(SpawnRequest {
         session_id: session.session_id,
         argv: vec!["bash".into(), "-c".into(), "true".into()],
