@@ -14,6 +14,7 @@ pub mod capability_registry;
 pub mod compatibility;
 pub mod control;
 pub mod coordinator;
+pub mod entry;
 pub mod error;
 pub mod firewall;
 #[cfg(windows)]

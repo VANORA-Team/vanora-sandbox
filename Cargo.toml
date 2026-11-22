@@ -36,6 +36,15 @@ path = "src/bin/agent-sandbox.rs"
 agent-sandbox-core.workspace = true
 serde_json = "1.0"
 
+# Entry points of the sandbox's own executables, for a host that ships them
+# next to its own (`agent_sandbox::programs`). Enable each one only for its
+# platform, from a `[target.'cfg(...)'.dependencies]` entry: a host binary
+# with `required-features = ["agent-sandbox/windows-programs"]` is then built
+# on Windows alone, and one requiring `linux-programs` on Linux alone.
+[features]
+windows-programs = []
+linux-programs = []
+
 [target.'cfg(windows)'.dependencies]
 windows-agent-sandbox.workspace = true
 

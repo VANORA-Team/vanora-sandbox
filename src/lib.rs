@@ -66,6 +66,32 @@ pub use linux_agent_sandbox as platform;
 #[cfg(target_os = "macos")]
 pub use macos_agent_sandbox as platform;
 
+/// The entry points of the sandbox's own executables, for a host that ships
+/// them next to its own, built from this crate so their protocols match the
+/// client it links. Each `main` is a whole program:
+///
+/// - Windows, feature `windows-programs`: [`broker`](programs::broker) (the
+///   service), [`runner`](programs::runner) (one per workload, as the sandbox
+///   account) and [`provisioner`](programs::provisioner) (install, upgrade,
+///   removal and tool-root grants).
+/// - Linux, feature `linux-programs`: [`runner`](programs::runner), the
+///   `linux-sandbox-runner` that builds each command's namespaces.
+///
+/// A host enables each feature only for its platform, from a
+/// `[target.'cfg(...)'.dependencies]` entry, and marks the binary that calls
+/// it with `required-features`, so no platform builds another's programs.
+#[cfg(any(
+    all(windows, feature = "windows-programs"),
+    all(target_os = "linux", feature = "linux-programs")
+))]
+pub mod programs {
+    #[cfg(all(windows, feature = "windows-programs"))]
+    pub use windows_agent_sandbox::entry::{broker, provisioner, runner};
+
+    #[cfg(all(target_os = "linux", feature = "linux-programs"))]
+    pub use linux_agent_sandbox::runner;
+}
+
 /// The backend this build links.
 pub const PLATFORM_BACKEND: BackendKind = if cfg!(windows) {
     BackendKind::Windows
