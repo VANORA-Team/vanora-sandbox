@@ -136,6 +136,17 @@ impl<T> WindowsHostTransport<T> {
 }
 
 impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
+    /// Whether both this client and the connected broker support read-only sessions.
+    pub fn supports_read_only(&self) -> bool {
+        use crate::control::{CONTROL_FEATURES, FEATURE_READ_ONLY};
+        CONTROL_FEATURES.contains(&FEATURE_READ_ONLY)
+            && self
+                .transport
+                .features()
+                .iter()
+                .any(|feature| feature == FEATURE_READ_ONLY)
+    }
+
     /// Asks the broker for the workspace of a command in `cwd` under the
     /// published policy `profile`: the one that contains `cwd`, or else
     /// `root`, or `cwd` itself, opened as a new one. The returned policy id is
@@ -292,13 +303,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
         // A broker that does not list the feature would refuse the request
         // with a decoding error; say what to do instead. Nothing here may
         // fall back to a writable session.
-        if self.read_only
-            && !self
-                .transport
-                .features()
-                .iter()
-                .any(|feature| feature == crate::control::FEATURE_READ_ONLY)
-        {
+        if self.read_only && !self.supports_read_only() {
             return Err(HostError::new(
                 HostErrorStage::Configuration,
                 "the installed sandbox service does not support read-only sessions; upgrade it",

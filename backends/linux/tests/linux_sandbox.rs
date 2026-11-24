@@ -5,15 +5,57 @@
 #![cfg(target_os = "linux")]
 
 use agent_sandbox_core::{
-    CreateSessionRequest, NetworkMode, NetworkPolicy, Policy, PolicySource, ProcessLimits,
-    SandboxBackend, SandboxEvent, SessionConstraints, SpawnRequest,
+    CreateSessionRequest, HostError, HostErrorStage, NetworkMode, NetworkPolicy, Policy,
+    PolicySource, ProcessLimits, SandboxBackend, SandboxEvent, SessionConstraints, SpawnRequest,
 };
 use linux_agent_sandbox::policy::{HostContext, LinuxPolicyConfig, ResolvedPolicy};
-use linux_agent_sandbox::{LinuxBackend, LinuxSandbox, LinuxSandboxConfig, namespaces_available};
+use linux_agent_sandbox::{
+    LinuxBackend, LinuxHostTransport, LinuxSandbox, LinuxSandboxConfig, namespaces_available,
+};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[test]
+fn probing_uses_the_startup_checks_without_opening_state() {
+    let root = std::env::temp_dir().join(format!("sandbox-probe-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let mut config = LinuxSandboxConfig {
+        runner: "relative-runner".into(),
+        state_dir: root.join("state"),
+        policy_file: root.join("policy.json"),
+        vanora_settings: None,
+    };
+    let error = LinuxHostTransport::probe(&config).unwrap_err();
+    assert_eq!(error.stage, HostErrorStage::Configuration);
+    assert!(error.message.contains("absolute path"));
+
+    config.runner = root.join("runner");
+    assert!(
+        LinuxHostTransport::probe(&config)
+            .unwrap_err()
+            .message
+            .contains("not usable")
+    );
+
+    fs::write(&config.runner, b"runner").unwrap();
+    fs::set_permissions(&config.runner, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = LinuxHostTransport::probe(&config).unwrap_err();
+    assert!(error.message.contains("not executable"));
+    assert_eq!(
+        LinuxHostTransport::open_with(config.clone(), &root).err(),
+        Some(error)
+    );
+
+    config.runner = std::env::current_exe().unwrap();
+    let expected = namespaces_available()
+        .map_err(|message| HostError::new(HostErrorStage::BrokerUnavailable, message));
+    assert_eq!(LinuxHostTransport::probe(&config), expected);
+    assert!(!config.state_dir.exists());
+    fs::remove_dir_all(root).unwrap();
+}
 
 struct Fixture {
     root: PathBuf,

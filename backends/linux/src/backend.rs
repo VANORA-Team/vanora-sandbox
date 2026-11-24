@@ -25,9 +25,11 @@ use agent_sandbox_core::{
     SpawnRequest, Workload, WorkloadId,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -130,23 +132,13 @@ struct LiveSession {
 
 impl LinuxSandbox {
     /// Opens the state folder (recovering what a crashed process left) and
-    /// checks that the runner exists. It does not yet create a namespace.
+    /// checks that the runner is executable. It does not yet create a namespace.
     pub fn open(config: LinuxSandboxConfig) -> Result<Self, SandboxError> {
-        let metadata = std::fs::metadata(&config.runner).map_err(|error| {
-            sandbox_error(
-                ErrorStage::Configuration,
-                format!(
-                    "sandbox runner {} is not usable: {error}",
-                    config.runner.display()
-                ),
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(sandbox_error(
-                ErrorStage::Configuration,
-                "sandbox runner is not a file",
-            ));
-        }
+        validate_runner(&config.runner)?;
+        Self::open_checked(config)
+    }
+
+    fn open_checked(config: LinuxSandboxConfig) -> Result<Self, SandboxError> {
         let mut protected = vec![config.policy_file.clone()];
         protected.extend(config.vanora_settings.clone());
         let host = HostContext::from_environment(config.state_dir.clone(), protected)
@@ -515,6 +507,34 @@ impl LinuxSandbox {
             .filter(|workload| !workload.finished)
             .ok_or_else(|| sandbox_error(ErrorStage::Workload, "no workload is running"))
     }
+}
+
+fn validate_runner(runner: &Path) -> Result<(), SandboxError> {
+    let invalid = |reason: &str| {
+        sandbox_error(
+            ErrorStage::Configuration,
+            format!("sandbox runner {} {reason}", runner.display()),
+        )
+    };
+    if !runner.is_absolute() {
+        return Err(invalid("must be an absolute path"));
+    }
+    let metadata =
+        std::fs::metadata(runner).map_err(|error| invalid(&format!("is not usable: {error}")))?;
+    if !metadata.is_file() {
+        return Err(invalid("is not a file"));
+    }
+    let path = CString::new(runner.as_os_str().as_bytes())
+        .map_err(|error| invalid(&format!("is not usable: {error}")))?;
+    // Use the same credentials as exec so mount flags and ACLs count too.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } != 0
+    {
+        return Err(invalid(&format!(
+            "is not executable: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 impl Drop for LinuxSandbox {
@@ -1495,9 +1515,11 @@ pub struct LinuxHostTransport {
 
 impl LinuxHostTransport {
     pub fn new(engine: LinuxSandbox, workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
-        namespaces_available()
-            .map_err(|message| HostError::new(HostErrorStage::BrokerUnavailable, message))?;
-        let workspace = workspace.into();
+        Self::check_namespaces()?;
+        Self::with_engine(engine, workspace.into())
+    }
+
+    fn with_engine(engine: LinuxSandbox, workspace: PathBuf) -> Result<Self, HostError> {
         if !workspace.is_absolute() {
             return Err(HostError::configuration("workspace must be absolute"));
         }
@@ -1506,6 +1528,17 @@ impl LinuxHostTransport {
             workspace,
             read_only: false,
         })
+    }
+
+    fn check_namespaces() -> Result<(), HostError> {
+        namespaces_available()
+            .map_err(|message| HostError::new(HostErrorStage::BrokerUnavailable, message))
+    }
+
+    /// Check the runner and kernel support without opening the engine's state directory.
+    pub fn probe(config: &LinuxSandboxConfig) -> Result<(), HostError> {
+        validate_runner(&config.runner).map_err(host_error)?;
+        Self::check_namespaces()
     }
 
     pub fn open(workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
@@ -1518,8 +1551,9 @@ impl LinuxHostTransport {
         config: LinuxSandboxConfig,
         workspace: impl Into<PathBuf>,
     ) -> Result<Self, HostError> {
-        let engine = LinuxSandbox::open(config).map_err(host_error)?;
-        Self::new(engine, workspace)
+        Self::probe(&config)?;
+        let engine = LinuxSandbox::open_checked(config).map_err(host_error)?;
+        Self::with_engine(engine, workspace.into())
     }
 
     /// Makes every session of this transport read-only: the workspace and

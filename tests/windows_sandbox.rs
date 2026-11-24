@@ -10,6 +10,7 @@ use agent_sandbox::platform::api::{Backend, Session};
 use agent_sandbox::platform::capability::CapabilitySet;
 use agent_sandbox::platform::control::{
     CONTROL_PROTOCOL_VERSION, ControlFrame, ControlMessage, ControlPeerIdentity, ControlReply,
+    FEATURE_READ_ONLY,
 };
 use agent_sandbox::platform::error::{ErrorStage, SandboxError};
 use agent_sandbox::platform::ipc::{IpcFrame, IpcMessage};
@@ -90,6 +91,10 @@ struct FakeBroker {
 
 impl FakeBroker {
     fn start(pipe: &str) -> Self {
+        Self::with_features(pipe, Vec::new())
+    }
+
+    fn with_features(pipe: &str, features: Vec<String>) -> Self {
         let state = Arc::new(BrokerState::default());
         let broker = Arc::clone(&state);
         let server = ControlPipeServer::create(pipe, own_sid(), 1).unwrap();
@@ -100,10 +105,13 @@ impl FakeBroker {
                   -> Result<ControlReply, SandboxError> {
                 let note = |request| broker.requests.lock().unwrap().push(request);
                 Ok(match frame.message {
-                    ControlMessage::Hello { .. } => ControlReply::HelloAccepted {
-                        protocol_version: CONTROL_PROTOCOL_VERSION,
-                        features: Vec::new(),
-                    },
+                    ControlMessage::Hello { .. } => {
+                        note("hello");
+                        ControlReply::HelloAccepted {
+                            protocol_version: CONTROL_PROTOCOL_VERSION,
+                            features: features.clone(),
+                        }
+                    }
                     ControlMessage::ListPolicies => {
                         ControlReply::Policies(vec![PolicyDescriptor {
                             id: "workspace".into(),
@@ -237,6 +245,27 @@ fn pipe_name() -> String {
 
 fn open(pipe: &str) -> Sandbox {
     Sandbox::open(SandboxConfig::new(std::env::temp_dir()).broker_pipe(pipe)).unwrap()
+}
+
+#[test]
+fn probing_only_handshakes_and_negotiates_read_only_support() {
+    for support in [false, true] {
+        let pipe = pipe_name();
+        let mut features = vec!["future-feature".to_owned()];
+        if support {
+            features.push(FEATURE_READ_ONLY.to_owned());
+        }
+        let broker = FakeBroker::with_features(&pipe, features);
+        let config = SandboxConfig::new(std::env::temp_dir())
+            .broker_pipe(&pipe)
+            .read_only(true);
+        assert_eq!(
+            Sandbox::probe(&config).unwrap().supports_read_only(),
+            support
+        );
+        assert_eq!(*broker.state.requests.lock().unwrap(), ["hello"]);
+        broker.stop();
+    }
 }
 
 fn command() -> Command {

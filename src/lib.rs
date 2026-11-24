@@ -25,7 +25,8 @@
 //! Opening is fail-closed: a platform that cannot sandbox returns an error, and
 //! nothing ever falls back to running a command unsandboxed. What a platform
 //! can enforce is data, not a platform check: ask
-//! [`Sandbox::capabilities`].
+//! [`Sandbox::capabilities`]. Check whether the runtime is available before
+//! opening a workspace with [`Sandbox::probe`].
 //!
 //! Two modules are deliberately not portable. [`platform`] is the selected
 //! backend crate, for native entry points; [`contract`] is the contract the
@@ -189,6 +190,26 @@ impl SandboxConfig {
     pub fn runner(mut self, runner: impl Into<PathBuf>) -> Self {
         self.runner = Some(runner.into());
         self
+    }
+
+    fn validate_workspace(&self) -> Result<(), HostError> {
+        if !self.workspace.is_absolute() {
+            return Err(HostError::configuration("workspace must be absolute"));
+        }
+        Ok(())
+    }
+}
+
+/// The capabilities negotiated by a runtime availability probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxProbe {
+    read_only_supported: bool,
+}
+
+impl SandboxProbe {
+    /// Whether the available runtime supports read-only sessions.
+    pub fn supports_read_only(&self) -> bool {
+        self.read_only_supported
     }
 }
 
@@ -364,14 +385,23 @@ impl fmt::Debug for Sandbox {
 }
 
 impl Sandbox {
+    /// Checks the runtime without opening a workspace or starting a workload.
+    ///
+    /// On Linux this checks the runner and namespace support without opening
+    /// the state directory. On Windows it only handshakes with the configured
+    /// service. Probing a sidecar would require starting it, so that returns
+    /// an error. The probe does not validate workspace policy.
+    pub fn probe(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
+        config.validate_workspace()?;
+        probe_platform(config)
+    }
+
     /// Opens a sandbox through the build target's backend.
     ///
     /// The first sandbox of a workspace can take long: on Windows the broker
     /// grants the sandbox account access to every file of a new workspace.
     pub fn open(config: SandboxConfig) -> Result<Self, HostError> {
-        if !config.workspace.is_absolute() {
-            return Err(HostError::configuration("workspace must be absolute"));
-        }
+        config.validate_workspace()?;
         Self::with_opener(Arc::new(move || open_platform(&config)))
     }
 
@@ -541,6 +571,20 @@ impl Sandbox {
 }
 
 #[cfg(windows)]
+fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
+    let Broker::Service { pipe_name } = &config.broker else {
+        return Err(HostError::new(
+            HostErrorStage::BrokerUnavailable,
+            "cannot probe a sandbox broker sidecar without starting it",
+        ));
+    };
+    let transport = platform::WindowsHostTransport::connect_service(pipe_name)?;
+    Ok(SandboxProbe {
+        read_only_supported: transport.supports_read_only(),
+    })
+}
+
+#[cfg(windows)]
 fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
     use agent_sandbox_core::SandboxHostConfig;
     use platform::WindowsHostTransport;
@@ -571,26 +615,52 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
 }
 
 #[cfg(target_os = "linux")]
-fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
-    use agent_sandbox_core::SandboxHostConfig;
-    use platform::{LinuxHostTransport, LinuxSandboxConfig};
-    let mut locations = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+fn linux_locations(config: &SandboxConfig) -> Result<platform::LinuxSandboxConfig, HostError> {
+    let mut locations =
+        platform::LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
     if let Some(runner) = &config.runner {
         locations.runner = runner.clone();
     }
-    let transport = LinuxHostTransport::open_with(locations, config.workspace.clone())?
-        .read_only(config.read_only);
+    Ok(locations)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
+    platform::LinuxHostTransport::probe(&linux_locations(config)?)?;
+    Ok(SandboxProbe {
+        read_only_supported: true,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
+    use agent_sandbox_core::SandboxHostConfig;
+    let transport = platform::LinuxHostTransport::open_with(
+        linux_locations(config)?,
+        config.workspace.clone(),
+    )?
+    .read_only(config.read_only);
     let host_config = SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
     let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
     Ok((host, config.workspace.clone()))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn open_platform(_config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
-    Err(HostError::new(
+fn unavailable_backend() -> HostError {
+    HostError::new(
         HostErrorStage::BrokerUnavailable,
         "no sandbox backend can run commands on this platform",
-    ))
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn probe_platform(_config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
+    Err(unavailable_backend())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn open_platform(_config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
+    Err(unavailable_backend())
 }
 
 #[cfg(test)]
@@ -891,6 +961,7 @@ mod tests {
     fn opening_needs_an_absolute_workspace_and_fails_closed() {
         let error = Sandbox::open(SandboxConfig::new("relative")).unwrap_err();
         assert_eq!(error.stage, HostErrorStage::Configuration);
+        assert_eq!(Sandbox::probe(&SandboxConfig::new("relative")), Err(error));
         // No broker answers on this pipe, and the Linux runner is missing:
         // opening fails on every platform instead of running unsandboxed.
         let config = SandboxConfig::new(std::env::temp_dir())
@@ -899,6 +970,7 @@ mod tests {
                 std::process::id()
             ))
             .runner(std::env::temp_dir().join("absent-linux-sandbox-runner"));
+        assert!(Sandbox::probe(&config).is_err());
         assert!(Sandbox::open(config).is_err());
     }
 
