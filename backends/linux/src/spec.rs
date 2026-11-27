@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
+pub const RUNNER_PROTOCOL_VERSION: u32 = 2;
 
 /// The runner reads its spec from this descriptor, a `SOCK_SEQPACKET`
 /// socket, and writes [`RunnerMessage`]s back on it.
@@ -32,11 +32,19 @@ pub enum MountOp {
     ReadOnly { path: PathBuf },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerNetwork {
+    Offline,
+    ProxyOnly,
+    Unrestricted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunnerSpec {
     pub version: u32,
-    /// A private network namespace with only loopback.
-    pub isolate_network: bool,
+    pub network: RunnerNetwork,
     /// Host folder mounted at `/tmp` and `/var/tmp`.
     pub session_tmp: PathBuf,
     pub mounts: Vec<MountOp>,
@@ -49,8 +57,10 @@ pub struct RunnerSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "type")]
 pub enum RunnerMessage {
+    /// Carries exactly one SCM_RIGHTS descriptor for the private TCP listener.
+    ProxyListener { version: u32 },
     /// The command's program is running; `pid` is its id inside the sandbox.
     Started { pid: u32 },
     /// The command ended and every other process in the sandbox was killed.
@@ -58,4 +68,13 @@ pub enum RunnerMessage {
     Exited { code: u32 },
     /// Nothing ran: the sandbox could not be built or the program not started.
     Error { stage: String, message: String },
+}
+
+/// Host acceptance of the listener. The runner cannot fork the workload
+/// until this packet arrives on the control socket.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProxyAck {
+    pub proxy_ready: u32,
 }

@@ -8,9 +8,11 @@
 //! (see [`ResolvedPolicy::narrow`]), never widen it.
 
 use agent_sandbox_core::{NetworkMode, NetworkPolicy, Policy, ProcessLimits, SessionConstraints};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// Directories hidden behind an empty, read-only tmpfs in every session. The
@@ -61,9 +63,8 @@ pub const DEFAULT_ENVIRONMENT_ALLOW: &[&str] = &[
     "PYTHONUNBUFFERED",
 ];
 
-/// Folders under the home folder that hold credentials. A read root may lie
-/// inside one of them only if the user names it exactly (for example
-/// `~/.local/share/pnpm`), never contain one.
+/// Credential and configuration paths below the home folder. Bind roots
+/// cannot overlap them; list separate tool folders such as `~/.cargo/bin`.
 pub const SENSITIVE_HOME_PATHS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -121,9 +122,38 @@ pub enum ConfigNetwork {
     /// A private network namespace with only a loopback interface.
     #[default]
     Offline,
+    /// A private network namespace with access to a managed HTTP proxy.
+    ProxyOnly,
     /// The host network. Only then does a request with `network_access`
-    /// get the network.
+    /// get the host network.
     Unrestricted,
+}
+
+fn deserialize_proxy_domains<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Domains;
+
+    impl<'de> Visitor<'de> for Domains {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of managed proxy domains to actions with unique keys")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut domains = BTreeMap::new();
+            while let Some((domain, action)) = map.next_entry::<String, String>()? {
+                if domains.insert(domain, action).is_some() {
+                    return Err(M::Error::custom("duplicate managed proxy domain key"));
+                }
+            }
+            Ok(domains)
+        }
+    }
+
+    deserializer.deserialize_map(Domains)
 }
 
 /// `~/.config/vanora/sandbox/linux-policy.json`. Every field is optional.
@@ -150,6 +180,13 @@ pub struct LinuxPolicyConfig {
     pub deny_write: Vec<String>,
     #[serde(default)]
     pub network: ConfigNetwork,
+    /// Domain patterns and their `allow` or `deny` actions for `proxy-only`.
+    #[serde(default, deserialize_with = "deserialize_proxy_domains")]
+    pub proxy_domains: BTreeMap<String, String>,
+    /// Allows the managed proxy to reach explicitly allowed host loopback
+    /// destinations. This does not restrict an unrestricted host network.
+    #[serde(default)]
+    pub allow_local_binding: bool,
     #[serde(default = "default_max_processes")]
     pub max_processes: u32,
     #[serde(default = "default_max_output_bytes")]
@@ -195,9 +232,9 @@ pub struct HostContext {
     pub home: PathBuf,
     pub runtime_dir: Option<PathBuf>,
     /// Sandbox state: session folders, journals, quarantine. It must stay
-    /// outside everything a session can write.
+    /// outside the roots a session binds back into view.
     pub state_dir: PathBuf,
-    /// Files whose contents grant authority (the policy file itself).
+    /// Files whose contents grant authority (the policy and Vanora settings).
     pub protected_files: Vec<PathBuf>,
 }
 
@@ -223,6 +260,130 @@ impl HostContext {
                 .collect::<Result<_, _>>()?,
         })
     }
+
+    fn bind_boundaries(&self) -> BindBoundaries {
+        use Boundary::*;
+        let mut paths = vec![(self.home.clone(), Home), (self.state_dir.clone(), State)];
+        paths.extend(
+            self.protected_files
+                .iter()
+                .cloned()
+                .map(|path| (path, Config)),
+        );
+        paths.extend(
+            SENSITIVE_HOME_PATHS
+                .iter()
+                .map(|path| (self.home.join(path), Credentials)),
+        );
+        BindBoundaries(paths)
+    }
+
+    pub(crate) fn canonical_bind_boundaries(&self) -> Result<BindBoundaries, String> {
+        let mut boundaries = self.bind_boundaries();
+        let mut canonical = Vec::new();
+        for (path, kind) in &boundaries.0 {
+            let target = canonical_boundary(path)?;
+            if target == *path {
+                continue;
+            }
+            // Protect the name as well as the target if the last component
+            // is a link under an aliased parent directory.
+            if let Some((parent, name)) = path.parent().zip(path.file_name()) {
+                let location = canonical_boundary(parent)?.join(name);
+                if location != *path && location != target {
+                    canonical.push((location, *kind));
+                }
+            }
+            canonical.push((target, *kind));
+        }
+        boundaries.0.extend(canonical);
+        Ok(boundaries)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Boundary {
+    Home,
+    State,
+    Config,
+    Credentials,
+}
+
+pub(crate) struct BindBoundaries(Vec<(PathBuf, Boundary)>);
+
+impl BindBoundaries {
+    pub(crate) fn check(&self, root: &Path, kind: &str) -> Result<(), String> {
+        if root == Path::new("/") {
+            return Err(format!("the {kind} must not be the root folder"));
+        }
+        for (path, boundary) in &self.0 {
+            let contains = is_same_or_child(path, root);
+            // Narrow roots inside the home are allowed, but nothing can
+            // contain or sit inside state, authority files or credentials.
+            if contains || (!matches!(boundary, Boundary::Home) && is_same_or_child(root, path)) {
+                let label = match boundary {
+                    Boundary::Home => "home folder",
+                    Boundary::State => "sandbox state folder",
+                    Boundary::Config => "sandbox configuration",
+                    Boundary::Credentials => "home credential path",
+                };
+                return Err(format!(
+                    "{kind} {} overlaps the {label} {}",
+                    root.display(),
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_resolved(
+        &self,
+        lexical: &Path,
+        canonical: &Path,
+        kind: &str,
+    ) -> Result<(), String> {
+        self.check(lexical, kind)?;
+        if canonical != lexical {
+            self.check(canonical, kind).map_err(|error| {
+                format!(
+                    "{} resolves to a forbidden path: {error}",
+                    lexical.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// A boundary can be absent (e.g. the optional policy file or credentials).
+/// Resolve as much as exists so the absent suffix is still protected at its
+/// canonical location. An existing but unresolvable link is not an absence.
+fn canonical_boundary(path: &Path) -> Result<PathBuf, String> {
+    let missing = |error: &std::io::Error| {
+        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    };
+    for prefix in path.ancestors() {
+        match std::fs::canonicalize(prefix) {
+            Ok(canonical) if prefix == path => return Ok(canonical),
+            Ok(canonical) => {
+                return Ok(canonical.join(path.strip_prefix(prefix).expect("ancestor")));
+            }
+            Err(error) => {
+                // A dangling link also returns NotFound from canonicalize.
+                if missing(&error)
+                    && std::fs::symlink_metadata(prefix).is_err_and(|error| missing(&error))
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "cannot resolve host boundary {}: {error}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Err(format!("cannot resolve host boundary {}", path.display()))
 }
 
 /// An immutable policy for one workspace. Paths are absolute and lexically
@@ -233,8 +394,10 @@ pub struct ResolvedPolicy {
     pub policy: Policy,
     pub hidden_roots: Vec<PathBuf>,
     pub tools: BTreeMap<String, PathBuf>,
-    /// The network a request with `network_access` may have.
+    /// The network mode the trusted policy permits a request to use.
     pub network_ceiling: NetworkMode,
+    #[serde(deserialize_with = "deserialize_proxy_domains")]
+    pub proxy_domains: BTreeMap<String, String>,
     pub hash: String,
 }
 
@@ -276,75 +439,12 @@ impl ResolvedPolicy {
         if workspace == Path::new("/") {
             return Err("the workspace must not be the root folder".into());
         }
+        let boundaries = host.bind_boundaries();
         for root in &write_roots {
-            if root == Path::new("/") {
-                return Err("a write root must not be the root folder".into());
-            }
-            // Writing the home folder itself would let a command plant
-            // `~/.bashrc` for the user's next shell.
-            if is_same_or_child(&host.home, root) {
-                return Err(format!(
-                    "write root {} contains the home folder {}",
-                    root.display(),
-                    host.home.display()
-                ));
-            }
-            if is_same_or_child(&host.state_dir, root) {
-                return Err(format!(
-                    "write root {} contains the sandbox state folder",
-                    root.display()
-                ));
-            }
-            if let Some(file) = host
-                .protected_files
-                .iter()
-                .find(|file| is_same_or_child(file, root))
-            {
-                return Err(format!(
-                    "write root {} contains the sandbox policy file {}",
-                    root.display(),
-                    file.display()
-                ));
-            }
+            boundaries.check(root, "write root")?;
         }
-        // A read root brings a hidden folder back into view, so one that
-        // contains the home folder, the agent's own configuration (which sits
-        // next to its credentials) or a credential store re-exposes them.
         for root in &read_roots {
-            if root == Path::new("/") || is_same_or_child(&host.home, root) {
-                return Err(format!(
-                    "read root {} contains the home folder; list tool folders such as ~/.cargo/bin instead",
-                    root.display()
-                ));
-            }
-            if is_same_or_child(&host.state_dir, root) {
-                return Err(format!(
-                    "read root {} contains the sandbox state folder",
-                    root.display()
-                ));
-            }
-            if let Some(file) = host
-                .protected_files
-                .iter()
-                .find(|file| is_same_or_child(file, root))
-            {
-                return Err(format!(
-                    "read root {} contains the sandbox configuration {}",
-                    root.display(),
-                    file.display()
-                ));
-            }
-            if let Some(secret) = SENSITIVE_HOME_PATHS
-                .iter()
-                .map(|path| host.home.join(path))
-                .find(|secret| is_same_or_child(secret, root))
-            {
-                return Err(format!(
-                    "read root {} contains {}, which holds credentials; list a narrower tool folder",
-                    root.display(),
-                    secret.display()
-                ));
-            }
+            boundaries.check(root, "read root")?;
         }
         for root in &hidden_roots {
             if root == Path::new("/") {
@@ -420,8 +520,23 @@ impl ResolvedPolicy {
 
         let network_ceiling = match config.network {
             ConfigNetwork::Offline => NetworkMode::Offline,
+            ConfigNetwork::ProxyOnly => NetworkMode::ProxyOnly,
             ConfigNetwork::Unrestricted => NetworkMode::Unrestricted,
         };
+        if network_ceiling != NetworkMode::ProxyOnly && !config.proxy_domains.is_empty() {
+            return Err("proxyDomains requires proxy-only network access".into());
+        }
+        let proxy_domains = config.proxy_domains.clone();
+        if network_ceiling == NetworkMode::ProxyOnly {
+            #[cfg(target_os = "linux")]
+            crate::managed_proxy::ProxyPolicy {
+                domains: proxy_domains.clone(),
+                allow_local_binding: config.allow_local_binding,
+            }
+            .validate()?;
+            #[cfg(not(target_os = "linux"))]
+            return Err("managed proxy network access requires Linux".into());
+        }
         let text = |paths: &[PathBuf]| {
             paths
                 .iter()
@@ -437,7 +552,7 @@ impl ResolvedPolicy {
             network: NetworkPolicy {
                 mode: network_ceiling,
                 proxy_ports: Vec::new(),
-                allow_local_binding: true,
+                allow_local_binding: config.allow_local_binding,
             },
             process: ProcessLimits {
                 max_processes: config.max_processes,
@@ -447,7 +562,7 @@ impl ResolvedPolicy {
             },
             environment_allow,
         };
-        Self::seal(policy, hidden_roots, tools, network_ceiling)
+        Self::seal(policy, hidden_roots, tools, network_ceiling, proxy_domains)
     }
 
     /// Builds a policy from a frontend [`Policy`] supplied inline through the
@@ -463,9 +578,13 @@ impl ResolvedPolicy {
             deny_write: policy.deny_write.clone(),
             network: match policy.network.mode {
                 NetworkMode::Unrestricted => ConfigNetwork::Unrestricted,
-                // A proxy is not implemented; fail closed to offline.
-                NetworkMode::Offline | NetworkMode::ProxyOnly => ConfigNetwork::Offline,
+                NetworkMode::Offline => ConfigNetwork::Offline,
+                NetworkMode::ProxyOnly => {
+                    return Err("proxy-only network access requires a trusted Linux policy".into());
+                }
             },
+            proxy_domains: BTreeMap::new(),
+            allow_local_binding: false,
             max_processes: policy.process.max_processes,
             max_output_bytes: policy.process.max_output_bytes,
             timeout_ms: policy.process.timeout_ms,
@@ -480,6 +599,7 @@ impl ResolvedPolicy {
         hidden_roots: Vec<PathBuf>,
         tools: BTreeMap<String, PathBuf>,
         network_ceiling: NetworkMode,
+        proxy_domains: BTreeMap<String, String>,
     ) -> Result<Self, String> {
         #[derive(Serialize)]
         struct Projection<'a> {
@@ -488,13 +608,15 @@ impl ResolvedPolicy {
             hidden_roots: &'a [PathBuf],
             tools: &'a BTreeMap<String, PathBuf>,
             network_ceiling: NetworkMode,
+            proxy_domains: &'a BTreeMap<String, String>,
         }
         let bytes = serde_json::to_vec(&Projection {
-            schema: 1,
+            schema: 2,
             policy: &policy,
             hidden_roots: &hidden_roots,
             tools: &tools,
             network_ceiling,
+            proxy_domains: &proxy_domains,
         })
         .map_err(|error| format!("cannot serialize policy: {error}"))?;
         let hash = Sha256::digest(bytes)
@@ -506,6 +628,7 @@ impl ResolvedPolicy {
             hidden_roots,
             tools,
             network_ceiling,
+            proxy_domains,
             hash,
         })
     }
@@ -578,6 +701,9 @@ impl ResolvedPolicy {
             policy.network.mode = NetworkMode::Offline;
         }
         if constraints.disable_local_binding {
+            if ceiling == NetworkMode::Unrestricted {
+                return Err("cannot disable local binding on the unrestricted host network".into());
+            }
             policy.network.allow_local_binding = false;
         }
         if let Some(allow) = &constraints.environment_allow {
@@ -590,6 +716,7 @@ impl ResolvedPolicy {
             self.hidden_roots.clone(),
             self.tools.clone(),
             ceiling,
+            self.proxy_domains.clone(),
         )
     }
 
@@ -604,18 +731,17 @@ impl ResolvedPolicy {
             self.hidden_roots.clone(),
             self.tools.clone(),
             self.network_ceiling,
+            self.proxy_domains.clone(),
         )
     }
 
-    /// The network a session gets for a requested mode: the request, capped
-    /// by the policy. `ProxyOnly` is not implemented and becomes offline.
+    /// Uses the trusted mode by default. An explicit request for a different
+    /// mode stays offline: neither kind of network access implies the other.
     pub fn effective_network(&self, requested: Option<NetworkMode>) -> NetworkMode {
-        match (self.network_ceiling, requested) {
-            (NetworkMode::Unrestricted, Some(NetworkMode::Unrestricted)) => {
-                NetworkMode::Unrestricted
-            }
-            (NetworkMode::Unrestricted, None) => NetworkMode::Unrestricted,
-            _ => NetworkMode::Offline,
+        match requested {
+            None => self.network_ceiling,
+            Some(mode) if mode == self.network_ceiling => mode,
+            Some(_) => NetworkMode::Offline,
         }
     }
 
@@ -758,6 +884,8 @@ mod tests {
                 .contains(&PathBuf::from("/run/user/1000"))
         );
         assert_eq!(policy.network_ceiling, NetworkMode::Offline);
+        assert!(policy.proxy_domains.is_empty());
+        assert!(!policy.policy.network.allow_local_binding);
         assert_eq!(policy.hash.len(), 64);
         assert!(
             policy
@@ -838,7 +966,9 @@ mod tests {
             "~/.local/share",
             "~/.vanora",
             "~/.ssh",
+            "~/.ssh/profiles",
             "~/.local/state",
+            "~/.local/state/vanora/sandbox/sessions",
         ] {
             let mut config = LinuxPolicyConfig::default();
             config.read_roots = vec![root.into()];
@@ -939,6 +1069,123 @@ mod tests {
             online.effective_network(Some(NetworkMode::Unrestricted)),
             NetworkMode::Unrestricted
         );
+    }
+
+    #[test]
+    fn duplicate_proxy_domains_are_rejected() {
+        let error = LinuxPolicyConfig::from_json(
+            r#"{"network":"proxy-only","proxyDomains":{"example.org":"allow","example\u002eorg":"deny"}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("duplicate managed proxy domain key"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_domains_are_validated_and_sealed() {
+        let workspace = Path::new("/srv/p");
+        let resolve = |text| {
+            let config = LinuxPolicyConfig::from_json(text)?;
+            ResolvedPolicy::resolve(&config, workspace, &host())
+        };
+        let policy = resolve(
+            r#"{"network":"proxy-only","proxyDomains":{"example.org":"allow","*.example.net":"deny"}}"#,
+        )
+        .unwrap();
+        let reordered = resolve(
+            r#"{"network":"proxy-only","proxyDomains":{"*.example.net":"deny","example.org":"allow"}}"#,
+        )
+        .unwrap();
+        let changed = resolve(
+            r#"{"network":"proxy-only","proxyDomains":{"*.example.net":"deny","example.org":"deny"}}"#,
+        )
+        .unwrap();
+        assert_eq!(policy.proxy_domains["example.org"], "allow");
+        assert_eq!(policy.hash, reordered.hash);
+        assert_ne!(policy.hash, changed.hash);
+        assert!(!policy.policy.network.allow_local_binding);
+        assert_eq!(policy.effective_network(None), NetworkMode::ProxyOnly);
+        for (requested, effective) in [
+            (NetworkMode::ProxyOnly, NetworkMode::ProxyOnly),
+            (NetworkMode::Offline, NetworkMode::Offline),
+            (NetworkMode::Unrestricted, NetworkMode::Offline),
+        ] {
+            assert_eq!(policy.effective_network(Some(requested)), effective);
+        }
+        for (text, reason) in [
+            (
+                r#"{"network":"proxy-only","proxyDomains":{"https://example.org":"allow"}}"#,
+                "invalid managed proxy domain pattern",
+            ),
+            (
+                r#"{"network":"proxy-only","proxyDomains":{"example.org":"other"}}"#,
+                "invalid managed proxy domain action",
+            ),
+            (
+                r#"{"network":"unrestricted","proxyDomains":{"example.org":"deny"}}"#,
+                "proxyDomains requires proxy-only",
+            ),
+        ] {
+            let error = resolve(text).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(ResolvedPolicy::from_inline(&policy.policy, &host()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn narrowing_and_read_only_preserve_proxy_domains() {
+        let config = LinuxPolicyConfig::from_json(
+            r#"{"network":"proxy-only","proxyDomains":{"localhost":"allow"},"allowLocalBinding":true}"#,
+        )
+        .unwrap();
+        let policy = ResolvedPolicy::resolve(&config, Path::new("/srv/p"), &host()).unwrap();
+        assert!(policy.policy.network.allow_local_binding);
+        let read_only = policy.read_only().unwrap();
+        assert_eq!(read_only.proxy_domains, policy.proxy_domains);
+        assert_eq!(read_only.network_ceiling, NetworkMode::ProxyOnly);
+        assert!(read_only.policy.network.allow_local_binding);
+
+        let narrowed = read_only
+            .narrow(&SessionConstraints {
+                disable_local_binding: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(narrowed.proxy_domains, policy.proxy_domains);
+        assert_eq!(narrowed.network_ceiling, NetworkMode::ProxyOnly);
+        assert!(!narrowed.policy.network.allow_local_binding);
+        assert_ne!(narrowed.hash, read_only.hash);
+
+        let offline = narrowed
+            .narrow(&SessionConstraints {
+                offline: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(offline.proxy_domains, policy.proxy_domains);
+        assert_eq!(
+            offline.effective_network(Some(NetworkMode::ProxyOnly)),
+            NetworkMode::Offline
+        );
+    }
+
+    #[test]
+    fn cannot_disable_local_binding_on_the_host_network() {
+        let config = LinuxPolicyConfig::from_json(r#"{"network":"unrestricted"}"#).unwrap();
+        let policy = ResolvedPolicy::resolve(&config, Path::new("/srv/p"), &host()).unwrap();
+        let mut constraints = SessionConstraints {
+            disable_local_binding: true,
+            ..Default::default()
+        };
+        assert!(policy.narrow(&constraints).is_err());
+        constraints.offline = true;
+        let narrowed = policy.narrow(&constraints).unwrap();
+        assert_eq!(narrowed.network_ceiling, NetworkMode::Offline);
+        assert!(!narrowed.policy.network.allow_local_binding);
     }
 
     #[test]

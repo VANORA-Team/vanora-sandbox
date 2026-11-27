@@ -16,15 +16,18 @@
 //! The Windows-only request fields `pipe_name`, `broker_path` and
 //! `trusted_config` are accepted and ignored: there is no broker on Linux.
 //! An optional `workspace` field names the project folder; without it the
-//! policy file's `workspace`, then `cwd`, is used.
+//! policy file's `workspace`, then `cwd`, is used. An explicit `network` of
+//! `"offline"` or `"proxy-only"` overrides `network_access`. A host using this
+//! field must omit `network_access` or set it to `false`, so an older bridge
+//! stays offline.
 
 #[cfg(target_os = "linux")]
 mod bridge {
-    use agent_sandbox_core::SandboxEvent;
     use agent_sandbox_core::command::{DEFAULT_SHELL, git_safe_directory_environment, shell_argv};
     use agent_sandbox_core::host_client::{
         HostError, HostErrorStage, RunOptions, SandboxHost, SandboxHostConfig, WorkloadHandle,
     };
+    use agent_sandbox_core::{NetworkMode, SandboxEvent};
     use linux_agent_sandbox::LinuxHostTransport;
     use serde::Deserialize;
     use std::collections::{BTreeMap, VecDeque};
@@ -44,6 +47,8 @@ mod bridge {
         env: BTreeMap<String, String>,
         #[serde(default)]
         network_access: bool,
+        #[serde(default)]
+        network: Option<RequestedNetwork>,
         /// Nothing on the host is writable, the workspace included.
         #[serde(default)]
         pub(super) read_only: bool,
@@ -52,6 +57,24 @@ mod bridge {
         shell: String,
         #[serde(default)]
         git_safe_directories: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum RequestedNetwork {
+        Offline,
+        ProxyOnly,
+    }
+
+    impl Request {
+        fn requested_network(&self) -> NetworkMode {
+            match self.network {
+                Some(RequestedNetwork::ProxyOnly) => NetworkMode::ProxyOnly,
+                Some(RequestedNetwork::Offline) => NetworkMode::Offline,
+                None if self.network_access => NetworkMode::Unrestricted,
+                None => NetworkMode::Offline,
+            }
+        }
     }
 
     fn default_shell() -> String {
@@ -91,7 +114,7 @@ mod bridge {
         if value.get("type").and_then(serde_json::Value::as_str) == Some("cancel") {
             return Input::Cancel;
         }
-        match serde_json::from_value::<Request>(value) {
+        match serde_json::from_str::<Request>(line) {
             Ok(request) => Input::Request(Box::new(request)),
             Err(error) => Input::Invalid(format!("invalid bridge request: {error}")),
         }
@@ -158,7 +181,7 @@ mod bridge {
     struct ConnectionKey {
         profile: String,
         workspace: String,
-        network_access: bool,
+        network: NetworkMode,
         read_only: bool,
     }
 
@@ -254,7 +277,7 @@ mod bridge {
                 .workspace
                 .clone()
                 .unwrap_or_else(|| request.cwd.clone()),
-            network_access: request.network_access,
+            network: request.requested_network(),
             read_only: request.read_only,
         };
         // A host that times the command must not count building the sandbox.
@@ -473,11 +496,7 @@ mod bridge {
     pub fn prepare(request: Request) -> Result<(Vec<String>, RunOptions), String> {
         let mut options = RunOptions::new(&request.cwd);
         options.timeout = request.timeout_ms.map(Duration::from_millis);
-        options.network = Some(if request.network_access {
-            agent_sandbox_core::NetworkMode::Unrestricted
-        } else {
-            agent_sandbox_core::NetworkMode::Offline
-        });
+        options.network = Some(request.requested_network());
         let shell = request
             .env
             .get("VANORA_SANDBOX_SHELL")
@@ -549,15 +568,14 @@ mod bridge {
 /// A host calls it at startup to show a precise reason instead of failing
 /// every command. It checks, in order, that the kernel allows the
 /// namespaces, that the runner is present, that the user's policy resolves
-/// for the workspace (so a bad `toolRoots` entry or a workspace that is the
-/// home folder is reported here), and that a real sandbox can be built and
-/// run. The last step uses a fresh folder under the system temp folder and
-/// the default policy, so the user's project is never touched. Prints one
-/// JSON line; exits 0 when ready, 1 otherwise.
+/// for the requested workspace and keeps the runner outside writable roots,
+/// and that a real sandbox can be built and run. The last step uses a fresh
+/// folder under the system temp folder and the default policy, so no session
+/// runs in the user's project. Prints one JSON line; exits 0 when ready, 1
+/// otherwise.
 #[cfg(target_os = "linux")]
 mod probe {
-    use agent_sandbox_core::{NetworkMode, SandboxEvent};
-    use linux_agent_sandbox::plan::Roots;
+    use agent_sandbox_core::{NetworkMode, SandboxError, SandboxEvent};
     use linux_agent_sandbox::policy::{LinuxPolicyConfig, ResolvedPolicy};
     use linux_agent_sandbox::{LinuxSandbox, LinuxSandboxConfig, namespaces_available};
     use std::collections::BTreeMap;
@@ -591,26 +609,30 @@ mod probe {
             "ok": true,
             "backend": "linux",
             "policyFile": policy_file,
-            // What a host may rely on. A bridge without `read-only` ignores
-            // the request field and would run the command writable.
-            "features": ["read-only"],
+            // What a host may rely on. Older bridges may ignore the
+            // `read_only` and `network` request fields.
+            "features": ["read-only", "proxy-only"],
         });
         if let Some(workspace) = workspace {
-            let policy = engine
-                .resolve_policy(workspace)
-                .map_err(|error| ("policy", error.message))?;
-            Roots::resolve(&policy, engine.host()).map_err(|reason| ("policy", reason))?;
+            let policy =
+                check_workspace(&engine, workspace).map_err(|error| ("policy", error.message))?;
             ready["workspace"] = serde_json::json!(policy.policy.workspace);
             ready["readRoots"] = serde_json::json!(policy.policy.read_roots);
             ready["writeRoots"] = serde_json::json!(policy.policy.write_roots);
             ready["denyWrite"] = serde_json::json!(policy.policy.deny_write);
-            ready["network"] = serde_json::json!(match policy.network_ceiling {
-                NetworkMode::Unrestricted => "unrestricted",
-                _ => "offline",
-            });
+            ready["network"] = serde_json::json!(policy.network_ceiling);
         }
         run_trivial_command(&mut engine).map_err(|reason| ("sandbox", reason))?;
         Ok(ready)
+    }
+
+    fn check_workspace(
+        engine: &LinuxSandbox,
+        workspace: &Path,
+    ) -> Result<ResolvedPolicy, SandboxError> {
+        let policy = engine.resolve_policy(workspace)?;
+        engine.validate_session_policy(&policy)?;
+        Ok(policy)
     }
 
     fn run_trivial_command(engine: &mut LinuxSandbox) -> Result<(), String> {
@@ -660,6 +682,71 @@ mod probe {
         })();
         let _ = std::fs::remove_dir_all(&folder);
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn workspace_probe_checks_runner_placement_without_creating_a_session() {
+            struct TempDir(PathBuf);
+            impl Drop for TempDir {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+
+            let temp = TempDir(
+                std::env::temp_dir()
+                    .join(format!("vanora-workspace-probe-{}", uuid::Uuid::new_v4())),
+            );
+            fs::create_dir(&temp.0).unwrap();
+            let root = fs::canonicalize(&temp.0).unwrap();
+            let workspace = root.join("workspace");
+            let install = root.join("install");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&install).unwrap();
+            let runner = install.join("runner");
+            // The test only checks paths and never launches this fixture.
+            symlink(std::env::current_exe().unwrap(), &runner).unwrap();
+            let config = LinuxSandboxConfig {
+                runner,
+                state_dir: root.join("state"),
+                policy_file: root.join("policy.json"),
+                vanora_settings: None,
+            };
+            let mut policy = serde_json::json!({ "readRoots": [&install], "denyWrite": [".env"] });
+            fs::write(&config.policy_file, policy.to_string()).unwrap();
+            let engine = LinuxSandbox::open(config.clone()).unwrap();
+            assert_eq!(
+                check_workspace(&engine, &workspace).unwrap().workspace(),
+                workspace
+            );
+
+            policy["writeRoots"] = serde_json::json!([&install]);
+            fs::write(&config.policy_file, policy.to_string()).unwrap();
+            let error = check_workspace(&engine, &workspace).unwrap_err();
+            assert_eq!(error.stage, agent_sandbox_core::ErrorStage::Configuration);
+            assert!(error.message.contains("sandbox-writable root"));
+            assert!(error.message.contains(install.to_str().unwrap()));
+
+            let read_only = engine
+                .resolve_policy(&workspace)
+                .unwrap()
+                .read_only()
+                .unwrap();
+            engine.validate_session_policy(&read_only).unwrap();
+            assert!(fs::read_dir(&workspace).unwrap().next().is_none());
+            assert!(
+                fs::read_dir(config.state_dir.join("sessions"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
     }
 }
 
@@ -741,6 +828,44 @@ mod tests {
         assert!(prepare(request(r#"{"command":"dir","cwd":"/w","shell":"cmd"}"#)).is_err());
         let (argv, _) = prepare(request(r#"{"command":"ls","cwd":"/w"}"#)).unwrap();
         assert_eq!(argv[0], "bash");
+    }
+
+    #[test]
+    fn explicit_network_modes_do_not_change_legacy_defaults() {
+        use agent_sandbox_core::NetworkMode;
+
+        for (line, expected) in [
+            (
+                r#"{"command":"ls","cwd":"/w","network_access":true}"#,
+                NetworkMode::Unrestricted,
+            ),
+            (
+                r#"{"command":"ls","cwd":"/w","network_access":false}"#,
+                NetworkMode::Offline,
+            ),
+            (
+                r#"{"command":"ls","cwd":"/w","network":"offline","network_access":true}"#,
+                NetworkMode::Offline,
+            ),
+            (
+                r#"{"command":"ls","cwd":"/w","network":"proxy-only"}"#,
+                NetworkMode::ProxyOnly,
+            ),
+            (
+                r#"{"command":"ls","cwd":"/w","network":"proxy-only","network_access":true}"#,
+                NetworkMode::ProxyOnly,
+            ),
+        ] {
+            let (_, options) = prepare(request(line)).unwrap();
+            assert_eq!(options.network, Some(expected));
+        }
+        for line in [
+            r#"{"command":"ls","cwd":"/w","network":"unknown"}"#,
+            r#"{"command":"ls","cwd":"/w","network":"unrestricted"}"#,
+            r#"{"command":"ls","cwd":"/w","network":"offline","network":"proxy-only"}"#,
+        ] {
+            assert!(matches!(parse_input(line), Input::Invalid(_)));
+        }
     }
 
     #[test]

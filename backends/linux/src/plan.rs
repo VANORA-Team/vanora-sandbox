@@ -6,7 +6,7 @@
 //! mounts, so a link a command plants between planning and mounting makes the
 //! next command fail instead of redirecting a mount.
 
-use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, is_same_or_child};
+use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob};
 use crate::spec::MountOp;
 use agent_sandbox_core::NetworkMode;
 use std::collections::BTreeSet;
@@ -21,30 +21,19 @@ pub struct Roots {
     /// The canonical workspace. A write root, except in a read-only session.
     pub workspace: PathBuf,
     workspace_lexical: PathBuf,
+    host: HostContext,
 }
 
 impl Roots {
     pub fn resolve(policy: &ResolvedPolicy, host: &HostContext) -> Result<Self, String> {
+        let boundaries = host.canonical_bind_boundaries()?;
         let canonical_root = |root: &Path, kind: &str| -> Result<PathBuf, String> {
             let canonical = std::fs::canonicalize(root)
                 .map_err(|error| format!("{kind} {} is not usable: {error}", root.display()))?;
             if !canonical.is_dir() {
                 return Err(format!("{kind} {} is not a folder", root.display()));
             }
-            // The policy checked the lexical path; a symbolic link must not
-            // turn the root into the home or state folder.
-            for (forbidden, label) in [
-                (&host.home, "home folder"),
-                (&host.state_dir, "sandbox state folder"),
-            ] {
-                if is_same_or_child(forbidden, &canonical) || canonical == Path::new("/") {
-                    return Err(format!(
-                        "{kind} {} resolves to {}, which contains the {label}",
-                        root.display(),
-                        canonical.display()
-                    ));
-                }
-            }
+            boundaries.check_resolved(root, &canonical, kind)?;
             Ok(canonical)
         };
         let mut write = Vec::new();
@@ -66,6 +55,7 @@ impl Roots {
             write,
             workspace,
             workspace_lexical,
+            host: host.clone(),
         })
     }
 
@@ -320,35 +310,38 @@ pub fn plan_mounts(
     }
     let is_hidden = |path: &Path| outer_hidden.iter().any(|root| path.starts_with(root));
 
-    let mut binds: Vec<(PathBuf, bool)> = roots
-        .write
-        .iter()
-        .map(|(_, canonical)| (canonical.clone(), true))
-        .collect();
+    // Resolve the host's boundaries again at plan time: a configuration or
+    // credential path can change even when a canonical bind source has not.
+    let boundaries = roots.host.canonical_bind_boundaries()?;
+    let mut binds = Vec::new();
+    for (lexical, path) in &roots.write {
+        boundaries.check_resolved(lexical, path, "write root")?;
+        binds.push((path.clone(), true));
+    }
     // A read-only session binds the workspace too: it may sit below a hidden
     // folder or below /tmp, which the session's private one covers.
     if !binds.iter().any(|(root, _)| *root == roots.workspace) {
+        boundaries.check_resolved(&roots.workspace_lexical, &roots.workspace, "workspace")?;
         binds.push((roots.workspace.clone(), false));
     }
-    let mut readable = Vec::new();
-    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
-        if let Some(path) = canonical_existing(&root)? {
-            readable.push(path);
+    let mut add_read_bind = |root: &Path, kind: &str| -> Result<(), String> {
+        if let Some(path) = canonical_existing(root)? {
+            boundaries.check_resolved(root, &path, kind)?;
+            let covered = binds.iter().any(|(root, _)| path.starts_with(root));
+            if is_hidden(&path) && !covered {
+                binds.push((path, false));
+            }
         }
+        Ok(())
+    };
+    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
+        add_read_bind(&root, "read root")?;
     }
     if network == NetworkMode::Unrestricted {
         // Name resolution needs the resolver configuration, which on many
         // systems is a link into /run.
         for file in ["/etc/resolv.conf", "/etc/hosts"] {
-            if let Some(path) = canonical_existing(Path::new(file))? {
-                readable.push(path);
-            }
-        }
-    }
-    for path in readable {
-        let covered = binds.iter().any(|(root, _)| path.starts_with(root));
-        if is_hidden(&path) && !covered {
-            binds.push((path, false));
+            add_read_bind(Path::new(file), "resolver configuration")?;
         }
     }
     binds.sort_by(|a, b| {
@@ -413,6 +406,7 @@ mod tests {
     use super::*;
     use crate::policy::LinuxPolicyConfig;
     use std::fs;
+    use std::os::unix::fs::symlink;
 
     struct Temp(PathBuf);
     impl Temp {
@@ -438,7 +432,7 @@ mod tests {
             home: home.clone(),
             runtime_dir: None,
             state_dir: home.join(".local/state/vanora/sandbox"),
-            protected_files: vec![],
+            protected_files: vec![home.join(".config/vanora/sandbox/linux-policy.json")],
         };
         let mut config = config;
         config.hidden_roots = vec![temp.0.join("home").to_string_lossy().into_owned()];
@@ -450,7 +444,7 @@ mod tests {
     #[test]
     fn plan_hides_home_binds_workspace_and_protects_git_and_env() {
         let mut config = LinuxPolicyConfig::default();
-        config.read_roots = vec!["~/.cargo/bin".into()];
+        config.read_roots = vec!["~/.cargo/bin".into(), "~/.optional-tools/bin".into()];
         let (temp, policy, roots) = setup(config);
         let deny = DenyScan::scan(&policy, &roots).unwrap();
         let workspace = temp.0.join("home/u/proj");
@@ -528,10 +522,93 @@ mod tests {
     }
 
     #[test]
+    fn planned_binds_respect_canonical_host_config_locations() {
+        let temp = Temp::new();
+        let home = temp.0.join("home");
+        let workspace = home.join("workspace");
+        let config_dir = home.join("config");
+        let settings_dir = home.join("settings");
+        let optional_dir = home.join("optional");
+        for dir in [&workspace, &config_dir, &settings_dir, &optional_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let home_alias = temp.0.join("home-alias");
+        symlink(&home, &home_alias).unwrap();
+        let settings_file = settings_dir.join("sandbox.json");
+        fs::write(&settings_file, b"{}").unwrap();
+        symlink(&settings_file, config_dir.join("sandbox.json")).unwrap();
+        let host = HostContext {
+            home,
+            runtime_dir: None,
+            state_dir: temp.0.join("state"),
+            protected_files: vec![
+                home_alias.join("optional/missing/linux-policy.json"),
+                home_alias.join("config/sandbox.json"),
+            ],
+        };
+        for dir in [&optional_dir, &config_dir, &settings_dir] {
+            let config = LinuxPolicyConfig {
+                read_roots: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let policy = ResolvedPolicy::resolve(&config, &workspace, &host).unwrap();
+            let roots = Roots::resolve(&policy, &host).unwrap();
+            let error = plan_mounts(&policy, &roots, &DenyScan::default(), NetworkMode::Offline)
+                .unwrap_err();
+            assert!(
+                error.contains("read root") && error.contains("sandbox configuration"),
+                "{error}"
+            );
+
+            let config = LinuxPolicyConfig {
+                write_roots: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let policy = ResolvedPolicy::resolve(&config, &workspace, &host).unwrap();
+            let error = Roots::resolve(&policy, &host).unwrap_err();
+            assert!(
+                error.contains("write root") && error.contains("sandbox configuration"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_read_only_workspaces_cannot_overlap_home_credentials_or_state() {
+        let temp = Temp::new();
+        let home = temp.0.join("home");
+        let home_alias = temp.0.join("home-alias");
+        fs::create_dir(&home).unwrap();
+        symlink(&home, &home_alias).unwrap();
+        let host = HostContext {
+            home: home_alias.clone(),
+            runtime_dir: None,
+            state_dir: home_alias.join("state"),
+            protected_files: vec![],
+        };
+        for (dir, label) in [
+            (".ssh/profiles", "home credential path"),
+            ("state/sessions", "sandbox state folder"),
+        ] {
+            let workspace = home.join(dir);
+            fs::create_dir_all(&workspace).unwrap();
+            let policy = ResolvedPolicy::resolve(&LinuxPolicyConfig::default(), &workspace, &host)
+                .unwrap()
+                .read_only()
+                .unwrap();
+            let error = Roots::resolve(&policy, &host).unwrap_err();
+            assert!(
+                error.contains("workspace") && error.contains(label),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn symlinked_protected_paths_fail_closed() {
         let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
         let workspace = temp.0.join("home/u/proj");
-        std::os::unix::fs::symlink("/etc/hostname", workspace.join(".env")).unwrap();
+        symlink("/etc/hostname", workspace.join(".env")).unwrap();
         assert!(
             DenyScan::scan(&policy, &roots)
                 .unwrap_err()

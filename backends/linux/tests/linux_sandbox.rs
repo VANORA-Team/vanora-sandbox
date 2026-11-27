@@ -1,12 +1,14 @@
 //! End-to-end tests: real namespaces, real mounts, real processes.
 //!
-//! They need unprivileged user namespaces and skip (with a message) where the
-//! kernel refuses them, as in some containers.
+//! They need unprivileged user namespaces and normally skip (with a message)
+//! where the kernel refuses them, as in some containers. CI sets
+//! `VANORA_SANDBOX_REQUIRE_E2E=1` to make unavailable namespaces a test failure.
 #![cfg(target_os = "linux")]
 
 use agent_sandbox_core::{
-    CreateSessionRequest, HostError, HostErrorStage, NetworkMode, NetworkPolicy, Policy,
-    PolicySource, ProcessLimits, SandboxBackend, SandboxEvent, SessionConstraints, SpawnRequest,
+    CreateSessionRequest, HostError, HostErrorStage, HostTransport, NetworkMode, NetworkPolicy,
+    Policy, PolicySource, ProcessLimits, RunOptions, SandboxBackend, SandboxEvent,
+    SessionConstraints, SpawnRequest,
 };
 use linux_agent_sandbox::policy::{HostContext, LinuxPolicyConfig, ResolvedPolicy};
 use linux_agent_sandbox::{
@@ -14,6 +16,8 @@ use linux_agent_sandbox::{
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -67,10 +71,19 @@ impl Fixture {
     /// A workspace with a repository, outside the home folder (which every
     /// session hides), and private state.
     fn new() -> Option<Self> {
-        if let Err(reason) = namespaces_available() {
-            eprintln!("skipping: {reason}");
-            return None;
+        let fixture = Self::without_namespace_probe();
+        let required = std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() == Ok("1");
+        match LinuxHostTransport::probe(&fixture.config) {
+            Ok(()) => Some(fixture),
+            Err(error) if !required && error.stage == HostErrorStage::BrokerUnavailable => {
+                eprintln!("skipping: {error}");
+                None
+            }
+            Err(error) => panic!("Linux sandbox end-to-end prerequisites: {error}"),
         }
+    }
+
+    fn without_namespace_probe() -> Self {
         let root = std::env::temp_dir().join(format!("vanora-linux-it-{}", uuid::Uuid::new_v4()));
         let workspace = root.join("workspace");
         fs::create_dir_all(workspace.join(".git")).unwrap();
@@ -84,11 +97,11 @@ impl Fixture {
             policy_file: root.join("policy.json"),
             vanora_settings: None,
         };
-        Some(Self {
+        Self {
             root,
             workspace,
             config,
-        })
+        }
     }
 
     fn policy(&self, text: &str) {
@@ -407,6 +420,354 @@ fn offline_sessions_have_only_loopback() {
         policy.effective_network(Some(NetworkMode::Unrestricted)),
         NetworkMode::Offline
     );
+}
+
+/// The filter refuses internet sockets themselves, even though the private
+/// network namespace would also prevent the connection.
+#[test]
+fn offline_sessions_refuse_internet_sockets_at_the_syscall() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        // The namespace alone already blocks the route, so the point here is
+        // which failure arrives: a refused `socket` reports EPERM, while a
+        // refused `connect` reports the namespace's ENETUNREACH. Bash's own
+        // error text names the syscall that failed.
+        r#"bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>&1 | tail -n 1; true"#,
+        &fixture.workspace,
+        None,
+    );
+    assert!(
+        out.stdout.contains("not permitted") || out.stdout.contains("Permission denied"),
+        "an internet socket must be refused by the filter: {out:?}"
+    );
+}
+
+fn proxy_upstream() -> TcpListener {
+    // Use a different loopback address than the runner listener so the two
+    // endpoints cannot accidentally share an address even if their ports match.
+    let listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn accept_upstream(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return stream;
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("upstream was not reached: {error}"),
+        }
+    }
+}
+
+#[test]
+fn proxy_only_uses_private_loopback_and_managed_egress() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(
+        r#"{"network":"proxy-only","proxyDomains":{"127.0.0.2":"allow"},"allowLocalBinding":true}"#,
+    );
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
+    assert_eq!(
+        engine.session_network(session).unwrap(),
+        NetworkMode::ProxyOnly
+    );
+    let listener = proxy_upstream();
+    let upstream = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = accept_upstream(&listener);
+        let mut request = String::new();
+        BufReader::new(&mut stream).read_line(&mut request).unwrap();
+        assert_eq!(request, "GET /approved HTTP/1.1\r\n");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-proxy\n",
+            )
+            .unwrap();
+    });
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let script = format!(
+        r#"
+        set -eu
+        test "$HTTP_PROXY" = "$http_proxy"
+        test "$HTTPS_PROXY" = "$HTTP_PROXY"
+        test "$https_proxy" = "$HTTP_PROXY"
+        test -z "${{NO_PROXY+x}}${{no_proxy+x}}${{ALL_PROXY+x}}${{HtTp_PrOxY+x}}${{npm_config_proxy+x}}"
+        test ! -e /proc/self/fd/3
+        endpoint=${{http_proxy#http://}}
+        test "${{endpoint%:*}}" = 127.0.0.1
+        port=${{endpoint##*:}}
+        # Host loopback is not the sandbox loopback.
+        if (exec 8<>/dev/tcp/127.0.0.2/{upstream_port}) 2>/dev/null; then exit 10; fi
+        exec 8<>/dev/tcp/127.0.0.1/$port
+        printf 'GET http://denied.invalid/ HTTP/1.1\r\nHost: denied.invalid\r\n\r\n' >&8
+        IFS= read -r -t 5 status <&8
+        [[ "$status" = 'HTTP/1.1 403 '* ]]
+        exec 8>&-
+        exec 8<>/dev/tcp/127.0.0.1/$port
+        printf 'GET http://{upstream}/approved HTTP/1.1\r\nHost: {upstream}\r\n\r\n' >&8
+        cat <&8
+    "#,
+        upstream_port = upstream.port()
+    );
+    let environment = [
+        ("HTTP_PROXY", "http://127.0.0.2:1"),
+        ("HtTp_PrOxY", "http://127.0.0.2:2"),
+        ("NO_PROXY", "*"),
+        ("no_proxy", "*"),
+        ("ALL_PROXY", "http://127.0.0.2:3"),
+        ("npm_config_proxy", "http://127.0.0.2:4"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value.into()))
+    .collect();
+    engine
+        .spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), script],
+            &fixture.workspace,
+            &environment,
+            false,
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    let out = collect(|| engine.poll_event(session).unwrap());
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(out.stdout.starts_with("HTTP/1.1 200 OK\r\n"), "{out:?}");
+    assert!(out.stdout.ends_with("via-proxy\n"), "{out:?}");
+    server.join().unwrap();
+    engine.release_session(session).unwrap();
+}
+
+#[test]
+fn terminating_a_proxy_workload_closes_its_upstream_tunnel() {
+    proxy_tunnel_is_closed(false);
+}
+
+#[test]
+fn releasing_a_proxy_session_closes_its_upstream_tunnel() {
+    proxy_tunnel_is_closed(true);
+}
+
+fn proxy_tunnel_is_closed(release: bool) {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(
+        r#"{"network":"proxy-only","proxyDomains":{"127.0.0.2":"allow"},"allowLocalBinding":true}"#,
+    );
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
+    let bash = engine
+        .session_policy(session)
+        .unwrap()
+        .resolve_tool("bash")
+        .unwrap();
+    let listener = proxy_upstream();
+    let upstream = listener.local_addr().unwrap();
+    let script = format!(
+        r#"
+        set -eu
+        exec 8<>/dev/tcp/127.0.0.1/${{http_proxy##*:}}
+        printf 'CONNECT {upstream} HTTP/1.1\r\nHost: {upstream}\r\n\r\n' >&8
+        IFS= read -r -t 5 status <&8
+        [[ "$status" = 'HTTP/1.1 200 '* ]]
+        echo ready
+        sleep 60
+    "#
+    );
+    engine
+        .spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), script],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            false,
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap();
+    let mut tunnel = accept_upstream(&listener);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = Vec::new();
+    while !output.ends_with(b"ready\n") {
+        assert!(Instant::now() < deadline, "CONNECT did not become ready");
+        match engine.poll_event(session).unwrap() {
+            SandboxEvent::Stdout { bytes, .. } => output.extend(bytes),
+            event @ (SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }) => {
+                panic!("workload ended before CONNECT was ready: {event:?}");
+            }
+            _ => {}
+        }
+    }
+    if release {
+        engine.release_session(session).unwrap();
+    } else {
+        engine.terminate(session, "test").unwrap();
+        let out = collect(|| engine.poll_event(session).unwrap());
+        assert_eq!(out.code, Some(1), "{out:?}");
+    }
+    assert_eq!(
+        tunnel.read(&mut [0]).unwrap(),
+        0,
+        "the upstream should see EOF"
+    );
+    if !release {
+        engine.release_session(session).unwrap();
+    }
+}
+
+#[test]
+fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut host =
+        LinuxHostTransport::open_with(fixture.config.clone(), &fixture.workspace).unwrap();
+    let profile = host.resolve_profile("workspace").unwrap();
+    let mut options = RunOptions::new(&fixture.workspace);
+    options.network = Some(NetworkMode::ProxyOnly);
+    let error = host.create_session(&profile, &options).unwrap_err();
+    assert_eq!(error.stage, HostErrorStage::PolicyDenied);
+
+    // Other requests still use the legacy policy cap.
+    options.network = Some(NetworkMode::Unrestricted);
+    let offline = host.create_session(&profile, &options).unwrap();
+    host.release_session(offline).unwrap();
+
+    fixture.policy(r#"{"network":"proxy-only"}"#);
+    let profile = host.resolve_profile("workspace").unwrap();
+    options.network = Some(NetworkMode::ProxyOnly);
+    let proxy = host.create_session(&profile, &options).unwrap();
+    host.release_session(proxy).unwrap();
+}
+
+#[test]
+fn proxy_startup_errors_are_reported_without_namespace_support() {
+    use linux_agent_sandbox::spec::{MAX_SPEC_BYTES, RUNNER_PROTOCOL_VERSION};
+
+    let mut fixture = Fixture::without_namespace_probe();
+    fixture.config.runner = fixture.root.join("pretend-runner");
+    let prologue = format!(
+        "#!/bin/sh\nset -e\nPATH=/usr/bin:/bin dd bs={MAX_SPEC_BYTES} count=1 of=/dev/null <&3 2>/dev/null\n"
+    );
+    fs::write(&fixture.config.runner, &prologue).unwrap();
+    fs::set_permissions(&fixture.config.runner, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.policy(r#"{"network":"proxy-only"}"#);
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
+    let offer = format!(r#"{{"type":"proxy_listener","version":{RUNNER_PROTOCOL_VERSION}}}"#);
+    let cases = [
+        (
+            Some(r#"{"type":"started","pid":1}"#),
+            "invalid runner startup message or proxy handoff",
+        ),
+        (
+            Some(offer.as_str()),
+            "invalid runner startup message or proxy handoff",
+        ),
+        (Some("{"), "the runner sent an invalid message:"),
+        (
+            Some(
+                r#"{"type":"error","stage":"seccomp","message":"cannot install the syscall filter: Invalid argument (os error 22)"}"#,
+            ),
+            "sandbox seccomp failed: cannot install the syscall filter: Invalid argument (os error 22)",
+        ),
+        (None, "the sandbox runner ended before starting the command"),
+    ];
+    for (packet, expected) in cases {
+        // Read the spec first so an early fake-runner exit cannot race the host's send.
+        let script = match packet {
+            Some(packet) => format!("{prologue}printf '%s' '{packet}' >&3\n"),
+            None => prologue.clone(),
+        };
+        fs::write(&fixture.config.runner, script).unwrap();
+        let error = engine
+            .spawn(
+                session,
+                Path::new("/bin/sh"),
+                &["sh".into()],
+                &fixture.workspace,
+                &BTreeMap::new(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.stage, agent_sandbox_core::ErrorStage::Workload);
+        assert!(error.message.starts_with(expected), "{packet:?}: {error:?}");
+        assert!(matches!(
+            engine.poll_event(session).unwrap(),
+            SandboxEvent::NoEvent
+        ));
+    }
+    engine.release_session(session).unwrap();
+}
+
+#[test]
+fn a_proxy_session_can_restart_after_a_command_fails_to_exec() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"network":"proxy-only"}"#);
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
+    let missing = fixture.workspace.join("missing-command");
+    let error = engine
+        .spawn(
+            session,
+            &missing,
+            &["missing-command".into()],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("sandbox exec failed: cannot start "),
+        "{error:?}"
+    );
+    let enoent = io::Error::from_raw_os_error(libc::ENOENT).to_string();
+    assert!(error.message.ends_with(enoent.as_str()), "{error:?}");
+    assert!(matches!(
+        engine.poll_event(session).unwrap(),
+        SandboxEvent::NoEvent
+    ));
+
+    let out = run(
+        &mut engine,
+        session,
+        r#"test -n "$http_proxy""#,
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    engine.release_session(session).unwrap();
 }
 
 #[test]

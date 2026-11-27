@@ -5,8 +5,9 @@
 //! descriptor 3. Three processes take part:
 //!
 //! - the **monitor** (the runner as started) reads the spec, creates user,
-//!   mount, PID, IPC, UTS and cgroup namespaces (and a network namespace when
-//!   offline) and forks;
+//!   mount, PID, IPC, UTS and cgroup namespaces (plus a network namespace for
+//!   offline and proxy-only modes) and forks. In proxy mode it hands the host a
+//!   listener in the new network namespace and waits for acceptance;
 //! - **init**, PID 1 of the new PID namespace, builds the mount tree, forks
 //!   the command and reaps every process in the namespace. When the command's
 //!   main process exits, init kills everything else and reports the exit
@@ -22,11 +23,14 @@
 //!
 //! Everything here is single-threaded, so code after `fork` may allocate.
 
+use crate::proxy_transport::{receive_packet, send_packet};
 use crate::spec::{
-    MAX_SPEC_BYTES, MountOp, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage, RunnerSpec,
+    MAX_SPEC_BYTES, MountOp, ProxyAck, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage,
+    RunnerNetwork, RunnerSpec,
 };
 use std::ffi::{CString, OsStr};
 use std::io;
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -41,13 +45,12 @@ const EMPTY_FILE: &str = "/empty";
 
 /// Entry point of the runner binary. Returns the process exit code.
 pub fn main() -> i32 {
-    // SAFETY: the host hands descriptor 3 to the runner; nothing else in this
-    // process owns it.
-    let control = unsafe { OwnedFd::from_raw_fd(RUNNER_CONTROL_FD) };
-    if let Err(error) = check_control(&control) {
+    if let Err(error) = check_control(RUNNER_CONTROL_FD) {
         eprintln!("linux-sandbox-runner: {error}; this program is started by the sandbox bridge");
         return 64;
     }
+    // SAFETY: descriptor 3 is open and nothing else in this process owns it.
+    let control = unsafe { OwnedFd::from_raw_fd(RUNNER_CONTROL_FD) };
     let spec = match receive_spec(&control) {
         Ok(spec) => spec,
         Err(error) => {
@@ -76,43 +79,47 @@ pub fn main() -> i32 {
     }
 }
 
-fn check_control(control: &OwnedFd) -> Result<(), String> {
+fn check_control(control: RawFd) -> Result<(), String> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    cvt(unsafe { libc::fstat(control.as_raw_fd(), &mut stat) })
+    cvt(unsafe { libc::fstat(control, &mut stat) })
         .map_err(|error| format!("descriptor 3 is not open: {error}"))?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
         return Err("descriptor 3 is not a socket".into());
     }
+    for (option, expected) in [
+        (libc::SO_DOMAIN, libc::AF_UNIX),
+        (libc::SO_TYPE, libc::SOCK_SEQPACKET),
+    ] {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        cvt(unsafe {
+            libc::getsockopt(
+                control,
+                libc::SOL_SOCKET,
+                option,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        })
+        .map_err(|error| format!("cannot inspect descriptor 3: {error}"))?;
+        if value != expected {
+            return Err("descriptor 3 is not a Unix seqpacket socket".into());
+        }
+    }
     // The command must not inherit the control socket.
-    cvt(unsafe { libc::fcntl(control.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })
+    cvt(unsafe { libc::fcntl(control, libc::F_SETFD, libc::FD_CLOEXEC) })
         .map_err(|error| format!("cannot protect descriptor 3: {error}"))?;
     Ok(())
 }
 
 fn receive_spec(control: &OwnedFd) -> Result<RunnerSpec, String> {
-    let mut buffer = vec![0u8; MAX_SPEC_BYTES + 1];
-    let read = loop {
-        let read = unsafe {
-            libc::recv(
-                control.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                0,
-            )
-        };
-        if read >= 0 {
-            break read as usize;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("cannot read the spec: {error}"));
-        }
+    let Some((bytes, None)) = receive_packet(control, MAX_SPEC_BYTES)
+        .map_err(|error| format!("cannot read the spec: {error}"))?
+    else {
+        return Err("the spec is missing or carries an unexpected descriptor".into());
     };
-    if read == 0 || read > MAX_SPEC_BYTES {
-        return Err("the spec is missing or too large".into());
-    }
-    let spec: RunnerSpec = serde_json::from_slice(&buffer[..read])
-        .map_err(|error| format!("the spec is invalid: {error}"))?;
+    let spec: RunnerSpec =
+        serde_json::from_slice(&bytes).map_err(|error| format!("the spec is invalid: {error}"))?;
     if spec.version != RUNNER_PROTOCOL_VERSION {
         return Err(
             "runner protocol version mismatch; rebuild the bridge and runner together".into(),
@@ -153,6 +160,13 @@ fn validate_spec(spec: &RunnerSpec) -> Result<(), String> {
     if spec.argv.is_empty() || spec.max_processes == 0 {
         return Err("spec has no argv or no process allowance".into());
     }
+    if spec.argv.iter().any(|value| value.contains('\0'))
+        || spec.environment.iter().any(|(name, value)| {
+            name.is_empty() || name.contains(['=', '\0']) || value.contains('\0')
+        })
+    {
+        return Err("spec has invalid argv or environment entries".into());
+    }
     Ok(())
 }
 
@@ -160,17 +174,64 @@ fn send(control: &OwnedFd, message: &RunnerMessage) {
     let bytes = serde_json::to_vec(message).expect("runner message serializes");
     // A host that went away cannot be told anything; the monitor notices the
     // closed socket on its own.
-    unsafe {
-        libc::send(
-            control.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            libc::MSG_NOSIGNAL,
-        );
+    let _ = send_packet(control, &bytes, None);
+}
+
+fn proxy_port(control: &OwnedFd) -> Result<u16, String> {
+    loopback_up().map_err(|error| format!("cannot enable proxy loopback: {error}"))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|error| format!("cannot bind the proxy listener: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read the proxy listener address: {error}"))?
+        .port();
+    let offer = serde_json::to_vec(&RunnerMessage::ProxyListener {
+        version: RUNNER_PROTOCOL_VERSION,
+    })
+    .expect("proxy listener message serializes");
+    send_packet(control, &offer, Some(&listener))
+        .map_err(|error| format!("cannot offer the proxy listener: {error}"))?;
+    // Do not fork any descendants with a copy of the listener, including init.
+    drop(listener);
+    let Some((bytes, None)) = receive_packet(control, 128)
+        .map_err(|error| format!("cannot read proxy acknowledgement: {error}"))?
+    else {
+        return Err("the host did not accept the proxy listener".into());
+    };
+    let ack: ProxyAck = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid proxy acknowledgement: {error}"))?;
+    if ack.proxy_ready != RUNNER_PROTOCOL_VERSION {
+        return Err("proxy acknowledgement version mismatch".into());
     }
+    Ok(port)
+}
+
+fn proxy_environment(environment: &[(String, String)], port: Option<u16>) -> Vec<(String, String)> {
+    let Some(port) = port else {
+        return environment.to_vec();
+    };
+    let mut environment = environment.to_vec();
+    environment.retain(|(name, _)| {
+        let name = name.to_ascii_uppercase();
+        !matches!(name.as_str(), "PROXY" | "NOPROXY")
+            && !name.ends_with("_PROXY")
+            && !name.ends_with("_NOPROXY")
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        environment.push((name.into(), url.clone()));
+    }
+    environment
 }
 
 fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
+    // SIG_IGN can survive exec. The monitor and init both need child status.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(format!(
+            "cannot reset SIGCHLD: {}",
+            io::Error::last_os_error()
+        ));
+    }
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
     let mut flags = libc::CLONE_NEWUSER
@@ -179,7 +240,7 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWUTS
         | libc::CLONE_NEWCGROUP;
-    if spec.isolate_network {
+    if spec.network != RunnerNetwork::Unrestricted {
         flags |= libc::CLONE_NEWNET;
     }
     cvt(unsafe { libc::unshare(flags) }).map_err(|error| {
@@ -193,12 +254,29 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
     write_file("/proc/self/uid_map", format!("{uid} {uid} 1\n").as_bytes())?;
     write_file("/proc/self/gid_map", format!("{gid} {gid} 1\n").as_bytes())?;
 
+    let port = if spec.network == RunnerNetwork::ProxyOnly {
+        match proxy_port(control) {
+            Ok(port) => Some(port),
+            Err(message) => {
+                send(
+                    control,
+                    &RunnerMessage::Error {
+                        stage: "proxy".into(),
+                        message,
+                    },
+                );
+                return Ok(1);
+            }
+        }
+    } else {
+        None
+    };
     let (alive_read, alive_write) = pipe()?;
     let init =
         cvt(unsafe { libc::fork() }).map_err(|error| format!("cannot fork init: {error}"))?;
     if init == 0 {
         drop(alive_write);
-        let code = init_main(control, spec, alive_read);
+        let code = init_main(control, spec, port, alive_read);
         unsafe { libc::_exit(code) };
     }
     drop(alive_read);
@@ -227,41 +305,35 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
             },
         ];
         let ready = unsafe { libc::poll(polls.as_mut_ptr(), 2, interval) };
-        let poll = polls[0];
-        if ready > 0 && poll.revents != 0 {
-            let host_gone = if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                true
-            } else {
-                let mut byte = [0u8; 256];
-                let read = unsafe {
-                    libc::recv(
-                        control.as_raw_fd(),
-                        byte.as_mut_ptr().cast(),
-                        byte.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                read == 0
-            };
-            if host_gone {
-                unsafe { libc::kill(init, libc::SIGKILL) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(format!("cannot monitor sandbox init: {error}"));
             }
+        }
+        if ready > 0 && polls[0].revents != 0 {
+            // No more inbound packets are valid. EOF or any further input
+            // ends the sandbox rather than risking a broken control channel.
+            unsafe { libc::kill(init, libc::SIGKILL) };
         }
         let mut status = 0;
         let waited = unsafe { libc::waitpid(init, &mut status, libc::WNOHANG) };
         if waited == init {
             return Ok(0);
         }
-        if waited < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return Ok(1);
+        if waited < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(format!("cannot reap sandbox init: {error}"));
+            }
         }
     }
 }
 
 /// PID 1 of the sandbox. Returns the exit code of init itself; the command's
 /// status travels on the control socket.
-fn init_main(control: &OwnedFd, spec: &RunnerSpec, alive: OwnedFd) -> i32 {
-    unsafe {
+fn init_main(control: &OwnedFd, spec: &RunnerSpec, port: Option<u16>, alive: OwnedFd) -> i32 {
+    if unsafe {
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
             libc::SIGKILL as libc::c_ulong,
@@ -269,7 +341,20 @@ fn init_main(control: &OwnedFd, spec: &RunnerSpec, alive: OwnedFd) -> i32 {
             0,
             0,
         )
-    };
+    } != 0
+    {
+        send(
+            control,
+            &RunnerMessage::Error {
+                stage: "namespace".into(),
+                message: format!(
+                    "cannot arm the monitor death signal: {}",
+                    io::Error::last_os_error()
+                ),
+            },
+        );
+        return 1;
+    }
     let mut poll = libc::pollfd {
         fd: alive.as_raw_fd(),
         events: libc::POLLIN,
@@ -290,12 +375,10 @@ fn init_main(control: &OwnedFd, spec: &RunnerSpec, alive: OwnedFd) -> i32 {
         );
         return 1;
     }
-    if spec.isolate_network {
-        // Without loopback, test servers inside one command cannot talk to
-        // themselves. Failure only costs that convenience.
+    if spec.network == RunnerNetwork::Offline {
         let _ = loopback_up();
     }
-    match run_command(control, spec) {
+    match run_command(control, spec, port) {
         Ok(code) => {
             send(control, &RunnerMessage::Exited { code });
             0
@@ -304,8 +387,8 @@ fn init_main(control: &OwnedFd, spec: &RunnerSpec, alive: OwnedFd) -> i32 {
             send(
                 control,
                 &RunnerMessage::Error {
-                    stage: "exec".into(),
-                    message: error,
+                    stage: error.stage.into(),
+                    message: error.message,
                 },
             );
             127
@@ -313,7 +396,25 @@ fn init_main(control: &OwnedFd, spec: &RunnerSpec, alive: OwnedFd) -> i32 {
     }
 }
 
-fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, String> {
+struct StartupFailure {
+    stage: &'static str,
+    message: String,
+}
+
+impl From<String> for StartupFailure {
+    fn from(message: String) -> Self {
+        Self {
+            stage: "exec",
+            message,
+        }
+    }
+}
+
+fn run_command(
+    control: &OwnedFd,
+    spec: &RunnerSpec,
+    port: Option<u16>,
+) -> Result<u32, StartupFailure> {
     // The monitor and init count against the same limit.
     let allowance = libc::rlim_t::from(spec.max_processes) + 2;
     let limit = libc::rlimit {
@@ -344,7 +445,8 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, String> {
         return Err(format!(
             "cannot replace the session keyring: {}",
             io::Error::last_os_error()
-        ));
+        )
+        .into());
     }
     cvt(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })
         .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
@@ -356,8 +458,7 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, String> {
         .iter()
         .map(|value| cstring(OsStr::new(value)))
         .collect::<Result<Vec<_>, _>>()?;
-    let env = spec
-        .environment
+    let env = proxy_environment(&spec.environment, port)
         .iter()
         .map(|(name, value)| cstring(OsStr::new(&format!("{name}={value}"))))
         .collect::<Result<Vec<_>, _>>()?;
@@ -371,47 +472,130 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, String> {
         .map_err(|error| format!("cannot fork the command: {error}"))?;
     if child == 0 {
         drop(error_read);
-        let errno = unsafe { exec_child(&cwd, &executable, &argv_ptrs, &env_ptrs) };
-        let bytes = errno.to_ne_bytes();
-        unsafe {
-            libc::write(error_write.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
-            libc::_exit(127);
-        }
+        let failure =
+            unsafe { exec_child(&cwd, &executable, &argv_ptrs, &env_ptrs, filter_mode(spec)) };
+        failure.write_to(&error_write);
+        unsafe { libc::_exit(127) };
     }
     drop(error_write);
-    let mut bytes = [0u8; 4];
-    let read = loop {
-        let read = unsafe {
-            libc::read(
-                error_read.as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
+    if let Some(failure) = exec_status(&error_read)
+        .map_err(|error| format!("cannot read the command's exec status: {error}"))?
+    {
+        let error = io::Error::from_raw_os_error(failure.errno);
+        return Err(match failure.stage {
+            ExecStage::Exec => format!(
+                "cannot start {} in {}: {error}",
+                spec.executable.display(),
+                spec.cwd.display()
             )
-        };
-        if read >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            break read;
-        }
-    };
-    if read == 4 {
-        reap_all(None);
-        let error = io::Error::from_raw_os_error(i32::from_ne_bytes(bytes));
-        return Err(format!(
-            "cannot start {} in {}: {error}",
-            spec.executable.display(),
-            spec.cwd.display()
-        ));
+            .into(),
+            ExecStage::Seccomp => StartupFailure {
+                stage: "seccomp",
+                message: format!("cannot install the syscall filter: {error}"),
+            },
+        });
     }
     send(control, &RunnerMessage::Started { pid: child as u32 });
-    Ok(reap_all(Some(child)))
+    reap_all(child).map_err(StartupFailure::from)
 }
 
-/// Runs in the forked child. Returns the errno to report on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+enum ExecStage {
+    Exec = 1,
+    Seccomp = 2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExecFailure {
+    stage: ExecStage,
+    errno: i32,
+}
+
+impl ExecFailure {
+    fn last_exec_error() -> Self {
+        Self {
+            stage: ExecStage::Exec,
+            errno: unsafe { *libc::__errno_location() },
+        }
+    }
+
+    fn write_to(&self, pipe: &OwnedFd) {
+        let data = [self.stage as i32, self.errno];
+        unsafe {
+            while libc::write(
+                pipe.as_raw_fd(),
+                data.as_ptr().cast(),
+                std::mem::size_of_val(&data),
+            ) < 0
+                && *libc::__errno_location() == libc::EINTR
+            {
+                // The record is smaller than PIPE_BUF, so retry the whole write.
+            }
+        }
+    }
+}
+
+/// The close-on-exec pipe is either empty (exec) or contains one atomic
+/// stage-and-errno write. A malformed record or a read error is not a start.
+fn exec_status(pipe: &OwnedFd) -> io::Result<Option<ExecFailure>> {
+    let mut data = [0i32; 2];
+    let size = std::mem::size_of_val(&data);
+    loop {
+        let read = unsafe { libc::read(pipe.as_raw_fd(), data.as_mut_ptr().cast(), size) };
+        if read == 0 {
+            return Ok(None);
+        }
+        if read == size as isize {
+            let [stage, errno] = data;
+            let stage = match stage {
+                value if value == ExecStage::Exec as i32 => ExecStage::Exec,
+                value if value == ExecStage::Seccomp as i32 => ExecStage::Seccomp,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid exec stage",
+                    ));
+                }
+            };
+            if errno <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid exec errno",
+                ));
+            }
+            return Ok(Some(ExecFailure { stage, errno }));
+        }
+        if read > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated exec status",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn filter_mode(spec: &RunnerSpec) -> crate::seccomp::FilterMode {
+    use crate::seccomp::FilterMode;
+    match spec.network {
+        RunnerNetwork::Offline => FilterMode::Offline,
+        RunnerNetwork::ProxyOnly => FilterMode::ProxyRouted,
+        RunnerNetwork::Unrestricted => FilterMode::Unrestricted,
+    }
+}
+
+/// Runs in the forked child. Returns the stage and errno to report on failure.
 unsafe fn exec_child(
     cwd: &CString,
     executable: &CString,
     argv: &[*const libc::c_char],
     env: &[*const libc::c_char],
-) -> i32 {
+    filter: crate::seccomp::FilterMode,
+) -> ExecFailure {
     unsafe {
         // A command on a pseudo-terminal needs a session and a controlling
         // terminal for job control and /dev/tty. A command on pipes keeps its
@@ -421,10 +605,10 @@ unsafe fn exec_child(
         // `setsid` returns the new session id, so only a negative result is
         // an error.
         if libc::setsid() < 0 && terminal {
-            return *libc::__errno_location();
+            return ExecFailure::last_exec_error();
         }
         if terminal && libc::ioctl(0, libc::TIOCSCTTY, 0) != 0 {
-            return *libc::__errno_location();
+            return ExecFailure::last_exec_error();
         }
         // Rust ignores SIGPIPE at startup and ignored signals survive exec:
         // restore the defaults so `yes | head` ends as it does in a shell.
@@ -437,41 +621,57 @@ unsafe fn exec_child(
         libc::sigemptyset(&mut empty);
         libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
         // Descriptors other than stdio must not reach the command.
-        libc::syscall(
+        if libc::syscall(
             libc::SYS_close_range,
             3u32,
             u32::MAX,
             libc::CLOSE_RANGE_CLOEXEC,
-        );
+        ) < 0
+        {
+            return ExecFailure::last_exec_error();
+        }
         if libc::chdir(cwd.as_ptr()) != 0 {
-            return *libc::__errno_location();
+            return ExecFailure::last_exec_error();
+        }
+        // Last step before exec: from here the command can only reach what the
+        // namespace and the filter allow. A failure means the sandbox cannot be
+        // enforced, so it reports instead of running the command unguarded.
+        if let Err(errno) = crate::seccomp::install(filter) {
+            return ExecFailure {
+                stage: ExecStage::Seccomp,
+                errno,
+            };
         }
         libc::execve(executable.as_ptr(), argv.as_ptr(), env.as_ptr());
-        *libc::__errno_location()
+        ExecFailure::last_exec_error()
     }
 }
 
 /// Reaps every process in the namespace. When `main` exits, everything else
 /// is killed; the result is `main`'s status as a shell reports it.
-fn reap_all(main: Option<libc::pid_t>) -> u32 {
-    let mut code = 1;
+fn reap_all(main: libc::pid_t) -> Result<u32, String> {
+    let mut code = None;
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
         if pid < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return code;
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                if let Some(code) = code {
+                    return Ok(code);
+                }
+            }
+            return Err(format!("cannot reap the sandbox command: {error}"));
         }
-        if Some(pid) == main {
-            code = if libc::WIFEXITED(status) {
+        if pid == main && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            code = Some(if libc::WIFEXITED(status) {
                 libc::WEXITSTATUS(status) as u32
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status) as u32
             } else {
-                1
-            };
+                128 + libc::WTERMSIG(status) as u32
+            });
             // Background jobs, `nohup`, daemons: nothing outlives the command.
             unsafe { libc::kill(-1, libc::SIGKILL) };
         }
@@ -918,5 +1118,78 @@ fn cvt<T: Default + PartialOrd>(value: T) -> io::Result<T> {
         Err(io::Error::last_os_error())
     } else {
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_environment_overrides_and_removes_caller_proxy_variables() {
+        let caller = [
+            ("HtTp_ProxY".into(), "bad".into()),
+            ("https_proxy".into(), "bad".into()),
+            ("NO_PROXY".into(), "*".into()),
+            ("no_proxy".into(), "*".into()),
+            ("all_proxy".into(), "bad".into()),
+            ("npm_config_noproxy".into(), "*".into()),
+            ("PIP_PROXY".into(), "bad".into()),
+            ("KEEP".into(), "ok".into()),
+        ];
+        assert_eq!(proxy_environment(&caller, None), caller);
+        let environment = proxy_environment(&caller, Some(1234));
+        assert_eq!(environment.len(), 5);
+        assert_eq!(environment[0], ("KEEP".into(), "ok".into()));
+        for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            assert!(environment.contains(&(name.into(), "http://127.0.0.1:1234".into())));
+        }
+    }
+
+    #[test]
+    fn startup_pipe_preserves_the_stage_and_errno() {
+        for (stage, errno) in [
+            (ExecStage::Exec, libc::ENOENT),
+            (ExecStage::Seccomp, libc::EINVAL),
+        ] {
+            let (reader, writer) = pipe().unwrap();
+            let failure = ExecFailure { stage, errno };
+            failure.write_to(&writer);
+            drop(writer);
+            assert_eq!(exec_status(&reader).unwrap(), Some(failure));
+        }
+        let (reader, writer) = pipe().unwrap();
+        drop(writer);
+        assert_eq!(exec_status(&reader).unwrap(), None);
+    }
+
+    #[test]
+    fn startup_pipe_refuses_invalid_errno() {
+        let (reader, writer) = pipe().unwrap();
+        ExecFailure {
+            stage: ExecStage::Exec,
+            errno: 0,
+        }
+        .write_to(&writer);
+        drop(writer);
+        assert_eq!(
+            exec_status(&reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn truncated_startup_pipe_is_not_a_start() {
+        let (reader, writer) = pipe().unwrap();
+        let bytes = [42u8];
+        assert_eq!(
+            unsafe { libc::write(writer.as_raw_fd(), bytes.as_ptr().cast(), 1) },
+            1
+        );
+        drop(writer);
+        assert_eq!(
+            exec_status(&reader).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }

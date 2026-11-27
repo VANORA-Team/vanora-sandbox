@@ -15,15 +15,15 @@ platforms the same way.
 | The command tries to... | Result |
 | --- | --- |
 | Create, edit, rename or delete files in the project | Allowed |
-| Write `.git` (`git add`, `commit`, `checkout`) | Refused: `.git` is mounted read-only |
-| Write the project's `.env` | Refused, even when it does not exist yet (a placeholder is mounted read-only while the command runs) |
+| Write through the workspace's `.git` path (`git add`, `commit`, `checkout`) | Refused: the path is mounted read-only (see [Known limits](#known-limits)) |
+| Write through the project's `.env` path | Refused, even when it does not exist yet (a placeholder is mounted read-only while the command runs) |
 | Create a file matching a `denyWrite` pattern such as `*.pem` | Moved to quarantine when the command ends |
 | Write anywhere outside the project and its own `/tmp` | Refused: the rest of the file system is read-only |
 | Read your home folder (`~/.ssh`, `~/.aws`, browser data) | Refused: it is hidden behind an empty folder |
 | Read `/root`, `/run` (D-Bus, Docker, Wayland sockets), `/mnt`, `/media` | Refused: hidden the same way. On WSL this hides the Windows drives under `/mnt` |
 | Read `/usr`, `/etc`, `/opt` | Allowed, read-only |
-| Connect to the network or resolve a name | Refused: only a private loopback interface exists |
-| Listen on `127.0.0.1` | Allowed inside the command only; nothing outside can connect |
+| Connect to the network or resolve a name | Refused by default: offline commands have a private network namespace and cannot open IP sockets |
+| Listen on `127.0.0.1` | Refused offline; in a proxy-only namespace any workload listener stays local to that namespace |
 | Leave a background process running (`&`, `nohup`, `setsid`) | Killed when the command ends |
 | See or signal your other processes | Refused: the command has its own PID namespace |
 | Gain privileges (`sudo`, set-uid programs, file capabilities) | Refused: `no_new_privs` and `nosuid` mounts |
@@ -125,24 +125,17 @@ running session holds, and a file with a forged marker are never removed.
 
 - Linux 5.12 or newer (`openat2`, `mount_setattr`; `RLIMIT_NPROC` is counted
   per user namespace from 5.14).
-- Unprivileged user namespaces:
-  - Debian and older kernels: `sysctl kernel.unprivileged_userns_clone=1`.
-  - Ubuntu 24.04 and newer restrict them through AppArmor. Either set
-    `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, or install a
-    profile for the runner:
+- Host policy must allow unprivileged user namespace creation both for the
+  application's namespace probe and for the runner. Inside containers, the
+  container runtime must also permit nested user namespaces.
 
-    ```text
-    abi <abi/4.0>,
-    include <tunables/global>
-    profile vanora-sandbox-runner /path/to/linux-sandbox-runner flags=(unconfined) {
-      userns,
-    }
-    ```
-- Inside containers, the container runtime must allow nested user namespaces.
-
-`LinuxBackend::capabilities()` probes this once and reports the backend as
-unavailable, with the reason, when the kernel refuses. Nothing ever falls back
-to running a command unsandboxed.
+`LinuxBackend::capabilities()` checks namespace creation once per calling
+process, in a forked child that does not execute the runner. Where AppArmor
+restricts user namespaces, a profile granting that permission only to
+`linux-sandbox-runner` does not satisfy this check. If the probe is refused,
+the backend reports itself unavailable rather than running commands
+unsandboxed. See [Checking readiness](#checking-readiness) to verify a
+specific deployment.
 
 ## Building
 
@@ -151,10 +144,12 @@ cargo build --release -p linux-agent-sandbox
 # target/release/linux-sandbox-bridge and target/release/linux-sandbox-runner
 ```
 
-Keep both binaries in the same folder. The bridge finds the runner next to
-itself; set `VANORA_SANDBOX_RUNNER` to use another path. The binaries carry a
-`linux-` prefix because the Windows crate already builds `sandbox-bridge` and
-`sandbox-runner` in this workspace.
+Keep both binaries in a trusted installation folder outside the workspace
+and any other sandbox-writable roots. The bridge finds the runner next to
+itself; set `VANORA_SANDBOX_RUNNER` to use another trusted path. A writable
+session refuses to start if its write roots contain the runner or its
+configured path. The binaries carry a `linux-` prefix because the Windows
+crate already builds `sandbox-bridge` and `sandbox-runner` in this workspace.
 
 ## Using it from Vanora
 
@@ -181,13 +176,20 @@ binaries for a Vanora release with `npm run build:sandbox:linux --
 linux-sandbox-bridge --probe --workspace /home/me/project
 ```
 
-prints one JSON line and exits 0 when commands can run. It checks, in order,
-that the kernel allows the namespaces (`stage: "namespaces"`), that the runner
-is next to the bridge (`"runner"`), that the policy resolves for the workspace
-(`"policy"`, which catches a bad read root or a workspace that is the home
-folder), and that a real sandbox can be built and run (`"sandbox"`). The last
-step runs `sh -c 'exit 0'` in a fresh folder under the system temp folder, so
-the project is never touched.
+prints one JSON line and exits 0 when commands can run. The first check
+(`stage: "namespaces"` on failure) forks from the bridge without executing the
+runner, so it tests the bridge's host policy context. The probe then checks
+configuration (`"configuration"`) and runner availability (`"runner"`),
+resolves the workspace policy (`"policy"`), and builds and runs a real sandbox
+(`"sandbox"`). The last step runs `sh -c 'exit 0'` in a fresh folder under the
+system temp folder, so the project is never touched.
+
+Run the probe under the same account, confinement and container settings as
+the deployed bridge. If namespace creation is refused, review the failure
+stage and any host audit logs with your administrator. Keep host protections
+in place: use an approved environment that supports both the probe and the
+runner, or leave the backend unavailable. Do not treat a runner profile or a
+probe from a different launch context as proof of readiness.
 
 A ready bridge also lists its `features`. A host must send `read_only` only to
 a bridge that lists `read-only`: an older bridge ignores the field and runs
@@ -207,7 +209,8 @@ The request fields are those of the Windows bridge. On Linux:
 | `command`, `cwd`, `timeout_ms`, `env`, `git_safe_directories` | As on Windows. `env` passes only `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI` and `RUSTUP_HOME`. |
 | `shell` | `bash` (default), `sh`, `zsh`, `dash`, or `powershell`/`pwsh`, which needs `pwsh` registered under `tools`. A path counts only by its file name. |
 | `workspace` | New and optional: the project folder. Without it, the policy file's `workspace` is used, then `cwd`. |
-| `network_access` | Gets the host network only when the policy file says `"network": "unrestricted"`. |
+| `network_access` | Legacy: `true` requests direct host networking. It is granted only when the policy file says `"network": "unrestricted"`. |
+| `network` | Optional explicit `offline` or `proxy-only` request. Overrides `network_access`. Omit `network_access` or keep it `false` when requesting a restricted mode, so older bridges do not request unrestricted networking. |
 | `read_only` | New and optional. With `true`, the workspace and the policy's `writeRoots` are visible but not writable; the command can write only the session's private `/tmp`. No placeholder is put in the workspace. A change of this field starts a new session. |
 | `profile` | Only `workspace` exists. |
 | `pipe_name`, `broker_path`, `trusted_config` | Accepted and ignored; there is no broker. |
@@ -297,8 +300,10 @@ session.
 | `writeRoots` | `[]` | Writable folders besides the workspace. None may contain your home folder, the sandbox state folder or this file. |
 | `hiddenRoots` | as above | Folders replaced by an empty read-only folder. Your home folder and `$XDG_RUNTIME_DIR` are always added. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox. |
-| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. `.git` in the workspace is always protected. A pattern costs a walk of the writable folders before and after every command; see [Performance](#performance). |
-| `network` | `offline` | `unrestricted` lets requests with `network_access` use the host network. |
+| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. The workspace's `.git` path is also mounted read-only; see [Known limits](#known-limits) for aliases. A pattern costs a walk of the writable folders before and after every command; see [Performance](#performance). |
+| `network` | `offline` | The network mode the trusted host policy permits: `offline`, `proxy-only`, or `unrestricted`. A frontend cannot use a proxy-only policy to request direct access. |
+| `proxyDomains` | `{}` | Domain rules for `proxy-only`. No allow rule means no egress. Repeated keys are invalid. |
+| `allowLocalBinding` | `false` | In `proxy-only`, enables connections to host loopback only when the destination also has an exact allow rule. Does not permit other private networks. |
 | `maxProcesses` | 4096 | `RLIMIT_NPROC` inside the sandbox. Linux counts threads, so this is higher than the Windows process limit. |
 | `maxOutputBytes`, `timeoutMs` | 64 MiB, 30 min | The command is ended when it exceeds either. |
 | `environmentAllow` | see `policy.rs` | Replaces the list of variable names a command may receive. |
@@ -307,21 +312,58 @@ session.
 Quarantined files go to `~/.local/state/vanora/sandbox/quarantine/<session>/`,
 and `manifest.tsv` there records where each one came from.
 
+### Proxy-only egress
+
+Set `"network": "proxy-only"` in the host policy and have the frontend request
+`proxy-only`. The runner still creates a private network namespace with no
+route to the host network. It gives the command a loopback HTTP proxy and
+passes the listening socket to the host before starting the command. The host
+checks every proxy request against `proxyDomains`; the command cannot select
+an alternate outbound socket by changing its proxy variables.
+
+For example, a policy can allow a package index and its download endpoint:
+
+```json
+{
+  "network": "proxy-only",
+  "proxyDomains": {
+    "index.crates.io": "allow",
+    "static.crates.io": "allow"
+  }
+}
+```
+
+Rules match exact names, `*.example.com` (one subdomain label), or
+`**.example.com` (the domain and descendants). `*` is valid only for `allow`;
+prefer narrow rules. A matching `deny` takes precedence. The host resolves
+names, rejects non-public addresses by default, and dials an address from
+that same checked answer. The proxy supports HTTP CONNECT and bodyless HTTP
+GET/HEAD, not transparent routing or general UDP. A CONNECT tunnel is opaque:
+this is a destination policy, not an inspection of TLS names, HTTP content,
+or traffic relayed by an allowed service.
+
 ## Known limits
 
 - **Commands run with your uid.** Isolation comes from namespaces, not from a
   separate account. Anything the kernel checks against the uid alone, and that
   is reachable inside the sandbox, behaves as it does for you.
+- **Path-based write protection does not guarantee file integrity.** The
+  read-only mounts for `.git` and `denyWrite` protect those paths, not the
+  underlying data if a pre-existing alias (such as a hard link or bind mount)
+  remains reachable through a writable mount. Review the workspace and every
+  extra `writeRoots` entry for aliases to protected data. Use `read_only` when
+  host writes are unnecessary. For untrusted workloads that need to write,
+  prefer a disposable workspace with independent copies and keep authoritative
+  data and its aliases outside all writable roots.
 - **Reads are limited by hiding folders, not by an allow list.** Everything
   outside `hiddenRoots` that you can read, the command can read too. Hide
   folders with sensitive data, or list them under `denyRead`.
-- **Unix sockets outside hidden folders stay connectable.** A read-only mount
-  does not stop `connect()`. The defaults hide `/run`, `/tmp` and your home
-  folder, which hold the usual sockets (Docker, D-Bus, X11, Wayland,
-  ssh-agent). A socket elsewhere needs `hiddenRoots` or `denyRead`.
-- **With the host network, abstract Unix sockets are reachable.** These
-  include X11's `@/tmp/.X11-unix/X0`. Offline sessions have their own network
-  namespace and cannot reach them.
+- **With the unrestricted host network, filesystem and abstract Unix sockets
+  can remain reachable.** A read-only mount does not stop `connect()`. The
+  defaults hide `/run`, `/tmp` and your home folder, which hold the usual
+  filesystem sockets (Docker, D-Bus, X11, Wayland, ssh-agent). Hide or deny
+  other socket paths when using unrestricted networking. Offline and
+  proxy-only commands cannot initiate standalone Unix-socket connections.
 - **New `denyWrite` pattern matches exist until the command ends.** They are
   quarantined afterwards, not refused at creation. This is the same as on
   Windows.
@@ -414,18 +456,24 @@ python3 scripts/bridge-bench.py --bridge target/release/linux-sandbox-bridge \
 ## Tests
 
 ```sh
-cargo test -p linux-agent-sandbox
+cargo fmt -p linux-agent-sandbox -- --check
+cargo clippy -p linux-agent-sandbox --all-targets --locked -- -D warnings
+cargo test -p linux-agent-sandbox --locked -- --nocapture
 ```
 
-The unit tests cover policy resolution, mount planning, placeholders (including
+The unit tests cover policy resolution, proxy request handling, mount planning, placeholders (including
 orphans identified by their marker and user files that must survive),
 quarantine and recovery. `tests/linux_sandbox.rs` runs real sandboxes: write
 and read isolation, `.git`/`.env` protection, process-tree cleanup, offline
 networking, timeouts and limits, quarantine, symbolic-link refusal,
 pseudo-terminals (input, controlling terminal, window size and the end of input
 they do not have) beside pipes that keep the streams apart, concurrent sessions
-sharing a placeholder, and the portable `SandboxBackend` contract.
-These tests skip, with a message, when the kernel refuses user namespaces.
+sharing a placeholder, and the portable `SandboxBackend` contract. The
+proxy-only tests check both approved traffic through the proxy and refusal
+of direct traffic using local fixtures. The subprocess seccomp tests check
+native kernel filtering independently of namespace setup. The real sandbox
+tests skip, with a message, when the kernel refuses user namespaces; check
+the test output before treating a pass as full isolation verification.
 
 Release acceptance harnesses run the release bridge from outside, as Vanora
 does. Each takes the bridge, a workspace under your home folder and a scratch

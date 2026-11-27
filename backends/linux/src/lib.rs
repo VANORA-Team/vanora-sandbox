@@ -1,7 +1,7 @@
 //! Linux backend for the Agent Sandbox contract.
 //!
 //! Each command runs in fresh, unprivileged Linux namespaces (user, mount,
-//! PID, IPC, UTS, cgroup and, when offline, network) built by
+//! PID, IPC, UTS, cgroup and, when not unrestricted, network) built by
 //! `linux-sandbox-runner`. No root, setuid helper or installation step is
 //! needed; the kernel must allow unprivileged user namespaces. See
 //! `backends/linux/README.md` for the model and its limits.
@@ -16,7 +16,13 @@ pub mod spec;
 #[cfg(target_os = "linux")]
 mod backend;
 #[cfg(target_os = "linux")]
+mod managed_proxy;
+#[cfg(target_os = "linux")]
+mod proxy_transport;
+#[cfg(target_os = "linux")]
 pub mod runner;
+#[cfg(target_os = "linux")]
+mod seccomp;
 #[cfg(target_os = "linux")]
 pub mod state;
 

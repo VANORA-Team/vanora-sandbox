@@ -13,7 +13,7 @@ with the mechanisms each operating system offers:
 | Platform | How a command is confined | Setup |
 | --- | --- | --- |
 | Windows 10, 11, Server (x64) | A separate, locked-down Windows account; a service owns every privileged object (logons, file permissions, firewall filters, desktops, Job objects). | `/sandbox install`, one administrator prompt |
-| Linux 5.12+ (x64; arm64 builds are packaged but untested), including WSL2 | Fresh unprivileged namespaces per command: a read-only view of the system, the project writable, your home folder hidden, no network. No service and no separate account. | `/sandbox install`, no administrator rights |
+| Linux 5.12+ (x64; arm64 builds are packaged but untested), including WSL2 | Fresh unprivileged namespaces per command: a read-only view of the system, the project writable, your home folder hidden, and networking off by default. No service and no separate account. | `/sandbox install`, no administrator rights |
 | macOS | Not implemented. The backend crate refuses every operation, so nothing runs unsandboxed by mistake. | |
 
 The Vanora side, which decides when to use the sandbox and asks you before
@@ -31,7 +31,7 @@ anything runs outside it, lives in the Vanora repository under
 | Write anywhere outside the project, including your home folder | Refused |
 | Read your home folder (`.ssh`, browser data, `.gitconfig`) | Refused |
 | Read system folders, such as `C:\Windows` and `C:\Program Files`, or `/usr` and `/etc` | Allowed, read-only |
-| Connect to the network, or listen on a local port | Refused (on Linux, listening inside the command's own private network works) |
+| Connect to the network, or listen on a local port | Refused by default. Linux can grant restricted outbound access through its host-managed proxy. |
 | Leave a background process running | The process is killed when the command ends |
 | See or touch another sandboxed session's processes or temp files | Refused (on Windows, with one exception for Git Bash, see [SECURITY.md](SECURITY.md)) |
 
@@ -152,7 +152,8 @@ Vanora keeps its settings in `~/.vanora/agent/sandbox.json`
 | `autoReviewPolicy` | built in | Replaces the policy text the automatic reviewer decides by. |
 | `toolRoots` | `[]` | Folders under your home folder whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs` or `~/.cargo/bin`. |
 | `outsidePrefixes` | `[]` | Command prefixes you allowed permanently, such as `git commit`. |
-| `networkAccess` | `false` | Requests network access. The Windows policy is offline, so this has no effect there; on Linux it takes effect only when the Linux policy file allows the network. |
+| `networkAccess` | `false` | Legacy request for unrestricted networking; does not grant access by itself. |
+| `network.mode` | unset | Current Vanora clients can request `offline`, `proxy-only` (Linux only), or `unrestricted` instead of using `networkAccess`. |
 
 Tools installed under your home folder are invisible to the sandbox until you
 list their folder in `toolRoots`. This is the most common reason a command
@@ -161,9 +162,10 @@ works outside the sandbox and fails inside it with "command not found" or
 may not contain your home folder or a credential store: list `~/.cargo/bin`,
 not `~/.cargo`, which holds `credentials.toml`.
 
-On Linux, network access, extra writable folders, `denyRead`/`denyWrite` and
-limits are set in `~/.config/vanora/sandbox/linux-policy.json`; see the
-[Linux backend guide](backends/linux/README.md#configuration).
+On Linux, network grants, extra writable folders, `denyRead`/`denyWrite` and
+limits are set in `~/.config/vanora/sandbox/linux-policy.json`. For controlled
+egress, request `proxy-only` in Vanora and separately grant `proxy-only` with
+an allowlist in that host policy. See the [Linux proxy guide](backends/linux/README.md#proxy-only-egress).
 
 ## Building and installing by hand
 

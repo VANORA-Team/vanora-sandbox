@@ -9,10 +9,13 @@
 //! per command. A session is the state commands share: a policy, a network
 //! mode and a private `/tmp` with `$HOME` inside it.
 
+use crate::managed_proxy::{ProxyPolicy, serve};
 use crate::plan::{DenyScan, Roots, plan_mounts};
 use crate::policy::{DEFAULT_PATH, HostContext, LinuxPolicyConfig, PROFILE, ResolvedPolicy};
+use crate::proxy_transport::{receive_packet, send_packet, take_listener};
 use crate::spec::{
-    MAX_SPEC_BYTES, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage, RunnerSpec,
+    MAX_SPEC_BYTES, ProxyAck, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage,
+    RunnerNetwork, RunnerSpec,
 };
 use crate::state::{SessionDir, StateDir};
 use agent_sandbox_core::host_client::{
@@ -27,7 +30,8 @@ use agent_sandbox_core::{
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -50,6 +54,7 @@ const RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// Where the engine finds its runner, state and configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSandboxConfig {
+    /// Trusted host executable; it must be outside the sandbox's writable roots.
     pub runner: PathBuf,
     pub state_dir: PathBuf,
     /// The user's policy file; a missing file means the defaults.
@@ -175,14 +180,26 @@ impl LinuxSandbox {
             .map_err(|message| sandbox_error(ErrorStage::Configuration, message))
     }
 
+    /// Checks that the effective policy's roots are usable and will not
+    /// expose the trusted runner to writes, without allocating a session.
+    pub fn validate_session_policy(&self, policy: &ResolvedPolicy) -> Result<(), SandboxError> {
+        let roots = Roots::resolve(policy, &self.host)
+            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
+        trusted_runner_path(
+            &self.config.runner,
+            &roots,
+            &self.state.root().join("sessions"),
+            None,
+        )?;
+        Ok(())
+    }
+
     pub fn create_session(
         &mut self,
         policy: ResolvedPolicy,
         network: NetworkMode,
     ) -> Result<SessionId, SandboxError> {
-        // Fail now, not at the first command, when the roots are unusable.
-        Roots::resolve(&policy, &self.host)
-            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
+        self.validate_session_policy(&policy)?;
         let session_id = SessionId::new_v4();
         let dir = self
             .state
@@ -266,6 +283,7 @@ impl LinuxSandbox {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(WorkloadId, u32)>, SandboxError> {
         let runner = self.config.runner.clone();
+        let session_storage = self.state.root().join("sessions");
         let host = self.host.clone();
         let session = self.session_mut(session_id)?;
         if session
@@ -297,13 +315,25 @@ impl LinuxSandbox {
         }
         let policy_timeout = Duration::from_millis(session.policy.policy.process.timeout_ms);
         let limit = timeout.map_or(policy_timeout, |requested| requested.min(policy_timeout));
-        let started = start_runner(
-            &runner,
-            &spec,
-            workload,
-            session.policy.policy.process.max_output_bytes,
-            tty,
-        );
+        let proxy = (session.network == NetworkMode::ProxyOnly).then(|| ProxyPolicy {
+            domains: session.policy.proxy_domains.clone(),
+            allow_local_binding: session.policy.policy.network.allow_local_binding,
+        });
+        // Use the canonical path we checked, not the configured alias. The
+        // runner is executed on the host before it sets up the sandbox.
+        let started =
+            trusted_runner_path(&runner, &roots, &session_storage, Some(&spec.session_tmp))
+                .and_then(|runner| {
+                    start_runner(
+                        &runner,
+                        &spec,
+                        proxy,
+                        workload,
+                        session.policy.policy.process.max_output_bytes,
+                        tty,
+                    )
+                    .map_err(|message| sandbox_error(ErrorStage::Workload, message))
+                });
         match started {
             Ok(mut active) => {
                 active.deadline = Some(Instant::now() + limit);
@@ -312,9 +342,9 @@ impl LinuxSandbox {
                 session.workload = Some(active);
                 Ok(Some((workload, pid)))
             }
-            Err(message) => {
+            Err(error) => {
                 let _ = session.dir.release_placeholders();
-                Err(sandbox_error(ErrorStage::Workload, message))
+                Err(error)
             }
         }
     }
@@ -537,6 +567,57 @@ fn validate_runner(runner: &Path) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn trusted_runner_path(
+    runner: &Path,
+    roots: &Roots,
+    session_storage: &Path,
+    session_tmp: Option<&Path>,
+) -> Result<PathBuf, SandboxError> {
+    let canonicalize = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|error| {
+            sandbox_error(
+                ErrorStage::Configuration,
+                format!("cannot resolve {}: {error}", path.display()),
+            )
+        })
+    };
+    let canonical = canonicalize(runner)?;
+    // Check the configured name too: a launcher symlink must not be writable
+    // even if its target is in a read-only package.
+    let location = runner
+        .parent()
+        .zip(runner.file_name())
+        .map(|(parent, name)| canonicalize(parent).map(|parent| parent.join(name)))
+        .transpose()?;
+    // /tmp and /var/tmp inside the sandbox are backed by private session
+    // storage, not the host temp directories used by some CI builds. Keep
+    // runners out of all session directories and check the actual temp bind
+    // source as well, in case it resolves outside that tree.
+    let storage = canonicalize(session_storage)?;
+    for (lexical, root) in roots
+        .write
+        .iter()
+        .map(|(lexical, root)| (lexical.as_path(), root.as_path()))
+        .chain(std::iter::once((session_storage, storage.as_path())))
+        .chain(session_tmp.map(|tmp| (tmp, tmp)))
+    {
+        if canonical.starts_with(root)
+            || runner.starts_with(lexical)
+            || location.as_ref().is_some_and(|path| path.starts_with(root))
+        {
+            return Err(sandbox_error(
+                ErrorStage::Configuration,
+                format!(
+                    "sandbox runner {} must be outside sandbox-writable root {}",
+                    runner.display(),
+                    root.display()
+                ),
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
 impl Drop for LinuxSandbox {
     fn drop(&mut self) {
         let _ = self.release_all();
@@ -635,7 +716,11 @@ fn prepare(
     }
     let spec = RunnerSpec {
         version: RUNNER_PROTOCOL_VERSION,
-        isolate_network: session.network != NetworkMode::Unrestricted,
+        network: match session.network {
+            NetworkMode::Offline => RunnerNetwork::Offline,
+            NetworkMode::ProxyOnly => RunnerNetwork::ProxyOnly,
+            NetworkMode::Unrestricted => RunnerNetwork::Unrestricted,
+        },
         session_tmp,
         mounts,
         executable: executable.to_path_buf(),
@@ -754,13 +839,68 @@ fn open_pty() -> Result<(File, OwnedFd), String> {
     }))
 }
 
+/// The service owns the only listener copy after the acknowledgement. Stop
+/// accepting and join its workers on both startup failure and workload end.
+struct ProxyService {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+impl ProxyService {
+    fn start(listener: TcpListener, policy: ProxyPolicy, killer: Arc<Killer>) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&shutdown);
+        let thread = std::thread::Builder::new()
+            .name("sandbox-proxy".into())
+            .spawn(move || {
+                let result = serve(listener, policy, token);
+                if result.is_err() {
+                    killer.kill();
+                }
+                result
+            })?;
+        Ok(Self {
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.stop();
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .map_err(|_| io::Error::other("proxy thread panicked"))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ProxyService {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 fn start_runner(
     runner: &Path,
     spec: &RunnerSpec,
+    mut proxy_policy: Option<ProxyPolicy>,
     workload: WorkloadId,
     max_output_bytes: u64,
     tty: bool,
 ) -> Result<ActiveWorkload, String> {
+    if (spec.network == RunnerNetwork::ProxyOnly) != proxy_policy.is_some() {
+        return Err("the runner mode does not match the managed proxy policy".into());
+    }
+    if let Some(policy) = &proxy_policy {
+        policy.validate()?;
+    }
     let bytes =
         serde_json::to_vec(spec).map_err(|error| format!("cannot encode the spec: {error}"))?;
     if bytes.len() > MAX_SPEC_BYTES {
@@ -840,51 +980,72 @@ fn start_runner(
         output_limit: AtomicBool::new(false),
     });
     let fail = |child: &mut Child, message: String| {
+        // A started proxy may also try to kill the monitor. Serialize kill
+        // and reap so it cannot signal a reused PID after startup failure.
+        let mut reaped = killer.reaped.lock().unwrap_or_else(|p| p.into_inner());
         let _ = child.kill();
-        let _ = child.wait();
-        Err(message)
+        let result = child.wait();
+        *reaped = true;
+        Err(match result {
+            Ok(_) => message,
+            Err(error) => format!("{message}; cannot reap the runner: {error}"),
+        })
     };
-    if unsafe {
-        libc::send(
-            host_end.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            libc::MSG_NOSIGNAL,
-        )
-    } < 0
-    {
-        let error = std::io::Error::last_os_error();
+    if let Err(error) = send_packet(&host_end, &bytes, None) {
         return fail(
             &mut child,
             format!("cannot send the spec to the runner: {error}"),
         );
     }
-    // The first message says whether the program runs.
-    match receive(&host_end, Some(START_WAIT)) {
-        Ok(Some(RunnerMessage::Started { .. })) => {}
-        Ok(Some(RunnerMessage::Error { stage, message })) => {
-            return fail(&mut child, format!("sandbox {stage} failed: {message}"));
-        }
-        Ok(Some(RunnerMessage::Exited { .. })) => {
-            return fail(
-                &mut child,
-                "the runner reported an exit before a start".into(),
-            );
-        }
-        Ok(None) => {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
+    let deadline = Instant::now() + START_WAIT;
+    let mut proxy = None;
+    loop {
+        match receive(&host_end, Some(deadline)) {
+            Ok(Some((RunnerMessage::ProxyListener { version }, Some(fd))))
+                if version == RUNNER_PROTOCOL_VERSION && proxy_policy.is_some() =>
+            {
+                let policy = proxy_policy.take().expect("offer checked above");
+                match take_listener(fd)
+                    .and_then(|listener| ProxyService::start(listener, policy, Arc::clone(&killer)))
+                {
+                    Ok(service) => proxy = Some(service),
+                    Err(error) => {
+                        return fail(&mut child, format!("cannot start managed proxy: {error}"));
+                    }
+                }
+                let ack = serde_json::to_vec(&ProxyAck {
+                    proxy_ready: RUNNER_PROTOCOL_VERSION,
+                })
+                .expect("proxy acknowledgement serializes");
+                if let Err(error) = send_packet(&host_end, &ack, None) {
+                    return fail(
+                        &mut child,
+                        format!("cannot acknowledge proxy listener: {error}"),
+                    );
+                }
             }
-            return fail(
-                &mut child,
-                format!(
-                    "the sandbox runner ended before starting the command {}",
-                    stderr.trim()
-                ),
-            );
+            Ok(Some((RunnerMessage::Started { pid }, None)))
+                if pid != 0 && proxy_policy.is_none() =>
+            {
+                break;
+            }
+            Ok(Some((RunnerMessage::Error { stage, message }, None))) => {
+                return fail(&mut child, format!("sandbox {stage} failed: {message}"));
+            }
+            Ok(Some(_)) => {
+                return fail(
+                    &mut child,
+                    "invalid runner startup message or proxy handoff".into(),
+                );
+            }
+            Ok(None) => {
+                return fail(
+                    &mut child,
+                    "the sandbox runner ended before starting the command".into(),
+                );
+            }
+            Err(message) => return fail(&mut child, message),
         }
-        Err(message) => return fail(&mut child, message),
     }
 
     let (sender, events) = mpsc::channel();
@@ -1001,13 +1162,30 @@ fn start_runner(
             error: None,
         };
         loop {
-            match receive(&host_end, None) {
-                Ok(Some(message)) => outcome.message = Some(message),
-                Ok(None) => break,
-                Err(message) => {
-                    outcome.error = Some(("runner".into(), message));
-                    break;
+            let message = match receive(&host_end, None) {
+                Ok(Some((
+                    message @ (RunnerMessage::Exited { .. } | RunnerMessage::Error { .. }),
+                    None,
+                ))) if outcome.message.is_none() => {
+                    if let Some(proxy) = &proxy {
+                        proxy.stop();
+                    }
+                    outcome.message = Some(message);
+                    continue;
                 }
+                Ok(Some(_)) => "unexpected runner message after start".into(),
+                Ok(None) => break,
+                Err(message) => message,
+            };
+            outcome.message = None;
+            outcome.error = Some(("runner".into(), message));
+            waiter_killer.kill();
+            break;
+        }
+        if let Some(proxy) = proxy.as_mut() {
+            if let Err(error) = proxy.finish() {
+                outcome.message = None;
+                outcome.error = Some(("proxy".into(), format!("managed proxy failed: {error}")));
             }
         }
         // The socket closes when init dies, and the namespace dies with it;
@@ -1028,11 +1206,19 @@ fn start_runner(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // The monitor exits right after init; a monitor that hangs is
             // killed rather than waited for forever.
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                unsafe { libc::kill(waiter_killer.pid, libc::SIGKILL) };
-            }
-            let _ = child.wait();
+            let result = match child.try_wait() {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    unsafe { libc::kill(waiter_killer.pid, libc::SIGKILL) };
+                    child.wait().map(|_| ())
+                }
+                Err(error) => Err(error),
+            };
             *reaped = true;
+            if let Err(error) = result {
+                outcome.message = None;
+                outcome.error = Some(("runner".into(), format!("cannot reap the runner: {error}")));
+            }
         }
         let _ = sender.send(Internal::Finished(outcome));
     });
@@ -1053,47 +1239,41 @@ fn start_runner(
 }
 
 /// Reads one runner message. `None` means the socket closed.
-fn receive(socket: &OwnedFd, timeout: Option<Duration>) -> Result<Option<RunnerMessage>, String> {
-    if let Some(timeout) = timeout {
+fn receive(
+    socket: &OwnedFd,
+    deadline: Option<Instant>,
+) -> Result<Option<(RunnerMessage, Option<OwnedFd>)>, String> {
+    if let Some(deadline) = deadline {
         let mut poll = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe {
-            libc::poll(
-                &mut poll,
-                1,
-                timeout.as_millis().min(i32::MAX as u128) as i32,
-            )
-        };
-        if ready == 0 {
-            return Err("the sandbox runner did not start the command in time".into());
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("the sandbox runner did not start the command in time".into());
+            };
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+            if ready > 0 {
+                break;
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(format!("cannot poll the runner: {error}"));
+                }
+            }
         }
     }
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                0,
-            )
-        };
-        if read > 0 {
-            return serde_json::from_slice(&buffer[..read as usize])
-                .map(Some)
-                .map_err(|error| format!("the runner sent an invalid message: {error}"));
-        }
-        if read == 0 {
-            return Ok(None);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("cannot read from the runner: {error}"));
-        }
-    }
+    let Some((bytes, fd)) = receive_packet(socket, 64 * 1024)
+        .map_err(|error| format!("cannot read from the runner: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let message = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("the runner sent an invalid message: {error}"))?;
+    Ok(Some((message, fd)))
 }
 
 /// The workload's end: removes placeholders, quarantines what the command
@@ -1210,7 +1390,15 @@ pub fn namespaces_available() -> Result<(), String> {
                 unsafe { libc::_exit(code) };
             }
             let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            loop {
+                if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(format!("cannot reap the namespace probe: {error}"));
+                }
+            }
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
                 Ok(())
             } else {
@@ -1237,7 +1425,7 @@ pub fn linux_capabilities() -> BackendCapabilities {
     let limitations = [
         "commands-run-as-the-user-uid-inside-a-user-namespace",
         "reads-outside-hidden-folders-follow-the-user-permissions",
-        "unix-sockets-outside-hidden-folders-stay-connectable",
+        "with-host-network-unix-sockets-outside-hidden-folders-stay-connectable",
         "max-processes-counts-threads",
         "a-pseudo-terminal-merges-stderr-into-stdout",
         "closing-stdin-does-not-end-a-pseudo-terminal",
@@ -1279,8 +1467,8 @@ pub fn linux_capabilities() -> BackendCapabilities {
                 guarantee(
                     SecurityDomain::Network,
                     SecurityAssurance::Strong,
-                    "private network namespace with loopback only",
-                    &["the policy file can allow the host network", "Unix path sockets outside hidden folders are reachable"],
+                    "private network namespace with loopback only; proxy-only egress through a host-side managed HTTP proxy",
+                    &["the policy file can allow the host network", "HTTP CONNECT rules authorize the destination authority, not protocols inside the tunnel"],
                 ),
                 guarantee(
                     SecurityDomain::ProcessTree,
@@ -1297,7 +1485,7 @@ pub fn linux_capabilities() -> BackendCapabilities {
                 guarantee(
                     SecurityDomain::ControlTransport,
                     SecurityAssurance::Strong,
-                    "in-process engine; runner control over a private socketpair; no listening endpoint",
+                    "in-process engine; runner control over a private socketpair; no listening control endpoint",
                     &[],
                 ),
                 guarantee(
@@ -1427,7 +1615,8 @@ impl SandboxBackend for LinuxBackend {
                     "network".into(),
                     match network {
                         NetworkMode::Unrestricted => "host",
-                        _ => "offline",
+                        NetworkMode::ProxyOnly => "proxy-only",
+                        NetworkMode::Offline => "offline",
                     }
                     .into(),
                 ),
@@ -1539,6 +1728,7 @@ impl LinuxHostTransport {
     }
 
     /// Check the runner and kernel support without opening the engine's state directory.
+    /// Workspace placement is checked at session creation, after any read-only narrowing.
     pub fn probe(config: &LinuxSandboxConfig) -> Result<(), HostError> {
         validate_runner(&config.runner).map_err(host_error)?;
         Self::check_namespaces()
@@ -1637,6 +1827,12 @@ impl HostTransport for LinuxHostTransport {
             ));
         }
         let network = policy.effective_network(options.network);
+        if options.network == Some(NetworkMode::ProxyOnly) && network != NetworkMode::ProxyOnly {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "the trusted Linux policy does not grant proxy-only network access",
+            ));
+        }
         self.engine
             .create_session(policy, network)
             .map_err(host_error)
@@ -1728,5 +1924,84 @@ impl HostTransport for LinuxHostTransport {
 
     fn close(&mut self) -> Result<(), HostError> {
         self.engine.release_all().map_err(host_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn trusted_runner_must_be_outside_resolved_write_roots() {
+        let temp =
+            Temp(std::env::temp_dir().join(format!("vanora-runner-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&temp.0).unwrap();
+        let root = fs::canonicalize(&temp.0).unwrap();
+        let package = root.join("package");
+        let workspace = root.join("project");
+        let home = root.join("home");
+        let state = root.join("state");
+        let sessions = state.join("sessions");
+        for dir in [&package, &workspace, &home, &sessions] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let runner = package.join("runner");
+        fs::write(&runner, b"configuration fixture; never executed").unwrap();
+        let runner_alias = root.join("runner");
+        symlink(&runner, &runner_alias).unwrap();
+        let package_alias = root.join("linked-package");
+        symlink(&package, &package_alias).unwrap();
+        let host = HostContext {
+            home,
+            runtime_dir: None,
+            state_dir: state,
+            protected_files: vec![],
+        };
+        let check = |policy: &ResolvedPolicy| {
+            let roots = Roots::resolve(policy, &host).unwrap();
+            trusted_runner_path(&runner_alias, &roots, &sessions, None)
+        };
+
+        let config = LinuxPolicyConfig::default();
+        let separate = ResolvedPolicy::resolve(&config, &workspace, &host).unwrap();
+        assert_eq!(check(&separate).unwrap(), runner);
+
+        let as_workspace = ResolvedPolicy::resolve(&config, &package_alias, &host).unwrap();
+        let as_write_root = ResolvedPolicy::resolve(
+            &LinuxPolicyConfig {
+                write_roots: vec![package_alias.to_str().unwrap().into()],
+                ..config
+            },
+            &workspace,
+            &host,
+        )
+        .unwrap();
+        for policy in [as_workspace, as_write_root] {
+            let error = check(&policy).unwrap_err();
+            assert_eq!(error.stage, ErrorStage::Configuration);
+            assert!(error.message.contains("sandbox-writable root"));
+            assert!(error.message.contains(package.to_str().unwrap()));
+            assert_eq!(check(&policy.read_only().unwrap()).unwrap(), runner);
+        }
+
+        let private_tmp = sessions.join("session/tmp");
+        fs::create_dir_all(&private_tmp).unwrap();
+        let temp_runner = private_tmp.join("runner");
+        fs::write(&temp_runner, b"configuration fixture; never executed").unwrap();
+        let read_only = Roots::resolve(&separate.read_only().unwrap(), &host).unwrap();
+        let error = trusted_runner_path(&temp_runner, &read_only, &sessions, None).unwrap_err();
+        assert_eq!(error.stage, ErrorStage::Configuration);
+        assert!(error.message.contains("sandbox-writable root"));
+        assert!(trusted_runner_path(&runner_alias, &read_only, &sessions, Some(&package)).is_err());
     }
 }

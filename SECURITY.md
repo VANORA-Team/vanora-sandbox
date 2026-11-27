@@ -5,13 +5,13 @@ is enforced on Windows and on Linux, and where the limits are. It is written
 against the current code. Anything that is not enforced is listed under
 [Known limits](#known-limits) rather than left out.
 
-Both platforms enforce the same policy (the project writable, `.git` and the
-denied files read-only, the network off, nothing left running) with different
-mechanisms. On Windows, commands run as a separate, locked-down account, and a
-privileged service owns every object that confines them. On Linux, commands
-run in fresh unprivileged namespaces with your own uid but without access to
-anything outside the view the sandbox builds for them. There is no macOS
-backend yet; its crate refuses every operation.
+Both platforms use different mechanisms for the same default policy: a
+writable project, write protection at `.git` and denied paths, the network
+off, and nothing left running. On Windows, commands run as a separate,
+locked-down account, and a privileged service owns every object that confines
+them. On Linux, commands run in fresh unprivileged namespaces with your own
+uid but without access to anything outside the view the sandbox builds for
+them. There is no macOS backend yet; its crate refuses every operation.
 
 ## Threat model
 
@@ -23,8 +23,9 @@ A sandboxed command must not:
 
 - act on your behalf: use your credentials, your token or your home folder, or
   signal your processes;
-- write outside the project and its own temp folder, or change `.git` and the
-  files the policy denies;
+- write outside the project's allowed write roots and its own temp folder,
+  or write through the protected `.git` and `denyWrite` paths (see
+  [Known limits](#known-limits) for writable aliases on Linux);
 - leave something that another session would execute (on Windows, in the
   sandbox account's own profile or registry);
 - read your home folder or the other places the platform keeps from it (on
@@ -72,11 +73,11 @@ who already has administrator rights.
 | Identity | Commands run in a private user namespace that maps only your uid and gid. After `exec` the command holds no capability, runs under `no_new_privs`, and gets a new, empty session keyring, so it does not possess yours. |
 | File system | Every command gets a fresh mount namespace: the whole host tree bound read-only with `nosuid` and `nodev`, a private `/tmp` and `$HOME` (the session's temp folder), a fresh `/proc` and a minimal `/dev`. The original tree is detached with `pivot_root`. |
 | Project writes | The workspace and the policy's write roots are bound read-write. A write root may not contain your home folder, the sandbox's state folder or its policy file, also after resolving symbolic links. |
-| Protected files | `.git` and the policy's `denyWrite` entries (by default the project's `.env`) are bound read-only. A missing exact path gets an empty placeholder, bound read-only while a command runs; new files matching a denied pattern are quarantined when the command ends. A protected path that is a symbolic link refuses the command. |
+| Protected files | `.git` and the policy's `denyWrite` entries (by default the project's `.env`) are bound read-only at their protected paths, not at every alias. A missing exact path gets an empty placeholder, bound read-only while a command runs; new files matching a denied pattern are quarantined when the command ends. A protected path that is a symbolic link refuses the command. |
 | Read-only sessions | The workspace is bound read-only and the policy's write roots are dropped. Nothing on the host is writable; only the session's private `/tmp` is. No placeholder is put in the workspace. |
 | Reads | Your home folder, `$XDG_RUNTIME_DIR`, `/root`, `/run`, `/mnt` and `/media` are hidden behind empty read-only tmpfs mounts; read roots (tool folders) are bound back read-only. A read root may not contain your home folder, Vanora's configuration or a credential store such as `~/.ssh`, `~/.config` or `~/.cargo/credentials.toml`. `denyRead` entries are masked. |
 | Mount safety | Every mount source and target is opened with `RESOLVE_NO_SYMLINKS` and mounted through its `/proc/self/fd` path, so a link a command plants cannot redirect a later mount. Mounts copied into the user namespace are locked: a nested namespace cannot undo them. |
-| Network | Offline sessions get a private network namespace with only a loopback interface, which also cuts off abstract Unix sockets. The host network is used only when the policy file allows it and the request asks for it. |
+| Network | `offline` and `proxy-only` use a private network namespace plus seccomp. The host-managed proxy checks each `proxy-only` destination. Direct networking requires a trusted `unrestricted` policy; it is not a fallback for a failed proxy. |
 | Processes | The command runs in its own PID namespace and sees only its own processes. When its main process exits, PID 1 of the sandbox kills every other process and only then reports the end. When PID 1 dies, the kernel kills the whole namespace. `RLIMIT_NPROC` limits threads inside the sandbox's own user namespace. |
 | Sessions | Each session has its own temp folder (mode 0700) and its own namespaces per command; sessions share no writable path, no process and no `/tmp`. |
 | Desktop and IPC | `/run` and `/tmp` are hidden or private, which removes X11, Wayland and D-Bus sockets; IPC and UTS namespaces are private. |
@@ -278,27 +279,45 @@ machine.
 separate account. Anything the kernel checks against the uid alone, and that is
 reachable inside the sandbox, behaves as it does for you.
 
+**Path-based write protection does not guarantee file integrity.** A
+read-only bind protects access through the mounted path, not the underlying
+object. A pre-existing alias reachable through a writable mount, such as a
+hard link or a bind mount, can still let the command change the same data.
+Review the workspace and extra write roots for aliases to protected data
+before granting write access. Use a read-only session if host writes are
+unnecessary. If writes are needed and the workspace cannot be trusted, use
+a disposable workspace with independent copies and keep authoritative data
+and any aliases to it outside the writable roots.
+
 **Reads are limited by hiding folders, not by an allow list.** Everything
 outside the hidden folders that you can read, the sandbox can read too. Hide
 folders with sensitive data (`hiddenRoots`), or list them under `denyRead`.
 
-**Unix sockets outside hidden folders stay connectable.** A read-only mount does
-not stop `connect()`. The defaults hide `/run`, `/tmp` and your home folder,
-which hold the usual sockets (Docker, D-Bus, X11, Wayland, ssh-agent); a socket
-elsewhere needs `hiddenRoots` or `denyRead`.
+**Unrestricted networking can reach host Unix sockets.** A read-only mount
+cannot stop `connect()`. The defaults hide `/run`, `/tmp` and your home folder,
+which hold the usual filesystem sockets; hide or deny other socket paths
+when granting this mode. Host abstract Unix sockets may also be reachable.
+Offline and proxy-only commands do not get standalone Unix-socket connections.
 
-**With the host network, abstract Unix sockets are reachable.** These include
-X11's `@/tmp/.X11-unix/X0`. Offline sessions, the default, have their own
-network namespace and cannot reach them.
+**Proxy rules constrain TCP destinations, not application behavior.** The
+host uses the checked address directly and refuses non-public addresses by
+default. An explicit host-loopback exception can expose a local service to
+the workload. An allowed remote server can relay traffic, and CONNECT does
+not inspect TLS names or content. See the [Linux proxy guide](backends/linux/README.md#proxy-only-egress).
 
 **Placeholder markers need user extended attributes.** On a file system without
 them a placeholder is identified by its journal alone, so after an
 operating-system crash one may be left behind as an empty file. ext4, tmpfs and
 WSL's drvfs support them.
 
-**The kernel must allow unprivileged user namespaces.** Ubuntu 24.04 and newer
-restrict them through AppArmor; some containers forbid them. Where they are
-refused, the sandbox reports itself unavailable and runs nothing.
+**Host policy must permit namespace creation in both startup contexts.**
+The startup probe forks from the calling host process (the bridge, or an
+application embedding the backend) without executing the runner. Where
+AppArmor restricts user namespaces, a profile that permits them only for
+`linux-sandbox-runner` does not authorize that probe. Verify readiness from
+the actual launch context as described in the [Linux readiness guide](backends/linux/README.md#checking-readiness).
+If namespace creation is refused, keep the backend unavailable until it can
+run under an approved host policy; it does not fall back to unsandboxed execution.
 
 ## How this is tested
 
@@ -325,7 +344,10 @@ refused, the sandbox reports itself unavailable and runs nothing.
   user files that must survive), quarantine and recovery, and runs real
   sandboxes: write and read isolation, `.git` and `.env` protection, process-tree
   cleanup, offline networking, timeouts and limits, symbolic-link refusal and
-  concurrent sessions.
+  concurrent sessions. Proxy integration tests use a loopback fixture and
+  check both allowed and refused traffic. Tests requiring real sandbox
+  commands need a host that allows the runner's namespaces; a run that skips
+  them is not evidence of end-to-end isolation.
 - The acceptance harnesses in `backends/linux/scripts` run the release bridge
   as Vanora does: `crash-e2e.py` (killed bridge, runner and PID 1, a vanished
   host, an operating-system crash), `isolation-e2e.py` (16 isolation facts per
