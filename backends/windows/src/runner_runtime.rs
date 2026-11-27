@@ -162,6 +162,7 @@ mod windows {
                         workload.fail(error)?;
                     }
                 }
+                Ok(Event::ProcessExited) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -207,11 +208,19 @@ mod windows {
     enum Event {
         Control(IpcFrame),
         Disconnected(SandboxError),
-        Output { stdout: bool, bytes: Vec<u8> },
+        Output {
+            stdout: bool,
+            bytes: Vec<u8>,
+        },
         StreamClosed,
         InputClosed,
         ConsoleClosed,
         IoError(SandboxError),
+        /// A workload's root process exited. Wakes the loop at once instead
+        /// of at its next 10 ms check, which every command used to wait for.
+        /// One from an earlier workload only wakes the loop: the check reads
+        /// the current workload's own process.
+        ProcessExited,
     }
 
     struct Workload {
@@ -265,6 +274,12 @@ mod windows {
                 .take_stdout()
                 .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdout missing"))?;
             let stderr = process.take_stderr();
+            let exited = process.exit_signal()?;
+            let exit_tx = tx.clone();
+            thread::spawn(move || {
+                exited.wait();
+                let _ = exit_tx.send(Event::ProcessExited);
+            });
             let streams = 1 + usize::from(stderr.is_some());
             spawn_output(stdout, true, tx.clone());
             if let Some(stderr) = stderr {

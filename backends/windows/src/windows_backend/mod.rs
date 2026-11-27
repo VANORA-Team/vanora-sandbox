@@ -27,6 +27,7 @@ mod secret;
 mod service_application;
 mod token;
 mod trusted_file;
+mod ui_language;
 mod wfp;
 mod workspace_access;
 
@@ -36,10 +37,11 @@ pub use acl::{
     WORKSPACE_CHILD_PERMISSIONS, WORKSPACE_ROOT_PERMISSIONS, WORKSPACE_WRITE_PERMISSIONS,
     apply_app_container_write_root, apply_materialized_deny_read, apply_materialized_deny_write,
     apply_read_root, apply_writable_root, ensure_account_profile_guard,
-    ensure_attribute_read_grant, ensure_git_metadata_guard, ensure_parent_delete_guard,
-    ensure_persistent_workspace_grant, has_inheritable_allow_ace, materialize_and_apply_deny_read,
-    materialize_and_apply_deny_write, parent_delete_guard_is_current, remove_attribute_read_grant,
-    workspace_grant_is_current, writable_root_acl_paths,
+    ensure_attribute_read_grant, ensure_delete_child_guard, ensure_git_metadata_guard,
+    ensure_parent_delete_guard, ensure_persistent_workspace_grant, has_inheritable_allow_ace,
+    materialize_and_apply_deny_read, materialize_and_apply_deny_write,
+    parent_delete_guard_is_current, remove_attribute_read_grant, workspace_grant_is_current,
+    writable_root_acl_paths,
 };
 pub use app_container::{AppContainerIdentity, AppContainerProcessSpec, AppContainerProfile};
 pub use control::{

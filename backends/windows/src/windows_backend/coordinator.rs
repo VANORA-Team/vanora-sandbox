@@ -27,11 +27,12 @@ use super::JobLimits;
 use super::account::{AccountPassword, AccountToken, SandboxAccount};
 use super::acl::{
     AclSnapshot, DenyKind, SharedAclGrant, acquire_shared_deny, acquire_shared_temp_root,
-    ensure_git_metadata_guard, ensure_parent_delete_guard, ensure_persistent_workspace_grant,
-    is_deny_grant_key, is_deny_write_grant_key, rehydrate_shared_acl, release_shared_writable_root,
-    shared_acl_expected, shared_acl_snapshot, verify_shared_acl_drift, verify_shared_denies,
+    ensure_delete_child_guard, ensure_git_metadata_guard, ensure_parent_delete_guard,
+    ensure_persistent_workspace_grant, is_deny_grant_key, is_deny_write_grant_key,
+    rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
+    verify_shared_acl_drift, verify_shared_denies,
 };
-use super::deny_write::{DenySentinels, DenyWriteIndex, quarantine};
+use super::deny_write::{DenySentinels, DenyWriteIndex, quarantine, write_git_ignore};
 use super::desktop::PrivateDesktop;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
@@ -175,6 +176,16 @@ struct WindowsLease {
     acl_snapshots: Vec<AclSnapshot>,
     pending_acl_snapshots: Vec<AclSnapshot>,
     shared_acl_grants: Vec<SharedAclGrant>,
+    /// The deny-write ACEs a reused session put on its own placeholders
+    /// ([`WindowsCoordinatorBackend::reacquire_idle_sentinels`]). Unlike
+    /// `shared_acl_grants` they are kept out of the recovery journal: the
+    /// journal restores a DACL after a crash, and a placeholder is the
+    /// broker's own empty file, which the next session that denies its path
+    /// adopts by its marker and deletes. No workload outlives the broker, so
+    /// nothing can use a deny that recovery leaves behind, and a leftover one
+    /// only restricts the sandbox account. Skipping the journal spares every
+    /// command after a session's first three synchronous journal writes.
+    placeholder_grants: Vec<SharedAclGrant>,
     firewall_plan: Option<FirewallPlan>,
     token: Option<SessionToken>,
     desktop: Option<PrivateDesktop>,
@@ -187,6 +198,9 @@ struct WindowsLease {
     policy_hash: Option<String>,
     next_sequence: AtomicU64,
     event_validator: Option<IpcEventValidator>,
+    /// A runner frame read and handled while output frames were joined, but
+    /// not joined: the next read returns it.
+    pending_event: Option<IpcFrame>,
     read_materialization: Option<ReadMaterialization>,
     deny_write_materialization: Option<ReadMaterialization>,
     /// The policy `deny_write_materialization` came from, for the quarantine
@@ -534,6 +548,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     acl_snapshots: Vec::new(),
                     pending_acl_snapshots: Vec::new(),
                     shared_acl_grants: Vec::new(),
+                    placeholder_grants: Vec::new(),
                     firewall_plan: None,
                     token: None,
                     desktop: None,
@@ -546,6 +561,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     policy_hash: None,
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
+                    pending_event: None,
                     read_materialization: None,
                     deny_write_materialization: None,
                     deny_write_policy: None,
@@ -652,6 +668,12 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
             ensure_parent_delete_guard(root, self.account_token.sid())?;
             ensure_git_metadata_guard(root, self.account_token.sid())?;
         }
+        // The folder of each exact denyWrite path in a write root keeps the
+        // same delete guard, so nothing can delete the protected file, or
+        // its placeholder, and put a file of its own in its place.
+        for folder in deny_write_folders(policy) {
+            ensure_delete_child_guard(&folder, self.account_token.sid())?;
+        }
         match self.config.read_isolation_backend {
             ReadIsolationBackendKind::SnapshotAcl => {
                 let read_materialization =
@@ -745,17 +767,41 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 MxcReadIsolation::new()?;
             }
         }
+        // The workloads' private home is created here, after the temp's
+        // grants so it inherits them, and while no workload of the session
+        // has run. Spawns never create it: by then the sandbox could have
+        // replaced a folder in its temp with a junction.
+        if let Some(session_temp) = self.with_lease_mut(session_id, |lease| {
+            Ok(lease.temp.as_ref().map(|temp| temp.path().to_path_buf()))
+        })? {
+            create_session_home(&session_temp)?;
+        }
         // denyWrite is an independent account-scoped boundary. Apply it after
         // the read backend so a read-backend failure never leaves a write
         // deny without a corresponding lease and cleanup path. Missing exact
         // paths get placeholders first, so the deny ACEs cover them too.
         let sentinels = self.deny_sentinels.acquire(policy)?;
-        if let Err(error) = self.with_lease_mut(session_id, |lease| {
+        let temp = match self.with_lease_mut(session_id, |lease| {
             lease.deny_sentinels = sentinels.clone();
-            Ok(())
+            Ok(lease.temp.as_ref().map(|temp| temp.path().to_path_buf()))
         }) {
-            let _ = self.deny_sentinels.release(&sentinels);
-            return Err(error);
+            Ok(temp) => temp,
+            Err(error) => {
+                let _ = self.deny_sentinels.release(&sentinels);
+                return Err(error);
+            }
+        };
+        // Keeps the placeholders out of sandboxed git's untracked files. No
+        // workload of this session has run yet, so the session temp is still
+        // as the broker made it. Later workloads of the session keep the same
+        // file: a path whose placeholder the user replaced with a real file
+        // in between stays ignored, which hides only a protected file.
+        let ignore = temp.map(|temp| write_git_ignore(&session_home_path(&temp), &sentinels));
+        if let Some(Err(error)) = ignore {
+            eprintln!(
+                "sandbox-broker: git ignore for the placeholders of session {session_id} failed: {}",
+                error.message
+            );
         }
         let deny_write_materialization = self
             .deny_index
@@ -1338,11 +1384,15 @@ impl WindowsCoordinatorBackend {
     /// deny ACEs therefore never covered, into quarantine. Failures are logged
     /// rather than returned, so they never keep the session's other resources
     /// from being released.
+    /// Moves away the denyWrite objects that appeared during a workload: new
+    /// matches of the policy, and objects that took the place of one of the
+    /// session's `placeholders`.
     fn quarantine_new_deny_write(
         &self,
         session_id: SessionId,
         policy: &PolicySnapshot,
         start: &ReadMaterialization,
+        placeholders: &[String],
     ) {
         let current = match self
             .deny_index
@@ -1358,12 +1408,17 @@ impl WindowsCoordinatorBackend {
             }
         };
         let before = start.deny_paths.iter().collect::<BTreeSet<_>>();
-        let appeared = current
+        let mut appeared = current
             .deny_paths
             .iter()
             .filter(|path| !before.contains(path))
             .cloned()
             .collect::<Vec<_>>();
+        for replaced in self.deny_sentinels.replaced(placeholders) {
+            if !appeared.contains(&replaced) {
+                appeared.push(replaced);
+            }
+        }
         if appeared.is_empty() {
             return;
         }
@@ -1394,28 +1449,35 @@ impl WindowsCoordinatorBackend {
     /// keep both in place while those sessions run. The next spawn takes them
     /// again before its checks ([`Self::reacquire_idle_sentinels`]).
     fn release_idle_sentinels(&self, session_id: SessionId) -> Result<(), SandboxError> {
-        let changed = self.with_lease_mut(session_id, |lease| {
+        let journaled = self.with_lease_mut(session_id, |lease| {
             if lease.deny_sentinels.is_empty() {
                 return Ok(false);
             }
             let sentinels = lease.deny_sentinels.clone();
-            let (grants, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut lease.shared_acl_grants)
+            // The session's first denies went through the journal; those a
+            // reused session placed went only into `placeholder_grants`.
+            let (journaled, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut lease.shared_acl_grants)
                 .into_iter()
                 .partition(|grant| {
                     is_deny_write_grant_key(&grant.key) && sentinels.contains(&grant.path)
                 });
             lease.shared_acl_grants = kept;
+            let unjournaled = std::mem::take(&mut lease.placeholder_grants);
             // The deny goes first, then the file it is on. On failure both
             // stay recorded; the session releases them when it ends.
-            if let Err(error) = release_shared_writable_root(&grants) {
-                lease.shared_acl_grants.extend(grants);
+            if let Err(error) = release_shared_writable_root(&journaled)
+                .and_then(|()| release_shared_writable_root(&unjournaled))
+            {
+                lease.shared_acl_grants.extend(journaled);
+                lease.placeholder_grants = unjournaled;
                 return Err(error);
             }
             self.deny_sentinels.release(&sentinels)?;
             lease.idle_sentinels = std::mem::take(&mut lease.deny_sentinels);
-            Ok(true)
+            Ok(!journaled.is_empty())
         })?;
-        if changed {
+        // Only a release of journaled grants changes what the journal says.
+        if journaled {
             self.persist_recovery(session_id)?;
         }
         Ok(())
@@ -1449,11 +1511,31 @@ impl WindowsCoordinatorBackend {
         }
         // A path whose parent disappeared has nothing to deny; the deny-write
         // set then differs from the session's start and the spawn refuses.
-        let present = idle
+        let (placeholders, files): (Vec<_>, Vec<_>) = idle
             .into_iter()
             .filter(|path| std::fs::symlink_metadata(path).is_ok())
-            .collect::<Vec<_>>();
-        self.acquire_deny_grants(session_id, &present, DenyKind::Write)
+            .partition(|path| held.contains(path));
+        // The placeholders are the broker's own files: their denies stay out
+        // of the journal (see `WindowsLease::placeholder_grants`).
+        if !placeholders.is_empty() {
+            let grants = acquire_shared_deny(
+                &placeholders,
+                session_id,
+                self.account_token.sid(),
+                DenyKind::Write,
+            )?;
+            let recorded = grants.clone();
+            if let Err(error) = self.with_lease_mut(session_id, |lease| {
+                lease.placeholder_grants.extend(recorded);
+                Ok(())
+            }) {
+                let _ = release_shared_writable_root(&grants);
+                return Err(error);
+            }
+        }
+        // A file the user created at a placeholder's path meanwhile is the
+        // user's: its deny is journaled, so recovery can restore its DACL.
+        self.acquire_deny_grants(session_id, &files, DenyKind::Write)
     }
 
     fn acquire_deny_grants(
@@ -1497,7 +1579,8 @@ impl WindowsCoordinatorBackend {
         session_id: SessionId,
         wait: Duration,
     ) -> Result<Option<IpcFrame>, SandboxError> {
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let deadline = started + wait;
         loop {
             if let Some(frame) = self.read_event_inner(session_id, true)? {
                 return Ok(Some(frame));
@@ -1506,7 +1589,15 @@ impl WindowsCoordinatorBackend {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(remaining.min(EVENT_POLL_INTERVAL));
+            // A short command's events come within a fraction of a second,
+            // and each one used to wait for the next 5 ms peek. Peeking is a
+            // few microseconds, so the first moments of a wait peek often.
+            let interval = if started.elapsed() < EVENT_POLL_FAST_FOR {
+                EVENT_POLL_FAST_INTERVAL
+            } else {
+                EVENT_POLL_INTERVAL
+            };
+            std::thread::sleep(remaining.min(interval));
         }
     }
 
@@ -1957,7 +2048,7 @@ impl WindowsCoordinatorBackend {
             request.env.values.insert("TMP".into(), temp_path);
             // The shared account profile is read-only for workloads, so tools
             // that keep state under HOME or AppData get a private one.
-            for (name, value) in session_home(temp.path())? {
+            for (name, value) in session_home(temp.path()) {
                 request.env.values.insert(name.into(), value);
             }
             for name in SYSTEM_ENVIRONMENT {
@@ -2039,7 +2130,10 @@ impl WindowsCoordinatorBackend {
             }
             // A session reused for another workload may have sat idle while
             // the user replaced a denied file with a new object.
-            crate::phase_timing::measure("spawn.verify_denies", || verify_shared_denies(&lease.shared_acl_grants))?;
+            crate::phase_timing::measure("spawn.verify_denies", || {
+                verify_shared_denies(&lease.shared_acl_grants)
+                    .and_then(|()| verify_shared_denies(&lease.placeholder_grants))
+            })?;
             Ok(())
         });
         if let Err(error) = result {
@@ -2166,7 +2260,47 @@ impl WindowsCoordinatorBackend {
         self.read_event_inner(session_id, true)
     }
 
+    /// The session's next event, with the output frames of one stream that
+    /// already wait in the runner pipe joined into it.
+    ///
+    /// Each event the client reads is one request and reply on the control
+    /// pipe, and a command's output comes in frames of at most 16 KB, so
+    /// large output used to cost hundreds of round trips: 2.4 MB took twice
+    /// as long as outside the sandbox. Joining needs nothing new from the
+    /// client, which takes any size of output. Every frame is still read and
+    /// handled one by one; the first one that cannot be joined is kept for
+    /// the next read.
     fn read_event_inner(
+        &self,
+        session_id: SessionId,
+        poll: bool,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        if let Some(frame) =
+            self.with_lease_mut(session_id, |lease| Ok(lease.pending_event.take()))?
+        {
+            return Ok(Some(frame));
+        }
+        let Some(mut frame) = self.read_one_event(session_id, poll)? else {
+            return Ok(None);
+        };
+        while output_len(&frame).is_some_and(|len| len < JOINED_OUTPUT_LIMIT) {
+            // A failure here belongs to the next read: the frame in hand is
+            // good, and the session already failed closed if the pipe broke.
+            let Ok(Some(next)) = self.read_one_event(session_id, true) else {
+                break;
+            };
+            if let Err(next) = join_output(&mut frame, next) {
+                self.with_lease_mut(session_id, |lease| {
+                    lease.pending_event = Some(next);
+                    Ok(())
+                })?;
+                break;
+            }
+        }
+        Ok(Some(frame))
+    }
+
+    fn read_one_event(
         &self,
         session_id: SessionId,
         poll: bool,
@@ -2215,7 +2349,12 @@ impl WindowsCoordinatorBackend {
                     (&lease.deny_write_policy, &lease.deny_write_materialization)
                 {
                     crate::phase_timing::measure("workload.quarantine", || {
-                        self.quarantine_new_deny_write(session_id, policy, start)
+                        self.quarantine_new_deny_write(
+                            session_id,
+                            policy,
+                            start,
+                            &lease.deny_sentinels,
+                        )
                     });
                 }
             }
@@ -2481,7 +2620,7 @@ impl WindowsCoordinatorBackend {
             owned.deny_write_policy.take(),
             owned.deny_write_materialization.as_ref(),
         ) {
-            self.quarantine_new_deny_write(id, &policy, start);
+            self.quarantine_new_deny_write(id, &policy, start, &owned.deny_sentinels);
         }
         // Stop the dynamic ACL worker before restoring descriptors and
         // deleting the session's profile. The worker owns no authority after
@@ -2536,13 +2675,17 @@ impl WindowsCoordinatorBackend {
                 owned.firewall_counted = false;
             }
         }
-        let shared_acl_ok = match release_shared_writable_root(&owned.shared_acl_grants) {
-            Ok(()) => true,
-            Err(error) => {
-                first_error.get_or_insert(error);
-                false
-            }
-        };
+        let shared_acl_ok =
+            match release_shared_writable_root(&owned.placeholder_grants).and_then(|()| {
+                owned.placeholder_grants.clear();
+                release_shared_writable_root(&owned.shared_acl_grants)
+            }) {
+                Ok(()) => true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    false
+                }
+            };
         // Keep the grant records when any release failed.  The in-memory
         // ledger and the durable journal must describe the same retryable
         // authority; clearing this vector would strand a live grant until a
@@ -2691,8 +2834,44 @@ pub fn session_restricting_sids(
     sids
 }
 
+/// How many output bytes `read_event_inner` joins into one event. A frame
+/// carries output as a JSON array of numbers, up to four characters a byte,
+/// so this keeps a joined frame well under `MAX_FRAME_LEN`.
+const JOINED_OUTPUT_LIMIT: usize = 192 * 1024;
+
+/// The size of `frame`'s output, when it carries output.
+fn output_len(frame: &IpcFrame) -> Option<usize> {
+    match &frame.message {
+        IpcMessage::Stdout(bytes) | IpcMessage::Stderr(bytes) => Some(bytes.len()),
+        _ => None,
+    }
+}
+
+/// Appends `next`'s output to `frame`'s when both carry output of the same
+/// stream and the result stays within [`JOINED_OUTPUT_LIMIT`]; otherwise
+/// hands `next` back.
+fn join_output(frame: &mut IpcFrame, next: IpcFrame) -> Result<(), IpcFrame> {
+    if next.session_id != frame.session_id {
+        return Err(next);
+    }
+    match (&mut frame.message, next.message) {
+        (IpcMessage::Stdout(bytes), IpcMessage::Stdout(more))
+        | (IpcMessage::Stderr(bytes), IpcMessage::Stderr(more))
+            if bytes.len() + more.len() <= JOINED_OUTPUT_LIMIT =>
+        {
+            bytes.extend_from_slice(&more);
+            Ok(())
+        }
+        (_, message) => Err(IpcFrame { message, ..next }),
+    }
+}
+
 /// How often `wait_event` peeks at a runner pipe while waiting.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// How often `wait_event` peeks during the first [`EVENT_POLL_FAST_FOR`] of
+/// a wait.
+const EVENT_POLL_FAST_INTERVAL: Duration = Duration::from_millis(1);
+const EVENT_POLL_FAST_FOR: Duration = Duration::from_millis(250);
 
 fn lock_lease(cell: &LeaseCell) -> Result<std::sync::MutexGuard<'_, WindowsLease>, SandboxError> {
     cell.lock()
@@ -2735,25 +2914,75 @@ fn set_variable(values: &mut BTreeMap<String, String>, name: &str, value: String
     values.insert(name.to_owned(), value);
 }
 
-fn session_home(temp: &Path) -> Result<[(&'static str, String); 4], SandboxError> {
-    let home = temp.join("home");
-    let roaming = home.join("AppData").join("Roaming");
-    let local = home.join("AppData").join("Local");
-    for folder in [&roaming, &local] {
-        std::fs::create_dir_all(folder).map_err(|error| {
+/// The folders that hold an exact denyWrite path of `policy` inside one of
+/// its write roots: each a write root or a folder below one, existing and no
+/// reparse point. Globs have no single folder; the quarantine covers them.
+fn deny_write_folders(policy: &PolicySnapshot) -> BTreeSet<String> {
+    let roots = &policy.policy.write_roots;
+    policy
+        .policy
+        .deny_write
+        .iter()
+        .filter(|deny| !deny.contains(['*', '?']))
+        .filter_map(|deny| normalize_windows_path(deny).ok())
+        .filter_map(|deny| {
+            let folder = Path::new(&deny).parent()?.to_str()?.to_owned();
+            roots
+                .iter()
+                .any(|root| is_same_or_child(&folder, root))
+                .then_some(folder)
+        })
+        .filter(|folder| {
+            std::fs::symlink_metadata(folder).is_ok_and(|metadata| {
+                use std::os::windows::fs::MetadataExt;
+                metadata.is_dir()
+                    && metadata.file_attributes()
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                        == 0
+            })
+        })
+        .collect()
+}
+
+/// The `HOME` of a session's workloads.
+fn session_home_path(temp: &Path) -> PathBuf {
+    temp.join("home")
+}
+
+/// `APPDATA` and `LOCALAPPDATA` below a session's `HOME`.
+fn session_app_data(home: &Path) -> [PathBuf; 2] {
+    let app_data = home.join("AppData");
+    [app_data.join("Roaming"), app_data.join("Local")]
+}
+
+/// Creates the folders [`session_home`] names. The broker runs as
+/// LocalSystem and `create_dir_all` follows junctions, so call it only while
+/// no workload of the session has run: the sandbox can write its temp.
+fn create_session_home(temp: &Path) -> Result<(), SandboxError> {
+    for folder in session_app_data(&session_home_path(temp)) {
+        std::fs::create_dir_all(&folder).map_err(|error| {
             backend_error(
-                ErrorStage::ProcessCreate,
+                ErrorStage::SessionCreate,
                 format!("cannot create the session home: {error}"),
             )
         })?;
     }
+    Ok(())
+}
+
+/// The profile variables of a session's workloads. A spawn only names the
+/// folders [`create_session_home`] made at session setup; a workload that
+/// removed them sees them missing.
+fn session_home(temp: &Path) -> [(&'static str, String); 4] {
+    let home = session_home_path(temp);
+    let [roaming, local] = session_app_data(&home);
     let text = |path: &Path| path.to_string_lossy().into_owned();
-    Ok([
+    [
         ("HOME", text(&home)),
         ("USERPROFILE", text(&home)),
         ("APPDATA", text(&roaming)),
         ("LOCALAPPDATA", text(&local)),
-    ])
+    ]
 }
 
 fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError {
@@ -2763,6 +2992,35 @@ fn backend_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_of_one_stream_is_joined_and_anything_else_is_handed_back() {
+        let session = SessionId::new_v4();
+        let frame = |sequence, message| IpcFrame {
+            version: 1,
+            sequence,
+            session_id: session,
+            message,
+        };
+        let mut first = frame(1, IpcMessage::Stdout(b"one ".to_vec()));
+        assert!(join_output(&mut first, frame(2, IpcMessage::Stdout(b"two".to_vec()))).is_ok());
+        assert_eq!(first.message, IpcMessage::Stdout(b"one two".to_vec()));
+        assert_eq!(first.sequence, 1);
+        assert_eq!(output_len(&first), Some(7));
+
+        // Another stream, the end, or too much output stay separate events.
+        let other = join_output(&mut first, frame(3, IpcMessage::Stderr(b"err".to_vec())));
+        assert_eq!(
+            other.unwrap_err().message,
+            IpcMessage::Stderr(b"err".to_vec())
+        );
+        let end = join_output(&mut first, frame(4, IpcMessage::Exit { code: Some(0) }));
+        assert_eq!(end.unwrap_err().sequence, 4);
+        let large = vec![b'x'; JOINED_OUTPUT_LIMIT];
+        assert!(join_output(&mut first, frame(5, IpcMessage::Stdout(large))).is_err());
+        assert_eq!(first.message, IpcMessage::Stdout(b"one two".to_vec()));
+        assert_eq!(output_len(&frame(6, IpcMessage::Exit { code: None })), None);
+    }
 
     #[test]
     fn system_variables_replace_entries_that_differ_only_in_case() {
@@ -2801,7 +3059,8 @@ mod tests {
     fn session_home_is_created_inside_the_session_temp() {
         let temp = std::env::temp_dir().join(format!("session-home-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp).unwrap();
-        let variables = session_home(&temp).unwrap();
+        create_session_home(&temp).unwrap();
+        let variables = session_home(&temp);
         let home = temp.join("home");
         for (name, value) in &variables {
             assert!(Path::new(value).is_dir(), "{name} points at a directory");
@@ -2810,10 +3069,48 @@ mod tests {
                 "{name} stays in the session temp"
             );
         }
-        let names = variables.map(|(name, _)| name);
+        let names = variables.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         assert_eq!(names, ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
-        // A second spawn in the same session reuses the folders.
-        session_home(&temp).unwrap();
+        // A spawn only names the folders: after a workload removed them, the
+        // next spawn still gets the same values and creates nothing.
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(session_home(&temp), variables);
+        assert!(!home.exists());
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A workload of a reused session can replace its home, or a folder in
+    /// it, with a junction. The broker runs as LocalSystem, so a spawn that
+    /// created the folders would create them wherever the junction points.
+    #[test]
+    fn a_spawn_creates_nothing_through_a_junction_in_the_session_home() {
+        let root = std::env::temp_dir().join(format!("session-home-{}", uuid::Uuid::new_v4()));
+        let temp = root.join("temp");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for planted in [temp.join("home"), temp.join("home").join("AppData")] {
+            std::fs::create_dir_all(&temp).unwrap();
+            create_session_home(&temp).unwrap();
+            let variables = session_home(&temp);
+            std::fs::remove_dir_all(&planted).unwrap();
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&planted)
+                .arg(&outside)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J {}", planted.display());
+            assert_eq!(session_home(&temp), variables);
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "nothing is created through {}",
+                planted.display()
+            );
+            // Removes the junction, not the folder it points at.
+            std::fs::remove_dir_all(&temp).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

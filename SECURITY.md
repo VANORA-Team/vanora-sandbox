@@ -55,7 +55,7 @@ who already has administrator rights.
 | Protected files | `.git` carries an inherited deny-write for the account. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. |
 | Read-only sessions | The token of a read-only session leaves the per-workspace group out of its restricting identities. The project's allow names only that group, so every write to the project fails the second check, while reads, which use the first check only, still pass. Only the session's temp folder is writable. The protections for `.git` and `denyWrite` stay in place. |
 | Reads | Limited by the account's own Windows permissions. Your profile grants it nothing. The policy's `denyRead` entries get an explicit deny. |
-| Account profile | The sandbox account's own profile folder and registry hive are read-only for every session, so one session cannot plant a startup script (for example `cmd`'s `AutoRun`) for another. |
+| Account profile | The sandbox account's own profile folder and registry hive are read-only for every session, so one session cannot plant a startup script (for example `cmd`'s `AutoRun`) for another. Commands get a private home (`HOME`, `APPDATA`, `LOCALAPPDATA`) in the session's temp folder, which the broker creates once before the session's first command, so a junction a command leaves there cannot redirect a broker write in a later command. |
 | Network | Persistent Windows Filtering Platform (WFP) filters block the account at connect, accept and listen, for IPv4 and IPv6. |
 | Processes | Every command runs in a Job object. When its main process exits, the whole tree is killed before the end is reported. Kill-on-close means a crashed runner or broker takes its commands with it. |
 | Desktop | Each session gets its own non-interactive window station and desktop, so the clipboard, global atoms and windows are private to it. |
@@ -166,8 +166,10 @@ it. A file you create between commands is never moved. Exact paths such as
 `.env` do not have this gap, because a placeholder occupies the name while a
 command runs. On Windows, while that placeholder exists, a tool that creates the file with
 `CREATE_ALWAYS` (Node, Python, cmd redirection) fails, because the placeholder
-is hidden. On Linux the placeholder is an ordinary empty file that exists only
-while a command runs.
+is hidden. Git in the sandbox treats it as an ignored file (the session's home
+has a git ignore file that names it), so a sandboxed `git status` does not list
+it. Your own git still lists it while a command runs. On Linux the placeholder is an
+ordinary empty file that exists only while a command runs.
 
 **Git commands that write `.git` run outside the sandbox.** When you approve
 `git commit` outside the sandbox, the repository's hooks (for example `.husky/`)
@@ -219,7 +221,10 @@ for another reason stays writable:
   project folder that grants `Everyone` write access.
 - *Entries of a folder that grants "delete subfolders and files"* (part of
   `Full control`, not of `Modify`) to a group the account belongs to, such as
-  `Users` or `Authenticated Users`: they can be deleted.
+  `Users` or `Authenticated Users`: they can be deleted. The folders that hold
+  a `denyWrite` path, such as the workspace for `.env`, are the exception: the
+  broker denies the account that right on them, in every session, so a
+  protected file and its placeholder cannot be deleted or replaced.
 
 On Linux a read-only session has none of these gaps, because the workspace is
 mounted read-only.

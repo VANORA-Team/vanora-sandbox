@@ -1589,27 +1589,47 @@ pub fn ensure_parent_delete_guard(
             "refusing to guard a volume or UNC share root; place the workspace in a subdirectory",
         ));
     }
-    validate_path_components(&parent)?;
-    if parent_delete_guard_is_current(&parent, account_sid)? {
+    ensure_delete_child_guard(&parent, account_sid)
+}
+
+/// Keeps the sandbox account from deleting or renaming the entries of
+/// `folder` through the folder itself, and keeps that guard across sessions.
+/// Returns whether the folder's DACL had to change.
+///
+/// Used for the parent of a workspace root, and for the folder of every
+/// exact denyWrite path: the deny ACE on a protected file or its placeholder
+/// covers `DELETE` on the file, but Windows also lets a caller with
+/// FILE_DELETE_CHILD on the folder delete any entry, and a write-restricted
+/// token's FILE_DELETE_CHILD is checked against its ordinary SIDs only. A
+/// folder that grants `Users` full control, as folders at a drive's root can,
+/// would otherwise let a sandboxed command delete `.env`, or its placeholder,
+/// and put a file of its own there. Workspace grants never include
+/// FILE_DELETE_CHILD, so the deny takes nothing a command needs: it deletes
+/// through `DELETE` on the entry. The ACE is not inheritable and is written
+/// without propagation.
+pub fn ensure_delete_child_guard(folder: &str, account_sid: &str) -> Result<bool, SandboxError> {
+    let folder = normalize_windows_path(folder)?;
+    validate_path_components(&folder)?;
+    if parent_delete_guard_is_current(&folder, account_sid)? {
         return Ok(false);
     }
     let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
         SandboxError::new(
             ErrorStage::Acl,
-            "ensure_parent_delete_guard",
+            "ensure_delete_child_guard",
             "workspace grant lock poisoned",
         )
     })?;
-    if parent_delete_guard_is_current(&parent, account_sid)? {
+    if parent_delete_guard_is_current(&folder, account_sid)? {
         return Ok(false);
     }
     let sid = parse_sid(account_sid)?;
-    add_entries_without_propagation(&parent, &[deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)])?;
-    if !parent_delete_guard_is_current(&parent, account_sid)? {
+    add_entries_without_propagation(&folder, &[deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)])?;
+    if !parent_delete_guard_is_current(&folder, account_sid)? {
         return Err(SandboxError::new(
             ErrorStage::Acl,
-            "ensure_parent_delete_guard",
-            "parent delete guard did not converge",
+            "ensure_delete_child_guard",
+            "delete guard did not converge",
         ));
     }
     Ok(true)

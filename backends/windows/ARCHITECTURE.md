@@ -172,21 +172,36 @@ session has a hash of its own.
    contains `cwd` wins. Otherwise the first candidate that contains `cwd`,
    passed the transport's check, passes `WorkspaceRules` (no drive root,
    network path, system folder, profiles folder, whole profile, or a profile's
-   `AppData` or credential folder) and overlaps no workspace of the caller
+   `AppData` or credential folder; a checkout below
+   `.vanora\subagent-worktrees`, which holds only the worktrees Vanora makes
+   for isolated subagents, is allowed) and lies in no workspace of the caller
    becomes a new grant: the published policy with every root and deny entry
    below the published workspace moved below the folder. Its id is
    `<profile>.<16 hex digits of the folder's SHA-256>`, so it is stable across
    restarts, and `ControlPlaneProtection` checks it like a published grant.
+   A folder may contain workspaces of the caller, as when a project is opened
+   after one of its subfolders. Its sessions can write theirs, so the new
+   grant adds every `denyRead` and `denyWrite` entry of the contained
+   workspaces that lies below the folder: an outer session may touch nothing
+   an inner session may not. Commands in an inner folder keep running in the
+   inner workspace, the innermost one.
 3. **The application records it.** Under the catalog's write lock it decides
    again (another connection may have opened an overlapping folder), appends
    the folder to `state\workspaces.json` (written to a temporary file and
    renamed), and only then inserts the grant. A grant never exists without its
    record, so uninstall finds every folder that may hold a workspace grant.
 
+Folders that are gone (their drive is present and they are not) lose their
+record and their grant whenever a workspace is opened, and their record when
+the service starts: their grants went with the folder, so the record only
+grew, and a gone workspace would count against the bound of open workspaces
+and keep a folder that contained it from opening. A folder on a missing drive
+keeps both.
+
 At start the service reads `workspaces.json` with the same trust checks as the
 catalog and re-derives each recorded folder whose real path is unchanged and
-which still passes the rules. A folder that is gone or now refused stays
-recorded for uninstall but gets no grant. An unreadable record counts as empty.
+which still passes the rules. A folder that is now refused stays recorded for
+uninstall but gets no grant. An unreadable record counts as empty.
 
 The opened workspace's grants are the same as the published one's: a
 `AgentSandbox-<key>` group, its persistent write grant, the parent guard and
@@ -202,6 +217,25 @@ to an absolute executable under a registered root. The installer registers
 `powershell` and `cmd` from `C:\Windows\System32`, Git for Windows' `bash`, and
 `node` and `git` when it finds them. The registry decides which program starts;
 what that program runs afterwards is limited by the token and the permissions.
+
+### MSVC's telemetry helper
+
+`link.exe` and `cl.exe` report usage to `VCTIP.EXE`, which sits next to them,
+over a pipe whose name is the same for every user of the machine. In the
+sandbox the user's own helper owns that pipe and refuses the account, so the
+tool starts a helper of its own, which cannot create the pipe and exits, and
+the tool cannot note the failure in its registry either. Measured: each link
+waits about 350 ms and each C compile about 650 ms. The provisioner therefore
+writes a deny for the account's `FILE_GENERIC_READ` on every `VCTIP.EXE` of
+the Visual Studio installations it finds, at install and at every upgrade,
+and removes it at uninstall; the tools then fail to start the helper at once
+and run as fast as outside.
+
+The deny is an entry on the file, not a `denyRead` of the policy: a session
+refuses to start when a `denyRead` object is hard-linked or a reparse point,
+and a workaround for slow builds must not be able to stop the sandbox. It is
+best effort, so a helper that a Visual Studio update replaced only leaves
+sandboxed builds slow until the next upgrade.
 
 ### Capabilities
 
@@ -362,6 +396,20 @@ The mode cannot change within a session. The bridge keeps one connection per
 mode, so switching releases the old session and creates a new one (see
 [Session reuse](#session-reuse)).
 
+### Display language
+
+The account's profile starts from the machine's default profile, so Windows
+tools in the sandbox spoke the system's display language even when the user
+chose another: on a Chinese system set to English, `cmd` and PowerShell
+answered in Chinese, in the system's legacy code page, which reads as garbage
+to a UTF-8 client, while the same command outside the sandbox answered in
+English. When a session is created, the broker copies the caller's
+`HKEY_USERS\<caller>\Control Panel\Desktop\PreferredUILanguages` into the
+account's hive (`windows_backend/ui_language.rs`). The value is checked to be
+at most eight language tags of letters, digits and hyphens. It only picks the
+language of messages; the account still cannot write its own hive. A caller
+that chose no language leaves the account's as it is.
+
 ### Account profile
 
 All sessions share the account, so a writable profile or registry would let one
@@ -384,7 +432,9 @@ that lack the deny.
 The profile is still readable. Commands get a private home instead:
 `HOME`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` point into
 `<session temp>\home`, so tools keep their configuration and caches there for
-the session's lifetime.
+the session's lifetime. The broker creates these folders once, in `apply_acl`
+before the session's first workload; spawns only set the variables, so a
+junction a workload leaves in its temp never redirects a broker write.
 
 ### Environment
 
@@ -418,6 +468,7 @@ writes no permission at all on the workspace:
 | --- | --- |
 | Workspace root | Allow for the workspace group: read, write and execute on the root itself, plus inherit-only read, write, execute and delete for everything below. No `FILE_DELETE_CHILD` anywhere, and no delete on the root. |
 | Workspace's parent | Deny `FILE_DELETE_CHILD` for the account, written without propagation. |
+| Folder of each exact `denyWrite` path in a write root (the workspace itself for `.env`) | The same deny, so neither the protected file nor its placeholder can be deleted or renamed through the folder. |
 | `.git` | Inherited deny-write for the account (the same mask as `denyWrite`); a `.git` file gets the deny itself, and so does a git directory it points to inside the workspace. A `.git` that is a junction refuses the session. |
 
 Each session checks them first and writes only what is missing.
@@ -490,7 +541,10 @@ the sandbox could create it, and your tools would load it later.
 **Placeholders.** For a missing exact path inside a write root whose parent
 exists, the broker creates an empty hidden file with a
 `:vanora-sandbox-sentinel` stream and puts the deny on it. The sandbox cannot
-create, overwrite, rename over or delete it. Placeholders exist only while a
+create, overwrite, rename over or delete it: the deny covers `DELETE` on the
+file, and the folder's delete guard (see [Grants that
+persist](#grants-that-persist)) covers deleting it through the folder, which a
+folder granting `Users` full control would otherwise allow. Placeholders exist only while a
 command runs: the broker takes them when a command starts and releases them when
 it ends (see [Session reuse](#session-reuse)). A placeholder that someone wrote
 to keeps its content and only loses the marker and the hidden attribute. One left
@@ -508,8 +562,11 @@ during that command (and exact paths whose parent was missing, so no placeholder
 could be made) are moved to `state\quarantine\<session>\` and recorded in
 `manifest.tsv` with their original path; anything that cannot be moved is
 deleted. The test is "appeared during this command", not "owned by the sandbox",
-because the sandbox can rename one of your files to a denied name. Matches that
-appear while no command runs are yours and are left alone.
+because the sandbox can rename one of your files to a denied name. An object
+that took a placeholder's place during the command counts as appeared too,
+although its path was in the set all along: the check compares the
+placeholder's file identity, not only its path. Matches that appear while no
+command runs are yours and are left alone.
 
 ### The shared ledger
 
@@ -695,9 +752,23 @@ Releasing placeholders between commands weakens nothing: between commands the
 session has no process, and the next command starts only after the denies are
 back. It fixes a real problem. Windows refuses to open an existing hidden file
 with `CREATE_ALWAYS`, so while an idle session held a hidden `.env`, your Node,
-Python and cmd could not create `.env`. The cost is about 20 ms per command, most
-of it two journal writes. The journal cannot be skipped: after a crash, recovery
-would otherwise apply an old snapshot to a new placeholder file.
+Python and cmd could not create `.env`.
+
+The cycle costs about 4 ms per command because the denies a reused session puts
+back on its own placeholders stay out of the recovery journal
+(`WindowsLease::placeholder_grants`); journaling them took three synchronous
+journal writes, about 25 ms. The journal exists to restore a DACL after a
+crash, and a placeholder's DACL needs no restoring: the placeholder is the
+broker's own empty file, which the next session that denies its path adopts by
+its marker and deletes, and no workload survives the broker to use a deny left
+behind. Nothing stale can reach the journal either, which is what would let
+recovery apply an old snapshot to a new file: a reacquired placeholder's grant
+is never written to it, and releasing the session's first, journaled grants is
+journaled as before. A file you created at a placeholder's path while the
+session was idle is yours, so its deny is still journaled. Measured: killing
+the broker during a command in a reused session leaves the placeholder; the
+service starts with nothing to recover, and the session's next command adopts
+it.
 
 ## Recovery
 
@@ -775,13 +846,27 @@ Measured with `echo hi` through a persistent bridge on the development machine:
 | 10 | 92 ms | 72 |
 | 20 | 128 ms | 95 |
 
-Where one reused command's 65 ms go: about 16 ms for the spawn request (13.5 ms of
-it taking back placeholders, under 1 ms for the firewall and deny checks), 6 ms
-for the runner to start the process, 16 ms for `cmd` to start and print (12 ms
-when run directly), and 25 ms from output to the end event (waiting for the tree
-to exit, the runner's 10 ms polling, releasing placeholders, the broker's 5 ms
-polling). Git Bash takes about 80 ms and PowerShell about 390 ms, because
-PowerShell itself needs about 190 ms to start.
+Where one reused command's 65 ms went, measured before the changes below: about
+16 ms for the spawn request (13.5 ms of it taking back placeholders, under 1 ms
+for the firewall and deny checks), 6 ms for the runner to start the process,
+16 ms for `cmd` to start and print (12 ms when run directly), and 25 ms from
+output to the end event (waiting for the tree to exit, the runner's 10 ms
+polling, releasing placeholders, the broker's 5 ms polling). Git Bash takes
+about 80 ms and PowerShell about 390 ms, because PowerShell itself needs about
+190 ms to start.
+
+Three of those costs are gone. Taking back and releasing placeholders no
+longer writes the journal (see [Session reuse](#session-reuse)): about 4 ms
+instead of 25. The runner learns that a workload's process exited from a
+thread waiting on the process handle, not from its 10 ms poll. And
+`wait_event` peeks at the runner pipe every millisecond for the first 250 ms
+of a wait before falling back to 5 ms. Each event the client reads is one
+round trip on the control pipe, so the broker also joins the output frames of
+one stream that already wait in the runner pipe into one event, up to 192 KB
+(the client takes any size): 2.4 MB of output arrives in about 20 events
+instead of a few hundred, in about 170 ms with a release-built client. Measured through Vanora: `echo` in Git
+Bash takes 56 ms sandboxed against 63 ms for Vanora's own unsandboxed
+executor, and `git status` 105 ms against 134 ms.
 
 Decisions that came from measurements:
 

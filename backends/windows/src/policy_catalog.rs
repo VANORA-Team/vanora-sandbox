@@ -620,6 +620,14 @@ impl AuthorizedPolicyCatalog {
         );
     }
 
+    /// Drops the opened workspaces whose folder `gone` says no longer exists,
+    /// so they stop counting against [`MAX_OPENED_WORKSPACES`]. Published
+    /// policies stay. A session already running in one keeps its snapshot.
+    pub fn forget_workspaces(&mut self, gone: impl Fn(&str) -> bool) {
+        self.grants
+            .retain(|_, grant| grant.template.is_none() || !gone(&grant.snapshot.policy.workspace));
+    }
+
     /// A grant the administrator published for `user_sid`.
     fn published(&self, id: &str, user_sid: &str) -> Result<&ResolvedGrant, SandboxError> {
         self.grants
@@ -670,19 +678,37 @@ impl AuthorizedPolicyCatalog {
                 "the sandbox has opened as many workspaces as it keeps; reinstall it to start over",
             ));
         }
-        // A workspace inside another would share its folders, and the outer
-        // workspace's sessions could write what the inner one denies.
-        if let Some(other) = self
+        let callers = self
             .grants
             .values()
             .filter(|grant| grant.allowed_user_sids.contains(user_sid))
-            .map(|grant| &grant.snapshot.policy.workspace)
-            .find(|workspace| {
-                is_same_or_child(workspace, path) || is_same_or_child(path, workspace)
-            })
+            .map(|grant| &grant.snapshot.policy);
+        // A folder inside a workspace runs its commands in that workspace
+        // (see `workspace_containing`); it never becomes one of its own.
+        if let Some(outer) = callers
+            .clone()
+            .find(|policy| is_same_or_child(path, &policy.workspace))
         {
-            return Err(denied(format!("it overlaps the workspace {other}")));
+            return Err(denied(format!(
+                "it overlaps the workspace {}",
+                outer.workspace
+            )));
         }
+        // A folder that contains workspaces may become one, as when a project
+        // is opened after one of its subfolders was. It shares their files,
+        // so it keeps each of their denies below it: its sessions can write
+        // or read nothing that the inner workspaces' sessions may not.
+        let nested = callers
+            .filter(|policy| is_same_or_child(&policy.workspace, path))
+            .collect::<Vec<_>>();
+        let below = |paths: &mut Vec<String>, denies: &[String]| {
+            paths.extend(
+                denies
+                    .iter()
+                    .filter(|deny| is_same_or_child(deny, path) && deny.as_str() != path)
+                    .cloned(),
+            );
+        };
         let published = &template.snapshot.policy;
         let rebase = |paths: &[String]| {
             paths
@@ -696,6 +722,10 @@ impl AuthorizedPolicyCatalog {
         policy.write_roots = rebase(&published.write_roots);
         policy.deny_read = rebase(&published.deny_read);
         policy.deny_write = rebase(&published.deny_write);
+        for inner in nested {
+            below(&mut policy.deny_read, &inner.deny_read);
+            below(&mut policy.deny_write, &inner.deny_write);
+        }
         let snapshot = policy.resolve()?;
         if std::iter::once(&snapshot.policy.workspace)
             .chain(&snapshot.policy.read_roots)
@@ -1177,7 +1207,28 @@ mod tests {
             panic!("the inner folder is opened");
         };
         nested.insert_workspace(*inner);
-        let error = open(&nested, r"C:\OTHER", &[candidate(r"C:\Other")]).unwrap_err();
+        // The folder that contains it is opened too, and keeps its denies.
+        let Ok(WorkspaceChoice::New(outer)) = open(&nested, r"C:\OTHER", &[candidate(r"C:\Other")])
+        else {
+            panic!("the outer folder is opened");
+        };
+        assert_eq!(
+            outer.snapshot.policy.deny_write,
+            [r"C:\OTHER\.ENV", r"C:\OTHER\APP\.ENV"]
+        );
+        nested.insert_workspace(*outer);
+        // The inner folder still runs in its own workspace, the innermost.
+        let Ok(WorkspaceChoice::Existing(found)) = open(&nested, r"C:\OTHER\APP\SRC", &[]) else {
+            panic!("the inner workspace contains the folder");
+        };
+        assert_eq!(found.workspace, r"C:\OTHER\APP");
+        // A folder inside a workspace never becomes one of its own.
+        let recorded = OpenedWorkspace {
+            template: "repo".into(),
+            user_sid: SID.into(),
+            path: r"C:\OTHER\LIB".into(),
+        };
+        let error = nested.reopen_workspace(&recorded, &rules()).unwrap_err();
         assert!(error.message.contains("overlaps"), "{}", error.message);
 
         // Only a caller of the published policy may open workspaces from it.

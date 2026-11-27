@@ -35,6 +35,8 @@ pub struct ProvisionedServiceApplication {
     /// Taken only while the catalog's write lock is held.
     opened: Mutex<WorkspaceRegistry>,
     sessions: Mutex<BTreeMap<SessionId, OwnedSession>>,
+    /// The sandbox account's SID, looked up on first use.
+    account_sid: std::sync::OnceLock<Option<String>>,
 }
 struct OwnedSession {
     owner_sid: String,
@@ -152,9 +154,14 @@ impl ProvisionedServiceApplication {
         if !path.exists() {
             return WorkspaceRegistry::default();
         }
-        let registry = super::read_trusted_file(&path, 1024 * 1024)
+        let mut registry = super::read_trusted_file(&path, 1024 * 1024)
             .and_then(|bytes| WorkspaceRegistry::parse(&bytes))
             .unwrap_or_default();
+        // Deleted checkouts and temporary folders took their grants with
+        // them; their records would only grow the file.
+        if registry.forget(workspace_folder_gone) {
+            let _ = self.write_workspace_registry(&registry);
+        }
         for opened in &registry.workspaces {
             if canonical_path(Path::new(&opened.path)).ok().as_ref() != Some(&opened.path) {
                 continue;
@@ -195,6 +202,9 @@ impl ProvisionedServiceApplication {
         let catalog = guard
             .as_mut()
             .ok_or_else(|| service_error("policy catalog is unavailable"))?;
+        // Workspaces whose folder is gone neither count against the bound of
+        // open workspaces nor keep a containing folder from opening.
+        catalog.forget_workspaces(workspace_folder_gone);
         let opened = match decide(catalog)? {
             WorkspaceChoice::Existing(found) => return Ok(found),
             WorkspaceChoice::New(opened) => *opened,
@@ -217,19 +227,46 @@ impl ProvisionedServiceApplication {
             .lock()
             .map_err(|_| service_error("workspace registry lock is poisoned"))?;
         let mut next = opened.clone();
-        if !next.record(workspace) {
+        let forgot = next.forget(workspace_folder_gone);
+        if !next.record(workspace) && !forgot {
             return Ok(());
         }
+        self.write_workspace_registry(&next)?;
+        *opened = next;
+        Ok(())
+    }
+
+    /// Replaces `workspaces.json` with `registry`, through a temporary file
+    /// so a reader never sees half of it.
+    fn write_workspace_registry(&self, registry: &WorkspaceRegistry) -> Result<(), SandboxError> {
         let path = self.workspace_registry_path();
         let staged = path.with_extension("json.tmp");
-        std::fs::write(&staged, next.to_json()?)
+        std::fs::write(&staged, registry.to_json()?)
             .and_then(|()| std::fs::rename(&staged, &path))
             .map_err(|error| {
                 let _ = std::fs::remove_file(&staged);
                 service_error(format!("cannot record the opened workspace: {error}"))
-            })?;
-        *opened = next;
-        Ok(())
+            })
+    }
+
+    /// Gives the sandbox account the display languages of `caller_sid` (see
+    /// [`super::ui_language`]). Best effort: a failure only leaves the
+    /// account's messages in the language they had.
+    fn follow_caller_ui_languages(&self, caller_sid: &str) {
+        let account = self.account_sid.get_or_init(|| {
+            super::lookup_local_account_sid(&self.config.account_name)
+                .ok()
+                .flatten()
+        });
+        let Some(account) = account else {
+            return;
+        };
+        if let Err(error) = super::ui_language::follow_caller_ui_languages(caller_sid, account) {
+            eprintln!(
+                "sandbox-broker: the sandbox account keeps its display languages: {}",
+                error.message
+            );
+        }
     }
 
     fn with_catalog<T>(
@@ -271,6 +308,7 @@ impl ProvisionedServiceApplication {
             catalog: RwLock::new(None),
             workspace_rules: None,
             opened: Mutex::new(WorkspaceRegistry::default()),
+            account_sid: std::sync::OnceLock::new(),
         })
     }
 
@@ -297,6 +335,8 @@ impl ProvisionedServiceApplication {
         agent_id: &str,
     ) -> Result<Session, SandboxError> {
         peer.validate()?;
+        // Before the session's first process starts, which reads them.
+        self.follow_caller_ui_languages(&peer.user_sid);
         let lease = self.create_session_lease(reference, constraints, peer, agent_id)?;
         let session = lease.session.clone();
         self.sessions
@@ -782,6 +822,17 @@ impl ServiceApplication for ProvisionedServiceApplication {
 /// NoEvent. Bounded so the host client can enforce its own timeout and the
 /// broker notices a vanished client within this interval.
 const READ_EVENT_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether the workspace folder `path` is gone: its drive is there and the
+/// folder is not. A folder on a drive that is missing, such as a removed USB
+/// drive, may come back, and one the service cannot check may still exist;
+/// neither counts as gone.
+fn workspace_folder_gone(path: &str) -> bool {
+    let path = Path::new(path);
+    let drive_present = path.ancestors().last().is_some_and(Path::is_dir);
+    drive_present
+        && std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
 
 fn service_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Setup, "ProvisionedServiceApplication", message)

@@ -13,6 +13,12 @@
 //!   previous one instead of a walk of the whole tree. Matches that appear
 //!   while a session runs, and exact paths that could get no placeholder, are
 //!   moved to a quarantine folder when the session ends.
+//!
+//! A sandboxed `git status` would list a placeholder as an untracked file the
+//! user's own git never shows. The session's private home gets a git ignore
+//! file naming the placeholders, so sandboxed git treats them as ignored. It
+//! changes only what git reports: the placeholder and its deny stay as they
+//! are.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -247,6 +253,26 @@ impl DenySentinels {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    /// The paths among `paths` whose placeholder something else replaced:
+    /// a different object now has the name. Comparing paths cannot tell, as
+    /// the name was in the deny-write set before and after. A placeholder
+    /// that was only written to keeps its identity and is not reported: only
+    /// the user can write it, since its deny ACE keeps the sandbox out.
+    pub(crate) fn replaced(&self, paths: &[String]) -> Vec<String> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter(|path| {
+                entries.get(*path).is_some_and(|(created, identity, _)| {
+                    file_facts(created).is_some_and(|facts| facts.identity != *identity)
+                })
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 fn acquire_one(
@@ -292,6 +318,78 @@ fn acquire_one(
         }),
         Err(error) => Err(sentinel_error(format!("cannot inspect {path}: {error}"))),
     }
+}
+
+/// Writes git's user-level ignore file below `home` (the session's `HOME`)
+/// so that a sandboxed git treats the placeholders at `placeholders` as
+/// ignored: `git status` leaves them out and `git add` refuses them.
+///
+/// Git reads `$HOME/.config/git/ignore` when neither `core.excludesFile` nor
+/// `XDG_CONFIG_HOME` is set. The policies do not pass `XDG_CONFIG_HOME`, and
+/// the global configuration a sandboxed git reads is the host client's, not
+/// the user's. Where a repository or command sets `core.excludesFile`, git
+/// lists the placeholders as before.
+///
+/// Call it while no workload of the session has run: the sandbox can write
+/// the session temp, so later it could have put a junction below `home` and
+/// redirected this write.
+pub(crate) fn write_git_ignore(home: &Path, placeholders: &[String]) -> Result<(), SandboxError> {
+    let patterns = git_ignore_patterns(placeholders);
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let folder = home.join(".config").join("git");
+    let mut content = String::from(
+        "# Empty placeholders the sandbox keeps for denyWrite paths that do not exist.\n",
+    );
+    for pattern in patterns {
+        content.push_str(&pattern);
+        content.push('\n');
+    }
+    fs::create_dir_all(&folder)
+        .and_then(|()| fs::write(folder.join("ignore"), content))
+        .map_err(|error| sentinel_error(format!("cannot write the git ignore file: {error}")))
+}
+
+/// One ignore pattern per placeholder, anchored at the top of the nearest
+/// repository that contains it (where git matches it) and spelled as on disk,
+/// since a repository with `core.ignorecase=false` matches case-sensitively.
+/// A placeholder in no repository needs none.
+fn git_ignore_patterns(placeholders: &[String]) -> Vec<String> {
+    let mut patterns = BTreeSet::new();
+    for placeholder in placeholders {
+        let path = Path::new(placeholder);
+        let Some(repository) = path
+            .ancestors()
+            .skip(1)
+            .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
+        else {
+            continue;
+        };
+        // Both resolve the same way, so a junction above the repository
+        // cancels out; one between them leaves the placeholder unlisted.
+        let (Ok(repository), Ok(path)) = (fs::canonicalize(repository), fs::canonicalize(path))
+        else {
+            continue;
+        };
+        let Ok(relative) = path.strip_prefix(&repository) else {
+            continue;
+        };
+        let mut pattern = String::new();
+        for component in relative.components() {
+            pattern.push('/');
+            for ch in component.as_os_str().to_string_lossy().chars() {
+                if matches!(ch, '\\' | '*' | '?' | '[') {
+                    pattern.push('\\');
+                }
+                pattern.push(ch);
+            }
+        }
+        if !pattern.is_empty() {
+            patterns.insert(pattern);
+        }
+    }
+    patterns.into_iter().collect()
 }
 
 /// Name changes below one directory, collected by a background thread.
@@ -770,6 +868,71 @@ mod tests {
         assert_eq!(held.len(), 1);
         restarted.release(&held).unwrap();
         assert!(!root.0.join(".env").exists());
+    }
+
+    #[test]
+    fn a_placeholder_another_file_took_the_place_of_is_reported() {
+        let root = TempDir::new();
+        let env = format!("{}\\.env", root.text());
+        let snapshot = policy(&root.text(), vec![env.clone()]);
+        let sentinels = DenySentinels::default();
+        let held = sentinels.acquire(&snapshot).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(sentinels.replaced(&held).is_empty());
+
+        // Written to, the placeholder is still the same object.
+        let placeholder = root.0.join(".env");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&placeholder)
+            .unwrap()
+            .write_all(b"USER=1\n")
+            .unwrap();
+        assert!(sentinels.replaced(&held).is_empty());
+
+        // Deleted and created again, the name holds another object.
+        fs::remove_file(&placeholder).unwrap();
+        fs::write(&placeholder, b"EVIL=1\n").unwrap();
+        assert_eq!(sentinels.replaced(&held), held);
+
+        // Gone, nothing has its place.
+        fs::remove_file(&placeholder).unwrap();
+        assert!(sentinels.replaced(&held).is_empty());
+        sentinels.release(&held).unwrap();
+    }
+
+    #[test]
+    fn git_ignores_placeholders_where_their_repository_matches_them() {
+        let root = TempDir::new();
+        fs::create_dir(root.0.join(".git")).unwrap();
+        fs::create_dir(root.0.join("Config")).unwrap();
+        fs::create_dir_all(root.0.join("nested").join(".git")).unwrap();
+        let snapshot = policy(
+            &root.text(),
+            vec![
+                format!("{}\\.env", root.text()),
+                format!("{}\\config\\[prod].env", root.text()),
+                format!("{}\\nested\\.env", root.text()),
+            ],
+        );
+        let sentinels = DenySentinels::default();
+        let held = sentinels.acquire(&snapshot).unwrap();
+        assert_eq!(held.len(), 3);
+        let home = root.0.join("home");
+        write_git_ignore(&home, &held).unwrap();
+        let ignore = fs::read_to_string(home.join(".config").join("git").join("ignore")).unwrap();
+        let patterns = ignore
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>();
+        // Spelled as on disk, glob characters escaped, and the nested
+        // repository's `.env` anchored at that repository.
+        assert_eq!(patterns, ["/.env", "/Config/\\[prod].env"]);
+        sentinels.release(&held).unwrap();
+
+        let empty = root.0.join("empty-home");
+        write_git_ignore(&empty, &[]).unwrap();
+        assert!(!empty.exists(), "no placeholders, no file");
     }
 
     fn wait_for_watcher() {

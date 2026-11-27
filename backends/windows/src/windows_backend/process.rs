@@ -451,6 +451,44 @@ impl SpawnedProcess {
     pub fn is_running(&self) -> Result<bool, SandboxError> {
         Ok(self.try_wait()?.is_none())
     }
+
+    /// A handle that becomes signaled when the process exits, independent of
+    /// this value's lifetime, for a thread that waits for the exit while the
+    /// owner keeps working.
+    pub fn exit_signal(&self) -> Result<ProcessExitSignal, SandboxError> {
+        use windows_sys::Win32::Foundation::DuplicateHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, PROCESS_SYNCHRONIZE};
+        let mut duplicate: HANDLE = null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        if unsafe {
+            DuplicateHandle(
+                current,
+                self.process.raw(),
+                current,
+                &mut duplicate,
+                PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        } == 0
+        {
+            return Err(win32_error(ErrorStage::ProcessCreate, "DuplicateHandle"));
+        }
+        Ok(ProcessExitSignal(unsafe {
+            OwnedHandle::from_raw(duplicate, "DuplicateHandle")?
+        }))
+    }
+}
+
+/// Signaled when a process exits (see [`SpawnedProcess::exit_signal`]).
+#[derive(Debug)]
+pub struct ProcessExitSignal(OwnedHandle);
+
+impl ProcessExitSignal {
+    /// Blocks until the process exits.
+    pub fn wait(&self) {
+        unsafe { WaitForSingleObject(self.0.raw(), INFINITE) };
+    }
 }
 
 pub(crate) fn process_creation_time(process: HANDLE) -> Result<u64, SandboxError> {

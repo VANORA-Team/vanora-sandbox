@@ -22,8 +22,15 @@ pub const WORKSPACE_REGISTRY_VERSION: u32 = 1;
 
 /// How many folders the broker opens before it refuses more. Each one keeps
 /// its grants until uninstall, so the bound keeps uninstall and the catalog
-/// small.
+/// small. Folders that are gone do not count (see
+/// [`WorkspaceRegistry::forget`]).
 pub const MAX_OPENED_WORKSPACES: usize = 256;
+
+/// How many records `workspaces.json` may hold. More than the folders that
+/// can be open at once: a record outlives its grant while its folder is
+/// refused or not under its real path, and uninstall still needs it then.
+/// A larger record is refused as corrupt, which loses every record.
+pub const MAX_RECORDED_WORKSPACES: usize = 4 * MAX_OPENED_WORKSPACES;
 
 /// Folders directly inside a profile that hold credentials or another
 /// program's state, compared without regard to case. A workspace may not be
@@ -31,6 +38,13 @@ pub const MAX_OPENED_WORKSPACES: usize = 256;
 const PROFILE_PROTECTED: &[&str] = &[
     "AppData", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config", ".pki", ".vanora",
 ];
+
+/// Folders inside a protected profile folder that hold only checkouts a
+/// program made for sandboxed work, so the folders below them may be
+/// workspaces: Vanora's isolated subagent worktrees. A workspace there is
+/// granted its own folder only; the credentials and state beside it stay out
+/// of reach, as for any other workspace.
+const PROFILE_WORKTREES: &[(&str, &str)] = &[(".vanora", "subagent-worktrees")];
 
 /// A folder a caller asked to open, and whether the control transport found
 /// that the caller may change its permissions.
@@ -81,6 +95,15 @@ impl WorkspaceRules {
             .map(|rest| rest.split('\\').collect::<Vec<_>>());
         match parts.as_deref() {
             Some([_]) => Some("it is a whole user profile".into()),
+            // Strictly below a worktrees folder: the folder itself holds
+            // every checkout and is no workspace.
+            Some([_, folder, worktrees, _, ..])
+                if PROFILE_WORKTREES.iter().any(|(parent, child)| {
+                    parent.eq_ignore_ascii_case(folder) && child.eq_ignore_ascii_case(worktrees)
+                }) =>
+            {
+                None
+            }
             Some([_, folder, ..]) => PROFILE_PROTECTED
                 .iter()
                 .find(|name| name.eq_ignore_ascii_case(folder))
@@ -129,10 +152,20 @@ impl WorkspaceRegistry {
         if registry.schema_version != WORKSPACE_REGISTRY_VERSION {
             return Err(registry_error("unsupported workspace registry version"));
         }
-        if registry.workspaces.len() > MAX_OPENED_WORKSPACES {
+        if registry.workspaces.len() > MAX_RECORDED_WORKSPACES {
             return Err(registry_error("workspace registry is oversized"));
         }
         Ok(registry)
+    }
+
+    /// Drops the records of folders that `gone` says no longer exist, such as
+    /// deleted checkouts and temporary folders. Their grants went with the
+    /// folder, so uninstall has nothing left to remove there. Returns whether
+    /// a record was dropped.
+    pub fn forget(&mut self, gone: impl Fn(&str) -> bool) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|opened| !gone(&opened.path));
+        self.workspaces.len() != before
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>, SandboxError> {
@@ -180,8 +213,25 @@ mod tests {
             r"D:\WORK",
             // Not the protected folder itself, only a name that starts like it.
             r"C:\USERS\ALICE\.SSH-NOTES",
+            // An isolated subagent's checkout below Vanora's worktrees folder.
+            r"C:\USERS\ALICE\.VANORA\SUBAGENT-WORKTREES\REPO-1A2B\RUN-3\WORKTREE",
+            r"C:\USERS\ALICE\.VANORA\SUBAGENT-WORKTREES\REPO-1A2B",
         ] {
             assert_eq!(rules().refusal(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_folders_below_the_worktrees_folder_are_let_out_of_the_protected_one() {
+        for path in [
+            r"C:\USERS\ALICE\.VANORA",
+            r"C:\USERS\ALICE\.VANORA\SUBAGENT-WORKTREES",
+            r"C:\USERS\ALICE\.VANORA\AGENT",
+            r"C:\USERS\ALICE\.VANORA\SESSIONS\SUBAGENT-WORKTREES\X",
+            r"C:\USERS\ALICE\.SSH\SUBAGENT-WORKTREES\X",
+            r"C:\USERS\ALICE\APPDATA\SUBAGENT-WORKTREES\X",
+        ] {
+            assert!(rules().refusal(path).is_some(), "{path}");
         }
     }
 
@@ -223,5 +273,30 @@ mod tests {
         assert!(
             WorkspaceRegistry::parse(br#"{"schema_version":1,"workspaces":[],"extra":1}"#).is_err()
         );
+    }
+
+    #[test]
+    fn records_of_gone_folders_are_forgotten_and_more_than_the_open_bound_parse() {
+        let opened = |path: &str| OpenedWorkspace {
+            template: "workspace".into(),
+            user_sid: "S-1-5-21-1-2-3-1001".into(),
+            path: path.into(),
+        };
+        let mut registry = WorkspaceRegistry::default();
+        for path in [r"C:\KEPT", r"C:\GONE\A", r"C:\GONE\B"] {
+            registry.record(opened(path));
+        }
+        assert!(registry.forget(|path| path.starts_with(r"C:\GONE")));
+        assert_eq!(registry.workspaces, [opened(r"C:\KEPT")]);
+        assert!(!registry.forget(|_| false));
+
+        // A record that outgrew the bound of open folders is still read, so
+        // uninstall finds every folder it names.
+        let mut large = WorkspaceRegistry::default();
+        for index in 0..=MAX_OPENED_WORKSPACES {
+            large.record(opened(&format!(r"C:\W\{index}")));
+        }
+        let parsed = WorkspaceRegistry::parse(&large.to_json().unwrap()).unwrap();
+        assert_eq!(parsed.workspaces.len(), MAX_OPENED_WORKSPACES + 1);
     }
 }

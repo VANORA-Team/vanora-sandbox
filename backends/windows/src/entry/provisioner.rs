@@ -121,6 +121,139 @@ fn extend_policy_environment(catalog: &mut Value) -> Result<bool, String> {
     Ok(changed)
 }
 
+/// MSVC's telemetry helper, which sits next to each compiler and linker.
+///
+/// `link.exe` and `cl.exe` report usage to it over a pipe whose name is the
+/// same for every user of the machine. In the sandbox that goes wrong every
+/// time: the user's own helper owns the pipe and refuses the sandbox account,
+/// so the tool starts a helper of its own, which cannot create the pipe and
+/// exits, and the tool cannot note that in its registry either, because the
+/// sandbox cannot write it. Each link then waits about 350 ms and each C
+/// compile about 650 ms for nothing. An account that cannot read the helper
+/// cannot start it, and the tools carry on at once, as fast as outside.
+#[cfg(windows)]
+const VC_TELEMETRY_HELPER: &str = "VCTIP.EXE";
+
+/// Whether `path` names an MSVC telemetry helper.
+#[cfg(windows)]
+fn is_vc_telemetry_helper(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(VC_TELEMETRY_HELPER))
+}
+
+/// The folders Visual Studio and its Build Tools are installed in: those the
+/// installer recorded, wherever they are, and those in its default places.
+#[cfg(windows)]
+fn visual_studio_installations() -> Vec<PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        let instances = PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("VisualStudio")
+            .join("Packages")
+            .join("_Instances");
+        for instance in fs::read_dir(instances).into_iter().flatten().flatten() {
+            let recorded = fs::read(instance.path().join("state.json"))
+                .ok()
+                .and_then(|bytes| {
+                    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                    serde_json::from_slice::<Value>(bytes).ok()
+                })
+                .and_then(|state| {
+                    state
+                        .get("installationPath")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                });
+            found.extend(recorded.filter(|path| path.is_absolute()));
+        }
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Some(root) = std::env::var_os(variable) else {
+            continue;
+        };
+        let releases = PathBuf::from(root).join("Microsoft Visual Studio");
+        for release in fs::read_dir(releases).into_iter().flatten().flatten() {
+            for edition in fs::read_dir(release.path()).into_iter().flatten().flatten() {
+                found.insert(edition.path());
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Every [`VC_TELEMETRY_HELPER`] of `installations`, spelled as on disk:
+/// `VC\Tools\MSVC\<version>\bin\<host>\<target>\vctip.exe`.
+#[cfg(windows)]
+fn vc_telemetry_helpers(installations: &[PathBuf]) -> Vec<String> {
+    let folders = |folder: PathBuf| {
+        fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for installation in installations {
+        let versions = installation.join("VC").join("Tools").join("MSVC");
+        for version in folders(versions) {
+            for host in folders(version.join("bin")) {
+                for target in folders(host) {
+                    for file in folders(target) {
+                        let Some(path) = file.to_str() else {
+                            continue;
+                        };
+                        if is_vc_telemetry_helper(path) && file.is_file() {
+                            found.insert(path.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Denies the sandbox account `account_sid` read access to every MSVC
+/// telemetry helper on this machine, so that `link.exe` and `cl.exe` cannot
+/// start one in the sandbox (see [`VC_TELEMETRY_HELPER`]). Returns how many
+/// helpers carry the deny.
+///
+/// The deny is an entry on the file itself rather than a `denyRead` of the
+/// policy on purpose: a session refuses to start when a `denyRead` file turns
+/// out to be hard-linked or a reparse point, and a workaround for slow builds
+/// must never keep the sandbox from starting. So this is best effort: a
+/// helper that cannot be changed, or that a Visual Studio update replaced,
+/// only leaves sandboxed builds slower until the next upgrade.
+#[cfg(windows)]
+fn deny_vc_telemetry_helpers(account_sid: &str) -> usize {
+    vc_telemetry_helpers(&visual_studio_installations())
+        .iter()
+        .filter(|helper| {
+            icacls(
+                Path::new(helper),
+                &["/deny".into(), format!("*{account_sid}:(R)")],
+            )
+            .map_err(|error| eprintln!("sandbox-provisioner: {error}"))
+            .is_ok()
+        })
+        .count()
+}
+
+/// Removes the entries of [`deny_vc_telemetry_helpers`], before the account
+/// they name is deleted.
+#[cfg(windows)]
+fn release_vc_telemetry_helpers(account_sid: &str) {
+    for helper in vc_telemetry_helpers(&visual_studio_installations()) {
+        let _ = icacls(
+            Path::new(&helper),
+            &["/remove:d".into(), format!("*{account_sid}")],
+        );
+    }
+}
+
 #[cfg(windows)]
 fn argument(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
@@ -837,6 +970,10 @@ fn revoke_workspace_grants(workspace: &Path, account_sid: Option<&str>) -> Resul
         icacls(parent, &["/remove:d".into(), format!("*{account_sid}")])?;
     }
     if let Some(account_sid) = account_sid {
+        // The delete guard on the folder of the workspace's denyWrite paths,
+        // the workspace itself for the installed `.env`. Not inherited, so
+        // removing it rewrites one DACL.
+        icacls(workspace, &["/remove:d".into(), format!("*{account_sid}")])?;
         // The broker's read-only guard on the workspace's git metadata.
         for target in crate::git_metadata::git_metadata(workspace).unwrap_or_default() {
             let path = match &target {
@@ -1267,6 +1404,11 @@ fn upgrade(args: &[String]) -> Result<(), String> {
             write_json(&policy_path, &catalog)?;
         }
         secure_install_root(&install_root)?;
+        // Visual Studio may have been installed or updated since the last
+        // time: its new telemetry helpers have no deny yet.
+        if let Some(sid) = runtime_account_sid()? {
+            deny_vc_telemetry_helpers(&sid);
+        }
 
         let mut marker = SetupSnapshot::load_trusted(&marker_path)
             .map_err(|error| error.to_string())?
@@ -1472,6 +1614,7 @@ fn provision(args: &[String]) -> Result<(), String> {
         &config_path,
     )
     .map_err(|error| error.to_string())?;
+    deny_vc_telemetry_helpers(&runtime_sid);
     let service_state = state.join("service-state.json");
     run_powershell(&format!(
         concat!(
@@ -1545,6 +1688,9 @@ fn uninstall(args: &[String]) -> Result<(), String> {
         .chain(opened_workspaces(&state))
     {
         revoke_workspace_grants(&workspace, sid.as_deref())?;
+    }
+    if let Some(sid) = &sid {
+        release_vc_telemetry_helpers(sid);
     }
     if let Err(error) = crate::service_host::uninstall_service(&service_name) {
         if error.win32_error != Some(1060) {
@@ -1648,6 +1794,40 @@ mod tests {
         );
         assert_eq!(names.len(), WORKLOAD_ENVIRONMENT.len() + 1);
         assert!(!extend_policy_environment(&mut catalog).unwrap());
+    }
+
+    #[test]
+    fn telemetry_helpers_are_found_next_to_each_compiler_of_an_installation() {
+        let root = TempDir::new();
+        let installation = root.0.join("2022").join("BuildTools");
+        let tools = installation.join("VC").join("Tools").join("MSVC");
+        let host64 = tools
+            .join("14.44.1")
+            .join("bin")
+            .join("Hostx64")
+            .join("x64");
+        let host86 = tools
+            .join("14.30.0")
+            .join("bin")
+            .join("Hostx86")
+            .join("arm64");
+        for folder in [&host64, &host86] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("link.exe"), b"").unwrap();
+        }
+        fs::write(host64.join("vctip.exe"), b"").unwrap();
+        fs::write(host86.join("VCTIP.EXE"), b"").unwrap();
+        // Not a helper: a folder of that name, and the name elsewhere.
+        fs::create_dir(tools.join("14.44.1").join("bin").join("vctip.exe")).unwrap();
+        fs::write(installation.join("vctip.exe"), b"").unwrap();
+
+        let found = vc_telemetry_helpers(&[installation.clone(), root.0.join("absent")]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|path| is_vc_telemetry_helper(path)));
+        assert!(found.iter().any(|path| path.contains("Hostx64")));
+        assert!(found.iter().any(|path| path.contains("Hostx86")));
+        assert!(!is_vc_telemetry_helper(r"C:\VS\bin\link.exe"));
+        assert!(!is_vc_telemetry_helper(r"C:\VS\vctip.exe.bak"));
     }
 
     /// A fresh directory under %TEMP%, removed when dropped.
