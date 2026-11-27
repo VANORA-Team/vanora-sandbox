@@ -204,7 +204,7 @@ impl FakeBroker {
                         recorded.note("release_session");
                         ControlReply::Accepted
                     }
-                    ControlMessage::ReadEvent { session_id } => {
+                    ControlMessage::ReadEvent { session_id, .. } => {
                         let (held, terminated) = {
                             let gates = recorded.gates.lock().unwrap();
                             (gates.commands_held, gates.terminated)

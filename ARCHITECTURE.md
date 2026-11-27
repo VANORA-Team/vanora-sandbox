@@ -7,9 +7,14 @@ mechanisms behind each step are in
 [backends/windows/ARCHITECTURE.md](backends/windows/ARCHITECTURE.md) and
 [backends/linux/README.md](backends/linux/README.md).
 
-Both platforms share the same front half: Vanora's sandbox extension, a bridge
-process that speaks one JSON-lines protocol, and the host client that composes
-the command's environment and manages sessions. They differ behind the bridge.
+Both platforms share the same front half: the host client that composes the
+command's environment and manages sessions. Vanora links it in its own process
+through the `agent-sandbox` crate (`Sandbox` and `Command`), keeps a pool of
+opened sandboxes, and runs no bridge. Hosts that cannot link Rust use a bridge
+process instead, which wraps the same host client behind one JSON-lines
+protocol; the walk-through below follows a bridge, and Vanora's in-process
+path takes the same steps without the JSON line. The platforms differ behind
+the host client.
 On Windows, a privileged service builds each session from a separate account,
 file permissions and firewall filters. On Linux, nothing is privileged: the
 bridge plans each command's view of the file system and a runner builds it in
@@ -19,9 +24,9 @@ fresh unprivileged namespaces.
 
 | Piece | Platform | Runs as | Job |
 | --- | --- | --- | --- |
-| Vanora sandbox extension | Both | You | Decides whether a command runs in the sandbox, keeps a pool of bridges, asks you before anything runs outside. |
-| Host client (`SandboxHost`) | Both | You, inside the bridge | Validates the request, builds the command's environment, creates or reuses a session, enforces the timeout. |
-| `sandbox-bridge.exe` | Windows | You | Turns one JSON request line into broker calls and streams events back. Keeps its connection and session between commands. |
+| Vanora | Both | You | Decides whether a command runs in the sandbox, keeps a pool of opened sandboxes (each with its session), asks you before anything runs outside. |
+| Host client (`SandboxHost`) | Both | You, inside Vanora (or a bridge) | Validates the request, builds the command's environment, creates or reuses a session, enforces the timeout. |
+| `sandbox-bridge.exe` | Windows | You | For other hosts: turns one JSON request line into broker calls and streams events back. Keeps its connection and session between commands. Vanora does not ship or run it. |
 | `sandbox-broker.exe` | Windows | LocalSystem, as a Windows service | Owns every privileged object: the sandbox account's logons, file permissions, firewall filters, desktops, Job objects and the crash-recovery journal. |
 | `sandbox-runner.exe` | Windows | The sandbox account | Lives for one session and starts that session's commands, one at a time. |
 | `linux-sandbox-bridge` | Linux | You | Turns one JSON request line into a sandboxed command. Holds the session (policy, temp folder, placeholder journal) and plans each command's mounts. |

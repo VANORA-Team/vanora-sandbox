@@ -12,7 +12,25 @@ The installed policy is `offline` with `allowLocalBinding: false`:
 - no outbound connection, including to `127.0.0.1` and `::1`;
 - no accepted inbound connection;
 - no listening socket, so a dev server fails with `listen EACCES`;
-- no UDP.
+- no UDP from the command's own sockets.
+
+The filters match the connections the sandbox account makes. Traffic that a
+Windows service makes on a command's behalf is that service's, and they do
+not match it. Probed from a sandboxed session on Windows 11 (26200):
+
+| Path | Result |
+| --- | --- |
+| Name lookup through the DNS Client service (`Resolve-DnsName`, `getaddrinfo`, `Dns.GetHostAddresses`) | **Resolves.** The service queries the configured resolver for the command. |
+| Direct DNS over UDP (`nslookup <name> 1.1.1.1`) | Blocked. |
+| SMB through the redirector (`net use \\127.0.0.1\IPC$`) | **Reaches the server**, which then refuses the sandbox account's credentials. |
+| WebDAV (`\\host@SSL\DavWWWRoot`), BITS (`Start-BitsTransfer`) | Access denied. |
+| A scheduled task (`schtasks /create /np`), WMI `Win32_Process.Create` | Refused, so no process outside the session's Job. |
+
+So a sandboxed command can leak data in the names it looks up, and can make
+the SMB redirector open a connection to a host it names. Neither can be
+filtered per account without changing the machine's DNS or SMB for everyone,
+which the sandbox does not do. Treat the network as closed to downloads,
+uploads and servers, not as a guarantee against exfiltration through DNS.
 
 A caller can only make a policy stricter, so Vanora's `networkAccess: true`
 does not change this. An administrator can publish a policy with a different

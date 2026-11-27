@@ -147,6 +147,17 @@ impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
                 .any(|feature| feature == FEATURE_READ_ONLY)
     }
 
+    /// Whether both this client and the connected broker carry output in hex.
+    pub fn supports_hex_output(&self) -> bool {
+        use crate::control::{CONTROL_FEATURES, FEATURE_HEX_OUTPUT};
+        CONTROL_FEATURES.contains(&FEATURE_HEX_OUTPUT)
+            && self
+                .transport
+                .features()
+                .iter()
+                .any(|feature| feature == FEATURE_HEX_OUTPUT)
+    }
+
     /// Asks the broker for the workspace of a command in `cwd` under the
     /// published policy `profile`: the one that contains `cwd`, or else
     /// `root`, or `cwd` itself, opened as a new one. The returned policy id is
@@ -174,7 +185,10 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
     fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
         Ok(BackendCapabilities {
             backend: agent_sandbox_core::BackendKind::Windows,
-            enforcement: agent_sandbox_core::Enforcement::Strong,
+            // The same claim the frontend adapter makes: the account-based
+            // isolation does not confine every read at object level, which
+            // callers deciding what to trust should know.
+            enforcement: agent_sandbox_core::Enforcement::Partial,
             capabilities: vec![
                 agent_sandbox_core::Capability::FilesystemWriteIsolation,
                 agent_sandbox_core::Capability::ReadIsolation,
@@ -185,7 +199,7 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 agent_sandbox_core::Capability::AuthenticatedControl,
                 agent_sandbox_core::Capability::CrashRecovery,
             ],
-            limitations: vec![],
+            limitations: crate::frontend_adapter::windows_limitations(),
             protocol_version: agent_sandbox_core::host_client::HOST_CLIENT_PROTOCOL_VERSION,
             security: agent_sandbox_core::SecurityModel::unavailable(
                 "broker supplied security details are intentionally opaque",
@@ -321,9 +335,18 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
                 // The host reuses the session for later commands with other
                 // timeouts, so each spawn carries its own (see `spawn`).
                 timeout_ms: None,
+                // A session can only switch the published policy's network
+                // off. A proxy-only request asks for less than the policy may
+                // allow (it may be unrestricted), and offline is the only
+                // mode certain to stay within it. A caller that wants an
+                // administrator's proxy-only policy asks for no restriction
+                // (unrestricted), which keeps the policy's own mode.
                 offline: matches!(
                     options.network,
-                    Some(agent_sandbox_core::NetworkMode::Offline)
+                    Some(
+                        agent_sandbox_core::NetworkMode::Offline
+                            | agent_sandbox_core::NetworkMode::ProxyOnly
+                    )
                 ),
                 disable_local_binding: false,
                 read_roots: None,
@@ -416,10 +439,20 @@ impl<T: WindowsControlTransport + Send> HostTransport for WindowsHostTransport<T
     }
 
     fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError> {
-        let reply = self.request(ControlMessage::ReadEvent { session_id })?;
+        let hex_output = self.supports_hex_output();
+        let reply = self.request(ControlMessage::ReadEvent {
+            session_id,
+            hex_output,
+        })?;
         match reply {
             ControlReply::NoEvent => Ok(SandboxEvent::NoEvent),
-            ControlReply::Event(frame) => self.map_event(session_id, frame),
+            ControlReply::Event(mut frame) => {
+                frame.message = frame
+                    .message
+                    .from_wire()
+                    .map_err(|error| protocol_error(error.message))?;
+                self.map_event(session_id, frame)
+            }
             other => Err(protocol_error(format!(
                 "expected event reply, received {other:?}"
             ))),
@@ -543,10 +576,19 @@ impl<T: WindowsControlTransport + Send> WindowsHostTransport<T> {
             }
             IpcMessage::Error(error) => {
                 self.active.remove(&session_id);
+                // The runner, or the broker's watchdog, ended the workload at
+                // its timeout. Say so as a stage: with no timeout of its own
+                // the command ran under the policy's, which this client
+                // cannot see to tell a timeout from a failure.
+                let stage = if error.api == WORKLOAD_TIMEOUT_API {
+                    agent_sandbox_core::ErrorStage::Timeout
+                } else {
+                    agent_sandbox_core::ErrorStage::Workload
+                };
                 SandboxEvent::Failed {
                     workload_id,
                     error: agent_sandbox_core::SandboxError {
-                        stage: agent_sandbox_core::ErrorStage::Workload,
+                        stage,
                         message: error.message,
                         backend: Some(agent_sandbox_core::BackendKind::Windows),
                         retryable: false,
@@ -582,6 +624,29 @@ enum ErrorContext {
     Cleanup,
 }
 
+/// `error`'s message with the call that failed and its Windows error code,
+/// when the service reported them: "Windows API call failed" alone cannot be
+/// acted on or reported.
+fn described(error: &crate::error::SandboxError) -> String {
+    match error.win32_error {
+        Some(code) => format!("{}: {} (Windows error {code})", error.api, error.message),
+        None if error.message == "Windows API call failed" => {
+            format!("{}: {}", error.api, error.message)
+        }
+        None => error.message.clone(),
+    }
+}
+
+/// The `api` of the service's error for a tool it never registered. The
+/// stage alone (`PolicyResolve`) also covers policy lookups, and a new stage
+/// would not decode in an older client.
+pub(crate) const REGISTERED_TOOL_API: &str = "RegisteredTool";
+
+/// The `api` of the error that ends a workload at its timeout, from the
+/// runner or the broker's watchdog. An `api` rather than a new stage, so an
+/// older client still decodes it.
+pub(crate) const WORKLOAD_TIMEOUT_API: &str = "WorkloadTimeout";
+
 fn map_error(error: crate::error::SandboxError) -> HostError {
     map_error_for_context(error, ErrorContext::Default)
 }
@@ -595,6 +660,11 @@ fn map_error_for_context(error: crate::error::SandboxError, context: ErrorContex
             | (true, crate::error::ErrorStage::Desktop)
             | (true, crate::error::ErrorStage::Terminate)
             | (true, crate::error::ErrorStage::SessionCreate) => HostErrorStage::CleanupFailed,
+            // A tool the service never registered: the client names the fix
+            // (provisioning finds the tool), not a broken service.
+            (_, crate::error::ErrorStage::PolicyResolve) if error.api == REGISTERED_TOOL_API => {
+                HostErrorStage::ToolNotFound
+            }
             (_, crate::error::ErrorStage::PolicyAuthorize)
             | (_, crate::error::ErrorStage::PolicyResolve) => HostErrorStage::Authorization,
             (_, crate::error::ErrorStage::SessionCreate) => HostErrorStage::Configuration,
@@ -607,12 +677,19 @@ fn map_error_for_context(error: crate::error::SandboxError, context: ErrorContex
             }
             (_, crate::error::ErrorStage::Terminate) => HostErrorStage::Terminated,
             (_, crate::error::ErrorStage::ProcessCreate) => HostErrorStage::WorkloadStartFailed,
+            // Building the session's runtime failed while the service itself
+            // answered. Reporting the service as unavailable made the facade
+            // reconnect and drop warm sessions, and told users to reinstall.
             (_, crate::error::ErrorStage::Acl)
             | (_, crate::error::ErrorStage::Firewall)
-            | (_, crate::error::ErrorStage::Desktop) => HostErrorStage::WorkloadStartFailed,
+            | (_, crate::error::ErrorStage::Desktop)
+            | (_, crate::error::ErrorStage::RunnerVerify)
+            | (_, crate::error::ErrorStage::TokenCreate)
+            | (_, crate::error::ErrorStage::JobCreate)
+            | (_, crate::error::ErrorStage::StdioCreate) => HostErrorStage::WorkloadStartFailed,
             _ => HostErrorStage::BrokerUnavailable,
         },
-        message: error.message,
+        message: described(&error),
         retryable: cleanup || matches!(error.stage, crate::error::ErrorStage::Ipc),
         backend: Some("windows".into()),
         cleanup_error: None,
@@ -631,6 +708,8 @@ mod tests {
         features: Vec<String>,
         created: Vec<SessionConstraints>,
         workspaces: Vec<(String, String, String)>,
+        /// Whether each event read asked for hex output.
+        reads: Vec<bool>,
     }
 
     impl WindowsControlTransport for FakeBroker {
@@ -659,6 +738,10 @@ mod tests {
                         workspace: r"C:\OTHER".into(),
                     }))
                 }
+                ControlMessage::ReadEvent { hex_output, .. } => {
+                    self.reads.push(hex_output);
+                    Ok(ControlReply::NoEvent)
+                }
                 other => panic!("unexpected request: {other:?}"),
             }
         }
@@ -673,7 +756,23 @@ mod tests {
             features: features.iter().map(|name| (*name).to_owned()).collect(),
             created: Vec::new(),
             workspaces: Vec::new(),
+            reads: Vec::new(),
         })
+    }
+
+    #[test]
+    fn hex_output_is_asked_only_of_a_broker_that_lists_it() {
+        use crate::control::{FEATURE_HEX_OUTPUT, FEATURE_READ_ONLY};
+        let session = SessionId::new_v4();
+        let mut older = transport(&[FEATURE_READ_ONLY]);
+        assert!(!older.supports_hex_output());
+        assert_eq!(older.read_event(session).unwrap(), SandboxEvent::NoEvent);
+        assert_eq!(older.transport.reads, [false]);
+
+        let mut current = transport(&[FEATURE_READ_ONLY, FEATURE_HEX_OUTPUT]);
+        assert!(current.supports_hex_output());
+        assert_eq!(current.read_event(session).unwrap(), SandboxEvent::NoEvent);
+        assert_eq!(current.transport.reads, [true]);
     }
 
     #[test]

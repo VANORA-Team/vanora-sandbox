@@ -22,10 +22,19 @@ pub const MAX_CONTROL_FRAME_LEN: usize = MAX_FRAME_LEN;
 /// The broker accepts `read_only` in [`SessionConstraints`].
 pub const FEATURE_READ_ONLY: &str = "read-only";
 
+/// The broker answers `ReadEvent { hex_output: true }` with output in hex
+/// ([`crate::ipc::IpcMessage::StdoutHex`]) instead of a JSON array of numbers,
+/// which takes a large output twice the room and far longer to read.
+pub const FEATURE_HEX_OUTPUT: &str = "hex-output";
+
 /// What this broker supports beyond protocol version 2, listed in its `Hello`
 /// reply. A feature is an addition a client must not use unless it is listed:
 /// an older broker refuses the frame, or would ignore the addition.
-pub const CONTROL_FEATURES: &[&str] = &[FEATURE_READ_ONLY];
+pub const CONTROL_FEATURES: &[&str] = &[FEATURE_READ_ONLY, FEATURE_HEX_OUTPUT];
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Longest path accepted in a workspace request, in bytes.
 const MAX_WORKSPACE_PATH_LEN: usize = 32_767;
@@ -104,6 +113,10 @@ pub enum ControlMessage {
     },
     ReadEvent {
         session_id: SessionId,
+        /// Asks for output in hex ([`FEATURE_HEX_OUTPUT`]). Sent only to a
+        /// broker that lists the feature: an older one refuses the field.
+        #[serde(default, skip_serializing_if = "is_false")]
+        hex_output: bool,
     },
     ReleaseSession {
         session_id: SessionId,
@@ -162,7 +175,7 @@ impl ControlMessage {
             | Self::Resize { session_id, .. }
             | Self::Terminate { session_id, .. }
             | Self::GetStatus { session_id }
-            | Self::ReadEvent { session_id }
+            | Self::ReadEvent { session_id, .. }
             | Self::ReleaseSession { session_id } => Some(*session_id),
             _ => None,
         }
@@ -404,7 +417,7 @@ fn validate_message(message: &ControlMessage) -> Result<(), SandboxError> {
         | ControlMessage::Resize { session_id, .. }
         | ControlMessage::Terminate { session_id, .. }
         | ControlMessage::GetStatus { session_id }
-        | ControlMessage::ReadEvent { session_id }
+        | ControlMessage::ReadEvent { session_id, .. }
         | ControlMessage::ReleaseSession { session_id }
             if session_id.is_nil() =>
         {
@@ -546,7 +559,8 @@ mod tests {
                 1,
                 Uuid::new_v4(),
                 ControlMessage::ReadEvent {
-                    session_id: SessionId::nil()
+                    session_id: SessionId::nil(),
+                    hex_output: false,
                 }
             )
             .encode()
@@ -582,7 +596,8 @@ mod tests {
         assert_eq!(decoded, frame);
         assert!(matches!(
             decoded.reply,
-            ControlReply::HelloAccepted { features, .. } if features == [FEATURE_READ_ONLY]
+            ControlReply::HelloAccepted { features, .. }
+                if features == [FEATURE_READ_ONLY, FEATURE_HEX_OUTPUT]
         ));
 
         // The reply of a broker from before features existed.
@@ -602,6 +617,27 @@ mod tests {
                 features: vec![],
             }
         );
+    }
+
+    #[test]
+    fn a_hex_output_read_is_asked_only_when_wanted() {
+        let session_id = SessionId::new_v4();
+        let encode = |hex_output| {
+            let frame = ControlFrame::new(
+                1,
+                Uuid::new_v4(),
+                ControlMessage::ReadEvent {
+                    session_id,
+                    hex_output,
+                },
+            );
+            let encoded = frame.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
+            String::from_utf8_lossy(&encoded[4..]).into_owned()
+        };
+        // Without the request, the frame is what an older broker reads.
+        assert!(!encode(false).contains("hex_output"));
+        assert!(encode(true).contains("\"hex_output\":true"));
     }
 
     #[test]

@@ -332,6 +332,11 @@ pub enum ErrorStage {
     Transport,
     Recovery,
     Unsupported,
+    /// The workload ran past its timeout and was ended. A backend may end it
+    /// before the host notices and report that as a failure of its own; the
+    /// host client reports such a failure with this stage once the
+    /// workload's timeout has passed, so callers need not read its message.
+    Timeout,
 }
 
 impl SandboxError {

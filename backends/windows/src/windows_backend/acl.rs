@@ -5,28 +5,35 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-    REVOKE_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE, SET_ACCESS, SetEntriesInAclW,
-    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE, SET_ACCESS,
+    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
+use windows_sys::Win32::Security::GetSecurityDescriptorLength;
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
-    INHERITED_ACE, InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAce, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+    GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
+    InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+    SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorOwner,
 };
-use windows_sys::Win32::Security::{GetSecurityDescriptorLength, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileAttributesW,
-    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, ExtendedFileIdType, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES,
+    OPEN_EXISTING, OpenFileById, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 
 use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
@@ -525,46 +532,21 @@ impl AclSnapshot {
     pub fn capture(path: &str) -> Result<Self, SandboxError> {
         let path = normalize_windows_path(path)?;
         validate_path_components(&path)?;
-        let identity = capture_acl_identity(&path)?;
-        let wide_path = wide(&path);
-        let mut descriptor = null_mut();
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                wide_path.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != 0 {
-            return Err(SandboxError::new(
-                ErrorStage::Acl,
-                "GetNamedSecurityInfoW",
-                "failed to capture the original security descriptor",
-            )
-            .with_win32_error(status));
-        }
-        if descriptor.is_null() {
-            return Err(SandboxError::new(
-                ErrorStage::Acl,
-                "GetNamedSecurityInfoW",
-                "security descriptor is null",
-            ));
-        }
-        let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
-        let bytes = unsafe { std::slice::from_raw_parts(descriptor as *const u8, length) }.to_vec();
-        let semantic_fingerprint = semantic_acl_fingerprint(descriptor)?;
-        free_local(descriptor);
+        Self::capture_bound(&BoundObject::open(&path, READ_CONTROL, false)?)
+    }
+
+    /// The snapshot of the object `object` holds. The identity and the DACL
+    /// come from the same handle, so they describe the same object even when
+    /// its path is changed meanwhile.
+    fn capture_bound(object: &BoundObject) -> Result<Self, SandboxError> {
+        object.refuse_hard_links()?;
+        let current = object.security(DACL_SECURITY_INFORMATION)?;
         Ok(Self {
-            path,
-            descriptor: bytes,
-            identity: Some(identity),
+            path: object.path.clone(),
+            descriptor: current.bytes(),
+            identity: Some(object.identity.clone()),
             expected_descriptor: None,
-            semantic_fingerprint: Some(semantic_fingerprint),
+            semantic_fingerprint: Some(semantic_acl_fingerprint(current.descriptor)?),
             expected_semantic_fingerprint: None,
         })
     }
@@ -613,18 +595,26 @@ impl AclSnapshot {
     }
 
     pub fn restore(&self) -> Result<(), SandboxError> {
-        self.verify_current_identity()?;
+        validate_path_components(&self.path)?;
+        let Some(identity) = &self.identity else {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::restore",
+                "ACL snapshot lacks object identity",
+            ));
+        };
+        let object = BoundObject::open(&self.path, READ_CONTROL, false)?;
+        object.expect_identity(identity)?;
         // Nothing to restore when the DACL is already the baseline, for
         // example a snapshot journaled before a mutation that never happened.
         // Writing it anyway needs WRITE_DAC, which the broker lacks on
         // objects such as the Windows directory; failing there would block
         // recovery for good.
-        let unchanged = Self::capture(&self.path)?;
-        if same_expected_descriptor(&unchanged, self) {
+        let current = Self::capture_bound(&object)?;
+        if same_expected_descriptor(&current, self) {
             return Ok(());
         }
         if let Some(expected) = &self.expected_descriptor {
-            let current = Self::capture(&self.path)?;
             let matches = if let Some(expected_fingerprint) = &self.expected_semantic_fingerprint {
                 current.semantic_fingerprint.as_ref() == Some(expected_fingerprint)
             } else {
@@ -644,18 +634,15 @@ impl AclSnapshot {
                 )));
             }
         }
-        let wide_path = wide(&self.path);
-        let ok = unsafe {
-            SetFileSecurityW(
-                wide_path.as_ptr(),
-                DACL_SECURITY_INFORMATION,
-                self.descriptor.as_ptr() as *mut _,
-            )
-        };
-        if ok == 0 {
-            return Err(win32_error(ErrorStage::Acl, "SetFileSecurityW"));
-        }
-        Ok(())
+        // The write needs a handle with WRITE_DAC, opened only now (see
+        // above); it must be the object that was just compared. The DACL is
+        // written to this object alone, as it was captured.
+        let object = BoundObject::open(&self.path, READ_CONTROL | WRITE_DAC, false)?;
+        object.expect_identity(identity)?;
+        object.set_descriptor_only(
+            self.descriptor.as_ptr() as PSECURITY_DESCRIPTOR,
+            DACL_SECURITY_INFORMATION,
+        )
     }
 }
 
@@ -776,47 +763,782 @@ fn semantic_acl_fingerprint(descriptor: *mut core::ffi::c_void) -> Result<String
 }
 
 fn capture_acl_identity(path: &str) -> Result<AclObjectIdentity, SandboxError> {
-    let wide_path = wide(path);
-    let handle = unsafe {
-        CreateFileW(
-            wide_path.as_ptr(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
+    let object = BoundObject::open(path, READ_CONTROL, false)?;
+    object.refuse_hard_links()?;
+    Ok(object.identity)
+}
+
+/// Rights that make a folder handle count for sharing (see
+/// [`BoundObject::open`]): listing and traversing, which SYSTEM holds on
+/// nearly every folder and which a propagating write lists anyway.
+const PIN_FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+
+/// A file or folder opened for a security change, and proven to be the object
+/// its path names.
+///
+/// Writing a DACL by name (`SetNamedSecurityInfoW`, `SetFileSecurityW`)
+/// resolves the name again when it writes, so a check made before (no reparse
+/// point on the path) says nothing about the object written: a folder swapped
+/// for a junction in between, by a user who passed the workspace check or by
+/// a sandboxed command of an enclosing workspace (whose grant lets it rename
+/// the inner workspace's folder), would have SYSTEM write the grant on the
+/// junction's target. Every write here goes through the handle the checks
+/// were made on instead (`GetSecurityInfo`, `SetSecurityInfo`,
+/// `SetKernelObjectSecurity`).
+struct BoundObject {
+    handle: OwnedHandle,
+    path: String,
+    identity: AclObjectIdentity,
+    attributes: u32,
+    links: u32,
+    pinned: bool,
+}
+
+impl BoundObject {
+    /// Opens the object the normalized `path` names, itself and never a
+    /// reparse point's target, with `access`, and checks that it is not a
+    /// reparse point and that its final path is `path`, so that no component
+    /// on the way was a junction, a link or a mount point either.
+    ///
+    /// No handle here shares delete access, but a handle restricts other opens
+    /// only when it holds a right Windows counts for sharing (reading or
+    /// writing data, executing, deleting); READ_CONTROL, WRITE_DAC and
+    /// WRITE_OWNER do not count. With `pin`, a folder is therefore opened with
+    /// list and traverse rights as well, and while this value lives it cannot
+    /// be renamed, deleted or replaced through its name. A propagating write
+    /// needs that, because the inherited entries reach the children by name.
+    /// The pin does not hold the folder's ancestors: one of them can still be
+    /// renamed and replaced by a junction, which changes what the path names,
+    /// though not what this handle names. A propagating write therefore checks
+    /// the path again when it is done ([`Self::confirm_path_or_restore`]).
+    ///
+    /// Files are never pinned. A write through the handle lands on the
+    /// checked file even if it is renamed meanwhile, and a counted right would
+    /// make the open fail while an editor holds the file without sharing it.
+    fn open(path: &str, access: u32, pin: bool) -> Result<Self, SandboxError> {
+        let object = Self::open_once(path, access)?;
+        if !pin || !object.is_directory() {
+            return Ok(object);
+        }
+        let mut pinned = Self::open_once(path, access | PIN_FOLDER_ACCESS)?;
+        if pinned.identity != object.identity {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "BoundObject::open",
+                format!("ACL target changed while it was opened: {path}"),
+            ));
+        }
+        pinned.pinned = true;
+        Ok(pinned)
+    }
+
+    fn open_once(path: &str, access: u32) -> Result<Self, SandboxError> {
+        let raw = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                access | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        let handle = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(ACL target)")? };
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle.raw(), &mut information) } == 0 {
+            return Err(win32_error(
+                ErrorStage::Acl,
+                "GetFileInformationByHandle(ACL target)",
+            ));
+        }
+        if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "BoundObject::open",
+                format!("ACL target is a reparse point: {path}"),
+            ));
+        }
+        if !super::trusted_file::is_final_path(handle.raw(), path)? {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "GetFinalPathNameByHandleW",
+                format!("ACL target is reached through a junction, link or mount point: {path}"),
+            ));
+        }
+        Ok(Self {
+            handle,
+            path: path.to_owned(),
+            identity: AclObjectIdentity {
+                volume_serial_number: information.dwVolumeSerialNumber,
+                file_index: (u64::from(information.nFileIndexHigh) << 32)
+                    | u64::from(information.nFileIndexLow),
+            },
+            attributes: information.dwFileAttributes,
+            links: information.nNumberOfLinks,
+            pinned: false,
+        })
+    }
+
+    fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    /// A snapshot of a hard-linked file would restore the DACL of a file
+    /// that other names share, so it is refused.
+    fn refuse_hard_links(&self) -> Result<(), SandboxError> {
+        if !self.is_directory() && self.links > 1 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::capture",
+                "ACL snapshot target is hard-linked",
+            ));
+        }
+        Ok(())
+    }
+
+    fn expect_identity(&self, expected: &AclObjectIdentity) -> Result<(), SandboxError> {
+        if &self.identity != expected {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "AclSnapshot::verify_current_identity",
+                "ACL target object identity changed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that the path still names this object, with no reparse point
+    /// on it.
+    fn verify_path(&self) -> Result<(), SandboxError> {
+        validate_path_components(&self.path)?;
+        Self::open_once(&self.path, READ_CONTROL)?.expect_identity(&self.identity)
+    }
+
+    /// After a propagating write: when the path no longer names this object,
+    /// writes `previous` back through the same handle and fails.
+    fn confirm_path_or_restore(&self, previous: *const ACL) -> Result<(), SandboxError> {
+        self.verify_path().map_err(|error| {
+            merge_acl_error(error, set_dacl_propagating(self.handle.raw(), previous))
+        })
+    }
+
+    fn security(&self, information: u32) -> Result<LocalDescriptor, SandboxError> {
+        security_of(self.handle.raw(), information)
+    }
+
+    fn set_descriptor_only(
+        &self,
+        descriptor: PSECURITY_DESCRIPTOR,
+        information: u32,
+    ) -> Result<(), SandboxError> {
+        set_descriptor_only(self.handle.raw(), descriptor, information)
+    }
+
+    fn explicit_aces(&self, sid: &str, ace_type: u8) -> Result<Vec<ExplicitAce>, SandboxError> {
+        let sid = parse_sid(sid)?;
+        dacl_explicit_aces(
+            self.security(DACL_SECURITY_INFORMATION)?.dacl,
+            &sid,
+            ace_type,
+        )
+    }
+
+    fn owned_by(&self, owners: &SandboxOwners) -> Result<bool, SandboxError> {
+        Ok(owners.own(self.security(OWNER_SECURITY_INFORMATION)?.owner))
+    }
+
+    /// Applies each pass of entries to the result of the previous pass and
+    /// writes the final DACL once, so a revoke followed by a grant propagates
+    /// to the descendants a single time. A folder must be pinned. Afterwards
+    /// the path must still name this object; otherwise, or when propagation
+    /// fails, the previous DACL is written back through the same handle.
+    fn update_dacl(&self, passes: &[&[EXPLICIT_ACCESS_W]]) -> Result<(), SandboxError> {
+        self.require_pin()?;
+        let before = self.security(DACL_SECURITY_INFORMATION)?;
+        let composed = compose_dacl(before.dacl, passes)?;
+        if let Err(error) = set_dacl_propagating(self.handle.raw(), composed.0) {
+            return Err(merge_acl_error(
+                error,
+                set_dacl_propagating(self.handle.raw(), before.dacl),
+            ));
+        }
+        self.confirm_path_or_restore(before.dacl)
+    }
+
+    fn require_pin(&self) -> Result<(), SandboxError> {
+        if self.is_directory() && !self.pinned {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "BoundObject",
+                "a propagating DACL write needs a pinned folder handle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds non-inheritable `entries` to this object's DACL without
+    /// re-deriving the inherited entries of its descendants:
+    /// `SetKernelObjectSecurity` writes only the object's own descriptor,
+    /// whereas `SetSecurityInfo` walks the subtree. The descriptor's
+    /// auto-inherited and protected flags are kept.
+    fn add_entries_without_propagation(
+        &self,
+        entries: &[EXPLICIT_ACCESS_W],
+    ) -> Result<(), SandboxError> {
+        let before = self.security(DACL_SECURITY_INFORMATION)?;
+        let composed = compose_dacl(before.dacl, &[entries])?;
+        set_dacl_only(self.handle.raw(), composed.0, before.control()?)
+    }
+
+    /// Writes the deny `entry` for the sandbox account on this object.
+    ///
+    /// With `owners`, the object is first taken from the sandbox when the
+    /// sandbox owns it (see [`SandboxOwners`]), and for a folder so is every
+    /// object below it that the sandbox owns, before and after the
+    /// propagating write: a command of a session that is already running can
+    /// create objects in the folder until the inherited deny reaches theirs.
+    /// A folder's write ends with a check that its path still names it. When a
+    /// folder's write fails, its previous DACL is written back.
+    ///
+    /// The object's own entries are kept even when the sandbox owned it: the
+    /// explicit deny is ordered before every explicit allow, and children
+    /// inherit the folder's entries in that order, so an allow the sandbox
+    /// added to the object itself cannot outrank the deny. Objects below it
+    /// are different, because their own allows come before inherited denies.
+    fn write_deny_guard(
+        &self,
+        owners: Option<&SandboxOwners>,
+        entry: &EXPLICIT_ACCESS_W,
+    ) -> Result<(), SandboxError> {
+        // A folder is listed through this handle, and its write propagates.
+        self.require_pin()?;
+        let folder = self.is_directory();
+        if let Some(owners) = owners {
+            take_from_sandbox(self.handle.raw(), owners, false)?;
+            if folder {
+                take_tree_from_sandbox(self.handle.raw(), owners)?;
+            }
+        }
+        let before = self.security(DACL_SECURITY_INFORMATION)?;
+        let composed = compose_dacl(before.dacl, &[std::slice::from_ref(entry)])?;
+        if !folder {
+            return set_dacl_only(self.handle.raw(), composed.0, before.control()?);
+        }
+        let write = || -> Result<(), SandboxError> {
+            set_dacl_propagating(self.handle.raw(), composed.0)?;
+            if let Some(owners) = owners {
+                let mut rounds = 0;
+                while take_tree_from_sandbox(self.handle.raw(), owners)? > 0 {
+                    rounds += 1;
+                    if rounds > GUARD_TREE_ROUNDS {
+                        return Err(SandboxError::new(
+                            ErrorStage::Acl,
+                            "BoundObject::write_deny_guard",
+                            format!(
+                                "sandboxed objects kept appearing in a folder being guarded: {}",
+                                self.path
+                            ),
+                        ));
+                    }
+                    // What was taken lost its own entries and inherits again;
+                    // propagating once more gives it the folder's, the deny
+                    // among them.
+                    set_dacl_propagating(self.handle.raw(), composed.0)?;
+                }
+            }
+            self.verify_path()
+        };
+        write().map_err(|error| {
+            merge_acl_error(error, set_dacl_propagating(self.handle.raw(), before.dacl))
+        })
+    }
+}
+
+/// How many times a guarded folder is walked again after it propagated and
+/// still had objects of the sandbox. Each walk finds only objects created
+/// while the previous propagation ran, so more rounds mean a command is
+/// racing the guard on purpose, and the guard fails instead of looping.
+const GUARD_TREE_ROUNDS: usize = 2;
+
+/// A security descriptor allocated by `GetSecurityInfo`, freed on drop. The
+/// owner and DACL point into it.
+struct LocalDescriptor {
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    dacl: *mut ACL,
+}
+
+impl LocalDescriptor {
+    fn control(&self) -> Result<u16, SandboxError> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe { GetSecurityDescriptorControl(self.descriptor, &mut control, &mut revision) }
+            == 0
+        {
+            return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorControl"));
+        }
+        Ok(control)
+    }
+
+    /// A copy of the self-relative descriptor.
+    fn bytes(&self) -> Vec<u8> {
+        let length = unsafe { GetSecurityDescriptorLength(self.descriptor) } as usize;
+        unsafe { std::slice::from_raw_parts(self.descriptor as *const u8, length) }.to_vec()
+    }
+}
+
+impl Drop for LocalDescriptor {
+    fn drop(&mut self) {
+        free_local(self.descriptor);
+    }
+}
+
+/// An ACL allocated by `SetEntriesInAclW`, freed on drop.
+struct LocalAcl(*mut ACL);
+
+impl Drop for LocalAcl {
+    fn drop(&mut self) {
+        free_local(self.0.cast());
+    }
+}
+
+/// Applies each pass of `entries` to the result of the previous one,
+/// starting from `source` (which may be null). `passes` must not be empty.
+fn compose_dacl(
+    source: *mut ACL,
+    passes: &[&[EXPLICIT_ACCESS_W]],
+) -> Result<LocalAcl, SandboxError> {
+    let mut composed = LocalAcl(null_mut());
+    for entries in passes {
+        let from = if composed.0.is_null() {
+            source
+        } else {
+            composed.0
+        };
+        let mut next: *mut ACL = null_mut();
+        let status =
+            unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), from, &mut next) };
+        if status != 0 {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "SetEntriesInAclW",
+                "failed to compose the new DACL",
+            )
+            .with_win32_error(status));
+        }
+        composed = LocalAcl(next);
+    }
+    if composed.0.is_null() {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetEntriesInAclW",
+            "no DACL entries to compose",
+        ));
+    }
+    Ok(composed)
+}
+
+fn security_of(handle: HANDLE, information: u32) -> Result<LocalDescriptor, SandboxError> {
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            information,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
         )
     };
-    let handle = unsafe { OwnedHandle::from_raw(handle, "CreateFileW(ACL snapshot identity)")? };
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(handle.raw(), &mut information) } == 0 {
-        return Err(win32_error(
-            ErrorStage::Acl,
-            "GetFileInformationByHandle(ACL snapshot identity)",
-        ));
-    }
-    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if status != 0 || descriptor.is_null() {
+        free_local(descriptor);
         return Err(SandboxError::new(
             ErrorStage::Acl,
-            "AclSnapshot::capture",
-            "ACL snapshot target is a reparse point",
-        ));
+            "GetSecurityInfo",
+            "failed to read the security descriptor",
+        )
+        .with_win32_error(status));
     }
-    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-        && information.nNumberOfLinks > 1
-    {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "AclSnapshot::capture",
-            "ACL snapshot target is hard-linked",
-        ));
-    }
-    Ok(AclObjectIdentity {
-        volume_serial_number: information.dwVolumeSerialNumber,
-        file_index: (u64::from(information.nFileIndexHigh) << 32)
-            | u64::from(information.nFileIndexLow),
+    Ok(LocalDescriptor {
+        descriptor,
+        owner,
+        dacl,
     })
+}
+
+/// Writes `dacl` through `handle`; Windows propagates its inheritable entries
+/// to the existing children. A null `dacl` is written as it is: it restores
+/// an object that had none.
+fn set_dacl_propagating(handle: HANDLE, dacl: *const ACL) -> Result<(), SandboxError> {
+    let status = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "SetSecurityInfo",
+            "failed to apply the composed DACL",
+        )
+        .with_win32_error(status));
+    }
+    Ok(())
+}
+
+/// Writes `dacl` to the object of `handle` alone, keeping the
+/// auto-inherited and protected bits of `control`.
+fn set_dacl_only(handle: HANDLE, dacl: *mut ACL, control: u16) -> Result<(), SandboxError> {
+    let mut absolute = SECURITY_DESCRIPTOR::default();
+    let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast();
+    // SECURITY_DESCRIPTOR_REVISION is 1.
+    if unsafe { InitializeSecurityDescriptor(absolute_ptr, 1) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "InitializeSecurityDescriptor"));
+    }
+    if unsafe { SetSecurityDescriptorDacl(absolute_ptr, 1, dacl, 0) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorDacl"));
+    }
+    let kept = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    if unsafe { SetSecurityDescriptorControl(absolute_ptr, kept, control & kept) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorControl"));
+    }
+    set_descriptor_only(handle, absolute_ptr, DACL_SECURITY_INFORMATION)
+}
+
+fn set_descriptor_only(
+    handle: HANDLE,
+    descriptor: PSECURITY_DESCRIPTOR,
+    information: u32,
+) -> Result<(), SandboxError> {
+    if unsafe { SetKernelObjectSecurity(handle, information, descriptor) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "SetKernelObjectSecurity"));
+    }
+    Ok(())
+}
+
+/// The owners that let a sandboxed command rewrite an object's DACL, and
+/// the owner the broker gives such an object instead.
+///
+/// Windows grants an object's owner READ_CONTROL and WRITE_DAC before it reads
+/// the DACL, so no deny entry takes them away. A write-restricted token keeps
+/// that right when the owner SID is in both of its SID lists. The account SID
+/// is (Git Bash needs it as a restricting SID), and so are Everyone and
+/// RESTRICTED, so a deny on an object one of them owns, such as a `.git` a
+/// sandboxed `git init` made or a file an earlier session created at a denied
+/// path, could be removed by any session. Only objects of these three owners
+/// are taken. A command cannot make itself the owner of anything else: it
+/// holds no privilege, and WRITE_OWNER lets a token name only itself (or an
+/// owner group it holds) as owner. An object of any other owner, the user
+/// who opened the workspace included, is left as it is: the sandbox cannot
+/// use that ownership, and changing it would take the user's own files.
+///
+/// An `OWNER RIGHTS` (S-1-3-4) entry would also cancel the implicit right
+/// without a change of owner, which is how the session token's default DACL
+/// limits the owner of objects created without inherited entries. It is not
+/// used here because it cancels the right for every owner: inherited from a
+/// guarded folder, it would also take it from the user on the user's own
+/// files. It would also not undo what a command already wrote while it owned
+/// an object: a protected DACL or an explicit allow.
+///
+/// Taking requires the broker's backup and restore privileges: they open an
+/// object whose DACL a command rewrote to shut SYSTEM out, and name
+/// Administrators as its owner. A process without them (tests, tools run by a
+/// user) writes the deny alone, as before.
+struct SandboxOwners {
+    sids: [OwnedSid; 3],
+    administrators: OwnedSid,
+}
+
+impl SandboxOwners {
+    fn new(account_sid: &str) -> Result<Self, SandboxError> {
+        Ok(Self {
+            sids: [
+                parse_sid(account_sid)?,
+                parse_sid("S-1-1-0")?,
+                parse_sid("S-1-5-12")?,
+            ],
+            administrators: parse_sid("S-1-5-32-544")?,
+        })
+    }
+
+    fn account(&self) -> &OwnedSid {
+        &self.sids[0]
+    }
+
+    /// Whether an object owned by `owner` is one the sandbox may rewrite.
+    fn own(&self, owner: PSID) -> bool {
+        !owner.is_null()
+            && self
+                .sids
+                .iter()
+                .any(|sid| unsafe { EqualSid(owner, sid.as_ptr()) } != 0)
+    }
+}
+
+/// Gives the object of `handle`, opened with READ_CONTROL, WRITE_DAC and
+/// WRITE_OWNER, to the Administrators group when the sandbox owns it, and
+/// returns whether it did. With `strip`, the object also loses every explicit
+/// entry except the account's own denies, and inherits again: it ends up as
+/// if it had been created now in its folder. A command that owned it could
+/// have protected its DACL, which keeps inherited denies out, or added an
+/// explicit allow, which comes before them.
+fn take_from_sandbox(
+    handle: HANDLE,
+    owners: &SandboxOwners,
+    strip: bool,
+) -> Result<bool, SandboxError> {
+    let current = security_of(
+        handle,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )?;
+    if !owners.own(current.owner) {
+        return Ok(false);
+    }
+    let mut absolute = SECURITY_DESCRIPTOR::default();
+    let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast();
+    // SECURITY_DESCRIPTOR_REVISION is 1.
+    if unsafe { InitializeSecurityDescriptor(absolute_ptr, 1) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "InitializeSecurityDescriptor"));
+    }
+    if unsafe { SetSecurityDescriptorOwner(absolute_ptr, owners.administrators.as_ptr(), 0) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorOwner"));
+    }
+    set_descriptor_only(handle, absolute_ptr, OWNER_SECURITY_INFORMATION)?;
+    if strip {
+        let mut kept = inherited_and_account_denies(current.dacl, owners.account())?;
+        let control = (current.control()? | SE_DACL_AUTO_INHERITED) & !SE_DACL_PROTECTED;
+        set_dacl_only(handle, kept.as_mut_ptr().cast(), control)?;
+    }
+    Ok(true)
+}
+
+/// A copy of `dacl` (which may be null) holding only its inherited entries
+/// and its explicit denies for `account`, in their order.
+fn inherited_and_account_denies(
+    dacl: *mut ACL,
+    account: &OwnedSid,
+) -> Result<Vec<u64>, SandboxError> {
+    let (size, revision, count) = if dacl.is_null() {
+        (std::mem::size_of::<ACL>(), ACL_REVISION, 0)
+    } else {
+        let header = unsafe { *dacl };
+        (
+            usize::from(header.AclSize),
+            u32::from(header.AclRevision),
+            header.AceCount,
+        )
+    };
+    // An ACL's size is a multiple of four; the u64 buffer aligns it.
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let acl = buffer.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(acl, size as u32, revision) } == 0 {
+        return Err(win32_error(ErrorStage::Acl, "InitializeAcl"));
+    }
+    for index in 0..u32::from(count) {
+        let mut raw = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+            return Err(win32_error(ErrorStage::Acl, "GetAce"));
+        }
+        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+        let inherited = u32::from(header.AceFlags) & INHERITED_ACE != 0;
+        let account_deny = header.AceType == ACCESS_DENIED && {
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let sid: PSID = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
+            let equal = unsafe { EqualSid(sid, account.as_ptr()) };
+            equal != 0
+        };
+        if (inherited || account_deny)
+            && unsafe { AddAce(acl, revision, u32::MAX, raw, u32::from(header.AceSize)) } == 0
+        {
+            return Err(win32_error(ErrorStage::Acl, "AddAce"));
+        }
+    }
+    Ok(buffer)
+}
+
+/// Takes every object below the folder of `root` that the sandbox owns from
+/// it (see [`take_from_sandbox`]) and returns how many there were.
+///
+/// Entries are listed through the held folder handles and each is opened by
+/// its file ID, never by name, so a junction or link planted below the
+/// folder is not followed and cannot send a write elsewhere: a reparse point
+/// is handled as an object of its own and not descended into.
+fn take_tree_from_sandbox(root: HANDLE, owners: &SandboxOwners) -> Result<usize, SandboxError> {
+    let mut taken = 0;
+    // `None` is the root itself, which the caller handles.
+    let mut folders: Vec<Option<FILE_ID_128>> = vec![None];
+    while let Some(folder) = folders.pop() {
+        let opened = match folder {
+            None => None,
+            Some(id) => match open_by_id(root, &id, READ_CONTROL | FILE_LIST_DIRECTORY)? {
+                Some(handle) => {
+                    taken += take_if_sandbox_owned(root, &id, handle.raw(), owners)?;
+                    Some(handle)
+                }
+                None => continue,
+            },
+        };
+        let listed = opened.as_ref().map_or(root, OwnedHandle::raw);
+        for (id, attributes) in folder_entries(listed)? {
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            {
+                folders.push(Some(id));
+                continue;
+            }
+            if let Some(child) = open_by_id(root, &id, READ_CONTROL)? {
+                taken += take_if_sandbox_owned(root, &id, child.raw(), owners)?;
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// Reads the owner through `handle`, and only for an object the sandbox
+/// owns opens it again by `id` with the rights to take it, so the walk asks
+/// for no more than READ_CONTROL on everything else.
+fn take_if_sandbox_owned(
+    volume: HANDLE,
+    id: &FILE_ID_128,
+    handle: HANDLE,
+    owners: &SandboxOwners,
+) -> Result<usize, SandboxError> {
+    if !owners.own(security_of(handle, OWNER_SECURITY_INFORMATION)?.owner) {
+        return Ok(0);
+    }
+    let Some(writable) = open_by_id(volume, id, READ_CONTROL | WRITE_DAC | WRITE_OWNER)? else {
+        return Ok(0);
+    };
+    Ok(usize::from(take_from_sandbox(
+        writable.raw(),
+        owners,
+        true,
+    )?))
+}
+
+/// Opens the object with file ID `id` on the volume of `volume`, itself and
+/// not a reparse point's target. `None` when it was removed after it was
+/// listed. The handle shares everything: the walk must not get in the way of
+/// the user's tools.
+fn open_by_id(
+    volume: HANDLE,
+    id: &FILE_ID_128,
+    access: u32,
+) -> Result<Option<OwnedHandle>, SandboxError> {
+    let descriptor = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: ExtendedFileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: *id,
+        },
+    };
+    let raw = unsafe {
+        OpenFileById(
+            volume,
+            &descriptor,
+            access | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        if matches!(
+            error,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_PARAMETER
+        ) {
+            return Ok(None);
+        }
+        return Err(SandboxError::new(
+            ErrorStage::Acl,
+            "OpenFileById",
+            "cannot open an object in a guarded folder",
+        )
+        .with_win32_error(error));
+    }
+    Ok(Some(unsafe { OwnedHandle::from_raw(raw, "OpenFileById")? }))
+}
+
+/// The entries of the folder of `folder` (without `.` and `..`), by file ID,
+/// with their attributes.
+fn folder_entries(folder: HANDLE) -> Result<Vec<(FILE_ID_128, u32)>, SandboxError> {
+    const DOT: u16 = b'.' as u16;
+    let name_offset = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    // Entries are aligned to eight bytes; so is a u64 buffer.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let size = buffer.len() * 8;
+    let mut entries = Vec::new();
+    let mut class = FileIdExtdDirectoryRestartInfo;
+    loop {
+        let listed = unsafe {
+            GetFileInformationByHandleEx(folder, class, buffer.as_mut_ptr().cast(), size as u32)
+        };
+        if listed == 0 {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_NO_MORE_FILES {
+                return Ok(entries);
+            }
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "GetFileInformationByHandleEx",
+                "cannot list a guarded folder",
+            )
+            .with_win32_error(error));
+        }
+        class = FileIdExtdDirectoryInfo;
+        let base = buffer.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+        loop {
+            if offset + name_offset > size {
+                return Err(malformed_listing());
+            }
+            let entry = unsafe { base.add(offset) }.cast::<FILE_ID_EXTD_DIR_INFO>();
+            let (next, attributes, id, name_bytes) = unsafe {
+                (
+                    std::ptr::addr_of!((*entry).NextEntryOffset).read_unaligned(),
+                    std::ptr::addr_of!((*entry).FileAttributes).read_unaligned(),
+                    std::ptr::addr_of!((*entry).FileId).read_unaligned(),
+                    std::ptr::addr_of!((*entry).FileNameLength).read_unaligned() as usize,
+                )
+            };
+            if offset + name_offset + name_bytes > size {
+                return Err(malformed_listing());
+            }
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
+                    name_bytes / 2,
+                )
+            };
+            if name != [DOT] && name != [DOT, DOT] {
+                entries.push((id, attributes));
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next as usize;
+        }
+    }
+}
+
+fn malformed_listing() -> SandboxError {
+    SandboxError::new(
+        ErrorStage::Acl,
+        "GetFileInformationByHandleEx",
+        "folder listing is malformed",
+    )
 }
 
 #[derive(Debug)]
@@ -995,35 +1717,14 @@ fn apply_deny(
 ) -> Result<(), SandboxError> {
     let path = normalize_windows_path(path)?;
     validate_path_components(&path)?;
-    let attributes = unsafe { GetFileAttributesW(wide(&path).as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
-    }
-    let sid = parse_sid(account_sid)?;
-    let wide_path = wide(&path);
-    let mut old_dacl: *mut ACL = null_mut();
-    let mut descriptor = null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut old_dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "GetNamedSecurityInfoW",
-            format!("failed to read {label} DACL"),
-        )
-        .with_win32_error(status));
-    }
-    let inheritance = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+    let owners = SandboxOwners::new(account_sid)?;
+    // Taking objects from the sandbox needs the broker's privileges (see
+    // `SandboxOwners`); without them the deny is written alone.
+    let privileges = BackupRestorePrivileges::enter().ok();
+    let take = privileges.as_ref().map(|_| &owners);
+    let access = READ_CONTROL | WRITE_DAC | if take.is_some() { WRITE_OWNER } else { 0 };
+    let object = BoundObject::open(&path, access, true)?;
+    let inheritance = if object.is_directory() {
         CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
     } else {
         NO_INHERITANCE
@@ -1032,41 +1733,12 @@ fn apply_deny(
         grfAccessPermissions: permissions,
         grfAccessMode: DENY_ACCESS,
         grfInheritance: inheritance,
-        Trustee: trustee(sid.as_ptr()),
+        Trustee: trustee(owners.account().as_ptr()),
     };
-    let mut new_dacl: *mut ACL = null_mut();
-    let status = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
-    if status != 0 {
-        free_local(descriptor);
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "SetEntriesInAclW",
-            format!("failed to compose {label} DACL"),
-        )
-        .with_win32_error(status));
-    }
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            new_dacl,
-            null_mut(),
-        )
-    };
-    free_local(new_dacl as _);
-    free_local(descriptor);
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "SetNamedSecurityInfoW",
-            format!("failed to apply {label} DACL"),
-        )
-        .with_win32_error(status));
-    }
-    Ok(())
+    object.write_deny_guard(take, &entry).map_err(|mut error| {
+        error.message = format!("failed to apply {label} DACL: {}", error.message);
+        error
+    })
 }
 
 impl AclTransaction {
@@ -1222,92 +1894,11 @@ fn update_dacl(path: &str, entries: &[EXPLICIT_ACCESS_W]) -> Result<(), SandboxE
 }
 
 /// Applies each pass of entries to the result of the previous pass and writes
-/// the final DACL once, so a revoke followed by a grant propagates to the
-/// descendants a single time.
+/// the final DACL once, with propagation, through a handle bound to the
+/// object `path` names (see [`BoundObject::update_dacl`]).
 fn update_dacl_in_passes(path: &str, passes: &[&[EXPLICIT_ACCESS_W]]) -> Result<(), SandboxError> {
-    update_dacl_on(SE_FILE_OBJECT, path, passes)
-}
-
-fn update_dacl_on(
-    object: SE_OBJECT_TYPE,
-    path: &str,
-    passes: &[&[EXPLICIT_ACCESS_W]],
-) -> Result<(), SandboxError> {
-    let path = wide(path);
-    let mut old_dacl: *mut ACL = null_mut();
-    let mut descriptor = null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            path.as_ptr(),
-            object,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut old_dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "GetNamedSecurityInfoW",
-            "failed to read the existing DACL",
-        )
-        .with_win32_error(status));
-    }
-
-    // `composed` owns the LocalAlloc'd result of the latest pass; the original
-    // DACL belongs to `descriptor`.
-    let mut composed: *mut ACL = null_mut();
-    for entries in passes {
-        let mut next: *mut ACL = null_mut();
-        let source = if composed.is_null() {
-            old_dacl
-        } else {
-            composed
-        };
-        let status =
-            unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), source, &mut next) };
-        free_local(composed as _);
-        if status != 0 {
-            free_local(descriptor);
-            return Err(SandboxError::new(
-                ErrorStage::Acl,
-                "SetEntriesInAclW",
-                "failed to compose the new DACL",
-            )
-            .with_win32_error(status));
-        }
-        composed = next;
-    }
-    let new_dacl = if composed.is_null() {
-        old_dacl
-    } else {
-        composed
-    };
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            path.as_ptr(),
-            object,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            new_dacl,
-            null_mut(),
-        )
-    };
-    free_local(composed as _);
-    free_local(descriptor);
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "SetNamedSecurityInfoW",
-            "failed to apply the composed DACL",
-        )
-        .with_win32_error(status));
-    }
-    Ok(())
+    let path = normalize_windows_path(path)?;
+    BoundObject::open(&path, READ_CONTROL | WRITE_DAC, true)?.update_dacl(passes)
 }
 
 fn verify_dacl_present(path: &str) -> Result<(), SandboxError> {
@@ -1468,9 +2059,16 @@ fn workspace_grant_aces() -> [ExplicitAce; 2] {
 /// Whether `root` holds exactly the workspace grant for `sid`: the root-only
 /// ACE and the inherit-only ACE, and no other explicit allow for `sid`.
 pub fn workspace_grant_is_current(root: &str, sid: &str) -> Result<bool, SandboxError> {
-    let aces = explicit_aces(root, sid, ACCESS_ALLOWED)?;
+    Ok(is_workspace_grant(&explicit_aces(
+        root,
+        sid,
+        ACCESS_ALLOWED,
+    )?))
+}
+
+fn is_workspace_grant(aces: &[ExplicitAce]) -> bool {
     let expected = workspace_grant_aces();
-    Ok(aces.len() == expected.len() && expected.iter().all(|ace| aces.contains(ace)))
+    aces.len() == expected.len() && expected.iter().all(|ace| aces.contains(ace))
 }
 
 /// Gives the workspace capability `sid` write access below `root` and keeps it
@@ -1490,6 +2088,10 @@ pub fn workspace_grant_is_current(root: &str, sid: &str) -> Result<bool, Sandbox
 /// sandbox account is a standing member of this workspace group, so granting it
 /// would let any session delete entries, including denyWrite carve-outs,
 /// through their directory regardless of restricting SIDs.
+///
+/// The grant is written through a pinned handle of the folder that was
+/// checked (see [`BoundObject`]): a folder swapped for a junction, before or
+/// during the write, makes it fail rather than land on the junction's target.
 pub fn ensure_persistent_workspace_grant(root: &str, sid: &str) -> Result<bool, SandboxError> {
     let root = normalize_windows_path(root)?;
     if is_volume_or_share_root(&root) {
@@ -1500,15 +2102,19 @@ pub fn ensure_persistent_workspace_grant(root: &str, sid: &str) -> Result<bool, 
         ));
     }
     validate_path_components(&root)?;
-    let attributes = unsafe { GetFileAttributesW(wide(&root).as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "ensure_persistent_workspace_grant",
-            "workspace root is not a directory",
-        ));
-    }
-    if workspace_grant_is_current(&root, sid)? {
+    let current = |folder: &BoundObject| -> Result<bool, SandboxError> {
+        if !folder.is_directory() {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "ensure_persistent_workspace_grant",
+                "workspace root is not a directory",
+            ));
+        }
+        Ok(is_workspace_grant(
+            &folder.explicit_aces(sid, ACCESS_ALLOWED)?,
+        ))
+    };
+    if current(&BoundObject::open(&root, READ_CONTROL, false)?)? {
         return Ok(false);
     }
     let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
@@ -1518,8 +2124,10 @@ pub fn ensure_persistent_workspace_grant(root: &str, sid: &str) -> Result<bool, 
             "workspace grant lock poisoned",
         )
     })?;
+    // Held until the grant has propagated and the path was checked again.
+    let folder = BoundObject::open(&root, READ_CONTROL | WRITE_DAC, true)?;
     // Another session may have applied the grant while this one waited.
-    if workspace_grant_is_current(&root, sid)? {
+    if current(&folder)? {
         return Ok(false);
     }
     let owned_sid = parse_sid(sid)?;
@@ -1537,8 +2145,8 @@ pub fn ensure_persistent_workspace_grant(root: &str, sid: &str) -> Result<bool, 
     });
     // Replace any older explicit grant for this SID, such as the pre-persistence
     // root ACE that also carried DELETE and FILE_DELETE_CHILD, then propagate once.
-    update_dacl_in_passes(&root, &[&[revoke], &grants])?;
-    if !workspace_grant_is_current(&root, sid)? {
+    folder.update_dacl(&[&[revoke], &grants])?;
+    if !current(&folder)? {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "ensure_persistent_workspace_grant",
@@ -1607,10 +2215,30 @@ pub fn ensure_parent_delete_guard(
 /// FILE_DELETE_CHILD, so the deny takes nothing a command needs: it deletes
 /// through `DELETE` on the entry. The ACE is not inheritable and is written
 /// without propagation.
+///
+/// A folder the sandbox owns, such as one a command created to hold a denied
+/// file, is first given to Administrators (see [`SandboxOwners`]): as its
+/// owner, any session could remove the deny again and delete the file
+/// through it.
 pub fn ensure_delete_child_guard(folder: &str, account_sid: &str) -> Result<bool, SandboxError> {
     let folder = normalize_windows_path(folder)?;
     validate_path_components(&folder)?;
-    if parent_delete_guard_is_current(&folder, account_sid)? {
+    let owners = SandboxOwners::new(account_sid)?;
+    // Present, and not on a folder the sandbox could rewrite as its owner.
+    let guarded =
+        |object: &BoundObject, take: Option<&SandboxOwners>| -> Result<bool, SandboxError> {
+            let denied = object
+                .explicit_aces(account_sid, ACCESS_DENIED)?
+                .iter()
+                .any(|ace| ace.flags == 0 && ace.mask & FILE_DELETE_CHILD != 0);
+            Ok(denied && !take.map_or(Ok(false), |owners| object.owned_by(owners))?)
+        };
+    if parent_delete_guard_is_current(&folder, account_sid)?
+        && guarded(
+            &BoundObject::open(&folder, READ_CONTROL, false)?,
+            Some(&owners),
+        )?
+    {
         return Ok(false);
     }
     let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
@@ -1620,12 +2248,21 @@ pub fn ensure_delete_child_guard(folder: &str, account_sid: &str) -> Result<bool
             "workspace grant lock poisoned",
         )
     })?;
-    if parent_delete_guard_is_current(&folder, account_sid)? {
+    let privileges = BackupRestorePrivileges::enter().ok();
+    let take = privileges.as_ref().map(|_| &owners);
+    let access = READ_CONTROL | WRITE_DAC | if take.is_some() { WRITE_OWNER } else { 0 };
+    let object = BoundObject::open(&folder, access, false)?;
+    if guarded(&object, take)? {
         return Ok(false);
     }
-    let sid = parse_sid(account_sid)?;
-    add_entries_without_propagation(&folder, &[deny_entry(sid.as_ptr(), FILE_DELETE_CHILD)])?;
-    if !parent_delete_guard_is_current(&folder, account_sid)? {
+    if let Some(owners) = take {
+        take_from_sandbox(object.handle.raw(), owners, false)?;
+    }
+    object.add_entries_without_propagation(&[deny_entry(
+        owners.account().as_ptr(),
+        FILE_DELETE_CHILD,
+    )])?;
+    if !guarded(&object, take)? {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "ensure_delete_child_guard",
@@ -1644,13 +2281,23 @@ pub fn ensure_delete_child_guard(folder: &str, account_sid: &str) -> Result<bool
 /// the whole git directory is protected. The ACE is for the account SID, so it
 /// matches every sandbox token, and like the workspace grant it is checked
 /// first and propagated once, not per session.
+///
+/// A git directory the sandbox owns, such as one a sandboxed `git init` made
+/// at the root, is taken from it together with everything in it that it owns
+/// (see [`SandboxOwners`]); otherwise any session could, as the owner, remove
+/// the deny again. Nested repositories the sandbox owns are left out by
+/// [`crate::git_metadata::git_metadata_to_guard`], since the user's git
+/// refuses them anyway.
 pub fn ensure_git_metadata_guard(
     workspace_root: &str,
     account_sid: &str,
 ) -> Result<bool, SandboxError> {
     let root = normalize_windows_path(workspace_root)?;
-    let targets = crate::git_metadata::git_metadata(std::path::Path::new(&root))
-        .map_err(|error| SandboxError::new(ErrorStage::Acl, "ensure_git_metadata_guard", error))?;
+    let targets =
+        crate::git_metadata::git_metadata_to_guard(std::path::Path::new(&root), account_sid)
+            .map_err(|error| {
+                SandboxError::new(ErrorStage::Acl, "ensure_git_metadata_guard", error)
+            })?;
     let mut changed = false;
     for target in targets {
         let (path, flags) = match &target {
@@ -1659,7 +2306,7 @@ pub fn ensure_git_metadata_guard(
             }
             crate::git_metadata::GitMetadata::File(path) => (path, 0),
         };
-        changed |= ensure_deny_ace(&path.to_string_lossy(), account_sid, flags)?;
+        changed |= ensure_deny_ace(&path.to_string_lossy(), account_sid, flags, true)?;
     }
     Ok(changed)
 }
@@ -1749,10 +2396,14 @@ pub fn ensure_account_profile_guard(
     profile_dir: &str,
     account_sid: &str,
 ) -> Result<usize, SandboxError> {
+    // The profile is not taken from the account even where the account owns
+    // it: the profile service loads, saves and checks it as the account's,
+    // and a walk would stop at the hive files it holds open.
     let mut changed = usize::from(ensure_deny_ace(
         profile_dir,
         account_sid,
         OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        false,
     )?);
     for hive in [account_sid.to_owned(), format!("{account_sid}_Classes")] {
         changed += deny_registry_tree(&hive, account_sid)?;
@@ -2029,10 +2680,31 @@ fn deny_ace_is_current(path: &str, account_sid: &str, flags: u32) -> Result<bool
         }))
 }
 
-fn ensure_deny_ace(path: &str, account_sid: &str, flags: u32) -> Result<bool, SandboxError> {
+/// Keeps a write deny for `account_sid` with inheritance `flags` on `path`
+/// (a git directory or `.git` file, or the account's profile folder).
+/// Returns whether a DACL had to change. With `take_over`, an object the
+/// sandbox owns is taken from it, and for a folder everything in it the
+/// sandbox owns (see [`BoundObject::write_deny_guard`]); a guard on such an
+/// object counts as missing.
+fn ensure_deny_ace(
+    path: &str,
+    account_sid: &str,
+    flags: u32,
+    take_over: bool,
+) -> Result<bool, SandboxError> {
     let path = normalize_windows_path(path)?;
     validate_path_components(&path)?;
-    if deny_ace_is_current(&path, account_sid, flags)? {
+    let owners = SandboxOwners::new(account_sid)?;
+    let sandbox_owned =
+        |object: &BoundObject, take: Option<&SandboxOwners>| -> Result<bool, SandboxError> {
+            take.map_or(Ok(false), |owners| object.owned_by(owners))
+        };
+    if deny_ace_is_current(&path, account_sid, flags)?
+        && !sandbox_owned(
+            &BoundObject::open(&path, READ_CONTROL, false)?,
+            take_over.then_some(&owners),
+        )?
+    {
         return Ok(false);
     }
     let _update = WORKSPACE_GRANT_UPDATE.lock().map_err(|_| {
@@ -2042,24 +2714,38 @@ fn ensure_deny_ace(path: &str, account_sid: &str, flags: u32) -> Result<bool, Sa
             "workspace grant lock poisoned",
         )
     })?;
-    if deny_ace_is_current(&path, account_sid, flags)? {
+    // Taking objects from the sandbox needs the broker's privileges (see
+    // `SandboxOwners`); without them the deny is written alone.
+    let privileges = if take_over {
+        BackupRestorePrivileges::enter().ok()
+    } else {
+        None
+    };
+    let take = privileges.as_ref().map(|_| &owners);
+    let access = READ_CONTROL | WRITE_DAC | if take.is_some() { WRITE_OWNER } else { 0 };
+    // An inheritable ACE reaches existing descendants only through the
+    // propagating write, which needs the folder pinned; a file's ACE needs
+    // none.
+    let object = BoundObject::open(&path, access, flags != 0)?;
+    let current = |object: &BoundObject| -> Result<bool, SandboxError> {
+        Ok(object
+            .explicit_aces(account_sid, ACCESS_DENIED)?
+            .iter()
+            .any(|ace| {
+                ace.flags == flags && ace.mask & DENY_WRITE_PERMISSIONS == DENY_WRITE_PERMISSIONS
+            }))
+    };
+    if current(&object)? && !sandbox_owned(&object, take)? {
         return Ok(false);
     }
-    let sid = parse_sid(account_sid)?;
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: DENY_WRITE_PERMISSIONS,
         grfAccessMode: DENY_ACCESS,
         grfInheritance: flags,
-        Trustee: trustee(sid.as_ptr()),
+        Trustee: trustee(owners.account().as_ptr()),
     };
-    // An inheritable ACE reaches existing descendants only through the
-    // propagating write; a file's ACE needs none.
-    if flags == 0 {
-        add_entries_without_propagation(&path, &[entry])?;
-    } else {
-        update_dacl(&path, &[entry])?;
-    }
-    if !deny_ace_is_current(&path, account_sid, flags)? {
+    object.write_deny_guard(take, &entry)?;
+    if !current(&object)? {
         return Err(SandboxError::new(
             ErrorStage::Acl,
             "ensure_git_metadata_guard",
@@ -2069,84 +2755,15 @@ fn ensure_deny_ace(path: &str, account_sid: &str, flags: u32) -> Result<bool, Sa
     Ok(true)
 }
 
-/// Adds non-inheritable `entries` to the DACL of `path` without re-deriving
-/// the inherited ACEs of its descendants. SetFileSecurityW writes only the
-/// object's own descriptor, whereas SetNamedSecurityInfoW walks the subtree.
-/// The descriptor's auto-inherited and protected flags are preserved.
+/// Adds non-inheritable `entries` to the DACL of `path`, without
+/// propagation, through a handle bound to the object `path` names (see
+/// [`BoundObject::add_entries_without_propagation`]).
 fn add_entries_without_propagation(
     path: &str,
     entries: &[EXPLICIT_ACCESS_W],
 ) -> Result<(), SandboxError> {
-    let wide_path = wide(path);
-    let mut old_dacl: *mut ACL = null_mut();
-    let mut descriptor = null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut old_dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "GetNamedSecurityInfoW",
-            "failed to read the existing DACL",
-        )
-        .with_win32_error(status));
-    }
-    let mut control = 0u16;
-    let mut revision = 0u32;
-    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
-        free_local(descriptor);
-        return Err(win32_error(ErrorStage::Acl, "GetSecurityDescriptorControl"));
-    }
-    let mut new_dacl: *mut ACL = null_mut();
-    let status = unsafe {
-        SetEntriesInAclW(
-            entries.len() as u32,
-            entries.as_ptr(),
-            old_dacl,
-            &mut new_dacl,
-        )
-    };
-    free_local(descriptor);
-    if status != 0 {
-        return Err(SandboxError::new(
-            ErrorStage::Acl,
-            "SetEntriesInAclW",
-            "failed to compose the new DACL",
-        )
-        .with_win32_error(status));
-    }
-    let result = (|| {
-        let mut absolute = SECURITY_DESCRIPTOR::default();
-        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast();
-        // SECURITY_DESCRIPTOR_REVISION is 1.
-        if unsafe { InitializeSecurityDescriptor(absolute_ptr, 1) } == 0 {
-            return Err(win32_error(ErrorStage::Acl, "InitializeSecurityDescriptor"));
-        }
-        if unsafe { SetSecurityDescriptorDacl(absolute_ptr, 1, new_dacl, 0) } == 0 {
-            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorDacl"));
-        }
-        let kept = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
-        if unsafe { SetSecurityDescriptorControl(absolute_ptr, kept, control & kept) } == 0 {
-            return Err(win32_error(ErrorStage::Acl, "SetSecurityDescriptorControl"));
-        }
-        if unsafe { SetFileSecurityW(wide_path.as_ptr(), DACL_SECURITY_INFORMATION, absolute_ptr) }
-            == 0
-        {
-            return Err(win32_error(ErrorStage::Acl, "SetFileSecurityW"));
-        }
-        Ok(())
-    })();
-    free_local(new_dacl as _);
-    result
+    BoundObject::open(path, READ_CONTROL | WRITE_DAC, false)?
+        .add_entries_without_propagation(entries)
 }
 
 fn parse_sid(value: &str) -> Result<OwnedSid, SandboxError> {
@@ -2232,6 +2849,186 @@ fn validate_path_components(path: &str) -> Result<(), SandboxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+
+    /// A new folder under %TEMP%, removed on drop.
+    struct TempFolder(std::path::PathBuf);
+
+    impl TempFolder {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("sandbox-{label}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn text(&self, child: &str) -> String {
+            self.0.join(child).to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn junction(link: &std::path::Path, target: &std::path::Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed");
+    }
+
+    fn normalized(path: &str) -> String {
+        normalize_windows_path(path).unwrap()
+    }
+
+    #[test]
+    fn a_bound_object_is_never_a_junction_or_reached_through_one() {
+        let folder = TempFolder::new("bound");
+        std::fs::create_dir_all(folder.0.join(r"real\sub")).unwrap();
+        junction(&folder.0.join("link"), &folder.0.join("real"));
+        let sub = normalized(&folder.text(r"real\sub"));
+        assert!(
+            BoundObject::open(&sub, READ_CONTROL, true)
+                .unwrap()
+                .is_directory()
+        );
+        assert!(BoundObject::open(&normalized(&folder.text("link")), READ_CONTROL, false).is_err());
+        assert!(
+            BoundObject::open(&normalized(&folder.text(r"link\sub")), READ_CONTROL, false).is_err()
+        );
+        // Removing the junction leaves its target alone.
+        std::fs::remove_dir(folder.0.join("link")).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_folder_cannot_be_renamed_until_it_is_released() {
+        let folder = TempFolder::new("pin");
+        std::fs::create_dir_all(folder.0.join("workspace")).unwrap();
+        let workspace = normalized(&folder.text("workspace"));
+        let pinned = BoundObject::open(&workspace, READ_CONTROL, true).unwrap();
+        assert!(pinned.pinned);
+        let moved = folder.0.join("moved");
+        assert!(std::fs::rename(folder.0.join("workspace"), &moved).is_err());
+        pinned.verify_path().unwrap();
+        drop(pinned);
+        std::fs::rename(folder.0.join("workspace"), &moved).unwrap();
+        // A file is not pinned: an editor holding it must not be in the way.
+        std::fs::write(moved.join("file.txt"), b"x").unwrap();
+        let file = BoundObject::open(
+            &normalized(&moved.join("file.txt").to_string_lossy()),
+            READ_CONTROL,
+            true,
+        )
+        .unwrap();
+        assert!(!file.pinned);
+    }
+
+    #[test]
+    fn a_folder_lists_its_entries_by_file_id() {
+        let folder = TempFolder::new("listing");
+        std::fs::write(folder.0.join("a.txt"), b"a").unwrap();
+        std::fs::write(folder.0.join("b.txt"), b"b").unwrap();
+        std::fs::create_dir_all(folder.0.join("c")).unwrap();
+        let object = BoundObject::open(&normalized(&folder.text("")), READ_CONTROL, true).unwrap();
+        let entries = folder_entries(object.handle.raw()).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|(_, attributes)| attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+                .count(),
+            1
+        );
+        for (id, _) in &entries {
+            assert!(
+                open_by_id(object.handle.raw(), id, READ_CONTROL)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn only_owners_a_sandbox_token_holds_in_both_lists_are_taken() {
+        let owners = SandboxOwners::new(DENIED_SID).unwrap();
+        for sid in [DENIED_SID, "S-1-1-0", "S-1-5-12"] {
+            assert!(owners.own(parse_sid(sid).unwrap().as_ptr()), "{sid}");
+        }
+        for sid in [
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-32-545",
+            "S-1-5-21-9-9-9-1001",
+        ] {
+            assert!(!owners.own(parse_sid(sid).unwrap().as_ptr()), "{sid}");
+        }
+        assert!(!owners.own(null_mut()));
+    }
+
+    #[test]
+    fn a_taken_object_keeps_inherited_entries_and_the_accounts_denies() {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(&format!(
+                        "D:(D;;FA;;;{DENIED_SID})(D;;FA;;;S-1-5-32-545)(A;;FA;;;S-1-1-0)(A;ID;FA;;;S-1-5-18)"
+                    ))
+                    .as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut::<ACL>());
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        let account = parse_sid(DENIED_SID).unwrap();
+        let mut kept = inherited_and_account_denies(dacl, &account).unwrap();
+        let kept = kept.as_mut_ptr().cast::<ACL>();
+        let count = unsafe { (*kept).AceCount };
+        assert_eq!(count, 2);
+        let deny = dacl_explicit_aces(kept, &account, ACCESS_DENIED).unwrap();
+        assert_eq!(deny.len(), 1);
+        let everyone = parse_sid("S-1-1-0").unwrap();
+        assert!(
+            dacl_explicit_aces(kept, &everyone, ACCESS_ALLOWED)
+                .unwrap()
+                .is_empty()
+        );
+        free_local(descriptor);
+        // No DACL at all becomes an empty one, not "everyone may do anything".
+        let mut empty = inherited_and_account_denies(null_mut(), &account).unwrap();
+        assert_eq!(unsafe { (*empty.as_mut_ptr().cast::<ACL>()).AceCount }, 0);
+    }
+
+    #[test]
+    fn a_tree_walk_neither_follows_junctions_nor_takes_the_users_objects() {
+        let folder = TempFolder::new("walk");
+        let outside = TempFolder::new("walk-outside");
+        std::fs::create_dir_all(folder.0.join(r"hooks\deep")).unwrap();
+        std::fs::write(folder.0.join(r"hooks\deep\file"), b"x").unwrap();
+        junction(&folder.0.join("escape"), &outside.0);
+        let object = BoundObject::open(&normalized(&folder.text("")), READ_CONTROL, true).unwrap();
+        let owners = SandboxOwners::new(DENIED_SID).unwrap();
+        assert_eq!(
+            take_tree_from_sandbox(object.handle.raw(), &owners).unwrap(),
+            0
+        );
+        std::fs::remove_dir(folder.0.join("escape")).unwrap();
+    }
 
     #[test]
     fn refuses_host_roots() {

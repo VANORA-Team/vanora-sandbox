@@ -623,9 +623,30 @@ impl AuthorizedPolicyCatalog {
     /// Drops the opened workspaces whose folder `gone` says no longer exists,
     /// so they stop counting against [`MAX_OPENED_WORKSPACES`]. Published
     /// policies stay. A session already running in one keeps its snapshot.
-    pub fn forget_workspaces(&mut self, gone: impl Fn(&str) -> bool) {
-        self.grants
-            .retain(|_, grant| grant.template.is_none() || !gone(&grant.snapshot.policy.workspace));
+    ///
+    /// Returns the forgotten folders that no remaining grant uses, normalized
+    /// and each once. The caller deletes their workspace groups: every
+    /// workspace adds one group to the sandbox account's logon, and a new
+    /// workspace per subagent worktree would otherwise grow the account's
+    /// token until Windows refuses to log it on.
+    pub fn forget_workspaces(&mut self, gone: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut forgotten = BTreeSet::new();
+        self.grants.retain(|_, grant| {
+            let keep = grant.template.is_none() || !gone(&grant.snapshot.policy.workspace);
+            if !keep {
+                forgotten.insert(grant.snapshot.policy.workspace.clone());
+            }
+            keep
+        });
+        // The group belongs to the folder, not to the grant: another caller's
+        // workspace or a published policy may still name the same folder.
+        forgotten.retain(|workspace| {
+            !self
+                .grants
+                .values()
+                .any(|grant| grant.snapshot.policy.workspace == *workspace)
+        });
+        forgotten.into_iter().collect()
     }
 
     /// A grant the administrator published for `user_sid`.
@@ -1302,5 +1323,39 @@ mod tests {
             ..recorded
         };
         assert!(catalog.reopen_workspace(&recorded, &rules()).is_err());
+    }
+
+    #[test]
+    fn forgotten_workspaces_are_returned_once_no_grant_uses_their_folder() {
+        let mut catalog = published();
+        let mut ids = Vec::new();
+        for path in [r"C:\GONE", r"C:\SHARED", r"C:\KEPT"] {
+            let Ok(WorkspaceChoice::New(opened)) = open(&catalog, path, &[candidate(path)]) else {
+                panic!("{path} is opened");
+            };
+            ids.push(opened.id.clone());
+            catalog.insert_workspace(*opened);
+        }
+        // Another policy names the same folder, so its group must stay.
+        let shared = ResolvedGrant {
+            template: None,
+            ..catalog.grants[&ids[1]].clone()
+        };
+        catalog.grants.insert("published-shared".into(), shared);
+
+        fn gone(paths: &'static [&'static str]) -> impl Fn(&str) -> bool {
+            move |path| paths.contains(&path)
+        }
+        assert_eq!(
+            catalog.forget_workspaces(gone(&[r"C:\GONE", r"C:\SHARED"])),
+            [r"C:\GONE"]
+        );
+        assert!(!catalog.grants.contains_key(&ids[0]));
+        assert!(!catalog.grants.contains_key(&ids[1]));
+        assert!(catalog.forget_workspaces(gone(&[r"C:\GONE"])).is_empty());
+        // Published policies are never forgotten.
+        assert!(catalog.forget_workspaces(gone(&[r"C:\REPO"])).is_empty());
+        assert!(catalog.grants.contains_key("repo"));
+        assert_eq!(catalog.forget_workspaces(gone(&[r"C:\KEPT"])), [r"C:\KEPT"]);
     }
 }

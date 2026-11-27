@@ -1073,7 +1073,24 @@ fn serve_connection(connection: ControlConnection, dispatch: &dyn ControlDispatc
                 ),
                 ..frame
             };
-            let result = dispatch.dispatch(&peer, frame);
+            // A panic would otherwise end this connection's thread and close
+            // the pipe with no word: the client reads a broken pipe, and the
+            // service, which has no console, logs nothing. Reply with it.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch.dispatch(&peer, frame)
+            }))
+            .unwrap_or_else(|panic| {
+                let what = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "an unknown panic".to_owned());
+                Err(SandboxError::new(
+                    ErrorStage::Setup,
+                    "ControlServer",
+                    format!("the service failed while handling this request: {what}"),
+                ))
+            });
             if let (true, Ok(ControlReply::Session(session))) = (creates_session, &result) {
                 owned_sessions.insert(session.session_id);
             }

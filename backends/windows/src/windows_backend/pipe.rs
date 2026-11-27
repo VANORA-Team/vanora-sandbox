@@ -1,5 +1,6 @@
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
 use crate::error::{ErrorStage, SandboxError};
 use crate::ipc::{IpcFrame, MAX_FRAME_LEN, RunnerExpectation, validate_spawn_ready};
@@ -32,11 +33,51 @@ use super::{wide, win32_error};
 pub const PIPE_BUFFER_SIZE: u32 = 1024 * 1024;
 pub const PIPE_CONNECT_TIMEOUT_MS: u32 = 30_000;
 
+/// How long a control client waits for the broker's reply to one request
+/// before it gives up on the connection (see [`NamedPipeClient::read_message`]).
+///
+/// Replies are prompt. `ReadEvent` answers `NoEvent` after at most half a
+/// second (`READ_EVENT_WAIT` in the service application), so a command that
+/// runs for hours is many short reads, never one long one. The slowest
+/// replies are the first session of a large workspace, which propagates the
+/// workspace grant to every file in it, and the first command of a policy
+/// whose `denyWrite` globs are scanned for the first time (about 8 seconds for
+/// 700,000 entries). Ten minutes leaves room for both on large trees. A reply
+/// later than that comes from a broker that is stuck; the client gives up
+/// instead of holding the locks above it forever, and can connect again (the
+/// grant persists, so the next session is fast).
+pub const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Clone)]
 pub struct NamedPipeSpec {
-    /// Both the sandbox account SID and any restricting/capability SID needed
-    /// by the runner token should be supplied. The list is broker-generated.
+    /// The SIDs granted full access to the pipe. The list is broker-generated
+    /// and, for a runner pipe, must name only SIDs that belong to that one
+    /// session (see [`NamedPipeSpec::for_session`]).
     pub allowed_sids: Vec<String>,
+}
+
+impl NamedPipeSpec {
+    /// The DACL of one session's runner pipe: the session's logon SID and its
+    /// session SID, plus its AppContainer package SID when it has one.
+    ///
+    /// Never the sandbox account's SID. Every session's processes run as that
+    /// account, so a pipe granted to it can be opened by the workload of any
+    /// session, and one that connected before the runner did would turn the
+    /// runner's handshake into a failed session (the broker refuses a client
+    /// whose process id is not the runner's). The runner's write-restricted
+    /// token opens the pipe to read and to write: the read is checked against
+    /// its normal SIDs, among which the logon SID is this session's alone, and
+    /// the write also against its restricting SIDs, among which the session
+    /// SID is. Another session's token holds neither.
+    pub fn for_session(
+        logon_sid: &str,
+        session_sid: &str,
+        app_container_sid: Option<&str>,
+    ) -> Self {
+        let mut allowed_sids = vec![logon_sid.to_owned(), session_sid.to_owned()];
+        allowed_sids.extend(app_container_sid.map(str::to_owned));
+        Self { allowed_sids }
+    }
 }
 
 #[derive(Debug)]
@@ -55,6 +96,9 @@ pub struct PipeConnection {
 pub struct NamedPipeClient {
     handle: OwnedHandle,
     canceled: AtomicBool,
+    /// How long [`NamedPipeClient::read_message`] waits for a whole message,
+    /// in milliseconds; `INFINITE` waits without a deadline.
+    reply_timeout_ms: AtomicU32,
 }
 
 impl NamedPipeServer {
@@ -537,6 +581,7 @@ impl NamedPipeClient {
                 return Ok(Self {
                     handle: unsafe { OwnedHandle::from_raw(raw, "CreateFileW(named pipe)")? },
                     canceled: AtomicBool::new(false),
+                    reply_timeout_ms: AtomicU32::new(timeout_ms(Some(CONTROL_REPLY_TIMEOUT))),
                 });
             }
             let error = unsafe { GetLastError() };
@@ -575,6 +620,14 @@ impl NamedPipeClient {
         }
     }
 
+    /// Sets how long [`Self::read_message`] waits for one whole message.
+    /// `None` waits until it arrives, the broker disconnects or
+    /// [`Self::cancel_io`] is called. The default is [`CONTROL_REPLY_TIMEOUT`].
+    pub fn set_reply_timeout(&self, timeout: Option<Duration>) {
+        self.reply_timeout_ms
+            .store(timeout_ms(timeout), Ordering::Release);
+    }
+
     pub fn send_frame(&self, frame: &IpcFrame) -> Result<(), SandboxError> {
         let bytes = frame.encode()?;
         self.write_message(&bytes)
@@ -584,7 +637,12 @@ impl NamedPipeClient {
     /// adapter uses the same message-mode transport with its own versioned
     /// control-frame codec.
     pub(crate) fn write_message(&self, bytes: &[u8]) -> Result<(), SandboxError> {
-        let written = self.transfer(bytes.as_ptr() as *mut u8, bytes.len(), false)?;
+        let written = self.transfer(
+            bytes.as_ptr() as *mut u8,
+            bytes.len(),
+            false,
+            PIPE_CONNECT_TIMEOUT_MS,
+        )?;
         if written != bytes.len() {
             return Err(SandboxError::new(
                 ErrorStage::Ipc,
@@ -595,12 +653,28 @@ impl NamedPipeClient {
         Ok(())
     }
 
-    /// Read one bounded message without interpreting its payload. Runner IPC
-    /// continues to use [`read_frame`]; the service control adapter decodes
-    /// the returned bytes as a `ControlReplyFrame`.
+    /// Read one bounded message without interpreting its payload: the reply
+    /// to a control request, which the service control adapter decodes as a
+    /// `ControlReplyFrame`. Runner IPC uses [`Self::read_frame`] instead.
+    ///
+    /// The whole message must arrive within the reply timeout (see
+    /// [`Self::set_reply_timeout`]); the adapter holds its transport, and the
+    /// host the locks above it, while it waits. A late reply cancels the read
+    /// (`CancelIoEx`) and fails with `WAIT_TIMEOUT`. The client is unusable
+    /// afterwards: part of the message may already have been consumed, so
+    /// every later call fails as cancelled instead of reading from the middle
+    /// of a frame.
     pub(crate) fn read_message(&self) -> Result<Vec<u8>, SandboxError> {
+        let deadline = match self.reply_timeout_ms.load(Ordering::Acquire) {
+            INFINITE => None,
+            milliseconds => Some(Instant::now() + Duration::from_millis(milliseconds.into())),
+        };
+        self.read_message_until(deadline)
+    }
+
+    fn read_message_until(&self, deadline: Option<Instant>) -> Result<Vec<u8>, SandboxError> {
         let mut prefix = [0u8; 4];
-        self.read_exact(&mut prefix)?;
+        self.read_exact(&mut prefix, deadline)?;
         let length = u32::from_le_bytes(prefix) as usize;
         if length > MAX_FRAME_LEN {
             return Err(SandboxError::new(
@@ -611,14 +685,14 @@ impl NamedPipeClient {
         }
         let mut encoded = vec![0; 4 + length];
         encoded[..4].copy_from_slice(&prefix);
-        self.read_exact(&mut encoded[4..])?;
+        self.read_exact(&mut encoded[4..], deadline)?;
         Ok(encoded)
     }
 
     pub fn wait_for_close(&self) -> Result<(), SandboxError> {
         let mut byte = [0u8];
         loop {
-            match self.transfer(byte.as_mut_ptr(), 1, true) {
+            match self.transfer(byte.as_mut_ptr(), 1, true, INFINITE) {
                 Ok(0) => return Ok(()),
                 Ok(_) => {}
                 Err(error) if error.win32_error.is_some_and(is_pipe_disconnect_code) => {
@@ -629,14 +703,25 @@ impl NamedPipeClient {
         }
     }
 
+    /// Runner IPC: waits for the broker's next frame without a deadline. The
+    /// broker sends one only when a command starts, gets input, is resized or
+    /// is ended, so an idle session or a long, quiet command leaves the runner
+    /// waiting here for as long as it lives. That is safe to wait out: the
+    /// runner's reader thread holds no lock, and the broker's exit breaks the
+    /// pipe and ends the wait.
     pub fn read_frame(&self) -> Result<IpcFrame, SandboxError> {
-        IpcFrame::decode(&self.read_message()?)
+        IpcFrame::decode(&self.read_message_until(None)?)
     }
 
-    fn read_exact(&self, buffer: &mut [u8]) -> Result<(), SandboxError> {
+    fn read_exact(&self, buffer: &mut [u8], deadline: Option<Instant>) -> Result<(), SandboxError> {
         let mut offset = 0;
         while offset < buffer.len() {
-            let read = self.transfer(buffer[offset..].as_mut_ptr(), buffer.len() - offset, true)?;
+            let read = self.transfer(
+                buffer[offset..].as_mut_ptr(),
+                buffer.len() - offset,
+                true,
+                wait_until(deadline),
+            )?;
             if read == 0 {
                 return Err(SandboxError::new(
                     ErrorStage::Ipc,
@@ -651,7 +736,13 @@ impl NamedPipeClient {
     }
 
     // Each direction has its own OVERLAPPED; a pending read cannot block writes.
-    fn transfer(&self, buffer: *mut u8, length: usize, read: bool) -> Result<usize, SandboxError> {
+    fn transfer(
+        &self,
+        buffer: *mut u8,
+        length: usize,
+        read: bool,
+        wait_ms: u32,
+    ) -> Result<usize, SandboxError> {
         if self.canceled.load(Ordering::Acquire) {
             return Err(
                 SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "pipe canceled")
@@ -696,16 +787,7 @@ impl NamedPipeClient {
                     .with_win32_error(ERROR_OPERATION_ABORTED),
             );
         }
-        let wait = unsafe {
-            WaitForSingleObject(
-                event.raw(),
-                if read {
-                    u32::MAX
-                } else {
-                    PIPE_CONNECT_TIMEOUT_MS
-                },
-            )
-        };
+        let wait = unsafe { WaitForSingleObject(event.raw(), wait_ms) };
         if wait != 0 {
             let error = if wait == WAIT_TIMEOUT {
                 WAIT_TIMEOUT
@@ -715,8 +797,16 @@ impl NamedPipeClient {
             unsafe {
                 cancel_and_drain(self.handle.raw(), &overlapped);
             }
+            // Part of a message may have been transferred before the wait
+            // ended, so the stream no longer starts at a frame boundary.
+            self.canceled.store(true, Ordering::Release);
+            let message = if error == WAIT_TIMEOUT {
+                "the other end did not answer in time"
+            } else {
+                "I/O wait failed"
+            };
             return Err(
-                SandboxError::new(ErrorStage::Ipc, "named pipe I/O", "I/O wait failed")
+                SandboxError::new(ErrorStage::Ipc, "named pipe I/O", message)
                     .with_win32_error(error),
             );
         }
@@ -740,6 +830,22 @@ unsafe fn cancel_and_drain(
         let mut transferred = 0;
         let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
     }
+}
+
+/// A wait timeout in milliseconds: `INFINITE` for no timeout, and never
+/// `INFINITE` by accident for a long one.
+fn timeout_ms(timeout: Option<Duration>) -> u32 {
+    timeout.map_or(INFINITE, |timeout| {
+        u32::try_from(timeout.as_millis())
+            .unwrap_or(INFINITE)
+            .min(INFINITE - 1)
+    })
+}
+
+/// The wait timeout left until `deadline`: `INFINITE` without one, and 0 once
+/// it has passed, which still collects an I/O that already completed.
+fn wait_until(deadline: Option<Instant>) -> u32 {
+    timeout_ms(deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())))
 }
 
 fn pipe_cancelled() -> SandboxError {
@@ -775,6 +881,84 @@ mod tests {
         assert_eq!(
             build_pipe_sddl(&["S-1-5-18".into(), "S-1-5-32-545".into()]),
             "D:(A;;GA;;;S-1-5-18)(A;;GA;;;S-1-5-32-545)"
+        );
+    }
+
+    #[test]
+    fn a_runner_pipe_names_only_its_own_sessions_sids() {
+        let spec =
+            NamedPipeSpec::for_session("S-1-5-5-0-12345", "S-1-5-21-1-2-3-4", Some("S-1-15-2-1"));
+        assert_eq!(
+            build_pipe_sddl(&spec.allowed_sids),
+            "D:(A;;GA;;;S-1-5-5-0-12345)(A;;GA;;;S-1-5-21-1-2-3-4)(A;;GA;;;S-1-15-2-1)"
+        );
+        assert_eq!(
+            NamedPipeSpec::for_session("S-1-5-5-0-1", "S-1-5-21-5-6-7-8", None).allowed_sids,
+            ["S-1-5-5-0-1", "S-1-5-21-5-6-7-8"]
+        );
+    }
+
+    #[test]
+    fn wait_timeouts_never_become_infinite_by_accident() {
+        assert_eq!(timeout_ms(None), INFINITE);
+        assert_eq!(timeout_ms(Some(Duration::from_millis(250))), 250);
+        assert_eq!(
+            timeout_ms(Some(Duration::from_secs(u64::MAX))),
+            INFINITE - 1
+        );
+        assert_eq!(wait_until(None), INFINITE);
+        assert_eq!(wait_until(Some(Instant::now())), 0);
+    }
+
+    /// A connected pair: a runner-style server granted to this process's own
+    /// user, and a client of it.
+    fn connected_pair() -> (NamedPipeServer, NamedPipeClient) {
+        use windows_sys::Win32::Security::TOKEN_QUERY;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = null_mut();
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw(token, "OpenProcessToken(test)").unwrap() };
+        let own_sid = super::super::control::token_user_sid(token.raw()).unwrap();
+        let server = NamedPipeServer::create(&NamedPipeSpec {
+            allowed_sids: vec![own_sid],
+        })
+        .unwrap();
+        let client = NamedPipeClient::connect(server.name()).unwrap();
+        server.accept(None).unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn a_prompt_reply_is_read_within_the_reply_timeout() {
+        let (server, client) = connected_pair();
+        client.set_reply_timeout(Some(Duration::from_secs(5)));
+        server
+            .write_message(&[3, 0, 0, 0, b'a', b'b', b'c'])
+            .unwrap();
+        assert_eq!(
+            client.read_message().unwrap(),
+            [3, 0, 0, 0, b'a', b'b', b'c']
+        );
+    }
+
+    #[test]
+    fn a_reply_that_never_comes_times_out_and_retires_the_client() {
+        let (server, client) = connected_pair();
+        client.set_reply_timeout(Some(Duration::from_millis(100)));
+        let started = Instant::now();
+        let error = client.read_message().unwrap_err();
+        assert_eq!(error.stage, ErrorStage::Ipc);
+        assert_eq!(error.win32_error, Some(WAIT_TIMEOUT));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A reply that arrives afterwards is not read from wherever the
+        // cancelled read stopped.
+        server.write_message(&[1, 0, 0, 0, 7]).unwrap();
+        assert_eq!(
+            client.read_message().unwrap_err().win32_error,
+            Some(ERROR_OPERATION_ABORTED)
         );
     }
 

@@ -566,6 +566,7 @@ mod tests {
             proxy_ports: vec![],
             allow_local_binding: false,
             installed_runner_hash: hash.clone(),
+            installed_broker_hash: None,
         };
         ProvisioningState {
             setup: marker.resolve().expect("marker"),

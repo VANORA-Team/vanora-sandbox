@@ -182,9 +182,12 @@ session has a hash of its own.
    A folder may contain workspaces of the caller, as when a project is opened
    after one of its subfolders. Its sessions can write theirs, so the new
    grant adds every `denyRead` and `denyWrite` entry of the contained
-   workspaces that lies below the folder: an outer session may touch nothing
-   an inner session may not. Commands in an inner folder keep running in the
-   inner workspace, the innermost one.
+   workspaces that lies below the folder. Its grant still lets an outer
+   session rename or delete folders inside it, an inner workspace's folder
+   included; an object it puts at a denied path that way is moved away when
+   its command ends (see [Denied files](#denied-files)).
+   Commands in an inner folder keep running in the inner workspace, the
+   innermost one.
 3. **The application records it.** Under the catalog's write lock it decides
    again (another connection may have opened an overlapping folder), appends
    the folder to `state\workspaces.json` (written to a temporary file and
@@ -468,7 +471,7 @@ writes no permission at all on the workspace:
 | --- | --- |
 | Workspace root | Allow for the workspace group: read, write and execute on the root itself, plus inherit-only read, write, execute and delete for everything below. No `FILE_DELETE_CHILD` anywhere, and no delete on the root. |
 | Workspace's parent | Deny `FILE_DELETE_CHILD` for the account, written without propagation. |
-| Folder of each exact `denyWrite` path in a write root (the workspace itself for `.env`) | The same deny, so neither the protected file nor its placeholder can be deleted or renamed through the folder. |
+| Folder of each exact `denyWrite` path in a write root (the workspace itself for `.env`) | The same deny, so neither the protected file nor its placeholder can be deleted or renamed through the folder. Uninstall removes it from each recorded workspace; one a custom policy put on a folder below a workspace stays, naming the deleted account. |
 | `.git` | Inherited deny-write for the account (the same mask as `denyWrite`); a `.git` file gets the deny itself, and so does a git directory it points to inside the workspace. A `.git` that is a junction refuses the session. |
 
 Each session checks them first and writes only what is missing.
@@ -560,12 +563,22 @@ followed.
 **Quarantine.** When a command's process tree has exited, matches that appeared
 during that command (and exact paths whose parent was missing, so no placeholder
 could be made) are moved to `state\quarantine\<session>\` and recorded in
-`manifest.tsv` with their original path; anything that cannot be moved is
-deleted. The test is "appeared during this command", not "owned by the sandbox",
-because the sandbox can rename one of your files to a denied name. An object
-that took a placeholder's place during the command counts as appeared too,
-although its path was in the set all along: the check compares the
-placeholder's file identity, not only its path. Matches that appear while no
+`manifest.tsv` with their original path. Each move goes through a handle:
+every folder on the way is pinned from the volume root without following
+reparse points, and the object itself is opened without following one and
+renamed into the quarantine, so a folder the command replaced with a junction
+cannot redirect it to your files. A folder is only ever moved, never deleted;
+a file is deleted (through its handle) only when there is no quarantine folder
+on its volume, and anything else that cannot be moved is reported and left in
+place. An object whose identity was taken when the command started is left
+where it is. The test is "appeared during this command", not "owned by the sandbox",
+because the sandbox can rename one of your files to a denied name. The broker
+also takes the file identity of every denied object when a command starts, and
+an object at a denied path with another identity when it ends counts as
+appeared, although its path was in the set all along: a placeholder deleted
+through a folder that allows it, or a denied file whose folder was renamed and
+made again. The second is open to an outer workspace, whose grant lets it
+rename the folder of a workspace inside it. Matches that appear while no
 command runs are yours and are left alone.
 
 ### The shared ledger
@@ -859,12 +872,19 @@ Three of those costs are gone. Taking back and releasing placeholders no
 longer writes the journal (see [Session reuse](#session-reuse)): about 4 ms
 instead of 25. The runner learns that a workload's process exited from a
 thread waiting on the process handle, not from its 10 ms poll. And
-`wait_event` peeks at the runner pipe every millisecond for the first 250 ms
-of a wait before falling back to 5 ms. Each event the client reads is one
+`wait_event` peeks at the runner pipe every millisecond for 250 ms after the
+session started a command or produced an event, and every 5 ms otherwise, so
+a long, quiet command costs no more than before. Each event the client reads is one
 round trip on the control pipe, so the broker also joins the output frames of
 one stream that already wait in the runner pipe into one event, up to 192 KB
 (the client takes any size): 2.4 MB of output arrives in about 20 events
-instead of a few hundred, in about 170 ms with a release-built client. Measured through Vanora: `echo` in Git
+instead of a few hundred. Output also travels in hex rather than as a JSON
+array of numbers, which took about twice the room and most of the time to
+read: always on the runner pipe, since the runner and the broker are always
+the same build, and to a client that asks with `ReadEvent { hex_output }`.
+A client asks only a broker that lists the `hex-output` feature, so an older
+broker and an older client each keep the number arrays. With a release-built
+client, 2.4 MB arrives in about 145 ms (170 ms with number arrays). Measured through Vanora: `echo` in Git
 Bash takes 56 ms sandboxed against 63 ms for Vanora's own unsandboxed
 executor, and `git status` 105 ms against 134 ms.
 

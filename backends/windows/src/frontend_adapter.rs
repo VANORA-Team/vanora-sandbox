@@ -154,12 +154,7 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
                 Capability::AuthenticatedControl,
                 Capability::CrashRecovery,
             ],
-            limitations: vec![
-                "ordinary-appcontainer-platform-read-grants".into(),
-                "object-level-read-confinement-requires-mxc-or-filter-provider".into(),
-                "mxc-provider-required".into(),
-                "profile-provider-power-loss-atomicity-not-claimed".into(),
-            ],
+            limitations: windows_limitations(),
             protocol_version: BackendCapabilities::PROTOCOL_VERSION,
             security: windows_security_model(),
         }
@@ -221,7 +216,10 @@ impl<T: WindowsControlTransport> FrontendBackend for WindowsFrontendBackend<T> {
     }
 
     fn poll_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, FrontendError> {
-        let reply = self.request(ControlMessage::ReadEvent { session_id })?;
+        let reply = self.request(ControlMessage::ReadEvent {
+            session_id,
+            hex_output: false,
+        })?;
         match reply {
             ControlReply::NoEvent => Ok(SandboxEvent::NoEvent),
             ControlReply::Event(frame) => self.map_event(session_id, frame),
@@ -344,6 +342,16 @@ fn map_session(session: WindowsSession) -> Session {
         metadata: BTreeMap::new(),
         security: windows_security_model(),
     }
+}
+
+/// What the Windows backend does not enforce, as every client reports it.
+pub(crate) fn windows_limitations() -> Vec<String> {
+    vec![
+        "ordinary-appcontainer-platform-read-grants".into(),
+        "object-level-read-confinement-requires-mxc-or-filter-provider".into(),
+        "mxc-provider-required".into(),
+        "profile-provider-power-loss-atomicity-not-claimed".into(),
+    ]
 }
 
 fn windows_security_model() -> SecurityModel {

@@ -48,6 +48,19 @@ pub fn main() {
             process::exit(78);
         }
     };
+    // After connecting, so the broker sees the pipe close at once rather than
+    // waiting for a connection that never comes; before SpawnReady, so a
+    // runner that cannot make its workloads' token fails its handshake.
+    let launcher = match runner_runtime::WorkloadLauncher::for_runner(value("--session-sid")) {
+        Ok(launcher) => launcher,
+        Err(error) => {
+            // The broker reads the first frame as the handshake and reports
+            // this error; the runner's own stderr goes nowhere.
+            let _ = client.send_frame(&IpcFrame::new(0, session, IpcMessage::Error(error.clone())));
+            eprintln!("sandbox-runner: {error}");
+            process::exit(78);
+        }
+    };
     let pid = unsafe { GetCurrentProcessId() };
     let frame = IpcFrame::new(
         0,
@@ -65,7 +78,8 @@ pub fn main() {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }
-    if let Err(error) = runner_runtime::run(client, session, max_output_bytes, timeout_ms) {
+    if let Err(error) = runner_runtime::run(client, session, launcher, max_output_bytes, timeout_ms)
+    {
         eprintln!("sandbox-runner: {error}");
         process::exit(78);
     }

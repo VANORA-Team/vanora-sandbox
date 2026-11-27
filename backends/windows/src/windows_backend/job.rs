@@ -164,6 +164,40 @@ impl JobObject {
         Ok(())
     }
 
+    /// The processes in this Job, nested Jobs included, that have not exited.
+    /// A process that exited but is still listed, because a handle keeps it,
+    /// is left out.
+    pub(crate) fn live_members(&self) -> Result<Vec<JobMember>, SandboxError> {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+        let mut members = Vec::new();
+        for handle in self.process_handles()? {
+            match unsafe { WaitForSingleObject(handle.raw(), 0) } {
+                WAIT_TIMEOUT => {}
+                0 => continue,
+                _ => {
+                    return Err(win32_error(
+                        ErrorStage::Terminate,
+                        "WaitForSingleObject(job member)",
+                    ));
+                }
+            }
+            let process_id = unsafe { GetProcessId(handle.raw()) };
+            if process_id == 0 {
+                return Err(win32_error(
+                    ErrorStage::Terminate,
+                    "GetProcessId(job member)",
+                ));
+            }
+            let created = super::process::process_creation_time(handle.raw())?;
+            members.push(JobMember {
+                identity: (process_id, created),
+                handle,
+            });
+        }
+        Ok(members)
+    }
+
     fn process_handles(&self) -> Result<Vec<OwnedHandle>, SandboxError> {
         use windows_sys::Win32::Foundation::{
             ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError,
@@ -247,5 +281,29 @@ impl JobObject {
 
     pub fn raw(&self) -> HANDLE {
         self.handle.raw()
+    }
+}
+
+/// A process that was running in a Job when the Job was listed.
+#[derive(Debug)]
+pub(crate) struct JobMember {
+    identity: (u32, u64),
+    handle: OwnedHandle,
+}
+
+impl JobMember {
+    /// The process id and creation time, which together name one process
+    /// instance even after its id is reused.
+    pub(crate) fn identity(&self) -> (u32, u64) {
+        self.identity
+    }
+
+    /// Waits up to `timeout` for the process to exit; true when it has.
+    pub(crate) fn wait_exit(&self, timeout: std::time::Duration) -> bool {
+        let millis = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(self.handle.raw(), millis)
+                == 0
+        }
     }
 }

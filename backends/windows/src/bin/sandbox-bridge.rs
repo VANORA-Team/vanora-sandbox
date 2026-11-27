@@ -282,6 +282,9 @@ impl Connection {
             (None, Some((broker, config))) => SandboxHostConfig::sidecar(opened.id, broker, config),
             (None, None) => unreachable!("the transport above needs a pipe or a sidecar"),
         }
+        // Private state (CARGO_TARGET_DIR and the like) belongs to the
+        // workspace, not to whichever subfolder a command runs in.
+        .and_then(|config| config.with_workspace(&opened.workspace))
         .map_err(text)?;
         let host =
             SandboxHost::connect_with_transport(config, Box::new(transport)).map_err(text)?;

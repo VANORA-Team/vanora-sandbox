@@ -50,16 +50,17 @@ who already has administrator rights.
 | --- | --- |
 | Identity | Commands run as the dedicated local account `VanoraSandboxRuntime`, never as you. Each session logs that account on separately, so each session has its own logon SID. |
 | Token | A write-restricted token with every privilege removed except the traverse right Windows always keeps. A write must pass two checks, one against the token's normal identities and one against a short list of restricting identities that includes the session's own random SIDs. |
-| Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. A session's token lists only its own workspace's group among its restricting identities, so a session can write only its own project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. |
-| Workspaces | The installer publishes a policy for one folder. A command in another folder makes the broker open that folder as a workspace, with the published policy moved to it. The broker opens a folder only when the caller's own token may change the folder's permissions, so it grants nothing the caller could not grant itself; when the path is the folder's real path, with no junction or link on it; and when the folder is not a drive root, a system folder, the profiles folder, a whole profile, a profile's `AppData` or credential folder (`.ssh`, `.aws`, `.vanora` and others), the broker's own folders, or overlapping another workspace. |
-| Protected files | `.git` carries an inherited deny-write for the account. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. |
+| Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. A session's token lists only its own workspace's group among its restricting identities, so a session can write only its own project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. A workspace's group is deleted when its folder is gone (and, at service start, every group of a workspace the service no longer knows), and the broker refuses to add the account to more than 512 such groups, since Windows caps the groups in a logon token. |
+| Workspaces | The installer publishes a policy for one folder. A command in another folder makes the broker open that folder as a workspace, with the published policy moved to it. The broker opens a folder only when the caller's own token may change the folder's permissions, so it grants nothing the caller could not grant itself; when the path is the folder's real path, with no junction or link on it; and when the folder is not a drive root, a system folder, the profiles folder, a whole profile, a profile's `AppData`, a folder that holds credentials or code you run (`.ssh`, `.aws`, `.vanora`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `.nuget`, `scoop`, `.local\bin`, `go\bin`, PowerShell profile folders and others), a folder that contains one, the broker's own folders, or overlapping another workspace. Every ACL the broker writes is written through a handle to the checked folder, opened without following reparse points; a folder swapped for a junction meanwhile is detected and its old permissions restored. |
+| Protected files | `.git` carries an inherited deny-write for the account, and so does the `.git` of every repository nested in the workspace that you own (found by a bounded walk that skips folders such as `node_modules` and `target`); a repository the sandbox cloned itself stays its own. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. A guarded object the sandbox account owns is first given to Administrators, since an owner could rewrite its permissions. Placeholders and quarantine moves work through handles to folders pinned from the volume root, never through a junction. |
 | Read-only sessions | The token of a read-only session leaves the per-workspace group out of its restricting identities. The project's allow names only that group, so every write to the project fails the second check, while reads, which use the first check only, still pass. Only the session's temp folder is writable. The protections for `.git` and `denyWrite` stay in place. |
 | Reads | Limited by the account's own Windows permissions. Your profile grants it nothing. The policy's `denyRead` entries get an explicit deny. |
 | Account profile | The sandbox account's own profile folder and registry hive are read-only for every session, so one session cannot plant a startup script (for example `cmd`'s `AutoRun`) for another. Commands get a private home (`HOME`, `APPDATA`, `LOCALAPPDATA`) in the session's temp folder, which the broker creates once before the session's first command, so a junction a command leaves there cannot redirect a broker write in a later command. |
 | Network | Persistent Windows Filtering Platform (WFP) filters block the account at connect, accept and listen, for IPv4 and IPv6. |
-| Processes | Every command runs in a Job object. When its main process exits, the whole tree is killed before the end is reported. Kill-on-close means a crashed runner or broker takes its commands with it. |
+| Processes | Every command runs in a Job object. When its main process exits, the whole tree is killed before the end is reported. Kill-on-close means a crashed runner or broker takes its commands with it. The broker does not take the runner's word for an end: before it releases anything, it lists the session's Job and kills it whole if any process besides the runner is left. It also enforces each command's timeout itself, a few seconds after the runner should have. |
+| Runner | The runner and its threads are open to SYSTEM alone, and so is everything it creates later (its token's default DACL). Each command starts with a copy of the runner's token whose default DACL grants the session's own SIDs, so a command can manage its own processes (Git Bash needs this) but cannot open the runner, read or write its memory, take its handles, or speak on its pipe. |
 | Desktop | Each session gets its own non-interactive window station and desktop, so the clipboard, global atoms and windows are private to it. |
-| Sessions | Session objects (processes, threads, temp folder, window station, desktop) are granted only to that session's own logon SID and its random SIDs. Another session can neither read nor change them. |
+| Sessions | Session objects (processes, threads, temp folder, window station, desktop, the runner's pipe) are granted only to that session's own logon SID and its random SIDs. Another session can neither read nor change them. One caller may hold at most 32 sessions, so it cannot exhaust session 0's desktop heap for everyone. |
 | Callers | The broker impersonates the client at the other end of the named pipe, reads its user SID and integrity level, and admits only the configured user at medium integrity or higher. Request bodies cannot claim an identity. |
 | Policy | The administrator's catalog is the authority. A caller names a policy by id and hash and can only make it stricter. A workspace it opens gets the published policy with the folder in place of the published workspace, and nothing else changes. |
 | Recovery | Every change is journalled before it is made. A restarted broker restores or removes what a crashed one left and does not accept work until that is done. |
@@ -90,7 +91,9 @@ Two rules hold throughout:
   to a weaker token, to fewer namespaces, or to wider permissions.
 - **The runner is checked before it runs.** On Windows it starts suspended,
   joins its Job object, and must prove its session id, process id, policy hash
-  and image hash in its first message before it is used. On Linux the bridge
+  and image hash in its first message before it is used. A runner that cannot
+  make its commands' token sends the reason instead, which the caller sees.
+  After that, nothing the command does can reach it (see Runner above). On Linux the bridge
   computes every decision; the runner validates that every path in its plan is
   absolute and canonical and makes no policy decision of its own.
 
@@ -224,7 +227,10 @@ for another reason stays writable:
   `Users` or `Authenticated Users`: they can be deleted. The folders that hold
   a `denyWrite` path, such as the workspace for `.env`, are the exception: the
   broker denies the account that right on them, in every session, so a
-  protected file and its placeholder cannot be deleted or replaced.
+  protected file and its placeholder cannot be deleted or replaced through
+  their folder. A command in a workspace that contains another can still
+  rename the inner workspace's folder; whatever it then puts at a protected
+  path is moved to the quarantine when the command ends.
 
 On Linux a read-only session has none of these gaps, because the workspace is
 mounted read-only.
@@ -233,6 +239,14 @@ mounted read-only.
 policy stricter, so Vanora's `networkAccess: true` cannot turn the network on.
 `npm install` from a registry, `git fetch` and dev servers that listen on
 `127.0.0.1` fail inside the sandbox and need an approval to run outside it.
+
+**DNS lookups and the SMB redirector are not blocked.** The firewall filters
+match the sandbox account's own connections. Name lookups go through the DNS
+Client service, and `\\host\share` paths through the SMB redirector, which
+connect as the system, so a sandboxed command can still resolve names (and leak
+data in them) and make the redirector contact a host. Direct TCP and UDP, BITS,
+WebDAV, scheduled tasks and WMI process creation are refused; see
+`backends/windows/NETWORK_ISOLATION.md` for the probes.
 
 **Network enforcement depends on the machine.** Another WFP provider can add a
 higher-priority permit, and group policy, IPv6 policy, extra network adapters

@@ -1145,8 +1145,10 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
             ErrorStage::Workload,
             "workload exceeded policy maxOutputBytes".into(),
         ),
+        // Its own stage, so a caller can tell a timeout from a failure even
+        // when the timeout was the policy's and the caller set none.
         (Some(EndReason::Timeout), _, _) => {
-            failed(ErrorStage::Workload, "workload timed out".into())
+            failed(ErrorStage::Timeout, "workload timed out".into())
         }
         // A terminated workload ends with exit code 1, as on Windows, where
         // the runner ends the Job object with that code: a bridge client sees
@@ -1498,6 +1500,7 @@ fn host_error(error: SandboxError) -> HostError {
         ErrorStage::Transport => HostErrorStage::Transport,
         ErrorStage::Recovery => HostErrorStage::CleanupFailed,
         ErrorStage::Unsupported => HostErrorStage::BrokerUnavailable,
+        ErrorStage::Timeout => HostErrorStage::Timeout,
     };
     let mut host = HostError::new(stage, error.message);
     host.backend = Some("linux".into());

@@ -15,13 +15,23 @@ pub const DEFAULT_SHELL: &str = if cfg!(windows) { "powershell" } else { "bash" 
 /// below this limit: a repository root and the repositories under it.
 pub const MAX_GIT_SAFE_DIRECTORIES: usize = 2;
 
+/// What PowerShell runs before a script. It writes text in its console's
+/// code page, such as GBK under a Chinese locale, which callers decode as
+/// UTF-8; this makes it UTF-8 without a byte order mark, for its own output
+/// and for text it pipes into programs. Setting the console's encoding throws
+/// in a process without a console, which then keeps the code page, so that
+/// part is tried and the script runs either way. It shares the script's first
+/// line, so error line numbers stay the script's. Vanora's unsandboxed shell
+/// runs the same prefix.
+pub const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
+
 /// Returns the command line that runs `script` in `shell`.
 ///
 /// The sandbox policy resolves the shell as a registered tool name, so a path
 /// names nothing more than its file name: `/usr/bin/bash` and `bash` are the
-/// same request. PowerShell gets `-NoProfile -NonInteractive -Command`, and is
-/// `pwsh` outside Windows. `cmd` exists only on Windows. Any other shell gets
-/// `-c`.
+/// same request. PowerShell gets `-NoProfile -NonInteractive -Command` and
+/// the script after [`POWERSHELL_UTF8_PREFIX`], and is `pwsh` outside
+/// Windows. `cmd` exists only on Windows. Any other shell gets `-c`.
 pub fn shell_argv(shell: &str, script: impl Into<String>) -> Result<Vec<String>, String> {
     let name = Path::new(shell)
         .file_name()
@@ -37,7 +47,7 @@ pub fn shell_argv(shell: &str, script: impl Into<String>) -> Result<Vec<String>,
             "-NoProfile".into(),
             "-NonInteractive".into(),
             "-Command".into(),
-            script,
+            format!("{POWERSHELL_UTF8_PREFIX}{script}"),
         ],
         "cmd" if cfg!(windows) => vec![name, "/d".into(), "/s".into(), "/c".into(), script],
         "cmd" => return Err("cmd is available only on Windows; use bash".into()),
@@ -100,9 +110,18 @@ mod tests {
         let powershell = shell_argv("powershell", "Get-Date").unwrap();
         assert_eq!(
             powershell[1..],
-            ["-NoProfile", "-NonInteractive", "-Command", "Get-Date"]
+            [
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                format!("{POWERSHELL_UTF8_PREFIX}Get-Date"),
+            ]
         );
-        assert_eq!(shell_argv("pwsh", "x").unwrap()[0], "pwsh");
+        let pwsh = shell_argv("pwsh", "x").unwrap();
+        assert_eq!(pwsh[0], "pwsh");
+        assert_eq!(pwsh[4], format!("{POWERSHELL_UTF8_PREFIX}x"));
+        // Only PowerShell gets the prefix.
+        assert_eq!(shell_argv("bash", "x").unwrap()[2], "x");
         if cfg!(windows) {
             assert_eq!(powershell[0], "powershell");
             assert_eq!(

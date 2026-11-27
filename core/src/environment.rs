@@ -101,6 +101,10 @@ impl EnvironmentSnapshot {
         Self { values }
     }
 
+    /// Merges, later winning: runtime defaults, the captured shell, the
+    /// caller's `overrides`, then `private_values`, which the host sets
+    /// whatever the caller asked for. A private default the caller may
+    /// override belongs out of `private_values` when the caller set it.
     pub fn compose(
         policy: &EnvironmentPolicy,
         runtime_defaults: &BTreeMap<String, String>,
@@ -232,51 +236,27 @@ fn reorder_pathext(value: &str) -> String {
     preferred.join(";")
 }
 
-pub fn private_session_paths(cwd: &Path) -> BTreeMap<String, String> {
-    let temp = cwd.join(".sandbox-session-temp");
+/// The tool state a sandboxed command keeps to itself, under `root`: temp
+/// files, npm, pip and Python user state, cargo and rustup homes, the cargo
+/// target folder and the git global config. The host client passes the
+/// workspace root, so every command of a workspace shares one target folder
+/// and one set of caches, whichever subfolder it runs in.
+pub fn private_session_paths(root: &Path) -> BTreeMap<String, String> {
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let temp = at(".sandbox-session-temp");
     BTreeMap::from([
-        ("TEMP".into(), temp.to_string_lossy().into_owned()),
-        ("TMP".into(), temp.to_string_lossy().into_owned()),
-        (
-            "NPM_CONFIG_CACHE".into(),
-            cwd.join(".npm-cache").to_string_lossy().into_owned(),
-        ),
-        (
-            "NPM_CONFIG_USERCONFIG".into(),
-            cwd.join(".npmrc").to_string_lossy().into_owned(),
-        ),
-        (
-            "NPM_CONFIG_GLOBALCONFIG".into(),
-            cwd.join(".npm-global.npmrc").to_string_lossy().into_owned(),
-        ),
-        (
-            "NPM_CONFIG_PREFIX".into(),
-            cwd.join(".npm-prefix").to_string_lossy().into_owned(),
-        ),
-        (
-            "GIT_CONFIG_GLOBAL".into(),
-            cwd.join(".gitconfig").to_string_lossy().into_owned(),
-        ),
-        (
-            "PIP_CACHE_DIR".into(),
-            cwd.join(".pip-cache").to_string_lossy().into_owned(),
-        ),
-        (
-            "PYTHONUSERBASE".into(),
-            cwd.join(".python-userbase").to_string_lossy().into_owned(),
-        ),
-        (
-            "CARGO_HOME".into(),
-            cwd.join(".cargo-home").to_string_lossy().into_owned(),
-        ),
-        (
-            "RUSTUP_HOME".into(),
-            cwd.join(".rustup-home").to_string_lossy().into_owned(),
-        ),
-        (
-            "CARGO_TARGET_DIR".into(),
-            cwd.join("target").to_string_lossy().into_owned(),
-        ),
+        ("TEMP".into(), temp.clone()),
+        ("TMP".into(), temp),
+        ("NPM_CONFIG_CACHE".into(), at(".npm-cache")),
+        ("NPM_CONFIG_USERCONFIG".into(), at(".npmrc")),
+        ("NPM_CONFIG_GLOBALCONFIG".into(), at(".npm-global.npmrc")),
+        ("NPM_CONFIG_PREFIX".into(), at(".npm-prefix")),
+        ("GIT_CONFIG_GLOBAL".into(), at(".gitconfig")),
+        ("PIP_CACHE_DIR".into(), at(".pip-cache")),
+        ("PYTHONUSERBASE".into(), at(".python-userbase")),
+        ("CARGO_HOME".into(), at(".cargo-home")),
+        ("RUSTUP_HOME".into(), at(".rustup-home")),
+        ("CARGO_TARGET_DIR".into(), at("target")),
     ])
 }
 

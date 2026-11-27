@@ -53,7 +53,28 @@ C:\ProgramData\Vanora\Sandbox\
 | Rebuild the installation | `/sandbox reinstall` | the install command with `--reinstall` |
 | Remove everything | `/sandbox uninstall` | `sandbox-provisioner.exe --uninstall --install-root C:\ProgramData\Vanora\Sandbox --tool-roots-record <record>` |
 
-All paths given to the installer must be absolute.
+All paths given to the installer must be absolute. `--output-file <path>`
+copies everything the provisioner prints to a new file (it refuses an existing
+file or a link); Vanora uses it because it starts the provisioner itself with
+UAC, so the prompt names `sandbox-provisioner.exe`, and an elevated console
+cannot be redirected.
+
+Before it stages anything, the installer checks where its programs come from
+and where they go:
+
+- The broker, the runner and the provisioner itself must not lie inside the
+  workspace being installed, the published workspace or any workspace the
+  broker opened, and neither the files nor their folder may be owned by, or
+  grant write access to, `Everyone`, `Users`, `Authenticated Users`,
+  `RESTRICTED`, the sandbox account or a workspace group: whoever can change
+  them could have the service run their program as LocalSystem. Install from a
+  release folder outside every workspace, such as one under your profile.
+- The install root and every folder above it must be owned by SYSTEM,
+  Administrators or TrustedInstaller. The installer creates missing folders
+  itself, re-owns the whole install root to Administrators and gives it an
+  exact, protected permission list before it copies anything in.
+- Each program is hashed, copied to a temporary file, hashed again and renamed
+  into place; the broker's and the runner's hashes go into the setup marker.
 
 - **Install** creates the accounts, the folder, the policy for the given
   workspace and the service, then starts it. `--pipe` and `--service-name`
@@ -63,17 +84,26 @@ All paths given to the installer must be absolute.
   runner hash, adds environment names that newer versions of the host client
   send to the policy, sets the service to start at boot (installations from
   before this change were manual-start), and starts the service again. If the service does not
-  come back, it restores the previous binaries. Accounts, the password, the
+  come back, it restores the previous binaries; if a restore fails it keeps
+  the backup, names it, leaves the service stopped and exits with an error. Accounts, the password, the
   policy and the recovery state are kept. Upgrade refuses to run while sessions
   are open; Vanora closes its bridges first.
-- **Reinstall** rebuilds the managed state. When it is given another
+- **Reinstall** rebuilds the managed state. It keeps a timestamped backup of
+  `policies.json` (`policies.json.<time>.bak`) and carries a valid existing
+  catalog over, with its paths moved to the new workspace, so `denyRead`,
+  `denyWrite` and network edits survive; the output says which it did. The new
+  account password is written, protected, to a pending file before it is set,
+  and the previous one is restored if storing it fails. When it is given another
   `--workspace` than before, the old one's grant, parent guard and `.git` deny
   are removed. Workspaces the broker opened stay. It first stops the service and
   waits for its runners to exit, which ends running commands, and refuses if the
   recovery journal still has open sessions afterwards.
 - **Uninstall** stops and deletes the service, revokes the permissions of the
   installed workspace, of every workspace in `workspaces.json` and of the tool
-  roots, and deletes the accounts and the folder. It refuses while
+  roots, deletes the broker's local groups, and deletes the accounts and the
+  folder (removing links inside it first, so nothing outside is deleted). It
+  revokes only tool-root entries that name the sandbox account and a root in
+  scope; others in the record are reported and skipped. It refuses while
   the recovery journal still has open sessions; `--force` overrides that, but not
   while a runner process is still alive. In Vanora, `/sandbox uninstall` also
   deletes `sandbox.json`.

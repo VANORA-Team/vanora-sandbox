@@ -723,7 +723,9 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
     p == pattern.len()
 }
 
-#[cfg(test)]
+// The fixtures are Unix paths, which are not absolute on Windows, where the
+// workspace's tests also run.
+#[cfg(all(test, unix))]
 // Tests change one field of a default policy at a time.
 #[allow(clippy::field_reassign_with_default)]
 mod tests {

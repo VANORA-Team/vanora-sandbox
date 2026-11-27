@@ -32,8 +32,12 @@ use super::acl::{
     rehydrate_shared_acl, release_shared_writable_root, shared_acl_expected, shared_acl_snapshot,
     verify_shared_acl_drift, verify_shared_denies,
 };
-use super::deny_write::{DenySentinels, DenyWriteIndex, quarantine, write_git_ignore};
+use super::deny_write::{
+    DenySentinels, DenyWriteIndex, FileIdentity, object_identities, quarantine_objects,
+    replaced_objects, write_git_ignore,
+};
 use super::desktop::PrivateDesktop;
+use super::job::JobMember;
 use super::pipe::{NamedPipeServer, NamedPipeSpec};
 use super::process::{ProcessSpec, SpawnedProcess};
 use super::read_isolation::{AppContainerReadIsolation, AppContainerReadMonitor, MxcReadIsolation};
@@ -201,6 +205,20 @@ struct WindowsLease {
     /// A runner frame read and handled while output frames were joined, but
     /// not joined: the next read returns it.
     pending_event: Option<IpcFrame>,
+    /// The file identity of each denyWrite object when the current workload
+    /// started, so its end can tell an object that took a denied path's place.
+    deny_write_identities: BTreeMap<String, FileIdentity>,
+    /// When the session last started a workload or produced an event; see
+    /// `wait_event`.
+    last_activity: Option<Instant>,
+    /// The processes running in the session's Job, by id and creation time,
+    /// just before the current workload was sent: the runner's own. Any other
+    /// process in the Job belongs to a workload.
+    runner_processes: BTreeSet<(u32, u64)>,
+    /// When the broker ends the current workload itself if the runner has not
+    /// reported its end: its timeout, capped by the policy's, plus
+    /// [`WORKLOAD_END_GRACE`]. See `enforce_workload_deadline`.
+    workload_deadline: Option<Instant>,
     read_materialization: Option<ReadMaterialization>,
     deny_write_materialization: Option<ReadMaterialization>,
     /// The policy `deny_write_materialization` came from, for the quarantine
@@ -562,6 +580,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                     next_sequence: AtomicU64::new(1),
                     event_validator: None,
                     pending_event: None,
+                    deny_write_identities: BTreeMap::new(),
+                    last_activity: None,
+                    runner_processes: BTreeSet::new(),
+                    workload_deadline: None,
                     read_materialization: None,
                     deny_write_materialization: None,
                     deny_write_policy: None,
@@ -986,15 +1008,28 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                         "AppContainer profile missing",
                     ));
                 }
-                SessionToken::AppContainer(super::AppContainerToken::from_account_token(
-                    &self.account_token,
-                )?)
+                // From the session's own logon, as the restricted token is:
+                // the runner pipe and the desktop are granted to its logon SID.
+                SessionToken::AppContainer(self.with_lease_mut(session_id, |lease| {
+                    match &lease.logon {
+                        Some(logon) => {
+                            super::AppContainerToken::from_session_logon(logon, &self.account_token)
+                        }
+                        None => super::AppContainerToken::from_account_token(&self.account_token),
+                    }
+                })?)
             }
             ReadIsolationBackendKind::SnapshotAcl => {
-                SessionToken::Restricted(self.with_lease_mut(session_id, |lease| {
+                let token = self.with_lease_mut(session_id, |lease| {
                     let base = lease.logon.as_ref().unwrap_or(&self.account_token);
                     RestrictedToken::from_account_token(base, &spec)
-                })?)
+                })?;
+                // This token is the runner's. Its default DACL grants what the
+                // runner creates to SYSTEM alone; each workload gets a copy
+                // with the grants above (`RestrictedToken::for_workload`), and
+                // the runner learns the session SID from `--session-sid`.
+                token.protect_runner_objects(&logon_sid)?;
+                SessionToken::Restricted(token)
             }
             ReadIsolationBackendKind::Mxc => {
                 return Err(backend_error(
@@ -1061,14 +1096,22 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 })
                 .transpose()
         })?;
-        let mut allowed_sids = vec![
-            self.account_token.sid().to_owned(),
-            bindings.session_sid.clone(),
-        ];
-        if let Some(ac) = &app_container {
-            allowed_sids.push(ac.sid.clone());
-        }
-        let pipe_spec = NamedPipeSpec { allowed_sids };
+        let logon_sid = match self.ensure_session_logon(session_id) {
+            Ok(sid) => sid,
+            Err(error) => {
+                let _ = self.capabilities.revoke_desktop(
+                    &desktop,
+                    self.account_token.sid(),
+                    &bindings.session_sid,
+                );
+                return Err(error);
+            }
+        };
+        let pipe_spec = NamedPipeSpec::for_session(
+            &logon_sid,
+            &bindings.session_sid,
+            app_container.as_ref().map(|ac| ac.sid.as_str()),
+        );
         let pipe = match if app_container.is_some() {
             NamedPipeServer::create_app_container(&pipe_spec)
         } else {
@@ -1084,23 +1127,31 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
                 return Err(error);
             }
         };
+        let mut argv = vec![
+            setup.runner.path.to_string_lossy().into_owned(),
+            "--pipe".into(),
+            pipe.name().to_owned(),
+            "--session".into(),
+            session_id.to_string(),
+            "--policy-hash".into(),
+            policy_hash.to_owned(),
+            "--image-hash".into(),
+            setup.runner.sha256.clone(),
+            "--max-output-bytes".into(),
+            policy.policy.process.max_output_bytes.to_string(),
+            "--timeout-ms".into(),
+            policy.policy.process.timeout_ms.to_string(),
+        ];
+        // A restricted runner starts each workload with a token of its own,
+        // whose objects it grants to this SID (`WorkloadLauncher`). Read from
+        // the broker's command line rather than guessed among the token's
+        // restricting SIDs. An AppContainer runner's workloads share its token.
+        if matches!(token, SessionToken::Restricted(_)) {
+            argv.extend(["--session-sid".into(), bindings.session_sid.clone()]);
+        }
         let process_spec = ProcessSpec {
             application_path: setup.runner.path.to_string_lossy().into_owned(),
-            argv: vec![
-                setup.runner.path.to_string_lossy().into_owned(),
-                "--pipe".into(),
-                pipe.name().to_owned(),
-                "--session".into(),
-                session_id.to_string(),
-                "--policy-hash".into(),
-                policy_hash.to_owned(),
-                "--image-hash".into(),
-                setup.runner.sha256.clone(),
-                "--max-output-bytes".into(),
-                policy.policy.process.max_output_bytes.to_string(),
-                "--timeout-ms".into(),
-                policy.policy.process.timeout_ms.to_string(),
-            ],
+            argv,
             current_directory: policy.policy.workspace.clone(),
             environment: vec![],
             tty: false,
@@ -1113,10 +1164,10 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         };
         let launched = match &token {
             SessionToken::Restricted(token) => {
-                SpawnedProcess::spawn_suspended(token, &process_spec)
+                SpawnedProcess::spawn_runner_suspended(token, &process_spec)
             }
             SessionToken::AppContainer(token) => {
-                SpawnedProcess::spawn_app_container_suspended(token, &process_spec)
+                SpawnedProcess::spawn_app_container_runner_suspended(token, &process_spec)
             }
         };
         let runner = match launched {
@@ -1183,6 +1234,7 @@ impl CoordinatorBackend for WindowsCoordinatorBackend {
         self.shutdown_all()
     }
     fn health_check(&self) -> Result<(), SandboxError> {
+        self.enforce_workload_deadlines();
         self.account_token.profile_health()?;
         if let Err(error) = verify_shared_acl_drift() {
             // A descriptor drift is scoped to the sessions that currently
@@ -1385,14 +1437,15 @@ impl WindowsCoordinatorBackend {
     /// rather than returned, so they never keep the session's other resources
     /// from being released.
     /// Moves away the denyWrite objects that appeared during a workload: new
-    /// matches of the policy, and objects that took the place of one of the
-    /// session's `placeholders`.
+    /// matches of the policy, and objects that took the place of one the
+    /// workload started with (`identities`), such as a placeholder deleted
+    /// through its folder or a file whose folder was renamed and made again.
     fn quarantine_new_deny_write(
         &self,
         session_id: SessionId,
         policy: &PolicySnapshot,
         start: &ReadMaterialization,
-        placeholders: &[String],
+        identities: &BTreeMap<String, FileIdentity>,
     ) {
         let current = match self
             .deny_index
@@ -1414,7 +1467,7 @@ impl WindowsCoordinatorBackend {
             .filter(|path| !before.contains(path))
             .cloned()
             .collect::<Vec<_>>();
-        for replaced in self.deny_sentinels.replaced(placeholders) {
+        for replaced in replaced_objects(identities) {
             if !appeared.contains(&replaced) {
                 appeared.push(replaced);
             }
@@ -1428,7 +1481,7 @@ impl WindowsCoordinatorBackend {
             .as_deref()
             .and_then(Path::parent)
             .map(|state| state.join("quarantine"));
-        match quarantine(&appeared, root.as_deref(), session_id) {
+        match quarantine_objects(&appeared, identities, root.as_deref(), session_id) {
             Ok(()) => eprintln!(
                 "sandbox-broker: quarantined denyWrite objects that appeared during session {session_id}: {}",
                 appeared.join(", ")
@@ -1449,9 +1502,9 @@ impl WindowsCoordinatorBackend {
     /// keep both in place while those sessions run. The next spawn takes them
     /// again before its checks ([`Self::reacquire_idle_sentinels`]).
     fn release_idle_sentinels(&self, session_id: SessionId) -> Result<(), SandboxError> {
-        let journaled = self.with_lease_mut(session_id, |lease| {
+        let (journaled, result) = self.with_lease_mut(session_id, |lease| {
             if lease.deny_sentinels.is_empty() {
-                return Ok(false);
+                return Ok((false, Ok(())));
             }
             let sentinels = lease.deny_sentinels.clone();
             // The session's first denies went through the journal; those a
@@ -1462,25 +1515,32 @@ impl WindowsCoordinatorBackend {
                     is_deny_write_grant_key(&grant.key) && sentinels.contains(&grant.path)
                 });
             lease.shared_acl_grants = kept;
-            let unjournaled = std::mem::take(&mut lease.placeholder_grants);
-            // The deny goes first, then the file it is on. On failure both
-            // stay recorded; the session releases them when it ends.
-            if let Err(error) = release_shared_writable_root(&journaled)
-                .and_then(|()| release_shared_writable_root(&unjournaled))
-            {
+            // The deny goes first, then the file it is on. On failure what
+            // was not released stays recorded, and the session releases it
+            // when it ends; what was released is not recorded again, since a
+            // second release would drop another session's reference.
+            if let Err(error) = release_shared_writable_root(&journaled) {
                 lease.shared_acl_grants.extend(journaled);
-                lease.placeholder_grants = unjournaled;
-                return Err(error);
+                return Ok((false, Err(error)));
             }
-            self.deny_sentinels.release(&sentinels)?;
+            let released_journaled = !journaled.is_empty();
+            let unjournaled = std::mem::take(&mut lease.placeholder_grants);
+            if let Err(error) = release_shared_writable_root(&unjournaled) {
+                lease.placeholder_grants = unjournaled;
+                return Ok((released_journaled, Err(error)));
+            }
+            if let Err(error) = self.deny_sentinels.release(&sentinels) {
+                return Ok((released_journaled, Err(error)));
+            }
             lease.idle_sentinels = std::mem::take(&mut lease.deny_sentinels);
-            Ok(!journaled.is_empty())
+            Ok((released_journaled, Ok(())))
         })?;
-        // Only a release of journaled grants changes what the journal says.
+        // Only a release of journaled grants changes what the journal says,
+        // and it did change even when a later step failed.
         if journaled {
             self.persist_recovery(session_id)?;
         }
-        Ok(())
+        result
     }
 
     /// Takes the placeholders released by [`Self::release_idle_sentinels`]
@@ -1500,7 +1560,9 @@ impl WindowsCoordinatorBackend {
         let Some(policy) = policy else {
             return Ok(());
         };
-        let held = self.deny_sentinels.acquire(&policy)?;
+        let held = self
+            .deny_sentinels
+            .acquire_guarded(&policy, self.account_token.sid())?;
         // Record them at once, so the session releases them on any failure.
         if let Err(error) = self.with_lease_mut(session_id, |lease| {
             lease.deny_sentinels = held.clone();
@@ -1579,8 +1641,15 @@ impl WindowsCoordinatorBackend {
         session_id: SessionId,
         wait: Duration,
     ) -> Result<Option<IpcFrame>, SandboxError> {
-        let started = Instant::now();
-        let deadline = started + wait;
+        let deadline = Instant::now() + wait;
+        // A short command's events follow its start and each other within a
+        // fraction of a second, and each one used to wait for the next 5 ms
+        // peek. Peeking is a few microseconds, so the broker peeks often
+        // right after the session was active; a long, quiet command is
+        // peeked at the usual pace whichever request waits for it.
+        let fast_until = self
+            .with_lease_mut(session_id, |lease| Ok(lease.last_activity))?
+            .map(|last| last + EVENT_POLL_FAST_FOR);
         loop {
             if let Some(frame) = self.read_event_inner(session_id, true)? {
                 return Ok(Some(frame));
@@ -1589,10 +1658,7 @@ impl WindowsCoordinatorBackend {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            // A short command's events come within a fraction of a second,
-            // and each one used to wait for the next 5 ms peek. Peeking is a
-            // few microseconds, so the first moments of a wait peek often.
-            let interval = if started.elapsed() < EVENT_POLL_FAST_FOR {
+            let interval = if fast_until.is_some_and(|until| Instant::now() < until) {
                 EVENT_POLL_FAST_INTERVAL
             } else {
                 EVENT_POLL_INTERVAL
@@ -2127,7 +2193,9 @@ impl WindowsCoordinatorBackend {
                         "deny-write materialization changed; recreate the session",
                     ));
                 }
+                lease.deny_write_identities = object_identities(&current.deny_paths);
             }
+            lease.last_activity = Some(Instant::now());
             // A session reused for another workload may have sat idle while
             // the user replaced a denied file with a new object.
             crate::phase_timing::measure("spawn.verify_denies", || {
@@ -2232,6 +2300,34 @@ impl WindowsCoordinatorBackend {
             return Err(error);
         }
         let result = self.with_lease_mut(session_id, |lease| {
+            // What runs in the Job now is the runner's own; the end of this
+            // workload is checked against it (`read_one_event`).
+            let runner_processes = lease
+                .runner
+                .as_ref()
+                .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner process is missing"))?
+                .job_members()?
+                .iter()
+                .map(JobMember::identity)
+                .collect();
+            lease.runner_processes = runner_processes;
+            // The runner uses the same limit; it reports the end itself when
+            // nothing is wrong, and the broker steps in only past the grace.
+            let policy_timeout = lease
+                .policy
+                .as_ref()
+                .ok_or_else(|| {
+                    backend_error(ErrorStage::ProcessCreate, "session policy is missing")
+                })?
+                .policy
+                .process
+                .timeout_ms;
+            let timeout = request
+                .timeout_ms
+                .map_or(policy_timeout, |value| value.min(policy_timeout));
+            lease.workload_deadline = Instant::now()
+                .checked_add(Duration::from_millis(timeout))
+                .and_then(|deadline| deadline.checked_add(WORKLOAD_END_GRACE));
             let pipe = lease
                 .pipe
                 .as_ref()
@@ -2306,6 +2402,11 @@ impl WindowsCoordinatorBackend {
         poll: bool,
     ) -> Result<Option<IpcFrame>, SandboxError> {
         let result = self.with_lease_mut(session_id, |lease| {
+            // The broker's own deadline goes before anything the runner may
+            // still send.
+            if let Some(frame) = self.enforce_workload_deadline(session_id, lease)? {
+                return Ok(Some((frame, true, true)));
+            }
             let pipe = lease
                 .pipe
                 .as_ref()
@@ -2334,6 +2435,7 @@ impl WindowsCoordinatorBackend {
                 .as_mut()
                 .ok_or_else(|| backend_error(ErrorStage::Ipc, "runner event validator is missing"))?
                 .accept(&frame)?;
+            lease.last_activity = Some(Instant::now());
             // The runner reports a workload's end after its whole process tree
             // exited. Matches that appeared during this workload are moved now,
             // before the client sees the end, so the session can run another
@@ -2344,36 +2446,59 @@ impl WindowsCoordinatorBackend {
                 frame.message,
                 IpcMessage::Exit { .. } | IpcMessage::Error(_)
             );
-            if ended {
-                if let (Some(policy), Some(start)) =
-                    (&lease.deny_write_policy, &lease.deny_write_materialization)
-                {
-                    crate::phase_timing::measure("workload.quarantine", || {
-                        self.quarantine_new_deny_write(
-                            session_id,
-                            policy,
-                            start,
-                            &lease.deny_sentinels,
-                        )
-                    });
-                }
+            if !ended {
+                return Ok(Some((frame, false, false)));
             }
-            Ok(Some((frame, ended)))
+            lease.workload_deadline = None;
+            // The runner's word that the workload ended is not enough to act
+            // on. Releasing the placeholders and running the next command in
+            // this session are safe only once nothing of the workload runs,
+            // and the runner shares its account, logon and Job with the
+            // workload: a runner that was taken over, or a frame it was made
+            // to send, could report an end while a process lives on, then
+            // create a denied file once its placeholder is gone and run
+            // beside the session's next command. The Job is the broker's own
+            // record of what still runs, so the end is checked against it.
+            let remaining = crate::phase_timing::measure("workload.job_check", || {
+                Self::workload_processes_remain(lease, WORKLOAD_END_SETTLE)
+            });
+            if !matches!(remaining, Ok(false)) {
+                eprintln!(
+                    "sandbox-broker: session {session_id} reported a workload's end while a process of it still ran; ending the session{}",
+                    remaining
+                        .err()
+                        .map_or_else(String::new, |error| format!(": {}", error.message))
+                );
+                self.end_workload_in_broker(session_id, lease)?;
+                let frame = broker_end(
+                    lease,
+                    session_id,
+                    "sandbox-broker",
+                    "a process of the workload outlived its reported end; the session was ended",
+                );
+                return Ok(Some((frame, true, true)));
+            }
+            if let (Some(policy), Some(start)) =
+                (&lease.deny_write_policy, &lease.deny_write_materialization)
+            {
+                crate::phase_timing::measure("workload.quarantine", || {
+                    self.quarantine_new_deny_write(
+                        session_id,
+                        policy,
+                        start,
+                        &lease.deny_write_identities,
+                    )
+                });
+            }
+            Ok(Some((frame, true, false)))
         });
         // Also before the client sees the end, so the placeholders are gone
         // when the command's result arrives. A failure keeps them; the
         // session releases them when it ends.
         let result = result.map(|event| {
-            event.map(|(frame, ended)| {
+            event.map(|(frame, ended, session_ended)| {
                 if ended {
-                    if let Err(error) = crate::phase_timing::measure("workload.release_sentinels", || {
-                        self.release_idle_sentinels(session_id)
-                    }) {
-                        eprintln!(
-                            "sandbox-broker: releasing placeholders after a workload of session {session_id} failed: {}",
-                            error.message
-                        );
-                    }
+                    self.after_workload_end(session_id, session_ended);
                 }
                 frame
             })
@@ -2490,17 +2615,200 @@ impl WindowsCoordinatorBackend {
     /// failure so cleanup cannot remove persistent denies while descendants
     /// are still exiting. The journal retains the process-instance identity.
     fn fail_closed_after_pipe_error(&self, session_id: SessionId) {
-        let _ = self.with_lease_mut(session_id, |lease| {
-            lease.pipe.take();
-            lease.lifecycle = LeaseLifecycle::Terminating;
-            if let Some(process) = lease.runner.as_ref() {
-                process.terminate_tree_and_wait(10_000)?;
-            }
-            lease.runner.take();
-            lease.lifecycle = LeaseLifecycle::Exited;
-            Ok(())
-        });
+        let _ = self.with_lease_mut(session_id, end_runner);
     }
+
+    /// Whether a process other than the runner's own
+    /// (`WindowsLease::runner_processes`) runs in the session's Job. Processes
+    /// that are still exiting get up to `settle` to finish; the Job is listed
+    /// again after each one exits, in case it started another.
+    fn workload_processes_remain(
+        lease: &WindowsLease,
+        settle: Duration,
+    ) -> Result<bool, SandboxError> {
+        let runner = lease
+            .runner
+            .as_ref()
+            .ok_or_else(|| backend_error(ErrorStage::Terminate, "runner process is missing"))?;
+        let until = Instant::now() + settle;
+        loop {
+            let members = runner.job_members()?;
+            let Some(member) = members
+                .iter()
+                .find(|member| !lease.runner_processes.contains(&member.identity()))
+            else {
+                return Ok(false);
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !member.wait_exit(left) {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Ends the session's current workload when it ran past its deadline and
+    /// returns the end to report, a timeout; `None` while it may still run.
+    ///
+    /// The runner enforces the same timeout and reports it, so the broker
+    /// acts only after [`WORKLOAD_END_GRACE`] more, and then only while a
+    /// process of the workload still runs: once they are all gone the end is
+    /// on its way, perhaps behind output the client has not read yet, and
+    /// gets one more grace before the session is ended regardless.
+    fn enforce_workload_deadline(
+        &self,
+        session_id: SessionId,
+        lease: &mut WindowsLease,
+    ) -> Result<Option<IpcFrame>, SandboxError> {
+        let Some(deadline) = lease.workload_deadline else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        // A session that is not ready is being ended by whoever changed that.
+        if now < deadline || lease.lifecycle != LeaseLifecycle::Ready {
+            return Ok(None);
+        }
+        let overdue = deadline
+            .checked_add(WORKLOAD_END_GRACE)
+            .is_none_or(|last| now >= last);
+        if !overdue
+            && matches!(
+                Self::workload_processes_remain(lease, Duration::ZERO),
+                Ok(false)
+            )
+        {
+            return Ok(None);
+        }
+        eprintln!(
+            "sandbox-broker: a workload of session {session_id} ran past its timeout without the runner ending it; ending the session"
+        );
+        self.end_workload_in_broker(session_id, lease)?;
+        // The same API as the runner's own timeout, so a client reports a
+        // timeout rather than a failure.
+        Ok(Some(broker_end(
+            lease,
+            session_id,
+            crate::host_client::WORKLOAD_TIMEOUT_API,
+            "workload exceeded its timeout; the session was ended",
+        )))
+    }
+
+    /// Ends the session's workload, and with it the session, from the broker:
+    /// kills everything in the session's Job, runner included, and waits for
+    /// it, so the session is never used again. Then nothing writes any more,
+    /// and the denied objects the workload left are moved away, as after an
+    /// end the runner reports. If the Job does not empty, the session keeps
+    /// its runner and placeholders, and cleanup tries again.
+    fn end_workload_in_broker(
+        &self,
+        session_id: SessionId,
+        lease: &mut WindowsLease,
+    ) -> Result<(), SandboxError> {
+        lease.workload_deadline = None;
+        lease.pending_event = None;
+        end_runner(lease)?;
+        if let (Some(policy), Some(start)) =
+            (&lease.deny_write_policy, &lease.deny_write_materialization)
+        {
+            self.quarantine_new_deny_write(session_id, policy, start, &lease.deny_write_identities);
+        }
+        Ok(())
+    }
+
+    /// What follows a workload's end before the client sees it: releasing
+    /// the placeholders, and recording a session the broker ended.
+    fn after_workload_end(&self, session_id: SessionId, session_ended: bool) {
+        if let Err(error) = crate::phase_timing::measure("workload.release_sentinels", || {
+            self.release_idle_sentinels(session_id)
+        }) {
+            eprintln!(
+                "sandbox-broker: releasing placeholders after a workload of session {session_id} failed: {}",
+                error.message
+            );
+        }
+        if session_ended {
+            let _ = self.persist_recovery(session_id);
+        }
+    }
+
+    /// The broker's backstop for a workload whose events nobody reads: a
+    /// client that stopped polling would otherwise leave it running past its
+    /// deadline. Run from the health check, so it never waits for a session
+    /// that is busy; that session is checked on the next round, and a read
+    /// checks the deadline too. The end is left for the client's next read.
+    fn enforce_workload_deadlines(&self) {
+        let Ok(leases) = self.leases.lock() else {
+            return;
+        };
+        let cells = leases
+            .iter()
+            .map(|(id, cell)| (*id, Arc::clone(cell)))
+            .collect::<Vec<_>>();
+        drop(leases);
+        let now = Instant::now();
+        for (session_id, cell) in cells {
+            let Ok(mut lease) = cell.try_lock() else {
+                continue;
+            };
+            if !lease
+                .workload_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                continue;
+            }
+            let ended = match self.enforce_workload_deadline(session_id, &mut lease) {
+                Ok(Some(frame)) => {
+                    lease.pending_event = Some(frame);
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    eprintln!(
+                        "sandbox-broker: ending session {session_id} past its deadline failed: {}",
+                        error.message
+                    );
+                    drop(lease);
+                    let _ = self.persist_recovery(session_id);
+                    continue;
+                }
+            };
+            drop(lease);
+            if ended {
+                self.after_workload_end(session_id, true);
+            }
+        }
+    }
+}
+
+/// Kills everything in the session's Job, the runner included, and waits for
+/// it. On failure the runner, and with it the Job, stays in the lease.
+fn end_runner(lease: &mut WindowsLease) -> Result<(), SandboxError> {
+    lease.pipe.take();
+    lease.lifecycle = LeaseLifecycle::Terminating;
+    if let Some(process) = lease.runner.as_ref() {
+        process.terminate_tree_and_wait(10_000)?;
+    }
+    lease.runner.take();
+    lease.lifecycle = LeaseLifecycle::Exited;
+    Ok(())
+}
+
+/// The end of a workload the broker ended itself, reported in the runner's
+/// place. The session has no running workload afterwards.
+fn broker_end(
+    lease: &mut WindowsLease,
+    session_id: SessionId,
+    api: &'static str,
+    message: &'static str,
+) -> IpcFrame {
+    let sequence = lease
+        .event_validator
+        .as_mut()
+        .map_or(0, IpcEventValidator::abandon_workload);
+    IpcFrame::new(
+        sequence,
+        session_id,
+        IpcMessage::Error(SandboxError::new(ErrorStage::Terminate, api, message)),
+    )
 }
 
 fn validate_spawn_request(
@@ -2620,7 +2928,7 @@ impl WindowsCoordinatorBackend {
             owned.deny_write_policy.take(),
             owned.deny_write_materialization.as_ref(),
         ) {
-            self.quarantine_new_deny_write(id, &policy, start, &owned.deny_sentinels);
+            self.quarantine_new_deny_write(id, &policy, start, &owned.deny_write_identities);
         }
         // Stop the dynamic ACL worker before restoring descriptors and
         // deleting the session's profile. The worker owns no authority after
@@ -2868,10 +3176,17 @@ fn join_output(frame: &mut IpcFrame, next: IpcFrame) -> Result<(), IpcFrame> {
 
 /// How often `wait_event` peeks at a runner pipe while waiting.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(5);
-/// How often `wait_event` peeks during the first [`EVENT_POLL_FAST_FOR`] of
-/// a wait.
+/// How often `wait_event` peeks within [`EVENT_POLL_FAST_FOR`] of the
+/// session's last activity.
 const EVENT_POLL_FAST_INTERVAL: Duration = Duration::from_millis(1);
 const EVENT_POLL_FAST_FOR: Duration = Duration::from_millis(250);
+/// How long past its timeout a workload may run before the broker ends it,
+/// for the runner to end it and report that first.
+const WORKLOAD_END_GRACE: Duration = Duration::from_secs(5);
+/// How long the processes still in a session's Job when the runner reports
+/// an end may take to finish exiting, such as a ConPTY host that was just
+/// told to stop.
+const WORKLOAD_END_SETTLE: Duration = Duration::from_secs(1);
 
 fn lock_lease(cell: &LeaseCell) -> Result<std::sync::MutexGuard<'_, WindowsLease>, SandboxError> {
     cell.lock()

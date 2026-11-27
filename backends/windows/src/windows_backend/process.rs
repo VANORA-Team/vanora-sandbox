@@ -9,7 +9,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -17,7 +17,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::app_container::{AppContainerIdentity, AppContainerProcessSpec};
 use super::handles::{OwnedHandle, empty_handle};
-use super::token::parse_broker_sid;
+use super::job::JobMember;
+use super::token::{SystemOnlySecurity, parse_broker_sid};
 use super::{ConPty, ConPtyStreams, JobLimits, JobObject, RestrictedToken, wide, win32_error};
 use crate::error::{ErrorStage, SandboxError};
 
@@ -64,9 +65,26 @@ fn suppress_child_error_dialogs() {
     }
 }
 
+/// What a process is started as, beyond its spec.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Plain,
+    /// The broker's runner: its process and primary thread get a descriptor
+    /// that grants SYSTEM alone, and it has no console. The runner shares its
+    /// account, logon and session SIDs with its workloads, so a descriptor
+    /// from its token's default DACL would let a workload open the runner,
+    /// write its memory or duplicate its handle to the broker. The runner's
+    /// own pseudo-handles keep full access whatever the descriptor says.
+    /// Without a console no console host runs beside the runner in the
+    /// session's Job, and no console set-up depends on the runner's default
+    /// DACL, which grants nearly nothing; a workload still gets a console of
+    /// its own (`CREATE_NO_WINDOW`) or a ConPTY.
+    Runner,
+}
+
 impl SpawnedProcess {
     pub fn spawn(token: &RestrictedToken, spec: &ProcessSpec) -> Result<Self, SandboxError> {
-        Self::spawn_impl(Some(token.raw()), spec, false, None)
+        Self::spawn_impl(Some(token.raw()), spec, false, None, Launch::Plain)
     }
 
     pub fn spawn_app_container(
@@ -80,14 +98,47 @@ impl SpawnedProcess {
                 "package identity is mandatory for this token source",
             ));
         }
-        Self::spawn_impl(Some(token.raw()), spec, false, token.profile_context())
+        Self::spawn_impl(
+            Some(token.raw()),
+            spec,
+            false,
+            token.profile_context(),
+            Launch::Plain,
+        )
     }
 
     pub fn spawn_suspended(
         token: &RestrictedToken,
         spec: &ProcessSpec,
     ) -> Result<Self, SandboxError> {
-        Self::spawn_impl(Some(token.raw()), spec, true, None)
+        Self::spawn_impl(Some(token.raw()), spec, true, None, Launch::Plain)
+    }
+    /// Starts the broker's runner suspended; see [`Launch::Runner`].
+    pub(crate) fn spawn_runner_suspended(
+        token: &RestrictedToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_impl(Some(token.raw()), spec, true, None, Launch::Runner)
+    }
+    /// Starts an AppContainer runner suspended; see [`Launch::Runner`].
+    pub(crate) fn spawn_app_container_runner_suspended(
+        token: &super::AppContainerToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        if spec.app_container.is_none() {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "AppContainer launch",
+                "package identity is mandatory",
+            ));
+        }
+        Self::spawn_impl(
+            Some(token.raw()),
+            spec,
+            true,
+            token.profile_context(),
+            Launch::Runner,
+        )
     }
     pub fn spawn_app_container_suspended(
         token: &super::AppContainerToken,
@@ -100,7 +151,13 @@ impl SpawnedProcess {
                 "package identity is mandatory",
             ));
         }
-        Self::spawn_impl(Some(token.raw()), spec, true, token.profile_context())
+        Self::spawn_impl(
+            Some(token.raw()),
+            spec,
+            true,
+            token.profile_context(),
+            Launch::Plain,
+        )
     }
     pub fn resume(&mut self) -> Result<(), SandboxError> {
         let thread = self.primary_thread.take().ok_or_else(|| {
@@ -131,6 +188,33 @@ impl SpawnedProcess {
             .with_win32_error(258));
         }
         Ok(())
+    }
+
+    /// Starts a workload of the runner with `token`, made by
+    /// [`RestrictedToken::for_workload`] from the runner's own token.
+    ///
+    /// Everything is created while impersonating `token`, so what the runner
+    /// makes for the workload (its pipes, ConPTY and Job) gets the workload's
+    /// default DACL rather than the runner's, which grants nearly nothing:
+    /// creating a pipe opens its second end, which the runner could not do
+    /// under its own default DACL, and neither could the ConPTY's own pipe.
+    /// The workload already holds its ends of those objects. A process the
+    /// runner starts (the ConPTY host) takes its descriptor from the runner's
+    /// primary token, impersonation or not.
+    pub fn spawn_workload(
+        token: &RestrictedToken,
+        spec: &ProcessSpec,
+    ) -> Result<Self, SandboxError> {
+        if spec.app_container.is_some() {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "CreateProcessAsUserW(workload)",
+                "a restricted workload token cannot start an AppContainer process",
+            ));
+        }
+        super::impersonation::run_as(token.raw(), || {
+            Self::spawn_impl(Some(token.raw()), spec, false, None, Launch::Plain)
+        })
     }
 
     /// Only for a child of the already restricted runner. CreateProcessW inherits
@@ -167,7 +251,7 @@ impl SpawnedProcess {
             }
             spec.app_container = Some(inherited);
         }
-        Self::spawn_impl(None, &spec, suspended, None)
+        Self::spawn_impl(None, &spec, suspended, None, Launch::Plain)
     }
 
     fn spawn_impl(
@@ -175,6 +259,7 @@ impl SpawnedProcess {
         spec: &ProcessSpec,
         suspended: bool,
         profile_context: Option<HANDLE>,
+        launch: Launch,
     ) -> Result<Self, SandboxError> {
         validate_spec(spec)?;
         // A child given `station\desktop` is placed by name. Only a child that
@@ -282,9 +367,21 @@ impl SpawnedProcess {
         };
         let mut flags =
             CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
-        if !spec.tty {
+        if launch == Launch::Runner {
+            flags |= DETACHED_PROCESS;
+        } else if !spec.tty {
             flags |= CREATE_NO_WINDOW;
         }
+        // The descriptor must outlive the create call. Null keeps the default
+        // descriptor, which comes from the new process's token.
+        let object_security = match launch {
+            Launch::Runner => Some(SystemOnlySecurity::new()?),
+            Launch::Plain => None,
+        };
+        let object_attributes = object_security.as_ref().map(SystemOnlySecurity::attributes);
+        let object_attributes = object_attributes.as_ref().map_or(null(), |attributes| {
+            attributes as *const SECURITY_ATTRIBUTES
+        });
         let inherit = i32::from(!spec.tty);
         let mut create = || {
             let ok = unsafe {
@@ -293,8 +390,8 @@ impl SpawnedProcess {
                         token,
                         application.as_ptr(),
                         command.as_mut_ptr(),
-                        null(),
-                        null(),
+                        object_attributes,
+                        object_attributes,
                         inherit,
                         flags,
                         environment.as_ptr().cast(),
@@ -305,8 +402,8 @@ impl SpawnedProcess {
                     None => CreateProcessW(
                         application.as_ptr(),
                         command.as_mut_ptr(),
-                        null(),
-                        null(),
+                        object_attributes,
+                        object_attributes,
                         inherit,
                         flags,
                         environment.as_ptr().cast(),
@@ -386,6 +483,11 @@ impl SpawnedProcess {
 
     pub fn creation_time_100ns(&self) -> Result<u64, SandboxError> {
         process_creation_time(self.process.raw())
+    }
+
+    /// The processes still running in this process's Job, itself included.
+    pub(crate) fn job_members(&self) -> Result<Vec<JobMember>, SandboxError> {
+        self.job.live_members()
     }
 
     pub fn process_id(&self) -> u32 {

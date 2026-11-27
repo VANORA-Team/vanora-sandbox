@@ -183,7 +183,7 @@ impl FakeBroker {
                         broker.busy.lock().unwrap().remove(&session_id);
                         ControlReply::Accepted
                     }
-                    ControlMessage::ReadEvent { session_id } => {
+                    ControlMessage::ReadEvent { session_id, .. } => {
                         let mut busy = broker.busy.lock().unwrap();
                         match busy.get(&session_id).copied() {
                             Some(terminated)

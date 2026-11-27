@@ -2,13 +2,14 @@
 //! readers use bounded queues and terminal events follow process/output cleanup.
 
 #[cfg(windows)]
-pub use windows::run;
+pub use windows::{WorkloadLauncher, run};
 
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -19,12 +20,65 @@ mod windows {
     use crate::error::{ErrorStage, SandboxError};
     use crate::ipc::{IpcFrame, IpcMessage};
     use crate::windows_backend::{
-        JobLimits, NamedPipeClient, OwnedHandle, ProcessSpec, SpawnedProcess,
+        JobLimits, NamedPipeClient, OwnedHandle, ProcessSpec, RestrictedToken, SpawnedProcess,
     };
+
+    /// How the runner starts its workloads.
+    pub enum WorkloadLauncher {
+        /// Each workload gets a token of its own, a restricted copy of the
+        /// runner's ([`RestrictedToken::for_workload`]), whose default DACL
+        /// grants the workload's objects to the session. The runner's own
+        /// token grants its objects to SYSTEM only, so the workload cannot
+        /// open the runner. The broker starts every restricted runner so and
+        /// passes the session's own restricting SID as `--session-sid`.
+        Restricted { session_sid: String },
+        /// The workload inherits the runner's token: for a runner in an
+        /// AppContainer, whose token a restricted copy cannot replace, and a
+        /// runner started without `--session-sid` outside the broker, as the
+        /// runner tests do. Such a workload can open its runner.
+        Inherited,
+    }
+
+    impl WorkloadLauncher {
+        /// The launcher for this runner. With a session SID, a workload token
+        /// is made once now, so a runner that could not start its workloads
+        /// fails its handshake instead of its first command.
+        pub fn for_runner(session_sid: Option<String>) -> Result<Self, SandboxError> {
+            let Some(session_sid) = session_sid else {
+                return Ok(Self::Inherited);
+            };
+            RestrictedToken::for_workload(&session_sid)?;
+            Ok(Self::Restricted { session_sid })
+        }
+
+        fn spawn(&self, spec: &ProcessSpec) -> Result<SpawnedProcess, SandboxError> {
+            match self {
+                // A fresh token per workload: Windows may make the token
+                // object the workload's own primary token, whose default DACL
+                // the workload may change (Git Bash does), and the next
+                // workload must not inherit that change.
+                Self::Restricted { session_sid } => SpawnedProcess::spawn_workload(
+                    &RestrictedToken::for_workload(session_sid)?,
+                    spec,
+                ),
+                Self::Inherited => SpawnedProcess::spawn_current(spec),
+            }
+        }
+    }
+
+    /// How many stdin bytes the runner holds for a workload that has not read
+    /// them yet before it waits for the workload to read some.
+    const STDIN_BUFFER_LIMIT: usize = 16 * 1024 * 1024;
+    /// How long the runner waits, once it holds [`STDIN_BUFFER_LIMIT`], for
+    /// the workload to read stdin before it fails the workload. Shorter than
+    /// the broker's 30 s limit for writing a frame to the runner, so this
+    /// error is what the client sees.
+    const STDIN_WAIT: Duration = Duration::from_secs(20);
 
     pub fn run(
         client: NamedPipeClient,
         session_id: Uuid,
+        launcher: WorkloadLauncher,
         max_output_bytes: u64,
         timeout_ms: u64,
     ) -> Result<(), SandboxError> {
@@ -47,7 +101,15 @@ mod windows {
                 }
             }
         });
-        let result = run_loop(&client, session_id, max_output_bytes, timeout_ms, &tx, &rx);
+        let result = run_loop(
+            &client,
+            session_id,
+            &launcher,
+            max_output_bytes,
+            timeout_ms,
+            &tx,
+            &rx,
+        );
         // Drain/cancel the outstanding OVERLAPPED before releasing its buffer.
         client.cancel_io();
         result
@@ -56,6 +118,7 @@ mod windows {
     fn run_loop(
         client: &NamedPipeClient,
         session_id: Uuid,
+        launcher: &WorkloadLauncher,
         max_output_bytes: u64,
         timeout_ms: u64,
         tx: &mpsc::SyncSender<Event>,
@@ -83,7 +146,13 @@ mod windows {
                                     "concurrent Spawn is forbidden",
                                 ));
                             }
-                            match Workload::start(request, session_id, timeout_ms, tx.clone()) {
+                            match Workload::start(
+                                request,
+                                session_id,
+                                launcher,
+                                timeout_ms,
+                                tx.clone(),
+                            ) {
                                 Ok(workload) => {
                                     // Readers may enqueue data immediately, but this is always the first event.
                                     send(
@@ -104,6 +173,16 @@ mod windows {
                                 )?,
                             }
                         }
+                        // Input, resizing and termination for a workload that
+                        // already ended: the client sends them without waiting
+                        // for the end, so they can arrive just after it, as the
+                        // empty input every command gets does after a command
+                        // that exits at once. They address nothing now.
+                        IpcMessage::Stdin(_)
+                        | IpcMessage::CloseStdin
+                        | IpcMessage::Resize { .. }
+                        | IpcMessage::Terminate { .. }
+                            if active.is_none() => {}
                         message => {
                             let workload = active.as_mut().ok_or_else(|| {
                                 runtime_error(ErrorStage::Ipc, "control without active workload")
@@ -180,8 +259,11 @@ mod windows {
                             workload.stop_input();
                         }
                     } else if workload.started.elapsed() >= workload.timeout {
-                        workload.fail(runtime_error(
+                        // The API names the timeout, so a client tells it
+                        // from a failure without knowing the policy's limit.
+                        workload.fail(SandboxError::new(
                             ErrorStage::Terminate,
+                            crate::host_client::WORKLOAD_TIMEOUT_API,
                             "workload exceeded its timeout",
                         ))?;
                     }
@@ -225,7 +307,8 @@ mod windows {
 
     struct Workload {
         process: SpawnedProcess,
-        input: Option<mpsc::SyncSender<Vec<u8>>>,
+        input: Option<mpsc::Sender<Vec<u8>>>,
+        input_state: Arc<InputState>,
         input_thread: thread::JoinHandle<()>,
         started: Instant,
         /// The request's timeout, capped by the session policy's.
@@ -238,10 +321,20 @@ mod windows {
         console_closed: bool,
     }
 
+    /// What the main loop knows of the stdin the input thread writes.
+    struct InputState {
+        /// Bytes queued for the workload that it has not read yet.
+        queued: AtomicUsize,
+        /// Cleared when the input thread stops, because stdin was closed or
+        /// the workload closed its end.
+        open: AtomicBool,
+    }
+
     impl Workload {
         fn start(
             request: SpawnRequest,
             session_id: Uuid,
+            launcher: &WorkloadLauncher,
             session_timeout_ms: u64,
             tx: mpsc::SyncSender<Event>,
         ) -> Result<Self, SandboxError> {
@@ -257,7 +350,7 @@ mod windows {
                     .timeout_ms
                     .map_or(session_timeout_ms, |value| value.min(session_timeout_ms)),
             );
-            let mut process = SpawnedProcess::spawn_current(&ProcessSpec {
+            let mut process = launcher.spawn(&ProcessSpec {
                 application_path: request.argv[0].clone(),
                 argv: request.argv,
                 current_directory: request.cwd,
@@ -285,24 +378,38 @@ mod windows {
             if let Some(stderr) = stderr {
                 spawn_output(stderr, false, tx.clone());
             }
-            let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            // The queue is not bounded by a count of writes: the broker has
+            // accepted every write it passes on, so refusing one here would
+            // kill a command whose client did nothing wrong. Its size is
+            // bounded in bytes instead (`Workload::wait_for_input_room`).
+            let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+            let input_state = Arc::new(InputState {
+                queued: AtomicUsize::new(0),
+                open: AtomicBool::new(true),
+            });
+            let thread_state = Arc::clone(&input_state);
             let input_thread = thread::spawn(move || {
                 let mut file = into_file(input);
                 for bytes in input_rx {
-                    if let Err(error) = file.write_all(&bytes) {
-                        // A workload may legitimately close stdin before its parent does.
+                    let written = file.write_all(&bytes);
+                    thread_state.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+                    if let Err(error) = written {
+                        // A workload may legitimately close stdin before its
+                        // parent does; what is still queued is dropped.
                         if !matches!(error.raw_os_error(), Some(109 | 232 | 995)) {
                             let _ = tx.send(Event::IoError(io_error(error)));
                         }
                         break;
                     }
                 }
+                thread_state.open.store(false, Ordering::Release);
                 drop(file); // CloseStdin really closes the host writer, including ConPTY.
                 let _ = tx.send(Event::InputClosed);
             });
             Ok(Self {
                 process,
                 input: Some(input_tx),
+                input_state,
                 input_thread,
                 started: Instant::now(),
                 timeout,
@@ -317,14 +424,23 @@ mod windows {
 
         fn control(&mut self, message: IpcMessage) -> Result<(), SandboxError> {
             match message {
-                IpcMessage::Stdin(bytes) => self
-                    .input
-                    .as_ref()
-                    .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdin is closed"))?
-                    .try_send(bytes)
-                    .map_err(|_| {
-                        runtime_error(ErrorStage::StdioCreate, "stdin queue is full or closed")
-                    }),
+                IpcMessage::Stdin(bytes) => {
+                    // Input after stdin is gone is dropped, not an error: the
+                    // workload may close its stdin, exit or fail before the
+                    // client, which does not wait for it, stops writing.
+                    let Some(input) = &self.input else {
+                        return Ok(());
+                    };
+                    self.wait_for_input_room()?;
+                    let length = bytes.len();
+                    self.input_state.queued.fetch_add(length, Ordering::AcqRel);
+                    // A send fails only when the input thread stopped, after
+                    // the workload closed its stdin.
+                    if input.send(bytes).is_err() {
+                        self.input_state.queued.fetch_sub(length, Ordering::AcqRel);
+                    }
+                    Ok(())
+                }
                 IpcMessage::CloseStdin => {
                     self.input = None;
                     Ok(())
@@ -336,6 +452,29 @@ mod windows {
                     "unsupported runner control message",
                 )),
             }
+        }
+
+        /// Waits, up to [`STDIN_WAIT`], until the workload has read enough of
+        /// its stdin that the runner holds less than [`STDIN_BUFFER_LIMIT`].
+        ///
+        /// The wait holds up this loop, and with it the workload's output, so
+        /// it comes only after the workload is far behind: a filter that reads
+        /// only as fast as its output is read stays under the limit as long
+        /// as the client reads output while it writes input.
+        fn wait_for_input_room(&self) -> Result<(), SandboxError> {
+            let deadline = Instant::now() + STDIN_WAIT;
+            while self.input_state.queued.load(Ordering::Acquire) >= STDIN_BUFFER_LIMIT
+                && self.input_state.open.load(Ordering::Acquire)
+            {
+                if Instant::now() >= deadline {
+                    return Err(runtime_error(
+                        ErrorStage::StdioCreate,
+                        "workload did not read its stdin",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
         }
 
         fn fail(&mut self, error: SandboxError) -> Result<(), SandboxError> {

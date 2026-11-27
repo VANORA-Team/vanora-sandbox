@@ -210,7 +210,10 @@ fn a_long_lived_connection_is_not_cut_off_after_many_requests() {
     let session_id = Uuid::new_v4();
     for _ in 0..6_000 {
         assert_eq!(
-            client.request(ControlMessage::ReadEvent { session_id }),
+            client.request(ControlMessage::ReadEvent {
+                session_id,
+                hex_output: false,
+            }),
             ControlReply::NoEvent
         );
     }

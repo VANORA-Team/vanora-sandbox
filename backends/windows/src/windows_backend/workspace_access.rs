@@ -18,9 +18,11 @@ use windows_sys::Win32::Security::{
     LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 
 use windows_sys::Win32::UI::Shell::GetProfilesDirectoryW;
@@ -130,7 +132,7 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
     let raw = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
-            READ_CONTROL,
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null(),
             OPEN_EXISTING,
@@ -139,6 +141,30 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
         )
     };
     let folder = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(workspace candidate)")? };
+    // The real-path check in `caller_refusal` ran on a handle of its own, and
+    // the folder can have been swapped for a junction since. This handle is
+    // the junction itself in that case, whose permissions are the caller's,
+    // so the answer below must be about the object the path names: a folder,
+    // reached through no junction, link or mount point. The broker binds its
+    // later writes the same way (see `BoundObject` in acl.rs), so a swap
+    // after this check makes the grant fail instead of landing elsewhere.
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(folder.raw(), &mut information) } == 0 {
+        return Err(win32_error(
+            ErrorStage::PolicyAuthorize,
+            "GetFileInformationByHandle(workspace candidate)",
+        ));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || !super::trusted_file::is_final_path(folder.raw(), path)?
+    {
+        return Err(SandboxError::new(
+            ErrorStage::PolicyAuthorize,
+            "CreateFileW(workspace candidate)",
+            "the folder changed while it was checked, or a folder on its path is a junction or link",
+        ));
+    }
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     let code = unsafe {
         GetSecurityInfo(

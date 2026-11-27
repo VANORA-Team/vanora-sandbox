@@ -57,9 +57,15 @@ impl LauncherKind {
                     .map(|value| literal(value))
                     .collect::<Vec<_>>()
                     .join(",");
+                // UTF-8 output first, as for every PowerShell script the
+                // sandbox runs (see `POWERSHELL_UTF8_PREFIX`): the resolved
+                // command's output passes through this PowerShell, which
+                // would otherwise re-encode it in the console's code page.
                 let script = format!(
-                    "$ErrorActionPreference='Stop';$sandboxArgv=@({0});$resolved=Get-Command -Name ('{1}.cmd') -All -ErrorAction SilentlyContinue | Select-Object -First 1;if($null -eq $resolved){{$resolved=Get-Command -Name '{1}' -All -ErrorAction Stop | Where-Object {{[IO.Path]::GetExtension($_.Source) -in @('.exe','.com','.bat')}} | Select-Object -First 1}};if($null -eq $resolved){{throw 'no native command found'}};$extension=[IO.Path]::GetExtension($resolved.Source);if($extension -in @('.cmd','.bat')){{& $env:ComSpec /d /s /c $resolved.Source @sandboxArgv}}else{{& $resolved.Source @sandboxArgv}};if($null -eq $LASTEXITCODE){{exit 0}};exit $LASTEXITCODE",
-                    arguments, name,
+                    "{prefix}$ErrorActionPreference='Stop';$sandboxArgv=@({0});$resolved=Get-Command -Name ('{1}.cmd') -All -ErrorAction SilentlyContinue | Select-Object -First 1;if($null -eq $resolved){{$resolved=Get-Command -Name '{1}' -All -ErrorAction Stop | Where-Object {{[IO.Path]::GetExtension($_.Source) -in @('.exe','.com','.bat')}} | Select-Object -First 1}};if($null -eq $resolved){{throw 'no native command found'}};$extension=[IO.Path]::GetExtension($resolved.Source);if($extension -in @('.cmd','.bat')){{& $env:ComSpec /d /s /c $resolved.Source @sandboxArgv}}else{{& $resolved.Source @sandboxArgv}};if($null -eq $LASTEXITCODE){{exit 0}};exit $LASTEXITCODE",
+                    arguments,
+                    name,
+                    prefix = crate::command::POWERSHELL_UTF8_PREFIX,
                 );
                 let bytes = script
                     .encode_utf16()

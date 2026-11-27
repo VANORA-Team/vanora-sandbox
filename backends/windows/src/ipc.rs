@@ -106,6 +106,18 @@ impl IpcEventValidator {
     pub fn output_bytes(&self) -> u64 {
         self.output_bytes
     }
+
+    /// Ends the current workload without an end from the runner, when the
+    /// broker ended it itself: the session no longer has a running workload,
+    /// and the runner may send nothing more. Returns a sequence number past
+    /// every accepted one, for the end the broker reports in the runner's
+    /// place.
+    pub fn abandon_workload(&mut self) -> u64 {
+        self.terminal = true;
+        self.workload_active = false;
+        self.last_sequence = self.last_sequence.saturating_add(1);
+        self.last_sequence
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +133,12 @@ pub enum IpcMessage {
     },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    /// `Stdout` as it travels between peers that both read it: the bytes in
+    /// hex, half the size of a JSON array of numbers and far quicker to
+    /// read. Never kept in memory: [`IpcMessage::from_wire`] turns it back.
+    StdoutHex(String),
+    /// `Stderr` in hex, as [`IpcMessage::StdoutHex`].
+    StderrHex(String),
     Stdin(Vec<u8>),
     CloseStdin,
     Resize {
@@ -196,9 +214,21 @@ impl IpcFrame {
 
     /// Encode a frame as a little-endian length-prefixed JSON record.  The
     /// length prefix is bounded before allocation by the decoder.
+    ///
+    /// Frames on the runner pipe carry output in hex ([`IpcMessage::to_wire`]):
+    /// the runner and the broker are always the same build, since the broker
+    /// checks the runner's image hash.
     pub fn encode(&self) -> Result<Vec<u8>, SandboxError> {
-        let payload = serde_json::to_vec(self)
-            .map_err(|error| ipc_error(format!("failed to encode frame: {error}")))?;
+        let payload = match self.message.to_wire() {
+            Some(message) => serde_json::to_vec(&IpcFrame {
+                version: self.version,
+                sequence: self.sequence,
+                session_id: self.session_id,
+                message,
+            }),
+            None => serde_json::to_vec(self),
+        }
+        .map_err(|error| ipc_error(format!("failed to encode frame: {error}")))?;
         if payload.len() > MAX_FRAME_LEN {
             return Err(ipc_error("frame exceeds maximum length"));
         }
@@ -221,8 +251,9 @@ impl IpcFrame {
         if encoded.len() != 4 + length {
             return Err(ipc_error("frame length does not match payload"));
         }
-        let frame: Self = serde_json::from_slice(&encoded[4..])
+        let mut frame: Self = serde_json::from_slice(&encoded[4..])
             .map_err(|error| ipc_error(format!("invalid frame payload: {error}")))?;
+        frame.message = frame.message.from_wire()?;
         if frame.version != PROTOCOL_VERSION {
             return Err(ipc_error(format!(
                 "unsupported protocol version {}",
@@ -231,6 +262,56 @@ impl IpcFrame {
         }
         Ok(frame)
     }
+}
+
+impl IpcMessage {
+    /// This message with its output in hex, for a peer that reads it; `None`
+    /// for a message without output, which travels as it is.
+    pub fn to_wire(&self) -> Option<Self> {
+        match self {
+            Self::Stdout(bytes) => Some(Self::StdoutHex(encode_hex(bytes))),
+            Self::Stderr(bytes) => Some(Self::StderrHex(encode_hex(bytes))),
+            _ => None,
+        }
+    }
+
+    /// The message as it is kept in memory: output that travelled in hex
+    /// becomes bytes again.
+    pub fn from_wire(self) -> Result<Self, SandboxError> {
+        match self {
+            Self::StdoutHex(text) => decode_hex(&text).map(Self::Stdout),
+            Self::StderrHex(text) => decode_hex(&text).map(Self::Stderr),
+            other => Ok(other),
+        }
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, SandboxError> {
+    fn nibble(digit: u8) -> Result<u8, SandboxError> {
+        match digit {
+            b'0'..=b'9' => Ok(digit - b'0'),
+            b'a'..=b'f' => Ok(digit - b'a' + 10),
+            _ => Err(ipc_error("output is not lowercase hex")),
+        }
+    }
+    let digits = text.as_bytes();
+    if digits.len() % 2 != 0 {
+        return Err(ipc_error("output hex has an odd length"));
+    }
+    digits
+        .chunks_exact(2)
+        .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect()
 }
 
 fn ipc_error(message: impl Into<String>) -> SandboxError {
@@ -246,6 +327,13 @@ pub fn validate_spawn_ready(
     }
     if frame.session_id != expectation.session_id {
         return Err(ipc_error("runner handshake session id mismatch"));
+    }
+    // A runner that cannot start its workloads says why before it exits;
+    // the caller sees that rather than a closed pipe.
+    if let IpcMessage::Error(error) = &frame.message {
+        let mut error = error.clone();
+        error.message = format!("the sandbox runner could not start: {}", error.message);
+        return Err(error);
     }
     let IpcMessage::SpawnReady { process_id, runner } = &frame.message else {
         return Err(ipc_error("runner handshake must start with SpawnReady"));
@@ -287,6 +375,44 @@ mod tests {
         );
         let encoded = frame.encode().expect("encode");
         assert_eq!(IpcFrame::decode(&encoded).expect("decode"), frame);
+    }
+
+    #[test]
+    fn output_travels_in_hex_and_older_frames_still_decode() {
+        let session = SessionId::new_v4();
+        let bytes = (0..=255).collect::<Vec<u8>>();
+        let frame = IpcFrame::new(1, session, IpcMessage::Stdout(bytes.clone()));
+        let encoded = frame.encode().unwrap();
+        let text = String::from_utf8_lossy(&encoded[4..]).into_owned();
+        assert!(text.contains("stdout_hex"), "{text}");
+        assert!(text.contains("00010203"), "{text}");
+        // In memory the output is bytes again.
+        assert_eq!(IpcFrame::decode(&encoded).unwrap(), frame);
+
+        // A frame of a build from before hex: output as a number array.
+        let payload = serde_json::to_vec(&IpcFrame::new(
+            2,
+            session,
+            IpcMessage::Stderr(vec![104, 105]),
+        ))
+        .unwrap();
+        assert!(String::from_utf8_lossy(&payload).contains("[104,105]"));
+        let mut older = (payload.len() as u32).to_le_bytes().to_vec();
+        older.extend_from_slice(&payload);
+        assert_eq!(
+            IpcFrame::decode(&older).unwrap().message,
+            IpcMessage::Stderr(b"hi".to_vec())
+        );
+
+        // Messages without output travel as they are.
+        assert!(IpcMessage::Exit { code: Some(0) }.to_wire().is_none());
+        // Hex that is not lowercase digits in pairs is refused.
+        for bad in ["0", "zz", "0A"] {
+            assert!(
+                IpcMessage::StdoutHex(bad.into()).from_wire().is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -365,6 +491,27 @@ mod tests {
                 IpcMessage::SpawnStarted { process_id: 77 },
             ))
             .expect("spawn started");
+    }
+
+    #[test]
+    fn an_abandoned_workload_leaves_the_session_idle_and_accepts_nothing_more() {
+        let session = SessionId::new_v4();
+        let mut validator = IpcEventValidator::new(session, 8).expect("validator");
+        validator.begin_workload().expect("begin");
+        validator
+            .accept(&IpcFrame::new(3, session, IpcMessage::Stdout(vec![1])))
+            .expect("output");
+        assert_eq!(validator.abandon_workload(), 4);
+        validator.ensure_idle().expect("no workload is active");
+        assert!(
+            validator
+                .accept(&IpcFrame::new(
+                    5,
+                    session,
+                    IpcMessage::Exit { code: Some(0) }
+                ))
+                .is_err()
+        );
     }
 
     #[test]

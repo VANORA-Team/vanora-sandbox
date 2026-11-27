@@ -13,8 +13,8 @@
 //! [`SandboxHost::connect_with_transport`] directly.
 
 use crate::{
-    BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, LauncherKind, SandboxEvent,
-    SessionId, WorkloadId,
+    BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, ErrorStage, LauncherKind,
+    SandboxEvent, SessionId, WorkloadId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -49,6 +49,12 @@ pub struct SandboxHostConfig {
     pub profile: String,
     pub transport: TransportMode,
     pub broker: BrokerLaunchOptions,
+    /// The workspace root the host serves. Commands keep their private state
+    /// (`CARGO_TARGET_DIR`, `CARGO_HOME`, npm and Python caches, the git
+    /// global config) under it, whatever folder they run in, so a build run
+    /// from a subfolder reuses the same target folder. Without it that state
+    /// goes under each command's cwd.
+    pub workspace: Option<PathBuf>,
 }
 
 impl SandboxHostConfig {
@@ -62,6 +68,7 @@ impl SandboxHostConfig {
             profile: validate_profile(profile.into())?,
             transport: TransportMode::Service { pipe_name },
             broker: BrokerLaunchOptions::default(),
+            workspace: None,
         })
     }
 
@@ -84,6 +91,7 @@ impl SandboxHostConfig {
                 trusted_config,
             },
             broker: BrokerLaunchOptions::default(),
+            workspace: None,
         })
     }
 
@@ -98,9 +106,25 @@ impl SandboxHostConfig {
         validate_text(&workspace.to_string_lossy())?;
         Ok(Self {
             profile: validate_profile(profile.into())?,
-            transport: TransportMode::InProcess { workspace },
+            transport: TransportMode::InProcess {
+                workspace: workspace.clone(),
+            },
             broker: BrokerLaunchOptions::default(),
+            workspace: Some(workspace),
         })
+    }
+
+    /// Sets the workspace root the host serves; see
+    /// [`workspace`](Self::workspace). A broker transport learns it when it
+    /// opens the workspace, after the config was made.
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
+        let workspace = workspace.into();
+        if !workspace.is_absolute() {
+            return Err(HostError::configuration("workspace must be absolute"));
+        }
+        validate_text(&workspace.to_string_lossy())?;
+        self.workspace = Some(workspace);
+        Ok(self)
     }
 }
 
@@ -332,6 +356,8 @@ pub trait HostTransport: Send {
             .map(Some)
     }
     fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError>;
+    /// Writes to the running workload's stdin. [`SandboxHost`] passes at
+    /// most [`STDIN_CHUNK`] bytes per call.
     fn write_stdin(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), HostError>;
     fn close_stdin(&mut self, session_id: SessionId) -> Result<(), HostError>;
     fn resize(&mut self, session_id: SessionId, rows: u16, cols: u16) -> Result<(), HostError>;
@@ -344,6 +370,15 @@ pub trait HostTransport: Send {
 /// session is given up. The Windows runner waits up to 10 s for the process
 /// tree itself; the bridges wait as long.
 const END_WAIT: Duration = Duration::from_secs(20);
+
+/// The most stdin bytes one transport write carries.
+///
+/// The Windows control protocol sends stdin as a JSON array of numbers, up to
+/// four characters a byte, in frames of at most 1 MiB, so a single write of
+/// a few hundred KiB failed. The Windows runner holds at most four writes the
+/// workload has not read yet, so the chunks are as large as a frame allows
+/// rather than small: 192 KiB takes at most 768 KiB of one.
+pub const STDIN_CHUNK: usize = 192 * 1024;
 
 struct HostInner {
     config: SandboxHostConfig,
@@ -364,6 +399,9 @@ struct SessionState {
 #[derive(Debug)]
 struct WorkloadState {
     workload_id: WorkloadId,
+    /// When the backend accepted the spawn, before stdin was written. The
+    /// backend's own timeout starts about then, so a failure it reports for
+    /// that timeout arrives once this timeout has passed as well.
     started: Instant,
     timeout: Option<Duration>,
     /// Its end (`Exited` or `Failed`) was read.
@@ -544,7 +582,11 @@ impl SandboxHost {
                 "tool is not compatible with the selected profile",
             ));
         }
-        let environment = build_environment(&resolved_profile, &options)?;
+        let environment = build_environment(
+            &resolved_profile,
+            &options,
+            inner.config.workspace.as_deref(),
+        )?;
         // A session is reused only with the same policy and network mode: the
         // broker fixes both when it creates the session. Everything else
         // (cwd, environment, timeout) travels with each spawn.
@@ -623,19 +665,23 @@ impl SandboxHost {
                 Ok(Some(workload_id)) => break (session_id, workload_id),
                 Ok(None) => {
                     if new_session {
-                        inner.sessions.insert(
-                            session_id,
-                            SessionState {
-                                policy_hash: resolved_profile.policy_hash.clone(),
-                                network: options.network,
-                                workload: None,
-                            },
-                        );
+                        keep_idle_session(&mut inner, session_id, &resolved_profile, &options);
                     }
                     return Err(HostError::new(
                         HostErrorStage::Terminated,
                         "cancelled before the workload started",
                     ));
+                }
+                // The backend refused the request itself, not the session:
+                // every session of this policy refuses it the same way, so a
+                // new one would cost a session build for the same answer.
+                // Nothing ran, and the session stays, idle, for the next
+                // command.
+                Err(error) if !refusal_may_be_stale(error.stage) => {
+                    if new_session {
+                        keep_idle_session(&mut inner, session_id, &resolved_profile, &options);
+                    }
+                    return Err(error);
                 }
                 // The broker re-checks a reused session before each spawn and
                 // refuses it when something the session relied on changed
@@ -654,12 +700,13 @@ impl SandboxHost {
                 }
             }
         };
+        let started = Instant::now();
         if let Some(stdin) = &options.stdin {
             // The workload is running, so the session's state is unknown
             // after a failure here: release it whether it was new or reused.
-            if let Err(error) = inner
-                .transport
-                .write_stdin(session_id, stdin)
+            if let Err(error) = stdin
+                .chunks(STDIN_CHUNK)
+                .try_for_each(|chunk| inner.transport.write_stdin(session_id, chunk))
                 .and_then(|()| inner.transport.close_stdin(session_id))
             {
                 let _ = inner.transport.terminate(session_id, "stdin failed");
@@ -673,7 +720,7 @@ impl SandboxHost {
                 network: options.network,
                 workload: Some(WorkloadState {
                     workload_id,
-                    started: Instant::now(),
+                    started,
                     timeout: options.timeout,
                     ended: false,
                     ending: None,
@@ -757,6 +804,13 @@ impl fmt::Debug for WorkloadHandle {
 }
 
 impl WorkloadHandle {
+    /// The workload's next event, or [`SandboxEvent::NoEvent`] when none
+    /// arrived during the backend's short wait.
+    ///
+    /// Once the workload's timeout has passed, this ends the workload and
+    /// fails with [`HostErrorStage::Timeout`]; its end still follows. A
+    /// [`SandboxEvent::Failed`] that arrives after the timeout has the stage
+    /// [`ErrorStage::Timeout`], whichever side ended the workload.
     pub fn next_event(&mut self) -> Result<SandboxEvent, HostError> {
         let mut inner = self.host.lock()?;
         let (workload_id, started, timeout, running) = {
@@ -791,7 +845,17 @@ impl WorkloadHandle {
                 ));
             }
         }
-        let event = inner.transport.read_event(self.session_id)?;
+        let mut event = inner.transport.read_event(self.session_id)?;
+        // The backend enforces the same timeout and often ends the workload
+        // first; the Windows runner then reports a failure of its own. A
+        // failure that arrives once the timeout has passed is that timeout,
+        // whichever side noticed, so callers tell it from other failures by
+        // its stage instead of its message.
+        if let SandboxEvent::Failed { error, .. } = &mut event {
+            if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+                error.stage = ErrorStage::Timeout;
+            }
+        }
         if matches!(
             event,
             SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
@@ -826,10 +890,19 @@ impl WorkloadHandle {
         }
     }
 
+    /// Writes `bytes` to the workload's stdin, in writes of at most
+    /// [`STDIN_CHUNK`] bytes. The host is locked for one write at a time, so
+    /// a thread reading events can drain output between them.
     pub fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), HostError> {
-        self.lock_unended()?
-            .transport
-            .write_stdin(self.session_id, bytes)
+        // Writing nothing still fails for a workload that ended.
+        if bytes.is_empty() {
+            return self.lock_unended().map(drop);
+        }
+        bytes.chunks(STDIN_CHUNK).try_for_each(|chunk| {
+            self.lock_unended()?
+                .transport
+                .write_stdin(self.session_id, chunk)
+        })
     }
 
     pub fn close_stdin(&mut self) -> Result<(), HostError> {
@@ -913,7 +986,8 @@ impl Iterator for WorkloadEvents<'_> {
 }
 
 /// Runs one command to completion on an authenticated transport and closes
-/// the host.
+/// the host. Nothing can write to the command's stdin, so a command without
+/// [`RunOptions::stdin`] gets an empty, closed one.
 pub fn run_command_with_transport(
     config: SandboxHostConfig,
     transport: Box<dyn HostTransport>,
@@ -927,8 +1001,11 @@ pub fn run_command_with_transport(
 fn run_command_on_host(
     host: SandboxHost,
     command: &[String],
-    options: RunOptions,
+    mut options: RunOptions,
 ) -> Result<RunResult, HostError> {
+    // A command that reads stdin would otherwise wait for input nobody can
+    // send until its timeout.
+    options.stdin.get_or_insert_with(Vec::new);
     let result = (|| {
         let mut workload = host.run(command, options)?;
         let mut events = Vec::new();
@@ -1005,9 +1082,59 @@ fn cleanup_session(inner: &mut HostInner, session_id: SessionId, error: HostErro
     }
 }
 
+/// Keeps a new session that started nothing, idle, for the next command.
+fn keep_idle_session(
+    inner: &mut HostInner,
+    session_id: SessionId,
+    profile: &ResolvedProfile,
+    options: &RunOptions,
+) {
+    inner.sessions.insert(
+        session_id,
+        SessionState {
+            policy_hash: profile.policy_hash.clone(),
+            network: options.network,
+            workload: None,
+        },
+    );
+}
+
+/// Whether a backend that refused a spawn may have refused the session
+/// rather than the request, so that a new session can run the same request.
+///
+/// The policy's refusals of the request itself fail the same way in every
+/// session: a timeout above its maximum, a cwd outside its read roots, an
+/// environment variable it does not allow. Both backends report them as a
+/// workload that could not start (on Windows, the broker's process-creation
+/// checks), and a host-side check as a policy denial.
+///
+/// The Windows broker reports a session it re-checked and found changed as
+/// `Authorization` ("recreate the session"), a dead runner as `Transport`, a
+/// session that is no longer ready as `Configuration` (its session stage),
+/// and stages it has no other name for as `BrokerUnavailable`. Those may be
+/// stale and are retried once, as is anything unexpected.
+fn refusal_may_be_stale(stage: HostErrorStage) -> bool {
+    match stage {
+        HostErrorStage::PolicyDenied
+        | HostErrorStage::ToolNotFound
+        | HostErrorStage::DependencyUnreadable
+        | HostErrorStage::WorkloadStartFailed
+        | HostErrorStage::Timeout => false,
+        HostErrorStage::Authorization
+        | HostErrorStage::Configuration
+        | HostErrorStage::BrokerUnavailable
+        | HostErrorStage::Transport
+        | HostErrorStage::Protocol
+        | HostErrorStage::Terminated
+        | HostErrorStage::CleanupFailed
+        | HostErrorStage::RecoveryRequired => true,
+    }
+}
+
 fn build_environment(
     profile: &ResolvedProfile,
     options: &RunOptions,
+    workspace: Option<&std::path::Path>,
 ) -> Result<BTreeMap<String, String>, HostError> {
     let policy = EnvironmentPolicy::new(
         profile.allowed_environment.iter().map(String::as_str),
@@ -1029,18 +1156,20 @@ fn build_environment(
         }
     }
     let shell = EnvironmentSnapshot::capture(&policy);
-    let mut private = crate::environment::private_session_paths(&options.cwd);
-    // rustup proxies such as `cargo.exe` only find toolchains through
-    // RUSTUP_HOME. A host may point it at a toolchain root that provisioning
-    // granted read access to; the OS ACL, not this value, decides access.
-    // Without an explicit override the workspace-local home stays in force.
-    if let Some(home) = options
-        .environment
-        .iter()
-        .find_map(|(name, value)| name.eq_ignore_ascii_case("RUSTUP_HOME").then_some(value))
-    {
-        private.insert("RUSTUP_HOME".into(), home.clone());
-    }
+    let mut private = crate::environment::private_session_paths(workspace.unwrap_or(&options.cwd));
+    // A value the caller set for one of these names wins over the default.
+    // The policy's allowlist, checked above, decides which names a caller
+    // may set, and the OS ACL, not the value, decides what a tool can reach:
+    // rustup proxies such as `cargo.exe` find toolchains only through a
+    // RUSTUP_HOME the host points at a granted toolchain root. A value the
+    // tool cannot use, such as a CARGO_HOME it cannot write, then fails in
+    // the tool, where the caller sees it, instead of being replaced silently.
+    private.retain(|name, _| {
+        !options
+            .environment
+            .keys()
+            .any(|given| given.eq_ignore_ascii_case(name))
+    });
     private.extend([
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -1151,9 +1280,15 @@ mod tests {
         release_error: Option<HostError>,
         last_environment: BTreeMap<String, String>,
         last_timeout: Option<Duration>,
-        /// Sessions whose next spawn the broker refuses, as it does a stale one.
-        refuse_spawn_in: BTreeSet<SessionId>,
+        /// Sessions whose next spawn the broker refuses, and the stage it
+        /// refuses with: `Authorization` for a stale session.
+        refuse_spawn_in: BTreeMap<SessionId, HostErrorStage>,
+        /// The next spawn, in any session, is refused with this stage.
+        refuse_next_spawn: Option<HostErrorStage>,
         spawned_in: Vec<SessionId>,
+        /// The length of each stdin write, and how often stdin was closed.
+        stdin_writes: Vec<usize>,
+        stdin_closed: usize,
     }
 
     impl MockTransport {
@@ -1170,8 +1305,11 @@ mod tests {
                 release_error: None,
                 last_environment: BTreeMap::new(),
                 last_timeout: None,
-                refuse_spawn_in: BTreeSet::new(),
+                refuse_spawn_in: BTreeMap::new(),
+                refuse_next_spawn: None,
                 spawned_in: Vec::new(),
+                stdin_writes: Vec::new(),
+                stdin_closed: 0,
             }
         }
     }
@@ -1193,7 +1331,9 @@ mod tests {
                 profile: profile.into(),
                 policy_id: "workspace-policy".into(),
                 policy_hash: "hash".into(),
-                allowed_environment: ["FOO".into()].into_iter().collect(),
+                allowed_environment: ["FOO".into(), "CARGO_TARGET_DIR".into()]
+                    .into_iter()
+                    .collect(),
                 environment_defaults: BTreeMap::new(),
                 runtime_path: vec![PathBuf::from(r"C:\runtime")],
             })
@@ -1245,11 +1385,12 @@ mod tests {
             self.spawns += 1;
             self.last_environment = environment.clone();
             self.last_timeout = timeout;
-            if self.refuse_spawn_in.remove(&session_id) {
-                return Err(HostError::new(
-                    HostErrorStage::Authorization,
-                    "deny-write materialization changed; recreate the session",
-                ));
+            if let Some(stage) = self
+                .refuse_spawn_in
+                .remove(&session_id)
+                .or_else(|| self.refuse_next_spawn.take())
+            {
+                return Err(HostError::new(stage, "the broker refused the spawn"));
             }
             self.spawned_in.push(session_id);
             Ok(WorkloadId::new_v4())
@@ -1259,10 +1400,12 @@ mod tests {
             Ok(self.events.pop_front().unwrap_or(SandboxEvent::NoEvent))
         }
 
-        fn write_stdin(&mut self, _session_id: SessionId, _bytes: &[u8]) -> Result<(), HostError> {
+        fn write_stdin(&mut self, _session_id: SessionId, bytes: &[u8]) -> Result<(), HostError> {
+            self.stdin_writes.push(bytes.len());
             Ok(())
         }
         fn close_stdin(&mut self, _session_id: SessionId) -> Result<(), HostError> {
+            self.stdin_closed += 1;
             Ok(())
         }
         fn resize(
@@ -1372,31 +1515,110 @@ mod tests {
         );
     }
 
-    #[test]
-    fn explicit_rustup_home_replaces_workspace_default_but_cargo_home_does_not() {
-        let profile = ResolvedProfile {
+    fn private_profile() -> ResolvedProfile {
+        ResolvedProfile {
             profile: "workspace".into(),
             policy_id: "workspace-policy".into(),
             policy_hash: "hash".into(),
-            allowed_environment: ["RUSTUP_HOME".into(), "CARGO_HOME".into()]
-                .into_iter()
-                .collect(),
+            allowed_environment: [
+                "RUSTUP_HOME",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_TERMINAL_PROMPT",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             environment_defaults: BTreeMap::new(),
             runtime_path: vec![],
-        };
+        }
+    }
+
+    fn under(root: &str, name: &str) -> String {
+        std::path::Path::new(root)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn an_allowed_caller_value_replaces_the_private_default() {
+        let profile = private_profile();
         let mut options = RunOptions::new(r"C:\workspace");
-        let defaults = build_environment(&profile, &options).unwrap();
-        assert_eq!(defaults["RUSTUP_HOME"], r"C:\workspace\.rustup-home");
+        let defaults = build_environment(&profile, &options, None).unwrap();
+        assert_eq!(
+            defaults["RUSTUP_HOME"],
+            under(r"C:\workspace", ".rustup-home")
+        );
+        assert_eq!(
+            defaults["CARGO_HOME"],
+            under(r"C:\workspace", ".cargo-home")
+        );
         options
             .environment
             .insert("RUSTUP_HOME".into(), r"C:\Users\a\.rustup".into());
         options
             .environment
-            .insert("CARGO_HOME".into(), r"C:\Users\a\.cargo".into());
-        let overridden = build_environment(&profile, &options).unwrap();
+            .insert("cargo_home".into(), r"C:\Users\a\.cargo".into());
+        options
+            .environment
+            .insert("GIT_TERMINAL_PROMPT".into(), "1".into());
+        let overridden = build_environment(&profile, &options, None).unwrap();
         assert_eq!(overridden["RUSTUP_HOME"], r"C:\Users\a\.rustup");
-        // Cargo writes its registry cache and lock under CARGO_HOME.
-        assert_eq!(overridden["CARGO_HOME"], r"C:\workspace\.cargo-home");
+        assert_eq!(overridden["CARGO_HOME"], r"C:\Users\a\.cargo");
+        // Hardening values are not private paths and stay fixed.
+        assert_eq!(overridden["GIT_TERMINAL_PROMPT"], "0");
+    }
+
+    #[test]
+    fn private_paths_are_under_the_workspace_whatever_the_cwd() {
+        let profile = private_profile();
+        let options = RunOptions::new(r"C:\workspace\crates\sub");
+        let anchored = build_environment(
+            &profile,
+            &options,
+            Some(std::path::Path::new(r"C:\workspace")),
+        )
+        .unwrap();
+        assert_eq!(
+            anchored["CARGO_TARGET_DIR"],
+            under(r"C:\workspace", "target")
+        );
+        assert_eq!(
+            anchored["GIT_CONFIG_GLOBAL"],
+            under(r"C:\workspace", ".gitconfig")
+        );
+        // A host that does not know its workspace keeps them under the cwd.
+        let unanchored = build_environment(&profile, &options, None).unwrap();
+        assert_eq!(
+            unanchored["CARGO_TARGET_DIR"],
+            under(r"C:\workspace\crates\sub", "target")
+        );
+    }
+
+    #[test]
+    fn the_host_anchors_private_paths_at_its_configured_workspace() {
+        let transport = Arc::new(Mutex::new(MockTransport::new()));
+        let workspace = std::env::temp_dir().join("agent-sandbox-workspace");
+        let config = SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control")
+            .unwrap()
+            .with_workspace(&workspace)
+            .unwrap();
+        let host =
+            SandboxHost::connect_with_transport(config, Box::new(Shared(Arc::clone(&transport))))
+                .unwrap();
+        finish(&host, RunOptions::new(workspace.join("sub")));
+        assert_eq!(
+            transport.lock().unwrap().last_environment["CARGO_TARGET_DIR"],
+            workspace.join("target").to_string_lossy()
+        );
+        assert!(
+            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control")
+                .unwrap()
+                .with_workspace("relative")
+                .is_err()
+        );
     }
 
     #[test]
@@ -1535,7 +1757,11 @@ mod tests {
     fn refused_reuse_releases_the_session_and_starts_once_in_a_new_one() {
         let (host, transport) = shared_host();
         let stale = finish(&host, RunOptions::new(r"C:\workspace"));
-        transport.lock().unwrap().refuse_spawn_in.insert(stale);
+        transport
+            .lock()
+            .unwrap()
+            .refuse_spawn_in
+            .insert(stale, HostErrorStage::Authorization);
         let fresh = finish(&host, RunOptions::new(r"C:\workspace"));
         assert_ne!(fresh, stale);
         let transport_state = transport.lock().unwrap();
@@ -1543,11 +1769,138 @@ mod tests {
         assert_eq!(transport_state.releases, 1);
         assert_eq!(transport_state.spawned_in, vec![stale, fresh]);
         drop(transport_state);
-        // A new session that is refused is not retried.
+        // A new session that is refused so is released, not retried.
         let (host, transport) = shared_host();
-        let _ = finish(&host, RunOptions::new(r"C:\workspace"));
-        let next = transport.lock().unwrap().sessions;
-        assert_eq!(next, 1);
+        transport.lock().unwrap().refuse_next_spawn = Some(HostErrorStage::Authorization);
+        assert_eq!(
+            host.run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::Authorization
+        );
+        let state = transport.lock().unwrap();
+        assert_eq!((state.sessions, state.spawns, state.releases), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_refused_request_keeps_its_session_and_is_not_retried() {
+        let (host, transport) = shared_host();
+        let session = finish(&host, RunOptions::new(r"C:\workspace"));
+        // The policy refuses the request itself, as it does a cwd outside its
+        // read roots: every session would.
+        transport
+            .lock()
+            .unwrap()
+            .refuse_spawn_in
+            .insert(session, HostErrorStage::WorkloadStartFailed);
+        assert_eq!(
+            host.run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+                .unwrap_err()
+                .stage,
+            HostErrorStage::WorkloadStartFailed
+        );
+        {
+            let state = transport.lock().unwrap();
+            assert_eq!((state.sessions, state.spawns, state.releases), (1, 2, 0));
+        }
+        // The warm session runs the next command.
+        assert_eq!(finish(&host, RunOptions::new(r"C:\workspace")), session);
+        // A new session refused so stays too, idle, for the next command.
+        let mut online = RunOptions::new(r"C:\workspace");
+        online.network = Some(crate::NetworkMode::Unrestricted);
+        transport.lock().unwrap().refuse_next_spawn = Some(HostErrorStage::PolicyDenied);
+        assert_eq!(
+            host.run(&["tool".into()], online.clone())
+                .unwrap_err()
+                .stage,
+            HostErrorStage::PolicyDenied
+        );
+        assert_ne!(finish(&host, online), session);
+        let state = transport.lock().unwrap();
+        assert_eq!((state.sessions, state.spawns, state.releases), (2, 5, 0));
+    }
+
+    #[test]
+    fn stdin_is_written_in_chunks_and_closed() {
+        let (host, transport) = shared_host();
+        let mut options = RunOptions::new(r"C:\workspace");
+        options.stdin = Some(vec![b'x'; STDIN_CHUNK * 2 + 1]);
+        let mut workload = host.run(&["tool".into()], options).unwrap();
+        assert_eq!(
+            transport.lock().unwrap().stdin_writes,
+            [STDIN_CHUNK, STDIN_CHUNK, 1]
+        );
+        assert_eq!(transport.lock().unwrap().stdin_closed, 1);
+        // Input written later through the handle is chunked the same way.
+        workload.write_stdin(&vec![b'y'; STDIN_CHUNK + 2]).unwrap();
+        assert_eq!(
+            transport.lock().unwrap().stdin_writes[3..],
+            [STDIN_CHUNK, 2]
+        );
+        while !matches!(workload.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
+        // Empty input writes nothing and closes stdin.
+        let mut options = RunOptions::new(r"C:\workspace");
+        options.stdin = Some(Vec::new());
+        host.run(&["tool".into()], options).unwrap();
+        assert_eq!(transport.lock().unwrap().stdin_writes.len(), 5);
+        assert_eq!(transport.lock().unwrap().stdin_closed, 2);
+    }
+
+    #[test]
+    fn a_command_run_to_completion_gets_closed_stdin() {
+        let transport = Arc::new(Mutex::new(MockTransport::new()));
+        let host = SandboxHost::connect_with_transport(
+            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            Box::new(Shared(Arc::clone(&transport))),
+        )
+        .unwrap();
+        run_command_on_host(host, &["tool".into()], RunOptions::new(r"C:\workspace")).unwrap();
+        let state = transport.lock().unwrap();
+        assert!(state.stdin_writes.is_empty());
+        assert_eq!(state.stdin_closed, 1);
+    }
+
+    #[test]
+    fn a_failure_after_the_timeout_has_the_timeout_stage() {
+        let failed = |message: &str| SandboxEvent::Failed {
+            workload_id: WorkloadId::nil(),
+            error: crate::SandboxError {
+                stage: ErrorStage::Workload,
+                message: message.into(),
+                backend: Some(BackendKind::Windows),
+                retryable: false,
+            },
+        };
+        let mut transport = MockTransport::new();
+        transport.events = VecDeque::from([failed("workload exceeded its timeout")]);
+        let timed_out = host(transport);
+        let mut options = RunOptions::new(r"C:\workspace");
+        options.timeout = Some(Duration::ZERO);
+        let mut workload = timed_out.run(&["tool".into()], options).unwrap();
+        // The host notices first and ends the workload; the backend's
+        // failure that follows is the same timeout.
+        assert_eq!(
+            workload.next_event().unwrap_err().stage,
+            HostErrorStage::Timeout
+        );
+        match workload.next_event().unwrap() {
+            SandboxEvent::Failed { error, .. } => {
+                assert_eq!(error.stage, ErrorStage::Timeout);
+                assert_eq!(error.message, "workload exceeded its timeout");
+            }
+            event => panic!("unexpected event {event:?}"),
+        }
+        // A failure before the timeout keeps its stage.
+        let mut transport = MockTransport::new();
+        transport.events = VecDeque::from([failed("runner crashed")]);
+        let crashed = host(transport);
+        let mut options = RunOptions::new(r"C:\workspace");
+        options.timeout = Some(Duration::from_secs(600));
+        let mut workload = crashed.run(&["tool".into()], options).unwrap();
+        match workload.next_event().unwrap() {
+            SandboxEvent::Failed { error, .. } => assert_eq!(error.stage, ErrorStage::Workload),
+            event => panic!("unexpected event {event:?}"),
+        }
     }
 
     #[test]

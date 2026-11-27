@@ -29,6 +29,11 @@ pub struct SetupMarker {
     #[serde(default)]
     pub allow_local_binding: bool,
     pub installed_runner_hash: String,
+    /// SHA-256 of the broker binary the provisioner installed, a record for
+    /// administrators. Left out of the JSON when absent, so a marker written
+    /// before this field existed keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_broker_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,12 +63,20 @@ impl SetupMarker {
             }
         }
         let runner_hash = self.installed_runner_hash.to_ascii_lowercase();
-        if runner_hash.len() != 64 || !runner_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !is_sha256_hex(&runner_hash) {
             return Err(setup_error(
                 "installedRunnerHash must be a SHA-256 hex digest",
             ));
         }
         self.installed_runner_hash = runner_hash;
+        if let Some(broker_hash) = &mut self.installed_broker_hash {
+            broker_hash.make_ascii_lowercase();
+            if !is_sha256_hex(broker_hash) {
+                return Err(setup_error(
+                    "installedBrokerHash must be a SHA-256 hex digest",
+                ));
+            }
+        }
         let canonical = serde_json::to_vec(&self)
             .map_err(|error| setup_error(format!("failed to serialize setup marker: {error}")))?;
         Ok(SetupSnapshot {
@@ -135,7 +148,12 @@ impl SetupSnapshot {
     }
 }
 
-fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Moves `source` over `destination` in one step, flushed to disk.
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -228,6 +246,7 @@ mod tests {
             proxy_ports: vec![18081, 18080],
             allow_local_binding: false,
             installed_runner_hash: "A".repeat(64),
+            installed_broker_hash: None,
         }
     }
 

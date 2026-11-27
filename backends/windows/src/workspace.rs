@@ -32,11 +32,47 @@ pub const MAX_OPENED_WORKSPACES: usize = 256;
 /// A larger record is refused as corrupt, which loses every record.
 pub const MAX_RECORDED_WORKSPACES: usize = 4 * MAX_OPENED_WORKSPACES;
 
-/// Folders directly inside a profile that hold credentials or another
-/// program's state, compared without regard to case. A workspace may not be
-/// one of them or lie inside one.
+/// Folders inside a profile that hold credentials, another program's state,
+/// or programs and scripts the user later runs outside the sandbox, as paths
+/// below the profile compared without regard to case. A workspace may not be
+/// one of them, lie inside one, or contain one: its grant would let sandboxed
+/// commands plant code the user runs. A component ending in `*` matches every
+/// folder name it starts, for the OneDrive folder Windows may move Documents
+/// into (`OneDrive`, `OneDrive - Contoso`).
 const PROFILE_PROTECTED: &[&str] = &[
-    "AppData", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config", ".pki", ".vanora",
+    "AppData",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config",
+    ".pki",
+    ".vanora",
+    // Cargo keeps registry tokens in credentials.toml and its bin folder is
+    // on PATH; rustup's toolchains are what cargo and rustc run.
+    ".cargo",
+    ".rustup",
+    // PowerShell runs the profile scripts here at every start.
+    r"Documents\PowerShell",
+    r"Documents\WindowsPowerShell",
+    r"OneDrive*\Documents\PowerShell",
+    r"OneDrive*\Documents\WindowsPowerShell",
+    // Folders that installers put on PATH, so a program planted there runs
+    // in place of the one the user meant.
+    r".local\bin",
+    "scoop",
+    r".dotnet\tools",
+    r"go\bin",
+    // Build tools' credentials and what every build loads: Maven's
+    // settings.xml and repository, Gradle's init scripts, NuGet's packages
+    // with their MSBuild targets.
+    ".m2",
+    ".gradle",
+    ".nuget",
+    // Editor extensions run as the user whenever the editor starts.
+    ".vscode",
 ];
 
 /// Folders inside a protected profile folder that hold only checkouts a
@@ -104,14 +140,58 @@ impl WorkspaceRules {
             {
                 None
             }
-            Some([_, folder, ..]) => PROFILE_PROTECTED
-                .iter()
-                .find(|name| name.eq_ignore_ascii_case(folder))
-                .map(|name| {
-                    format!("the profile's {name} folder holds credentials or program state")
-                }),
+            Some([_, below @ ..]) => protected_refusal(below),
             _ => None,
         }
+    }
+}
+
+/// Why a workspace at `below`, its components below the profile, touches a
+/// [`PROFILE_PROTECTED`] folder, or `None` when it touches none.
+fn protected_refusal(below: &[&str]) -> Option<String> {
+    PROFILE_PROTECTED.iter().find_map(|protected| {
+        let patterns = protected.split('\\').collect::<Vec<_>>();
+        let shared = below
+            .iter()
+            .zip(&patterns)
+            .take_while(|(part, pattern)| component_matches(pattern, part))
+            .count();
+        // Named as written above, with the folder found for a `*` component.
+        let name = || {
+            patterns
+                .iter()
+                .enumerate()
+                .map(|(index, pattern)| match below.get(index) {
+                    Some(part) if pattern.ends_with('*') => *part,
+                    _ => *pattern,
+                })
+                .collect::<Vec<_>>()
+                .join("\\")
+        };
+        if shared == patterns.len() {
+            Some(format!(
+                "the profile's {} folder holds credentials or program state",
+                name()
+            ))
+        } else if shared == below.len() {
+            Some(format!(
+                "it contains the profile's {} folder, which holds credentials or program state",
+                name()
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the folder name `part` matches `pattern`, a [`PROFILE_PROTECTED`]
+/// component.
+fn component_matches(pattern: &str, part: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => part
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix)),
+        None => pattern.eq_ignore_ascii_case(part),
     }
 }
 
@@ -216,9 +296,65 @@ mod tests {
             // An isolated subagent's checkout below Vanora's worktrees folder.
             r"C:\USERS\ALICE\.VANORA\SUBAGENT-WORKTREES\REPO-1A2B\RUN-3\WORKTREE",
             r"C:\USERS\ALICE\.VANORA\SUBAGENT-WORKTREES\REPO-1A2B",
+            // Beside a protected folder, not in or around it.
+            r"C:\USERS\ALICE\DOCUMENTS\GITHUB\REPO",
+            r"C:\USERS\ALICE\ONEDRIVE\PROJECTS\REPO",
+            r"C:\USERS\ALICE\GO\SRC\GITHUB.COM\ALICE\TOOL",
+            r"C:\USERS\ALICE\.CARGO-PROJECTS\REPO",
         ] {
             assert_eq!(rules().refusal(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn credential_and_autorun_folders_are_refused_in_and_around_them() {
+        for path in [
+            r"C:\USERS\ALICE\.CARGO",
+            r"C:\USERS\ALICE\.CARGO\REGISTRY\SRC\INDEX\CRATE-1.0.0",
+            r"C:\USERS\ALICE\.RUSTUP\TOOLCHAINS\STABLE",
+            r"C:\USERS\ALICE\DOCUMENTS\POWERSHELL",
+            r"C:\USERS\ALICE\DOCUMENTS\WINDOWSPOWERSHELL\MODULES\TOOL",
+            r"C:\USERS\ALICE\ONEDRIVE - CONTOSO\DOCUMENTS\POWERSHELL",
+            r"C:\USERS\ALICE\.LOCAL\BIN",
+            r"C:\USERS\ALICE\SCOOP\APPS\NODEJS",
+            r"C:\USERS\ALICE\.DOTNET\TOOLS",
+            r"C:\USERS\ALICE\GO\BIN",
+            r"C:\USERS\ALICE\.M2\REPOSITORY",
+            r"C:\USERS\ALICE\.GRADLE\INIT.D",
+            r"C:\USERS\ALICE\.NUGET\PACKAGES",
+            r"C:\USERS\ALICE\.VSCODE\EXTENSIONS",
+            r"C:\USERS\ALICE\.DOCKER",
+            r"C:\USERS\ALICE\.KUBE",
+            r"C:\USERS\ALICE\.GNUPG",
+            r"C:\USERS\ALICE\.AZURE",
+            r"C:\USERS\ALICE\.CONFIG\GCLOUD",
+            // Folders whose grant would reach a protected folder below them.
+            r"C:\USERS\ALICE\DOCUMENTS",
+            r"C:\USERS\ALICE\ONEDRIVE",
+            r"C:\USERS\ALICE\ONEDRIVE\DOCUMENTS",
+            r"C:\USERS\ALICE\.LOCAL",
+            r"C:\USERS\ALICE\GO",
+        ] {
+            assert!(rules().refusal(path).is_some(), "{path}");
+        }
+        assert_eq!(
+            rules().refusal(r"C:\USERS\ALICE\.CARGO\BIN").as_deref(),
+            Some("the profile's .cargo folder holds credentials or program state")
+        );
+        assert_eq!(
+            rules()
+                .refusal(r"C:\USERS\ALICE\ONEDRIVE - CONTOSO\DOCUMENTS\POWERSHELL\PROFILE")
+                .as_deref(),
+            Some(
+                r"the profile's ONEDRIVE - CONTOSO\Documents\PowerShell folder holds credentials or program state"
+            )
+        );
+        assert_eq!(
+            rules().refusal(r"C:\USERS\ALICE\DOCUMENTS").as_deref(),
+            Some(
+                r"it contains the profile's Documents\PowerShell folder, which holds credentials or program state"
+            )
+        );
     }
 
     #[test]

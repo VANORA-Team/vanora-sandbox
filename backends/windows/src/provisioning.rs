@@ -78,6 +78,7 @@ mod tests {
             proxy_ports: vec![],
             allow_local_binding: false,
             installed_runner_hash: hash,
+            installed_broker_hash: None,
         };
         let marker_path = directory.join("setup.json");
         marker

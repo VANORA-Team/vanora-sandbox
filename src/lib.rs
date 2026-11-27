@@ -361,9 +361,12 @@ struct Connection {
 
 /// A sandbox for one workspace. Clones share it.
 ///
-/// Commands of one sandbox run one at a time; a second [`run`](Self::run)
-/// while one is running fails with [`HostErrorStage::WorkloadStartFailed`].
-/// Open another sandbox to run commands in parallel.
+/// A sandbox keeps one session per [`NetworkMode`], and a session runs one
+/// command at a time: a second [`run`](Self::run) with the network mode of a
+/// command that is still running fails with
+/// [`HostErrorStage::WorkloadStartFailed`], while one with another network
+/// mode runs beside it in that mode's session. Open another sandbox to run
+/// more commands in parallel.
 ///
 /// A sandbox keeps its sessions between commands. A cancelled, timed-out or
 /// abandoned command is finished before its session runs the next one, and
@@ -471,14 +474,24 @@ impl Sandbox {
     pub fn run_unless(
         &self,
         command: &Command,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<WorkloadHandle, HostError> {
         let (argv, options) = self.prepare(command)?;
+        self.start(&argv, options, cancelled)
+    }
+
+    /// Starts a prepared command; see [`run_unless`](Self::run_unless).
+    fn start(
+        &self,
+        argv: &[String],
+        options: RunOptions,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<WorkloadHandle, HostError> {
         let (host, generation) = {
             let connection = self.connection();
             (connection.host.clone(), connection.generation)
         };
-        match host.run_unless(&argv, options.clone(), &mut cancelled) {
+        match host.run_unless(argv, options.clone(), &mut cancelled) {
             // The connection broke while the sandbox was idle, as when the
             // Windows broker restarts, and its sessions are gone. Open the
             // workspace again and try once more, as the bridges do.
@@ -489,7 +502,7 @@ impl Sandbox {
                 ) =>
             {
                 match self.reconnect(generation) {
-                    Some(Ok(host)) => host.run_unless(&argv, options, &mut cancelled),
+                    Some(Ok(host)) => host.run_unless(argv, options, &mut cancelled),
                     Some(Err(reopen_error)) => Err(reopen_error),
                     None => Err(error),
                 }
@@ -500,12 +513,17 @@ impl Sandbox {
 
     /// Runs `command` to its end and collects its output.
     ///
+    /// Nothing can write to the command's input meanwhile, so a command
+    /// without [`Command::stdin`] gets an empty, closed input instead of
+    /// waiting for one until its timeout.
+    ///
     /// A command that runs past its timeout fails with
     /// [`HostErrorStage::Timeout`], whether the host or the backend noticed
     /// first.
     pub fn output(&self, command: &Command) -> Result<Output, HostError> {
-        let mut workload = self.run(command)?;
-        let started = std::time::Instant::now();
+        let (argv, mut options) = self.prepare(command)?;
+        options.stdin.get_or_insert_with(Vec::new);
+        let mut workload = self.start(&argv, options, || false)?;
         let mut output = Output::default();
         loop {
             match workload.next_event()? {
@@ -517,11 +535,9 @@ impl Sandbox {
                 }
                 SandboxEvent::Failed { error, .. } => {
                     // The Windows runner enforces the same timeout and may
-                    // report it before the host does.
-                    let stage = if command
-                        .timeout
-                        .is_some_and(|timeout| started.elapsed() >= timeout)
-                    {
+                    // report it before the host does; the host then gives
+                    // its failure the timeout's stage.
+                    let stage = if error.stage == ErrorStage::Timeout {
                         HostErrorStage::Timeout
                     } else {
                         HostErrorStage::WorkloadStartFailed
@@ -609,7 +625,10 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
             broker,
             trusted_config,
         } => SandboxHostConfig::sidecar(opened.id, broker, trusted_config),
-    }?;
+    }?
+    // Commands keep their tool state under the workspace root, whichever
+    // folder they run in.
+    .with_workspace(&opened.workspace)?;
     let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
     Ok((host, PathBuf::from(opened.workspace)))
 }
@@ -671,21 +690,26 @@ mod tests {
     };
     use std::collections::VecDeque;
 
-    /// What the fake backend saw, and the events it will report.
+    /// What the fake backend saw, and the events it will report. The C ABI
+    /// tests share the fake.
     #[derive(Default)]
-    struct Seen {
+    pub(crate) struct Seen {
         argv: Vec<String>,
         cwd: PathBuf,
         environment: BTreeMap<String, String>,
         network: Option<NetworkMode>,
         timeout: Option<Duration>,
-        events: VecDeque<SandboxEvent>,
+        pub(crate) events: VecDeque<SandboxEvent>,
         /// Connections opened.
         opens: usize,
         spawns: usize,
         terminated: usize,
         /// How long each event read takes.
         slow_reads: Duration,
+        /// Bytes written to the last workload's stdin, and whether it was
+        /// closed.
+        stdin: Vec<u8>,
+        stdin_closed: bool,
     }
 
     /// A backend whose connection is `broken` fails every request as a
@@ -795,6 +819,8 @@ mod tests {
             seen.cwd = cwd.to_path_buf();
             seen.environment = environment.clone();
             seen.timeout = timeout;
+            seen.stdin.clear();
+            seen.stdin_closed = false;
             Ok(WorkloadId::new_v4())
         }
         fn read_event(&mut self, _: SessionId) -> Result<SandboxEvent, HostError> {
@@ -808,10 +834,12 @@ mod tests {
                 .pop_front()
                 .unwrap_or(SandboxEvent::NoEvent))
         }
-        fn write_stdin(&mut self, _: SessionId, _: &[u8]) -> Result<(), HostError> {
+        fn write_stdin(&mut self, _: SessionId, bytes: &[u8]) -> Result<(), HostError> {
+            self.seen.lock().unwrap().stdin.extend_from_slice(bytes);
             Ok(())
         }
         fn close_stdin(&mut self, _: SessionId) -> Result<(), HostError> {
+            self.seen.lock().unwrap().stdin_closed = true;
             Ok(())
         }
         fn resize(&mut self, _: SessionId, _: u16, _: u16) -> Result<(), HostError> {
@@ -830,7 +858,9 @@ mod tests {
         }
     }
 
-    fn sandbox(events: impl IntoIterator<Item = SandboxEvent>) -> (Sandbox, Arc<Mutex<Seen>>) {
+    pub(crate) fn sandbox(
+        events: impl IntoIterator<Item = SandboxEvent>,
+    ) -> (Sandbox, Arc<Mutex<Seen>>) {
         sandbox_with(events, |_| Behavior::default())
     }
 
@@ -865,7 +895,7 @@ mod tests {
         (sandbox, seen)
     }
 
-    fn exited(code: u32) -> SandboxEvent {
+    pub(crate) fn exited(code: u32) -> SandboxEvent {
         SandboxEvent::Exited {
             workload_id: WorkloadId::nil(),
             code: Some(code),
@@ -926,6 +956,34 @@ mod tests {
         assert_eq!(output.stdout, b"out more");
         assert_eq!(output.stderr, b"err");
         assert_eq!(output.code, Some(3));
+    }
+
+    #[test]
+    fn output_closes_an_unset_stdin_and_run_leaves_it_open() {
+        let (sandbox, seen) = sandbox([exited(0), exited(0)]);
+        sandbox.output(&Command::new(["cat"])).unwrap();
+        assert!(seen.lock().unwrap().stdin.is_empty());
+        assert!(seen.lock().unwrap().stdin_closed);
+        // Input given to the command is written before its stdin closes.
+        sandbox.output(&Command::new(["cat"]).stdin("abc")).unwrap();
+        assert_eq!(seen.lock().unwrap().stdin, b"abc");
+        assert!(seen.lock().unwrap().stdin_closed);
+        // The caller of `run` writes input through the handle.
+        let _workload = sandbox.run(&Command::new(["cat"])).unwrap();
+        assert!(!seen.lock().unwrap().stdin_closed);
+    }
+
+    #[test]
+    fn commands_in_different_network_modes_run_side_by_side() {
+        let (sandbox, _) = sandbox([]);
+        let _offline = sandbox.run(&Command::new(["server"])).unwrap();
+        let _online = sandbox
+            .run(&Command::new(["fetch"]).network(NetworkMode::Unrestricted))
+            .unwrap();
+        assert_eq!(
+            sandbox.run(&Command::new(["other"])).unwrap_err().stage,
+            HostErrorStage::WorkloadStartFailed
+        );
     }
 
     #[test]

@@ -34,7 +34,13 @@ pub struct ProvisionedServiceApplication {
     /// The folders opened as workspaces, as recorded in `workspaces.json`.
     /// Taken only while the catalog's write lock is held.
     opened: Mutex<WorkspaceRegistry>,
+    /// The workspace groups' owner, kept to delete the group of a workspace
+    /// whose folder went away.
+    capability: Option<Arc<LocalGroupCapabilityProvisioner>>,
     sessions: Mutex<BTreeMap<SessionId, OwnedSession>>,
+    /// Sessions being created, per caller SID, counted with the live ones
+    /// against [`MAX_SESSIONS_PER_CALLER`].
+    creating: Mutex<BTreeMap<String, usize>>,
     /// The sandbox account's SID, looked up on first use.
     account_sid: std::sync::OnceLock<Option<String>>,
 }
@@ -173,6 +179,15 @@ impl ProvisionedServiceApplication {
         registry
     }
 
+    /// Whether `workspaces.json` is absent or parses.
+    fn workspace_registry_readable(&self) -> bool {
+        let path = self.workspace_registry_path();
+        !path.exists()
+            || super::read_trusted_file(&path, 1024 * 1024)
+                .and_then(|bytes| WorkspaceRegistry::parse(&bytes))
+                .is_ok()
+    }
+
     /// Opens a workspace for a checked [`ControlMessage::OpenWorkspace`], or
     /// returns the one that contains `cwd`.
     fn open_workspace(
@@ -204,7 +219,20 @@ impl ProvisionedServiceApplication {
             .ok_or_else(|| service_error("policy catalog is unavailable"))?;
         // Workspaces whose folder is gone neither count against the bound of
         // open workspaces nor keep a containing folder from opening.
-        catalog.forget_workspaces(workspace_folder_gone);
+        let forgotten = catalog.forget_workspaces(workspace_folder_gone);
+        let result = self.open_new_workspace(catalog, decide);
+        drop(guard);
+        // Their groups go too, outside the catalog lock: each is one more
+        // group in the sandbox account's logon token, which Windows caps.
+        self.delete_workspace_groups(&forgotten);
+        result
+    }
+
+    fn open_new_workspace(
+        &self,
+        catalog: &mut AuthorizedPolicyCatalog,
+        decide: impl Fn(&AuthorizedPolicyCatalog) -> Result<WorkspaceChoice, SandboxError>,
+    ) -> Result<WorkspaceDescriptor, SandboxError> {
         let opened = match decide(catalog)? {
             WorkspaceChoice::Existing(found) => return Ok(found),
             WorkspaceChoice::New(opened) => *opened,
@@ -219,6 +247,19 @@ impl ProvisionedServiceApplication {
         let descriptor = opened.descriptor();
         catalog.insert_workspace(opened);
         Ok(descriptor)
+    }
+
+    /// Deletes the groups of `workspaces`, whose folders are gone. Best
+    /// effort: a group left behind is swept when the service next starts.
+    fn delete_workspace_groups(&self, workspaces: &[String]) {
+        let Some(capability) = &self.capability else {
+            return;
+        };
+        for workspace in workspaces {
+            if let Err(error) = capability.delete_workspace_group(workspace) {
+                eprintln!("cannot delete the group of the removed workspace {workspace}: {error}");
+            }
+        }
     }
 
     fn record_workspace(&self, workspace: OpenedWorkspace) -> Result<(), SandboxError> {
@@ -305,9 +346,11 @@ impl ProvisionedServiceApplication {
             config,
             provisioner: None,
             sessions: Mutex::new(BTreeMap::new()),
+            creating: Mutex::new(BTreeMap::new()),
             catalog: RwLock::new(None),
             workspace_rules: None,
             opened: Mutex::new(WorkspaceRegistry::default()),
+            capability: None,
             account_sid: std::sync::OnceLock::new(),
         })
     }
@@ -335,6 +378,7 @@ impl ProvisionedServiceApplication {
         agent_id: &str,
     ) -> Result<Session, SandboxError> {
         peer.validate()?;
+        let _slot = self.reserve_session_slot(&peer.user_sid)?;
         // Before the session's first process starts, which reads them.
         self.follow_caller_ui_languages(&peer.user_sid);
         let lease = self.create_session_lease(reference, constraints, peer, agent_id)?;
@@ -350,6 +394,40 @@ impl ProvisionedServiceApplication {
                 },
             );
         Ok(session)
+    }
+
+    /// Counts a session `caller` is about to create, refusing it when the
+    /// caller already holds [`MAX_SESSIONS_PER_CALLER`]. Each session costs a
+    /// logon, a runner process and a window station with its desktop, which
+    /// come out of session 0's limited desktop heap, so without a limit one
+    /// caller could exhaust it for every other.
+    fn reserve_session_slot(&self, caller: &str) -> Result<SessionSlot<'_>, SandboxError> {
+        let live = self
+            .sessions
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?
+            .values()
+            .filter(|session| session.owner_sid == caller)
+            .count();
+        let mut creating = self
+            .creating
+            .lock()
+            .map_err(|_| service_error("service session store is poisoned"))?;
+        let pending = creating.entry(caller.to_owned()).or_default();
+        if live + *pending >= MAX_SESSIONS_PER_CALLER {
+            return Err(SandboxError::new(
+                ErrorStage::SessionCreate,
+                "SessionLimit",
+                format!(
+                    "this user already holds {MAX_SESSIONS_PER_CALLER} sandbox sessions; end some before starting more"
+                ),
+            ));
+        }
+        *pending += 1;
+        Ok(SessionSlot {
+            creating: &self.creating,
+            caller: caller.to_owned(),
+        })
     }
 
     pub fn release_session(&self, session_id: SessionId) -> Result<(), SandboxError> {
@@ -515,7 +593,13 @@ impl ProvisionedServiceApplication {
                     .find(|tool| tool.command_name.eq_ignore_ascii_case(&command_name))
                     .cloned()
                     .map(ControlReply::Tool)
-                    .ok_or_else(|| service_error("registered tool was not found"))
+                    .ok_or_else(|| {
+                        SandboxError::new(
+                            ErrorStage::PolicyResolve,
+                            crate::host_client::REGISTERED_TOOL_API,
+                            format!("the service has not registered the tool {command_name:?}"),
+                        )
+                    })
             }
             ControlMessage::ListRuntimeProfiles { profile } => {
                 self.require_authorized_profile(peer, &profile)?;
@@ -603,9 +687,19 @@ impl ProvisionedServiceApplication {
             }
             // Wait briefly for the runner instead of answering NoEvent at
             // once, so a client can ask again immediately without spinning.
-            ControlMessage::ReadEvent { session_id } => self
-                .wait_event(session_id, READ_EVENT_WAIT)
-                .map(|event| event.map_or(ControlReply::NoEvent, ControlReply::Event)),
+            // A client that asked gets output in hex; any other gets the JSON
+            // array of numbers every client reads.
+            ControlMessage::ReadEvent {
+                session_id,
+                hex_output,
+            } => self.wait_event(session_id, READ_EVENT_WAIT).map(|event| {
+                event.map_or(ControlReply::NoEvent, |mut frame| {
+                    if let Some(message) = hex_output.then(|| frame.message.to_wire()).flatten() {
+                        frame.message = message;
+                    }
+                    ControlReply::Event(frame)
+                })
+            }),
             ControlMessage::ReleaseSession { session_id } => {
                 self.release_session(session_id)?;
                 Ok(ControlReply::Accepted)
@@ -687,11 +781,32 @@ impl ServiceApplication for ProvisionedServiceApplication {
             &account_token.profile_directory()?,
             account_token.sid(),
         )?;
-        let capability = LocalGroupCapabilityProvisioner::with_registry(
+        let capability = Arc::new(LocalGroupCapabilityProvisioner::with_registry(
             self.config.account_name.clone(),
             account_token.sid().to_owned(),
             &self.config.capability_registry,
-        )?;
+        )?);
+        // Groups of workspaces the service no longer knows, such as folders
+        // deleted while it was stopped or before it deleted groups at all,
+        // stop growing the account's logon token. An unreadable record of
+        // opened workspaces would make every opened one look unknown, so
+        // nothing is swept then.
+        if self.workspace_registry_readable() {
+            let known = catalog
+                .snapshots()
+                .map(|snapshot| snapshot.policy.workspace.clone())
+                .chain(
+                    opened
+                        .workspaces
+                        .iter()
+                        .map(|workspace| workspace.path.clone()),
+                )
+                .collect::<Vec<_>>();
+            if let Err(error) = capability.retain_workspace_groups(known.iter().map(String::as_str))
+            {
+                eprintln!("cannot sweep the groups of removed workspaces: {error}");
+            }
+        }
         let firewall = WfpBackend::new(self.config.firewall_group.clone())?;
         // Diagnostics only: an administrator creates the flag file to log
         // session phase timings next to the service state.
@@ -700,10 +815,11 @@ impl ServiceApplication for ProvisionedServiceApplication {
                 crate::phase_timing::configure(&state.join("phase-timing.log"));
             }
         }
+        self.capability = Some(Arc::clone(&capability));
         let coordinator = WindowsCoordinatorBackend::new(
             account_token,
             firewall,
-            Arc::new(capability),
+            capability,
             WindowsCoordinatorConfig {
                 recovery_registry: Some(self.config.recovery_registry.clone()),
                 service_state: None, // Service host is the single lifecycle marker publisher.
@@ -832,6 +948,33 @@ fn workspace_folder_gone(path: &str) -> bool {
     let drive_present = path.ancestors().last().is_some_and(Path::is_dir);
     drive_present
         && std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Sessions one caller may hold at once. Vanora keeps at most a few per
+/// executor (one per running command, two idle per mode), so this leaves room
+/// for many parallel subagents while bounding what one user can take from
+/// session 0's desktop heap.
+const MAX_SESSIONS_PER_CALLER: usize = 32;
+
+/// A session being created, counted until it is stored or fails.
+struct SessionSlot<'a> {
+    creating: &'a Mutex<BTreeMap<String, usize>>,
+    caller: String,
+}
+
+impl Drop for SessionSlot<'_> {
+    fn drop(&mut self) {
+        let mut creating = self
+            .creating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = creating.get_mut(&self.caller) {
+            *pending = pending.saturating_sub(1);
+            if *pending == 0 {
+                creating.remove(&self.caller);
+            }
+        }
+    }
 }
 
 fn service_error(message: impl Into<String>) -> SandboxError {

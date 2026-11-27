@@ -16,7 +16,7 @@ use crate::setup::{SETUP_SCHEMA_VERSION, SetupMarker, SetupSnapshot};
 #[cfg(windows)]
 use crate::windows_backend::{
     READ_ROOT_PERMISSIONS, ensure_attribute_read_grant, has_inheritable_allow_ace,
-    lookup_local_account_sid, protect_machine, remove_attribute_read_grant,
+    lookup_local_account_sid, protect_machine, remove_attribute_read_grant, unprotect_machine,
 };
 #[cfg(windows)]
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,12 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, LocalFree,
+};
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authentication::Identity::{
     LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
@@ -41,7 +46,29 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     POLICY_LOOKUP_NAMES,
 };
 #[cfg(windows)]
-use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetSecurityInfo, PROG_INVOKE_SETTING, ProgressInvokeOnError,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW, TreeResetNamedSecurityInfoW,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, INHERIT_ONLY_ACE, INHERITED_ACE,
+    LUID_AND_ATTRIBUTES, LookupAccountSidW, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+    SECURITY_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, GetDriveTypeW, OPEN_EXISTING, READ_CONTROL,
+    WRITE_DAC, WRITE_OWNER,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[cfg(windows)]
 const SERVICE_NAME: &str = "WindowsAgentSandboxBroker";
@@ -51,6 +78,69 @@ const RUNTIME_ACCOUNT: &str = "VanoraSandboxRuntime";
 const OFFLINE_ACCOUNT: &str = "VanoraSandboxOffline";
 #[cfg(windows)]
 const MANAGED_INSTALL_ROOT: &str = r"C:\ProgramData\Vanora\Sandbox";
+
+/// The file named by `--output-file`, which receives a copy of every line
+/// the provisioner prints.
+#[cfg(windows)]
+static OUTPUT_FILE: OnceLock<Mutex<fs::File>> = OnceLock::new();
+
+/// Prints `text` as one line on standard output.
+#[cfg(windows)]
+fn print_out(text: &str) {
+    println!("{text}");
+    append_to_output_file(text);
+}
+
+/// Prints `text` as one line on standard error.
+#[cfg(windows)]
+fn print_err(text: &str) {
+    eprintln!("{text}");
+    append_to_output_file(text);
+}
+
+#[cfg(windows)]
+fn append_to_output_file(text: &str) {
+    let Some(file) = OUTPUT_FILE.get() else {
+        return;
+    };
+    // Only the main thread prints. The panic hook also writes here, and must
+    // not wait for a lock that the panicking write may still hold.
+    let mut file = match file.try_lock() {
+        Ok(file) => file,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    // Flushed at once: the provisioner ends with `exit`, which runs no
+    // destructors.
+    let _ = writeln!(file, "{text}").and_then(|_| file.flush());
+}
+
+/// Creates the file of `--output-file`.
+///
+/// Vanora starts the provisioner itself with `Start-Process -Verb RunAs`, so
+/// that the UAC prompt names this program; output of a process started that
+/// way cannot be redirected, so it goes to this file as well. The file lies in
+/// a folder of the unelevated user, and this process runs as an
+/// administrator: the file must be new (`CREATE_NEW`) and a link at its name
+/// is never followed (`FILE_FLAG_OPEN_REPARSE_POINT`), so an existing file or
+/// link there is refused rather than written through.
+#[cfg(windows)]
+fn open_output_file(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !path.is_absolute() {
+        return Err(format!(
+            "--output-file must be an absolute path: {}",
+            path.display()
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| format!("cannot create the output file {}: {error}", path.display()))
+}
 
 /// Environment variables the host client may pass to workloads. `upgrade`
 /// adds names missing from an existing policy catalog, so a new host feature
@@ -186,17 +276,28 @@ fn visual_studio_installations() -> Vec<PathBuf> {
 
 /// Every [`VC_TELEMETRY_HELPER`] of `installations`, spelled as on disk:
 /// `VC\Tools\MSVC\<version>\bin\<host>\<target>\vctip.exe`.
+///
+/// Only folders and files that are no link are taken: the provisioner runs
+/// elevated, and a junction or link planted in a Visual Studio folder must
+/// not lead its deny to another file.
 #[cfg(windows)]
 fn vc_telemetry_helpers(installations: &[PathBuf]) -> Vec<String> {
-    let folders = |folder: PathBuf| {
-        fs::read_dir(folder)
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let plain = |path: &Path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    };
+    let folders = move |folder: PathBuf| {
+        fs::read_dir(&folder)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path())
+            .filter(move |path| plain(path))
     };
     let mut found = std::collections::BTreeSet::new();
-    for installation in installations {
+    for installation in installations.iter().filter(|path| plain(path)) {
         let versions = installation.join("VC").join("Tools").join("MSVC");
         for version in folders(versions) {
             for host in folders(version.join("bin")) {
@@ -205,7 +306,12 @@ fn vc_telemetry_helpers(installations: &[PathBuf]) -> Vec<String> {
                         let Some(path) = file.to_str() else {
                             continue;
                         };
-                        if is_vc_telemetry_helper(path) && file.is_file() {
+                        // A plain file with one name: not a link, not a hard
+                        // link to a file elsewhere.
+                        if is_vc_telemetry_helper(path)
+                            && file.is_file()
+                            && crate::read_isolation::validate_object(&file).is_ok()
+                        {
                             found.insert(path.to_owned());
                         }
                     }
@@ -229,17 +335,72 @@ fn vc_telemetry_helpers(installations: &[PathBuf]) -> Vec<String> {
 /// only leaves sandboxed builds slower until the next upgrade.
 #[cfg(windows)]
 fn deny_vc_telemetry_helpers(account_sid: &str) -> usize {
+    // `/L`: on the file named, never through a link.
+    let deny = |helper: &Path| {
+        icacls(
+            helper,
+            &["/deny".into(), format!("*{account_sid}:(R)"), "/L".into()],
+        )
+    };
+    let remove = |helper: &Path| {
+        icacls(
+            helper,
+            &["/remove:d".into(), format!("*{account_sid}"), "/L".into()],
+        )
+    };
     vc_telemetry_helpers(&visual_studio_installations())
         .iter()
         .filter(|helper| {
-            icacls(
-                Path::new(helper),
-                &["/deny".into(), format!("*{account_sid}:(R)")],
-            )
-            .map_err(|error| eprintln!("sandbox-provisioner: {error}"))
-            .is_ok()
+            let helper = Path::new(helper.as_str());
+            // `icacls /deny` adds an entry even when the same one is there, so
+            // every install and upgrade used to add one more. A helper whose
+            // entries cannot be read is treated like one with duplicates.
+            let state = read_security(helper)
+                .map(|security| telemetry_deny_state(&security.aces, account_sid))
+                .unwrap_or(TelemetryDeny::Redo);
+            let result = match state {
+                TelemetryDeny::Current => Ok(()),
+                TelemetryDeny::Missing => deny(helper),
+                TelemetryDeny::Redo => remove(helper).and_then(|_| deny(helper)),
+            };
+            result
+                .map_err(|error| print_err(&format!("sandbox-provisioner: {error}")))
+                .is_ok()
         })
         .count()
+}
+
+/// What a telemetry helper carries of the deny of
+/// [`deny_vc_telemetry_helpers`].
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum TelemetryDeny {
+    /// Exactly one explicit deny of reading for the account: nothing to do.
+    Current,
+    /// No explicit deny for the account: add one.
+    Missing,
+    /// Several explicit denies for the account, or another one: remove them
+    /// all at once, then add one.
+    Redo,
+}
+
+#[cfg(windows)]
+fn telemetry_deny_state(aces: &[Ace], account_sid: &str) -> TelemetryDeny {
+    let denies = aces
+        .iter()
+        .filter(|ace| {
+            ace.kind == ACCESS_DENIED
+                && ace.flags & INHERITED_ACE == 0
+                && ace.sid.eq_ignore_ascii_case(account_sid)
+        })
+        .collect::<Vec<_>>();
+    match denies.as_slice() {
+        [] => TelemetryDeny::Missing,
+        [ace] if ace.flags == 0 && ace.mask & FILE_GENERIC_READ == FILE_GENERIC_READ => {
+            TelemetryDeny::Current
+        }
+        _ => TelemetryDeny::Redo,
+    }
 }
 
 /// Removes the entries of [`deny_vc_telemetry_helpers`], before the account
@@ -249,7 +410,7 @@ fn release_vc_telemetry_helpers(account_sid: &str) {
     for helper in vc_telemetry_helpers(&visual_studio_installations()) {
         let _ = icacls(
             Path::new(&helper),
-            &["/remove:d".into(), format!("*{account_sid}")],
+            &["/remove:d".into(), format!("*{account_sid}"), "/L".into()],
         );
     }
 }
@@ -342,88 +503,1014 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     fs::rename(&temp, path).map_err(|error| format!("cannot replace {}: {error}", path.display()))
 }
 
+/// A Windows handle, closed when dropped.
 #[cfg(windows)]
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let output = Command::new("where.exe").arg(name).output().ok()?;
-    if !output.status.success() {
+struct Handle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// The text of a NUL-terminated UTF-16 string.
+///
+/// # Safety
+///
+/// `text` must point to a NUL-terminated UTF-16 string.
+#[cfg(windows)]
+unsafe fn from_wide(text: *const u16) -> String {
+    let mut length = 0;
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
+}
+
+/// `ACCESS_ALLOWED_ACE_TYPE` and `ACCESS_DENIED_ACE_TYPE`.
+#[cfg(windows)]
+const ACCESS_ALLOWED: u8 = 0;
+#[cfg(windows)]
+const ACCESS_DENIED: u8 = 1;
+
+/// One access-allowed or access-denied entry of a DACL.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ace {
+    kind: u8,
+    flags: u32,
+    mask: u32,
+    sid: String,
+}
+
+/// The owner and the allow and deny entries of a file or folder.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObjectSecurity {
+    owner: String,
+    aces: Vec<Ace>,
+}
+
+/// Reads the owner and DACL of `path` itself: a link there is read, never
+/// followed. A missing DACL, which allows everyone everything, reads as an
+/// entry that gives Everyone all rights.
+#[cfg(windows)]
+fn read_security(path: &Path) -> Result<ObjectSecurity, String> {
+    let wide = wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "cannot open {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let handle = Handle(handle);
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "cannot read the permissions of {}: Windows error {status}",
+            path.display()
+        ));
+    }
+    let result = (|| {
+        let owner = sid_text(owner)?;
+        if dacl.is_null() {
+            return Ok(ObjectSecurity {
+                owner,
+                aces: vec![Ace {
+                    kind: ACCESS_ALLOWED,
+                    flags: 0,
+                    mask: GENERIC_ALL,
+                    sid: "S-1-1-0".into(),
+                }],
+            });
+        }
+        let mut aces = Vec::new();
+        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut raw = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(format!("cannot read the DACL of {}", path.display()));
+            }
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            if header.AceType != ACCESS_ALLOWED && header.AceType != ACCESS_DENIED {
+                continue;
+            }
+            // Allowed and denied entries share one layout.
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let sid: PSID = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
+            aces.push(Ace {
+                kind: header.AceType,
+                flags: u32::from(header.AceFlags),
+                mask: unsafe { (*ace).Mask },
+                sid: sid_text(sid)?,
+            });
+        }
+        Ok(ObjectSecurity { owner, aces })
+    })();
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+#[cfg(windows)]
+fn sid_text(sid: PSID) -> Result<String, String> {
+    let mut text = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(format!(
+            "cannot convert a SID: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let value = unsafe { from_wide(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(value)
+}
+
+/// The account name of `sid` (`DOMAIN\name`) and its kind, when Windows
+/// knows it.
+#[cfg(windows)]
+fn principal_name(sid: &str) -> Option<(String, SID_NAME_USE)> {
+    let encoded = sid.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut raw = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(encoded.as_ptr(), &mut raw) } == 0 {
         return None;
+    }
+    let mut name = [0u16; 256];
+    let mut domain = [0u16; 256];
+    let mut name_length = name.len() as u32;
+    let mut domain_length = domain.len() as u32;
+    let mut kind: SID_NAME_USE = 0;
+    let found = unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            raw,
+            name.as_mut_ptr(),
+            &mut name_length,
+            domain.as_mut_ptr(),
+            &mut domain_length,
+            &mut kind,
+        )
+    } != 0;
+    unsafe { LocalFree(raw) };
+    found.then(|| {
+        let name = String::from_utf16_lossy(&name[..name_length as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_length as usize]);
+        let full = if domain.is_empty() {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        };
+        (full, kind)
+    })
+}
+
+/// `sid` with its account name when Windows knows it, for messages.
+#[cfg(windows)]
+fn describe_sid(sid: &str) -> String {
+    principal_name(sid)
+        .map(|(name, _)| format!("{name} ({sid})"))
+        .unwrap_or_else(|| sid.to_owned())
+}
+
+/// Whether `sid` is a local group named `AgentSandbox-*`: the broker makes
+/// the runtime account a member of each.
+#[cfg(windows)]
+fn is_sandbox_group(sid: &str) -> bool {
+    sid.starts_with("S-1-5-21-")
+        && principal_name(sid).is_some_and(|(name, kind)| {
+            kind == SidTypeAlias
+                && name
+                    .rsplit('\\')
+                    .next()
+                    .and_then(|name| name.get(.."AgentSandbox-".len()))
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AgentSandbox-"))
+        })
+}
+
+/// A security descriptor parsed from SDDL, freed when dropped.
+#[cfg(windows)]
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl SecurityDescriptor {
+    fn parse(sddl: &str) -> Result<Self, String> {
+        let encoded = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                encoded.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(format!(
+                "invalid security descriptor {sddl}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(descriptor))
+    }
+
+    fn owner(&self) -> Result<PSID, String> {
+        let mut owner = std::ptr::null_mut();
+        let mut defaulted = 0;
+        if unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) } == 0
+            || owner.is_null()
+        {
+            return Err("the security descriptor names no owner".into());
+        }
+        Ok(owner)
+    }
+
+    fn dacl(&self) -> Result<*mut ACL, String> {
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl = std::ptr::null_mut();
+        if unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) }
+            == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err("the security descriptor has no DACL".into());
+        }
+        Ok(dacl)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Principals the sandbox's commands run as or with: Everyone, Users,
+/// Authenticated Users, and RESTRICTED, a restricting SID of every sandbox
+/// token. The runtime account and the `AgentSandbox-*` groups come on top.
+#[cfg(windows)]
+const SANDBOX_PRINCIPALS: &[&str] = &["S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-12"];
+
+/// Rights that let a principal replace a file, or a file in a folder: write
+/// or append (in a folder: add a file or subfolder), delete, delete a child,
+/// change the permissions or the owner, and the generic rights holding them.
+#[cfg(windows)]
+const REPLACE_RIGHTS: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// The first principal that `untrusted` names and that owns the object, or
+/// holds one of [`REPLACE_RIGHTS`] on the object itself. Deny entries are not
+/// weighed against allows: the check errs on the side of refusing.
+#[cfg(windows)]
+fn untrusted_writer<'a>(
+    security: &'a ObjectSecurity,
+    untrusted: &dyn Fn(&str) -> bool,
+) -> Option<&'a str> {
+    if untrusted(&security.owner) {
+        return Some(&security.owner);
+    }
+    security
+        .aces
+        .iter()
+        .find(|ace| {
+            ace.kind == ACCESS_ALLOWED
+                && ace.flags & INHERIT_ONLY_ACE == 0
+                && ace.mask & REPLACE_RIGHTS != 0
+                && untrusted(&ace.sid)
+        })
+        .map(|ace| ace.sid.as_str())
+}
+
+/// `path` normalized, and its resolved form too when it exists, so that a
+/// junction on the way does not hide where it is.
+#[cfg(windows)]
+fn path_keys(path: &Path) -> Vec<String> {
+    let mut keys = normalize_path(path).into_iter().collect::<Vec<_>>();
+    if let Some(key) = fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| normalize_path(&strip_verbatim(&resolved)).ok())
+    {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// `path` without the `\\?\` prefix `fs::canonicalize` adds.
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+}
+
+/// The first of `roots` that holds a path with one of `keys`; all are
+/// normalized.
+#[cfg(windows)]
+fn first_containing<'a>(keys: &[String], roots: &'a [String]) -> Option<&'a str> {
+    roots
+        .iter()
+        .find(|root| keys.iter().any(|key| is_same_or_child(key, root)))
+        .map(String::as_str)
+}
+
+/// The folders sandboxed commands may write: `installing`, the workspace an
+/// install is about to publish, the published workspace, and every folder
+/// the broker opened as a workspace.
+#[cfg(windows)]
+fn sandbox_workspaces(state: &Path, installing: Option<&Path>) -> Vec<PathBuf> {
+    installing
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(provisioned_workspace(state))
+        .chain(opened_workspaces(state))
+        .collect()
+}
+
+/// Refuses an install root that overlaps a folder sandboxed commands may
+/// write.
+#[cfg(windows)]
+fn check_install_root_outside(root: &Path, workspaces: &[PathBuf]) -> Result<(), String> {
+    let root_keys = path_keys(root);
+    for workspace in workspaces {
+        let keys = path_keys(workspace);
+        if first_containing(&root_keys, &keys).is_some()
+            || first_containing(&keys, &root_keys).is_some()
+        {
+            return Err(format!(
+                "the install folder {} and the sandbox workspace {} overlap, so sandboxed commands could change the service's files; use another workspace",
+                root.display(),
+                workspace.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to install binaries a sandboxed command could have replaced.
+///
+/// The broker runs as LocalSystem and the provisioner as an administrator, so
+/// whatever is copied here gains those rights. A build in a repository's
+/// `target\release` that the agent built in the sandbox, or any folder that
+/// lets the sandbox's principals write, could be swapped between the build
+/// and the next install. Each of `sources` (a name and a path) must lie
+/// outside `workspaces`, and neither it nor its folder may be owned or be
+/// changeable by a principal of the sandbox.
+#[cfg(windows)]
+fn check_binary_sources(
+    sources: &[(&str, &Path)],
+    workspaces: &[PathBuf],
+    runtime_sid: Option<&str>,
+) -> Result<(), String> {
+    let workspace_keys = workspaces
+        .iter()
+        .flat_map(|workspace| path_keys(workspace))
+        .collect::<Vec<_>>();
+    let untrusted = |sid: &str| {
+        SANDBOX_PRINCIPALS.contains(&sid)
+            || runtime_sid.is_some_and(|runtime| runtime.eq_ignore_ascii_case(sid))
+            || is_sandbox_group(sid)
+    };
+    let advice = "install from a release folder outside every sandbox workspace that only you and administrators can change";
+    for (name, path) in sources {
+        let file = fs::canonicalize(path)
+            .map(|resolved| strip_verbatim(&resolved))
+            .map_err(|error| format!("cannot resolve the {name} {}: {error}", path.display()))?;
+        let folder = file.parent().unwrap_or(&file).to_path_buf();
+        if let Some(workspace) = first_containing(&path_keys(path), &workspace_keys) {
+            return Err(format!(
+                "the {name} in {} is inside the sandbox workspace {workspace}, where a sandboxed command could replace it before it is installed with administrator rights; {advice}",
+                folder.display()
+            ));
+        }
+        for object in [&file, &folder] {
+            if let Some(writer) = untrusted_writer(&read_security(object)?, &untrusted) {
+                return Err(format!(
+                    "{} lets {} change it, so a sandboxed command could replace the {name} in {} before it is installed with administrator rights; {advice}",
+                    object.display(),
+                    describe_sid(writer),
+                    folder.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies `source` to `destination` through a new file next to it, and
+/// returns the SHA-256 of what was installed. The copy must hash like the
+/// source did before copying, so a source replaced during the copy is
+/// refused, and the destination is replaced in one step.
+#[cfg(windows)]
+fn stage_verified(source: &Path, destination: &Path) -> Result<String, String> {
+    let expected = sha256(source)?;
+    let folder = destination
+        .parent()
+        .ok_or_else(|| format!("{} has no parent", destination.display()))?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", destination.display()))?;
+    let temp = folder.join(format!(
+        ".{}.{}.staging",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        fs::copy(source, &temp)
+            .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+        // A read-only copy could not be replaced by the next upgrade.
+        let mut permissions = fs::metadata(&temp)
+            .map_err(|error| format!("cannot inspect {}: {error}", temp.display()))?
+            .permissions();
+        if permissions.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(&temp, permissions)
+                .map_err(|error| format!("cannot change {}: {error}", temp.display()))?;
+        }
+        let staged = sha256(&temp)?;
+        if staged != expected {
+            return Err(format!(
+                "{} changed while it was copied; nothing was installed from it",
+                source.display()
+            ));
+        }
+        crate::setup::atomic_replace(&temp, destination)
+            .map_err(|error| format!("cannot stage {}: {error}", destination.display()))?;
+        Ok(staged)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Why `root`, a normalized path, cannot hold the installation: it must be a
+/// folder below the root of a drive, outside the user profiles (`profiles`).
+#[cfg(windows)]
+fn install_root_location_error(root: &str, profiles: &str) -> Option<String> {
+    if root.len() <= 3 || root.as_bytes().get(1) != Some(&b':') {
+        return Some(format!(
+            "the install root must be a folder below the root of a local drive: {root}"
+        ));
+    }
+    if is_same_or_child(root, profiles) || is_same_or_child(profiles, root) {
+        return Some(format!(
+            "the install root must not be in the user profiles folder: {root}"
+        ));
+    }
+    None
+}
+
+/// Whether the drive of `root`, a normalized path, is a fixed local drive.
+#[cfg(windows)]
+fn is_fixed_drive(root: &str) -> bool {
+    // DRIVE_FIXED, from a windows-sys feature this crate does not otherwise need.
+    const DRIVE_FIXED: u32 = 3;
+    let Some(drive) = root.get(..3) else {
+        return false;
+    };
+    let drive = drive.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    unsafe { GetDriveTypeW(drive.as_ptr()) == DRIVE_FIXED }
+}
+
+/// The folder holding the user profiles, normally `C:\Users`.
+#[cfg(windows)]
+fn profiles_folder() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .and_then(|profile| PathBuf::from(profile).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users"))
+}
+
+/// Every match of `where.exe name`, in `PATH` order.
+#[cfg(windows)]
+fn find_tools(name: &str) -> Vec<PathBuf> {
+    let Ok(output) = Command::new("where.exe").arg(name).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .filter(|line| !line.is_empty())
         .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(windows)]
+fn find_tool(name: &str) -> Option<PathBuf> {
+    find_tools(name).into_iter().next()
 }
 
 /// Git for Windows does not put bash.exe on PATH by default, so `where.exe`
 /// alone misses the most common install. Check its machine-wide locations
-/// first, in the same order Vanora uses for its own bash tool.
+/// first, in the same order Vanora uses for its own bash tool. Only a Git for
+/// Windows bash is taken (see [`is_git_for_windows_bash`]).
 #[cfg(windows)]
 fn find_bash() -> Option<PathBuf> {
     ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
         .filter_map(std::env::var_os)
         .map(|root| PathBuf::from(root).join(r"Git\bin\bash.exe"))
-        .find(|path| path.is_file())
-        .or_else(|| find_tool("bash"))
+        .chain(std::iter::once_with(|| find_tools("bash")).flatten())
+        .find(|path| {
+            path.is_file() && is_git_for_windows_bash(path, &|candidate| candidate.is_file())
+        })
 }
 
+/// Whether `path` is the `bash.exe` of Git for Windows: `<git>\bin\bash.exe`
+/// or `<git>\usr\bin\bash.exe`, with Git's own `git.exe` in `<git>\cmd` or
+/// `<git>\bin` (`exists` tells whether a file exists).
+///
+/// `where bash` also finds `System32\bash.exe`, the WSL launcher, which would
+/// run sandboxed commands in a Linux distribution that the sandbox's token,
+/// Job object and firewall filters do not confine, and App Execution aliases
+/// in `WindowsApps`, which run only for the user who installed them. Neither
+/// may become the registered `bash`.
 #[cfg(windows)]
-fn create_accounts(password: &str) -> Result<(String, String), String> {
+fn is_git_for_windows_bash(path: &Path, exists: &dyn Fn(&Path) -> bool) -> bool {
+    let named = |path: &Path, name: &str| {
+        path.file_name()
+            .is_some_and(|file| file.eq_ignore_ascii_case(name))
+    };
+    if !path.is_absolute() || !named(path, "bash.exe") {
+        return false;
+    }
+    if path.components().any(|part| {
+        ["System32", "SysWOW64", "Sysnative", "WindowsApps"]
+            .iter()
+            .any(|system| part.as_os_str().eq_ignore_ascii_case(system))
+    }) {
+        return false;
+    }
+    let Some(bin) = path.parent().filter(|bin| named(bin, "bin")) else {
+        return false;
+    };
+    let Some(mut git) = bin.parent() else {
+        return false;
+    };
+    if named(git, "usr") {
+        let Some(parent) = git.parent() else {
+            return false;
+        };
+        git = parent;
+    }
+    exists(&git.join("cmd").join("git.exe")) || exists(&git.join("bin").join("git.exe"))
+}
+
+/// A random password that meets Windows' complexity rules.
+#[cfg(windows)]
+fn new_password() -> String {
+    format!(
+        "Vanora-{}-{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Creates the runtime and offline accounts where they are missing, and
+/// returns the SIDs of the runtime account and of the caller. A new account
+/// gets a random password that is stored nowhere: [`replace_runtime_password`]
+/// sets the one the service logs on with, and nothing logs on as the offline
+/// account.
+#[cfg(windows)]
+fn ensure_accounts() -> Result<(String, String), String> {
     let script = format!(
         concat!(
             "$ErrorActionPreference='Stop';$p=ConvertTo-SecureString {password} -AsPlainText -Force;",
             "foreach($n in @({runtime},{offline})){{",
             "$u=Get-LocalUser -Name $n -ErrorAction SilentlyContinue;",
-            "if($null -eq $u){{New-LocalUser -Name $n -Password $p -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null}}",
-            "else{{Set-LocalUser -Name $n -Password $p}}}};",
+            "if($null -eq $u){{New-LocalUser -Name $n -Password $p -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null}}}};",
             "$sid=(Get-LocalUser -Name {runtime}).SID.Value;Write-Output $sid"
         ),
-        password = ps_literal(password),
+        password = ps_literal(&new_password()),
         runtime = ps_literal(RUNTIME_ACCOUNT),
         offline = ps_literal(OFFLINE_ACCOUNT),
     );
     let sid = run_powershell(&script)?;
-    if !sid.starts_with("S-") {
+    if !is_sid_text(&sid) {
         return Err(format!("runtime account SID was not returned: {sid}"));
     }
     let caller =
         run_powershell("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")?;
-    if !caller.starts_with("S-") {
+    if !is_sid_text(&caller) {
         return Err(format!("caller SID was not returned: {caller}"));
     }
     Ok((sid, caller))
 }
 
+/// Whether `text` has the form of a SID string, so it can go into SDDL as is.
 #[cfg(windows)]
-fn secure_install_root(root: &Path) -> Result<(), String> {
-    let state = root.join("state");
-    let runner = root.join("runner");
-    let broker = root.join("broker");
-    // Session temps live below `temp`. It must not inherit the account's
-    // read grant on the root: every session's token holds the account SID,
-    // so each could list and read the others' temp. A session reaches its
-    // own temp through the grants the broker gives that session.
-    let temp = root.join("temp");
-    let script = format!(
+fn is_sid_text(text: &str) -> bool {
+    text.strip_prefix("S-1-").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// Sets the runtime account's password: one change of the account database,
+/// which either happens or leaves the password as it was.
+#[cfg(windows)]
+fn set_runtime_password(password: &str) -> Result<(), String> {
+    run_powershell(&format!(
         concat!(
-            "$ErrorActionPreference='Stop';$root={root};$state={state};$runner={runner};$broker={broker};$temp={temp};",
-            "foreach($p in @($root,$state,$runner,$broker,$temp)){{New-Item -ItemType Directory -Force -Path $p | Out-Null;",
-            "& icacls $p /inheritance:r | Out-Null;",
-            "& icacls $p /remove:g '*S-1-5-32-545' '*S-1-3-0' | Out-Null;",
-            "& icacls $p /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' | Out-Null}};",
-            "& icacls $root /grant:r 'VanoraSandboxRuntime:(OI)(CI)(RX)' | Out-Null;",
-            "& icacls $state /remove:g 'VanoraSandboxRuntime' | Out-Null;",
-            "& icacls $runner /grant:r 'VanoraSandboxRuntime:(OI)(CI)(RX)' | Out-Null;",
-            "& icacls $broker /grant:r 'VanoraSandboxRuntime:(OI)(CI)(RX)' | Out-Null"
+            "$ErrorActionPreference='Stop';$p=ConvertTo-SecureString {password} -AsPlainText -Force;",
+            "Set-LocalUser -Name {runtime} -Password $p"
         ),
-        root = ps_literal(&root.to_string_lossy()),
-        state = ps_literal(&state.to_string_lossy()),
-        runner = ps_literal(&runner.to_string_lossy()),
-        broker = ps_literal(&broker.to_string_lossy()),
-        temp = ps_literal(&temp.to_string_lossy()),
-    );
-    run_powershell(&script).map(|_| ())
+        password = ps_literal(password),
+        runtime = ps_literal(RUNTIME_ACCOUNT),
+    ))
+    .map(|_| ())
+}
+
+/// Gives the runtime account a new password and stores it in
+/// `state\password.dpapi`, ordered so that the stored secret and the account
+/// never disagree: the new secret goes to a pending file first, then the
+/// password is set, and only then does the pending file replace the stored
+/// one. When the password cannot be set, the stored secret still matches the
+/// account. When the replacement fails, the previous password is set again.
+#[cfg(windows)]
+fn replace_runtime_password(state: &Path) -> Result<(), String> {
+    let password = new_password();
+    let protected = protect_machine(password.as_bytes(), &[]).map_err(|error| error.to_string())?;
+    let stored = state.join("password.dpapi");
+    let pending = state.join(format!(
+        "password.dpapi.{}.pending",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(error) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)
+        .and_then(|mut file| {
+            file.write_all(protected.as_slice())
+                .and_then(|_| file.sync_all())
+        })
+    {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("cannot write {}: {error}", pending.display()));
+    }
+    if let Err(error) = set_runtime_password(&password) {
+        let _ = fs::remove_file(&pending);
+        return Err(format!(
+            "cannot set the password of {RUNTIME_ACCOUNT}; the stored password still matches it: {error}"
+        ));
+    }
+    let Err(error) = crate::setup::atomic_replace(&pending, &stored) else {
+        return Ok(());
+    };
+    let previous = fs::read(&stored)
+        .ok()
+        .and_then(|bytes| unprotect_machine(&bytes, &[]).ok())
+        .and_then(|secret| String::from_utf8(secret.as_slice().to_vec()).ok());
+    match previous.map(|previous| set_runtime_password(&previous)) {
+        Some(Ok(())) => {
+            let _ = fs::remove_file(&pending);
+            Err(format!(
+                "cannot store the new password in {} ({error}); the previous password was set again",
+                stored.display()
+            ))
+        }
+        _ => Err(format!(
+            "cannot store the new password in {} ({error}); the account has the password in {}: rename that file to password.dpapi",
+            stored.display(),
+            pending.display()
+        )),
+    }
+}
+
+/// Owners that may hold the install root and every folder above it: SYSTEM,
+/// Administrators and TrustedInstaller.
+#[cfg(windows)]
+const TRUSTED_OWNERS: &[&str] = &[
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// Refuses an install root that has, or lies below, a folder owned by anyone
+/// else than [`TRUSTED_OWNERS`]. An owner can always rewrite an object's
+/// permissions, and `C:\ProgramData` lets any user create folders, so a user
+/// who created `C:\ProgramData\Vanora` before the first install could later
+/// replace the broker, which runs as LocalSystem. Folders that do not exist
+/// yet are skipped; [`create_install_root`] creates them with a trusted owner.
+#[cfg(windows)]
+fn check_install_root_owners(root: &Path) -> Result<(), String> {
+    for folder in root.ancestors() {
+        match fs::symlink_metadata(folder) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect {}: {error}", folder.display())),
+        }
+        let owner = read_security(folder)?.owner;
+        if !TRUSTED_OWNERS
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case(&owner))
+        {
+            return Err(format!(
+                "{} is owned by {}, not by SYSTEM, Administrators or TrustedInstaller, so its owner could replace the sandbox service, which runs as LocalSystem; check what it holds, then delete it or make Administrators its owner (icacls \"{}\" /setowner *S-1-5-32-544), and retry",
+                folder.display(),
+                describe_sid(&owner),
+                folder.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates the missing folders of `root`, outermost first, each owned by
+/// Administrators, then checks the owners of all of them. The install root
+/// starts out closed to everyone but SYSTEM and Administrators; a new folder
+/// above it keeps the permissions it inherits. A folder that someone else
+/// creates in between is not adopted: creating it fails, and the owner check
+/// judges the folder that is there.
+#[cfg(windows)]
+fn create_install_root(root: &Path) -> Result<(), String> {
+    let missing = root
+        .ancestors()
+        .take_while(|folder| fs::symlink_metadata(folder).is_err())
+        .collect::<Vec<_>>();
+    for folder in missing.into_iter().rev() {
+        let sddl = if folder == root {
+            format!("O:BA{CLOSED_DACL}")
+        } else {
+            "O:BA".to_owned()
+        };
+        let descriptor = SecurityDescriptor::parse(&sddl)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        if unsafe { CreateDirectoryW(wide_path(folder).as_ptr(), &attributes) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(format!("cannot create {}: {error}", folder.display()));
+            }
+        }
+    }
+    check_install_root_owners(root)
+}
+
+/// The DACL of a folder only SYSTEM and Administrators may use, inherited by
+/// everything below it.
+#[cfg(windows)]
+const CLOSED_DACL: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// [`CLOSED_DACL`] plus read and execute for the runtime account.
+#[cfg(windows)]
+fn readable_dacl(runtime_sid: &str) -> String {
+    format!("{CLOSED_DACL}(A;OICI;0x1200a9;;;{runtime_sid})")
+}
+
+/// Gives the installation exactly its permissions, whatever it held before.
+///
+/// Administrators become the owner of the root and of everything below it,
+/// and the root gets a protected DACL with the intended entries only; every
+/// object below loses its explicit entries and inherits. Then `state` and
+/// `temp` become closed folders, and the root, `runner` and `broker` let the
+/// runtime account read and run. Session temps live below `temp`, which must
+/// not inherit the account's read grant on the root: every session's token
+/// holds the account SID, so each could list and read the others' temp. A
+/// session reaches its own temp through the grants the broker gives it.
+///
+/// The service is stopped while this runs, so no sandboxed command can add a
+/// link below the root, and links already there are removed first (see
+/// [`remove_links_below`]).
+#[cfg(windows)]
+fn secure_install_root(root: &Path, runtime_sid: &str) -> Result<(), String> {
+    if !is_sid_text(runtime_sid) {
+        return Err(format!("invalid runtime account SID: {runtime_sid}"));
+    }
+    for link in remove_links_below(root)? {
+        print_err(&format!(
+            "sandbox-provisioner: removed the link {} from the installation",
+            link.display()
+        ));
+    }
+    for name in ["state", "runner", "broker", "temp"] {
+        let folder = root.join(name);
+        if let Err(error) = fs::create_dir(&folder) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("cannot create {}: {error}", folder.display()));
+            }
+        }
+    }
+    // Objects whose permissions shut administrators out can only be re-owned
+    // with these privileges; whoever could write them could have set that.
+    enable_privileges(&["SeTakeOwnershipPrivilege", "SeRestorePrivilege"]);
+    reset_tree(root, &format!("O:BA{CLOSED_DACL}"))?;
+    let readable = readable_dacl(runtime_sid);
+    for (name, dacl) in [
+        ("state", CLOSED_DACL),
+        ("temp", CLOSED_DACL),
+        ("runner", readable.as_str()),
+        ("broker", readable.as_str()),
+    ] {
+        set_protected_dacl(&root.join(name), dacl)?;
+    }
+    set_protected_dacl(root, &readable)
+}
+
+/// Removes every link (symbolic link or junction) below `root`, never
+/// following one, and returns what it removed. Nothing the installation
+/// keeps is a link, but a sandboxed command can make one in its temp folder,
+/// and the broker may move one into the quarantine; the permission reset of
+/// [`secure_install_root`] and the deletion at uninstall walk the tree as an
+/// administrator and must not be led out of it. Removing a link leaves its
+/// target alone.
+#[cfg(windows)]
+fn remove_links_below(root: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::os::windows::fs::FileTypeExt;
+    let mut removed = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let entries = fs::read_dir(&folder)
+            .map_err(|error| format!("cannot list {}: {error}", folder.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("cannot list {}: {error}", folder.display()))?;
+            let path = entry.path();
+            // The type of the entry itself: a link is not followed.
+            let kind = entry
+                .file_type()
+                .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+            if kind.is_symlink() {
+                let removal = if kind.is_symlink_dir() {
+                    fs::remove_dir(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                removal.map_err(|error| {
+                    format!("cannot remove the link {}: {error}", path.display())
+                })?;
+                removed.push(path);
+            } else if kind.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Enables `names` in the process token, as far as the token holds them.
+#[cfg(windows)]
+fn enable_privileges(names: &[&str]) {
+    let mut token = std::ptr::null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return;
+    }
+    let token = Handle(token);
+    for name in names {
+        let name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) } == 0 {
+            continue;
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        unsafe {
+            AdjustTokenPrivileges(
+                token.0,
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+    }
+}
+
+/// Gives `root` the owner and the protected DACL of `sddl`, and every object
+/// below it the same owner and only the entries it inherits.
+#[cfg(windows)]
+fn reset_tree(root: &Path, sddl: &str) -> Result<(), String> {
+    /// Records the objects the reset could not change, and goes on.
+    unsafe extern "system" fn record_failure(
+        name: windows_sys::core::PCWSTR,
+        status: u32,
+        invoke: *mut PROG_INVOKE_SETTING,
+        failures: *const std::ffi::c_void,
+        _security_set: windows_sys::core::BOOL,
+    ) {
+        if status != 0 && !name.is_null() && !failures.is_null() {
+            let failures = unsafe { &*failures.cast::<std::cell::RefCell<Vec<String>>>() };
+            if let Ok(mut failures) = failures.try_borrow_mut() {
+                failures.push(format!("{}: Windows error {status}", unsafe {
+                    from_wide(name)
+                }));
+            }
+        }
+        if !invoke.is_null() {
+            unsafe { *invoke = ProgressInvokeOnError };
+        }
+    }
+    let descriptor = SecurityDescriptor::parse(sddl)?;
+    let failures = std::cell::RefCell::new(Vec::<String>::new());
+    let status = unsafe {
+        TreeResetNamedSecurityInfoW(
+            wide_path(root).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.owner()?,
+            std::ptr::null_mut(),
+            descriptor.dacl()?,
+            std::ptr::null(),
+            0,
+            Some(record_failure),
+            ProgressInvokeOnError,
+            (&failures as *const std::cell::RefCell<Vec<String>>).cast(),
+        )
+    };
+    let failures = failures.into_inner();
+    if status != 0 || !failures.is_empty() {
+        return Err(format!(
+            "cannot reset the permissions of {} (Windows error {status}): {}",
+            root.display(),
+            failures.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// Gives `path` the protected DACL of `sddl`; objects below it inherit it.
+#[cfg(windows)]
+fn set_protected_dacl(path: &Path, sddl: &str) -> Result<(), String> {
+    let descriptor = SecurityDescriptor::parse(sddl)?;
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path(path).as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            descriptor.dacl()?,
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "cannot set the permissions of {}: Windows error {status}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -578,11 +1665,8 @@ impl ToolRootScope {
                     record.display()
                 )
             })?;
-        let profiles = std::env::var_os("USERPROFILE")
-            .and_then(|profile| PathBuf::from(profile).parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
         Ok(Self {
-            profiles: normalize_path(&profiles)?,
+            profiles: normalize_path(&profiles_folder())?,
             protected: vec![
                 normalize_path(Path::new(MANAGED_INSTALL_ROOT))?,
                 normalize_path(agent_dir)?,
@@ -593,6 +1677,64 @@ impl ToolRootScope {
     fn check(&self, root: &str) -> Result<(), String> {
         check_tool_root_scope(root, &self.profiles, &self.protected)
     }
+
+    /// Checks a recorded grant before an elevated uninstall revokes it. The
+    /// record lies in the user's profile, where the user can edit it, so
+    /// its account must be `account_sid` (the runtime account), and its folder
+    /// must be one a sync could have granted: a tool root, or a folder between
+    /// a profile and one (`ancestor`). A junction on the way must not lead
+    /// elsewhere either, so the resolved folder must pass too.
+    fn admit(
+        &self,
+        grant: &ToolRootGrant,
+        ancestor: bool,
+        account_sid: Option<&str>,
+    ) -> Result<(), String> {
+        if !account_sid.is_some_and(|sid| sid.eq_ignore_ascii_case(&grant.account_sid)) {
+            return Err(format!(
+                "{} names {}, not the sandbox account",
+                grant.root.display(),
+                grant.account_sid
+            ));
+        }
+        let resolved = fs::canonicalize(&grant.root)
+            .ok()
+            .map(|resolved| strip_verbatim(&resolved));
+        for path in std::iter::once(grant.root.as_path()).chain(resolved.as_deref()) {
+            let key = normalize_path(path)?;
+            if ancestor {
+                check_tool_root_ancestor_scope(&key, &self.profiles, &self.protected)?;
+            } else {
+                self.check(&key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rejects a recorded profile ancestor (see `profile_ancestors`) that is not
+/// strictly inside a profile, or that lies in a protected directory. All
+/// inputs are normalized policy paths.
+#[cfg(windows)]
+fn check_tool_root_ancestor_scope(
+    path: &str,
+    profiles: &str,
+    protected: &[String],
+) -> Result<(), String> {
+    let inside_profile = path
+        .strip_prefix(profiles)
+        .and_then(|rest| rest.strip_prefix('\\'))
+        .is_some_and(|rest| rest.split('\\').filter(|part| !part.is_empty()).count() >= 2);
+    if !inside_profile {
+        return Err(format!("not a folder inside a user profile: {path}"));
+    }
+    if let Some(folder) = protected
+        .iter()
+        .find(|folder| is_same_or_child(path, folder))
+    {
+        return Err(format!("{path} lies in {folder}"));
+    }
+    Ok(())
 }
 
 /// Rejects roots that would expose a whole profile, its AppData folders, or a
@@ -783,6 +1925,10 @@ struct ToolRootSync {
     /// Profile ancestors that gained or lost their attribute-read grant.
     ancestors_granted: Vec<PathBuf>,
     ancestors_revoked: Vec<PathBuf>,
+    /// Recorded entries that were refused and dropped from the record
+    /// without touching their folder (see `ToolRootScope::admit`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<String>,
 }
 
 /// Makes `desired` the complete set of tool-root grants. The record is
@@ -798,16 +1944,44 @@ fn reconcile_tool_roots(
     desired: &[ToolRootGrant],
     ancestors: &[ToolRootGrant],
 ) -> Result<ToolRootSync, String> {
+    reconcile_tool_roots_admitting(record, desired, ancestors, &|_, _| Ok(()))
+}
+
+/// [`reconcile_tool_roots`], acting only on recorded entries that `admit`
+/// accepts (it is told whether an entry is a profile ancestor). The others
+/// are listed in `skipped` and dropped from the record.
+#[cfg(windows)]
+fn reconcile_tool_roots_admitting(
+    record: &Path,
+    desired: &[ToolRootGrant],
+    ancestors: &[ToolRootGrant],
+    admit: &dyn Fn(&ToolRootGrant, bool) -> Result<(), String>,
+) -> Result<ToolRootSync, String> {
     let ToolRootRecord {
         grants: previous,
         ancestors: previous_ancestors,
         ..
     } = load_tool_root_record(record)?;
     let mut sync = ToolRootSync::default();
+    let mut admitted = |grants: Vec<ToolRootGrant>, ancestor: bool| {
+        grants
+            .into_iter()
+            .filter(|grant| match admit(grant, ancestor) {
+                Ok(()) => true,
+                Err(error) => {
+                    sync.skipped.push(error);
+                    false
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let previous = admitted(previous, false);
+    let previous_ancestors = admitted(previous_ancestors, true);
     if previous.is_empty()
         && desired.is_empty()
         && previous_ancestors.is_empty()
         && ancestors.is_empty()
+        && sync.skipped.is_empty()
     {
         return Ok(sync);
     }
@@ -1005,10 +2179,7 @@ fn sync_tool_roots(args: &[String]) -> Result<(), String> {
         .collect::<Vec<_>>();
     let ancestors = ancestor_grants(&desired, &scope.profiles)?;
     let sync = reconcile_tool_roots(&record, &desired, &ancestors)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&sync).map_err(|error| error.to_string())?
-    );
+    print_out(&serde_json::to_string_pretty(&sync).map_err(|error| error.to_string())?);
     if sync.failed.is_empty() {
         Ok(())
     } else {
@@ -1152,10 +2323,9 @@ fn suggest_tool_roots_command(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| profile.join(".rustup"));
     let suggestions = suggest_tool_roots(&path, &profile, &rustup_home, &scope);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({ "suggestions": suggestions }))
-            .map_err(|error| error.to_string())?
+    print_out(
+        &serde_json::to_string_pretty(&json!({ "suggestions": suggestions }))
+            .map_err(|error| error.to_string())?,
     );
     Ok(())
 }
@@ -1182,6 +2352,19 @@ fn checked_install_root(args: &[String]) -> Result<PathBuf, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot inspect managed install path: {error}")),
         }
+    }
+    // Only the managed root is accepted today; these checks keep a custom
+    // root, should one be allowed, off removable and network drives and out
+    // of the profiles, where its files would not be the provisioner's alone.
+    let key = normalize_path(&root)?;
+    if let Some(error) = install_root_location_error(&key, &normalize_path(&profiles_folder())?) {
+        return Err(error);
+    }
+    if !is_fixed_drive(&key) {
+        return Err(format!(
+            "the install root must be on a fixed local drive: {}",
+            root.display()
+        ));
     }
     Ok(root)
 }
@@ -1336,11 +2519,11 @@ fn restore_file(path: &Path, backup_dir: &Path, existed: bool) -> Result<(), Str
     Ok(())
 }
 
+/// The provisioner's own executable, which runs as an administrator and so
+/// must come from a folder the sandbox cannot change either.
 #[cfg(windows)]
-fn stage_file(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::copy(source, destination)
-        .map_err(|error| format!("cannot stage {}: {error}", destination.display()))?;
-    Ok(())
+fn provisioner_executable() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|error| format!("cannot locate sandbox-provisioner: {error}"))
 }
 
 #[cfg(windows)]
@@ -1356,6 +2539,7 @@ fn upgrade(args: &[String]) -> Result<(), String> {
     if !broker.is_file() || !runner_source.is_file() {
         return Err("broker and runner must exist".into());
     }
+    check_install_root_owners(&install_root)?;
 
     let config_path = install_root.join("provisioning.json");
     let config = ProvisioningConfig::load(&config_path).map_err(|error| error.to_string())?;
@@ -1377,6 +2561,24 @@ fn upgrade(args: &[String]) -> Result<(), String> {
     require_empty_recovery(&config.recovery_registry, "upgrade")?;
 
     let state = install_root.join("state");
+    let workspaces = sandbox_workspaces(&state, None);
+    check_install_root_outside(&install_root, &workspaces)?;
+    let runtime_sid = runtime_account_sid()?.ok_or_else(|| {
+        format!(
+            "sandbox account {RUNTIME_ACCOUNT} does not exist; use /sandbox reinstall to repair the install"
+        )
+    })?;
+    let provisioner = provisioner_executable()?;
+    check_binary_sources(
+        &[
+            ("broker", broker.as_path()),
+            ("runner", runner_source.as_path()),
+            ("provisioner", provisioner.as_path()),
+        ],
+        &workspaces,
+        Some(runtime_sid.as_str()),
+    )?;
+
     let marker_path = config.marker_path.clone();
     let backup_dir = state.join(format!(".upgrade-backup-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&backup_dir)
@@ -1393,8 +2595,11 @@ fn upgrade(args: &[String]) -> Result<(), String> {
         service_stopped = true;
         wait_for_runners_to_exit()?;
         require_empty_recovery(&config.recovery_registry, "upgrade")?;
-        stage_file(&runner_source, &expected_runner)?;
-        stage_file(&broker, &broker_staged)?;
+        // Before anything is staged, the folders get exactly their owner and
+        // permissions, whatever an earlier version or anyone else left.
+        secure_install_root(&install_root, &runtime_sid)?;
+        let runner_hash = stage_verified(&runner_source, &expected_runner)?;
+        let broker_hash = stage_verified(&broker, &broker_staged)?;
         let mut catalog: Value = serde_json::from_slice(
             &fs::read(&policy_path)
                 .map_err(|error| format!("cannot read {}: {error}", policy_path.display()))?,
@@ -1403,18 +2608,17 @@ fn upgrade(args: &[String]) -> Result<(), String> {
         if extend_policy_environment(&mut catalog)? {
             write_json(&policy_path, &catalog)?;
         }
-        secure_install_root(&install_root)?;
         // Visual Studio may have been installed or updated since the last
         // time: its new telemetry helpers have no deny yet.
-        if let Some(sid) = runtime_account_sid()? {
-            deny_vc_telemetry_helpers(&sid);
-        }
+        deny_vc_telemetry_helpers(&runtime_sid);
 
         let mut marker = SetupSnapshot::load_trusted(&marker_path)
             .map_err(|error| error.to_string())?
             .marker;
-        let previous_hash = marker.installed_runner_hash.clone();
-        marker.installed_runner_hash = sha256(&expected_runner)?;
+        let previous_runner_hash = marker.installed_runner_hash.clone();
+        let previous_broker_hash = marker.installed_broker_hash.clone();
+        marker.installed_runner_hash = runner_hash.clone();
+        marker.installed_broker_hash = Some(broker_hash.clone());
         marker
             .resolve()
             .map_err(|error| error.to_string())?
@@ -1425,40 +2629,65 @@ fn upgrade(args: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         start_service_and_wait_ready(&service_name, &config.service_state)?;
         service_stopped = false;
-        let new_hash = sha256(&expected_runner)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        print_out(
+            &serde_json::to_string_pretty(&json!({
                 "status": "upgraded",
                 "service_name": service_name,
-                "previous_runner_hash": previous_hash,
-                "runner_hash": new_hash,
+                "previous_runner_hash": previous_runner_hash,
+                "runner_hash": runner_hash,
+                "previous_broker_hash": previous_broker_hash,
+                "broker_hash": broker_hash,
                 "provisioning_config": config_path
             }))
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?,
         );
         Ok::<(), String>(())
     })();
 
-    if let Err(error) = result {
-        let _ = if service_stopped {
-            restore_file(&broker_staged, &backup_dir, broker_existed)
-                .and_then(|_| restore_file(&expected_runner, &backup_dir, runner_existed))
-                .and_then(|_| restore_file(&marker_path, &backup_dir, marker_existed))
-                .and_then(|_| restore_file(&policy_path, &backup_dir, policy_existed))
-        } else {
-            Ok(())
-        };
-        if service_stopped {
-            let _ = start_service_and_wait_ready(&service_name, &config.service_state);
-        }
+    let Err(error) = result else {
         let _ = fs::remove_dir_all(&backup_dir);
+        return Ok(());
+    };
+    if !service_stopped {
+        // Nothing was replaced: the service was never stopped, or it came
+        // back with the new files before a later step failed.
+        let _ = fs::remove_dir_all(&backup_dir);
+        return Err(format!("upgrade failed: {error}"));
+    }
+    // A service that started but did not become ready holds the broker image
+    // open, so it is stopped again before the files are restored.
+    let mut restore_errors = stop_service_if_installed(&service_name)
+        .and_then(|_| wait_for_runners_to_exit())
+        .err()
+        .into_iter()
+        .collect::<Vec<_>>();
+    for (path, existed) in [
+        (&broker_staged, broker_existed),
+        (&expected_runner, runner_existed),
+        (&marker_path, marker_existed),
+        (&policy_path, policy_existed),
+    ] {
+        if let Err(restore_error) = restore_file(path, &backup_dir, existed) {
+            restore_errors.push(restore_error);
+        }
+    }
+    if !restore_errors.is_empty() {
+        // The backup is the only copy of the previous version now.
         return Err(format!(
-            "upgrade failed and rollback was attempted: {error}"
+            "upgrade failed: {error}; restoring the previous version failed too: {}; the previous files are kept in {}, and the service stays stopped",
+            restore_errors.join("; "),
+            backup_dir.display()
         ));
     }
     let _ = fs::remove_dir_all(&backup_dir);
-    Ok(())
+    match start_service_and_wait_ready(&service_name, &config.service_state) {
+        Ok(()) => Err(format!(
+            "upgrade failed and the previous version was restored: {error}"
+        )),
+        Err(start_error) => Err(format!(
+            "upgrade failed and the previous version was restored, but the service did not start again: {error}; {start_error}"
+        )),
+    }
 }
 
 #[cfg(windows)]
@@ -1479,6 +2708,22 @@ fn provision(args: &[String]) -> Result<(), String> {
     if !broker.is_file() || !runner_source.is_file() || !workspace.is_dir() {
         return Err("broker, runner and workspace must exist".into());
     }
+    // Everything that can refuse the install without changing anything runs
+    // before the service is stopped.
+    check_install_root_owners(&install_root)?;
+    let state = install_root.join("state");
+    let workspaces = sandbox_workspaces(&state, Some(&workspace));
+    check_install_root_outside(&install_root, &workspaces)?;
+    let provisioner = provisioner_executable()?;
+    check_binary_sources(
+        &[
+            ("broker", broker.as_path()),
+            ("runner", runner_source.as_path()),
+            ("provisioner", provisioner.as_path()),
+        ],
+        &workspaces,
+        runtime_account_sid()?.as_deref(),
+    )?;
     let reinstall = args.iter().any(|arg| arg == "--reinstall");
     // A running service holds the broker and runner images open, so they
     // cannot be replaced below. Stopping it also releases its sessions, which
@@ -1501,28 +2746,17 @@ fn provision(args: &[String]) -> Result<(), String> {
             return Err("pending recovery leases must be reconciled before reinstall".into());
         }
     }
-    fs::create_dir_all(&install_root)
-        .map_err(|error| format!("cannot create install root: {error}"))?;
-    let runner = install_root.join("runner").join("sandbox-runner.exe");
-    fs::create_dir_all(runner.parent().unwrap()).map_err(|error| error.to_string())?;
-    fs::copy(&runner_source, &runner).map_err(|error| format!("cannot stage runner: {error}"))?;
-    let broker_staged = install_root.join("broker").join("sandbox-broker.exe");
-    fs::create_dir_all(broker_staged.parent().unwrap()).map_err(|error| error.to_string())?;
-    fs::copy(&broker, &broker_staged).map_err(|error| format!("cannot stage broker: {error}"))?;
-    let password = format!(
-        "Vanora-{}-{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let (runtime_sid, caller_sid) = create_accounts(&password)?;
+    // The folders exist, owned by Administrators and with exactly their
+    // permissions, before anything is staged in them.
+    create_install_root(&install_root)?;
+    let (runtime_sid, caller_sid) = ensure_accounts()?;
     update_batch_logon_right(&runtime_sid, false)?;
-    secure_install_root(&install_root)?;
-    let protected = protect_machine(password.as_bytes(), &[]).map_err(|error| error.to_string())?;
-
-    let state = install_root.join("state");
-    fs::create_dir_all(&state).map_err(|error| error.to_string())?;
-    fs::write(state.join("password.dpapi"), protected.as_slice())
-        .map_err(|error| error.to_string())?;
+    secure_install_root(&install_root, &runtime_sid)?;
+    let runner = install_root.join("runner").join("sandbox-runner.exe");
+    let runner_hash = stage_verified(&runner_source, &runner)?;
+    let broker_staged = install_root.join("broker").join("sandbox-broker.exe");
+    let broker_hash = stage_verified(&broker, &broker_staged)?;
+    replace_runtime_password(&state)?;
     let marker = SetupMarker {
         schema_version: SETUP_SCHEMA_VERSION,
         runtime_version: "vanora-managed".into(),
@@ -1531,7 +2765,8 @@ fn provision(args: &[String]) -> Result<(), String> {
         firewall_rule_version: "vanora-managed-1".into(),
         proxy_ports: Vec::new(),
         allow_local_binding: false,
-        installed_runner_hash: sha256(&runner)?,
+        installed_runner_hash: runner_hash.clone(),
+        installed_broker_hash: Some(broker_hash.clone()),
     };
     marker
         .resolve()
@@ -1550,24 +2785,8 @@ fn provision(args: &[String]) -> Result<(), String> {
     let system_root =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
     let temp_root = install_root.join("temp");
-    fs::create_dir_all(&temp_root).map_err(|error| error.to_string())?;
-    let policy = json!({
-        "schema_version": 1,
-        "policies": [{
-            "id": "workspace",
-            "allowed_user_sids": [caller_sid],
-            "policy": {
-                "workspace": workspace,
-                "readRoots": [workspace.clone(), system_root.clone()],
-                "writeRoots": [workspace.clone()],
-                "denyRead": [],
-                "denyWrite": [workspace.join(".env")],
-                "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
-                "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128, "maxOutputBytes": 67108864, "timeoutMs": 1800000},
-                "environment": {"allow": WORKLOAD_ENVIRONMENT}
-            }
-        }]
-    });
+    let (policy, policy_note) =
+        installed_policy_catalog(&state, &workspace, &system_root, &caller_sid)?;
     // Moving to another workspace: the old one must not keep the broker's
     // persistent grant and guard.
     if let Some(previous) = provisioned_workspace(&state) {
@@ -1626,19 +2845,230 @@ fn provision(args: &[String]) -> Result<(), String> {
         name = ps_literal(&service_name),
         state = ps_literal(&service_state.to_string_lossy()),
     ))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
+    print_out(
+        &serde_json::to_string_pretty(&json!({
             "status": "ready",
             "service_name": service_name,
             "pipe_name": pipe,
             "provisioning_config": config_path,
-            "profile": "workspace"
+            "profile": "workspace",
+            "runner_hash": runner_hash,
+            "broker_hash": broker_hash,
+            "policy": policy_note
         }))
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?,
     );
-    let _ = runtime_sid;
     Ok(())
+}
+
+/// The policy catalog a first install publishes for `workspace`.
+#[cfg(windows)]
+fn default_policy_catalog(workspace: &Path, system_root: &Path, caller_sid: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "policies": [{
+            "id": "workspace",
+            "allowed_user_sids": [caller_sid],
+            "policy": {
+                "workspace": workspace,
+                "readRoots": [workspace, system_root],
+                "writeRoots": [workspace],
+                "denyRead": [],
+                "denyWrite": [workspace.join(".env")],
+                "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
+                "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128, "maxOutputBytes": 67108864, "timeoutMs": 1800000},
+                "environment": {"allow": WORKLOAD_ENVIRONMENT}
+            }
+        }]
+    })
+}
+
+/// The policy catalog an install writes, and a note for its output on what
+/// became of the previous one.
+///
+/// A reinstall is the documented repair, and the README tells administrators
+/// to edit `policies.json` (deny lists, network, limits), so a valid previous
+/// catalog is carried over (see [`carry_over_policy`]) rather than replaced.
+/// Either way the previous file is first copied to a timestamped backup next
+/// to it.
+#[cfg(windows)]
+fn installed_policy_catalog(
+    state: &Path,
+    workspace: &Path,
+    system_root: &Path,
+    caller_sid: &str,
+) -> Result<(Value, Value), String> {
+    let path = state.join("policies.json");
+    let fresh = default_policy_catalog(workspace, system_root, caller_sid);
+    if !path.exists() {
+        return Ok((fresh, json!({"carried_over": false})));
+    }
+    let backup = state.join(format!(
+        "policies.json.{}.bak",
+        utc_timestamp(std::time::SystemTime::now())
+    ));
+    fs::copy(&path, &backup)
+        .map_err(|error| format!("cannot back up {}: {error}", path.display()))?;
+    let carried = fs::read(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            // Notepad may have saved it with a byte-order mark.
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            serde_json::from_slice::<Value>(bytes).map_err(|error| error.to_string())
+        })
+        .and_then(|previous| {
+            carry_over_policy(&previous, &workspace.to_string_lossy(), caller_sid)
+        });
+    Ok(match carried {
+        Ok(catalog) => (
+            catalog,
+            json!({"carried_over": true, "previous_saved_as": backup}),
+        ),
+        Err(reason) => (
+            fresh,
+            json!({
+                "carried_over": false,
+                "reason": format!("the previous policy catalog was replaced with the default: {reason}"),
+                "previous_saved_as": backup
+            }),
+        ),
+    })
+}
+
+/// `previous` with its `workspace` policy moved to `workspace` and granted to
+/// `caller_sid`. Everything else an administrator set stays: deny lists,
+/// network, process limits, environment names, further roots, other
+/// policies. Paths below the previous workspace move with it. Fails when
+/// `previous` is not a catalog the service accepts, or the result would not
+/// be one.
+#[cfg(windows)]
+fn carry_over_policy(previous: &Value, workspace: &str, caller_sid: &str) -> Result<Value, String> {
+    validate_policy_catalog(previous)?;
+    let mut catalog = previous.clone();
+    let entry = catalog
+        .get_mut("policies")
+        .and_then(Value::as_array_mut)
+        .and_then(|policies| {
+            policies
+                .iter_mut()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some("workspace"))
+        })
+        .ok_or("it has no `workspace` policy")?;
+    let policy = entry
+        .get_mut("policy")
+        .and_then(Value::as_object_mut)
+        .ok_or("its `workspace` policy is not an object")?;
+    let old = policy
+        .get("workspace")
+        .and_then(Value::as_str)
+        .ok_or("its `workspace` policy names no workspace")?
+        .to_owned();
+    for field in ["readRoots", "writeRoots", "denyRead", "denyWrite"] {
+        for path in policy
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(text) = path.as_str() {
+                *path = Value::String(rebase_policy_path(text, &old, workspace));
+            }
+        }
+    }
+    policy.insert("workspace".into(), Value::String(workspace.into()));
+    entry["allowed_user_sids"] = json!([caller_sid]);
+    extend_policy_environment(&mut catalog)?;
+    validate_policy_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+/// Checks `catalog` as the service will read it: its shape, and that every
+/// policy resolves.
+#[cfg(windows)]
+fn validate_policy_catalog(catalog: &Value) -> Result<(), String> {
+    let parsed: crate::policy_catalog::PolicyCatalog = serde_json::from_value(catalog.clone())
+        .map_err(|error| format!("it is not a valid policy catalog: {error}"))?;
+    if parsed.schema_version != 1 || parsed.policies.is_empty() {
+        return Err("it has an unsupported schema or no policy".into());
+    }
+    for grant in &parsed.policies {
+        grant
+            .policy
+            .resolve()
+            .map_err(|error| format!("its policy {} is invalid: {error}", grant.id))?;
+    }
+    Ok(())
+}
+
+/// `path` moved from below `from` to below `to`, keeping the spelling of the
+/// part below; unchanged when it is not below `from`.
+#[cfg(windows)]
+fn rebase_policy_path(path: &str, from: &str, to: &str) -> String {
+    let (Ok(normal), Ok(from_normal)) =
+        (normalize_windows_path(path), normalize_windows_path(from))
+    else {
+        return path.to_owned();
+    };
+    if !is_same_or_child(&normal, &from_normal) {
+        return path.to_owned();
+    }
+    let depth = from_normal
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .count();
+    let parts = path
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    // With `..` the original's parts no longer line up with the normalized
+    // ones, so the normalized spelling is taken.
+    let rest = if parts.contains(&"..") {
+        normal
+            .split('\\')
+            .filter(|part| !part.is_empty())
+            .skip(depth)
+            .collect::<Vec<_>>()
+            .join("\\")
+    } else {
+        parts.get(depth..).unwrap_or_default().join("\\")
+    };
+    let to = to.trim_end_matches(['\\', '/']);
+    if rest.is_empty() {
+        to.to_owned()
+    } else {
+        format!("{to}\\{rest}")
+    }
+}
+
+/// `time` in UTC as `YYYYMMDDTHHMMSSZ`, for file names.
+#[cfg(windows)]
+fn utc_timestamp(time: std::time::SystemTime) -> String {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    // Howard Hinnant's `civil_from_days`.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 #[cfg(windows)]
@@ -1663,24 +3093,34 @@ fn uninstall(args: &[String]) -> Result<(), String> {
                 "pending recovery leases prevent uninstall; journals were preserved".into(),
             );
         }
-        if force {
-            if !runner_processes()?.is_empty() {
-                return Err(
-                    "cannot force uninstall while sandbox-runner processes are alive".into(),
-                );
-            }
+        if force && !runner_processes()?.is_empty() {
+            return Err("cannot force uninstall while sandbox-runner processes are alive".into());
         }
     }
     // The account is about to be deleted; revoke its tool-root grants first so
-    // no orphaned SID stays in the user's ACLs.
+    // no orphaned SID stays in the user's ACLs. The record is the user's own
+    // file and this process an administrator's, so only entries a sync could
+    // have written are acted on: the sandbox account's grants on tool roots
+    // and their profile ancestors.
+    let mut skipped_tool_roots = Vec::new();
     if let Some(record) = argument(args, "--tool-roots-record") {
-        let sync = reconcile_tool_roots(Path::new(&record), &[], &[])?;
+        let record = Path::new(&record);
+        let scope = ToolRootScope::new(record)?;
+        let sync = reconcile_tool_roots_admitting(record, &[], &[], &|grant, ancestor| {
+            scope.admit(grant, ancestor, sid.as_deref())
+        })?;
+        for skipped in &sync.skipped {
+            print_err(&format!(
+                "sandbox-provisioner: ignored a tool-root record entry: {skipped}"
+            ));
+        }
         if !sync.failed.is_empty() {
             return Err(format!(
                 "cannot revoke tool-root grants: {}",
                 sync.failed.join("; ")
             ));
         }
+        skipped_tool_roots = sync.skipped;
     }
     let state = install_root.join("state");
     for workspace in provisioned_workspace(&state)
@@ -1689,6 +3129,9 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     {
         revoke_workspace_grants(&workspace, sid.as_deref())?;
     }
+    // After the grants: their removal looks the groups up by name.
+    crate::windows_backend::LocalGroupCapabilityProvisioner::delete_all_broker_groups()
+        .map_err(|error| format!("cannot delete the sandbox's local groups: {error}"))?;
     if let Some(sid) = &sid {
         release_vc_telemetry_helpers(sid);
     }
@@ -1707,6 +3150,11 @@ fn uninstall(args: &[String]) -> Result<(), String> {
             sid = ps_literal(sid)
         ))?;
     }
+    // Windows PowerShell's `Remove-Item -Recurse` deletes what a junction
+    // points to, and a session may have left one in its temp folder.
+    if install_root.is_dir() {
+        remove_links_below(&install_root)?;
+    }
     let remove_script = format!(
         "$ErrorActionPreference='Stop';foreach($n in @({runtime},{offline})){{$u=Get-LocalUser -Name $n -ErrorAction SilentlyContinue;if($null -ne $u){{Remove-LocalUser -Name $n}}}};if(Test-Path -LiteralPath {root}){{Remove-Item -LiteralPath {root} -Recurse -Force}}",
         runtime = ps_literal(RUNTIME_ACCOUNT),
@@ -1714,14 +3162,14 @@ fn uninstall(args: &[String]) -> Result<(), String> {
         root = ps_literal(&install_root.to_string_lossy()),
     );
     run_powershell(&remove_script)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
+    print_out(
+        &serde_json::to_string_pretty(&json!({
             "status": "uninstalled",
             "service_name": service_name,
-            "install_root": install_root
+            "install_root": install_root,
+            "skipped_tool_roots": skipped_tool_roots
         }))
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?,
     );
     Ok(())
 }
@@ -1729,6 +3177,27 @@ fn uninstall(args: &[String]) -> Result<(), String> {
 #[cfg(windows)]
 pub fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--output-file") {
+        let opened = argument(&args, "--output-file")
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| "--output-file needs a path".to_owned())
+            .and_then(|path| open_output_file(Path::new(&path)));
+        match opened {
+            Ok(file) => {
+                let _ = OUTPUT_FILE.set(Mutex::new(file));
+                // A panic message goes to standard error only; copy it too.
+                let report = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    append_to_output_file(&format!("sandbox-provisioner: {info}"));
+                    report(info);
+                }));
+            }
+            Err(error) => {
+                eprintln!("sandbox-provisioner: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let result = if args.iter().any(|arg| arg == "--cleanup-empty-firewall") {
         crate::windows_backend::WfpBackend::new("VanoraAgentSandbox")
             .and_then(|firewall| firewall.cleanup_empty_namespace())
@@ -1747,7 +3216,7 @@ pub fn main() {
         provision(&args)
     };
     if let Err(error) = result {
-        eprintln!("sandbox-provisioner: {error}");
+        print_err(&format!("sandbox-provisioner: {error}"));
         std::process::exit(1);
     }
 }
@@ -2110,5 +3579,383 @@ mod tests {
         ]
         .map(String::from);
         assert_eq!(arguments(&args, "--tool-root"), [r"C:\a", r"C:\b"]);
+    }
+
+    #[test]
+    fn output_file_must_be_new_absolute_and_no_link() {
+        let temp = TempDir::new();
+        let path = temp.0.join("provisioner.log");
+        let mut file = open_output_file(&path).unwrap();
+        writeln!(file, "é").unwrap();
+        drop(file);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "é\n");
+        // An existing file, a relative path and a link at the name are refused.
+        assert!(open_output_file(&path).is_err());
+        assert!(open_output_file(Path::new("provisioner.log")).is_err());
+        fs::create_dir(temp.0.join("target")).unwrap();
+        junction(&temp.0.join("link"), &temp.0.join("target"));
+        assert!(open_output_file(&temp.0.join("link")).is_err());
+    }
+
+    fn ace(kind: u8, flags: u32, mask: u32, sid: &str) -> Ace {
+        Ace {
+            kind,
+            flags,
+            mask,
+            sid: sid.into(),
+        }
+    }
+
+    #[test]
+    fn telemetry_deny_is_added_once_and_duplicates_are_collapsed() {
+        const SID: &str = "S-1-5-21-1-2-3-1001";
+        let read = FILE_GENERIC_READ;
+        let other = ace(ACCESS_DENIED, 0, read, "S-1-5-21-1-2-3-1002");
+        let inherited = ace(ACCESS_DENIED, INHERITED_ACE, read, SID);
+        assert_eq!(
+            telemetry_deny_state(&[other.clone(), inherited.clone()], SID),
+            TelemetryDeny::Missing
+        );
+        let deny = ace(ACCESS_DENIED, 0, read, SID);
+        assert_eq!(
+            telemetry_deny_state(&[deny.clone(), inherited, other], SID),
+            TelemetryDeny::Current
+        );
+        assert_eq!(
+            telemetry_deny_state(&[deny.clone(), deny.clone()], SID),
+            TelemetryDeny::Redo
+        );
+        // A deny that does not cover reading, or that is inheritable, is redone.
+        assert_eq!(
+            telemetry_deny_state(&[ace(ACCESS_DENIED, 0, 0x1, SID)], SID),
+            TelemetryDeny::Redo
+        );
+        assert_eq!(
+            telemetry_deny_state(&[ace(ACCESS_DENIED, 0x3, read, SID)], SID),
+            TelemetryDeny::Redo
+        );
+    }
+
+    #[test]
+    fn untrusted_writers_are_found_by_owner_or_replacing_right() {
+        let untrusted = |sid: &str| SANDBOX_PRINCIPALS.contains(&sid);
+        let security = |owner: &str, aces: Vec<Ace>| ObjectSecurity {
+            owner: owner.into(),
+            aces,
+        };
+        let admins = "S-1-5-32-544";
+        // Reading and running, a deny, and an entry only for children are fine.
+        let fine = security(
+            admins,
+            vec![
+                ace(ACCESS_ALLOWED, 0, 0x1200a9, "S-1-5-32-545"),
+                ace(ACCESS_DENIED, 0, 0x1f01ff, "S-1-1-0"),
+                ace(ACCESS_ALLOWED, INHERIT_ONLY_ACE, 0x1301bf, "S-1-5-11"),
+                ace(ACCESS_ALLOWED, 0, 0x1f01ff, admins),
+            ],
+        );
+        assert_eq!(untrusted_writer(&fine, &untrusted), None);
+        let modify = security(
+            admins,
+            vec![ace(ACCESS_ALLOWED, 0x10, 0x1301bf, "S-1-5-11")],
+        );
+        assert_eq!(untrusted_writer(&modify, &untrusted), Some("S-1-5-11"));
+        let add_file = security(admins, vec![ace(ACCESS_ALLOWED, 0, 0x2, "S-1-5-32-545")]);
+        assert_eq!(
+            untrusted_writer(&add_file, &untrusted),
+            Some("S-1-5-32-545")
+        );
+        let generic = security(
+            admins,
+            vec![ace(ACCESS_ALLOWED, 0, GENERIC_WRITE, "S-1-5-12")],
+        );
+        assert_eq!(untrusted_writer(&generic, &untrusted), Some("S-1-5-12"));
+        assert_eq!(
+            untrusted_writer(&security("S-1-1-0", Vec::new()), &untrusted),
+            Some("S-1-1-0")
+        );
+    }
+
+    #[test]
+    fn only_a_git_for_windows_bash_is_registered() {
+        let git = |files: &'static [&'static str]| {
+            move |path: &Path| {
+                files
+                    .iter()
+                    .any(|file| path.to_string_lossy().eq_ignore_ascii_case(file))
+            }
+        };
+        let program_files = git(&[r"C:\Program Files\Git\cmd\git.exe"]);
+        assert!(is_git_for_windows_bash(
+            Path::new(r"C:\Program Files\Git\bin\bash.exe"),
+            &program_files
+        ));
+        assert!(is_git_for_windows_bash(
+            Path::new(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            &program_files
+        ));
+        let scoop = git(&[r"C:\Users\me\scoop\apps\git\current\bin\git.exe"]);
+        assert!(is_git_for_windows_bash(
+            Path::new(r"C:\Users\me\scoop\apps\git\current\usr\bin\bash.exe"),
+            &scoop
+        ));
+        let anything = |_: &Path| true;
+        for path in [
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\SysWOW64\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\tools\bash.exe",
+            r"bin\bash.exe",
+        ] {
+            assert!(
+                !is_git_for_windows_bash(Path::new(path), &anything),
+                "{path}"
+            );
+        }
+        // MSYS2 without Git's layout is not Git for Windows.
+        assert!(!is_git_for_windows_bash(
+            Path::new(r"C:\msys64\usr\bin\bash.exe"),
+            &program_files
+        ));
+    }
+
+    #[test]
+    fn install_root_must_be_a_local_folder_outside_the_profiles() {
+        assert_eq!(install_root_location_error(INSTALL, PROFILES), None);
+        assert_eq!(install_root_location_error(r"D:\VANORA", PROFILES), None);
+        for root in [
+            r"C:\",
+            r"\\SERVER\SHARE\VANORA",
+            r"C:\USERS",
+            r"C:\USERS\ALICE\VANORA",
+        ] {
+            assert!(
+                install_root_location_error(root, PROFILES).is_some(),
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_ancestors_must_lie_inside_a_profile() {
+        let protected = [INSTALL.to_owned(), AGENT.to_owned()];
+        for path in [
+            r"C:\USERS\ALICE\SCOOP",
+            r"C:\USERS\ALICE\APPDATA",
+            r"C:\USERS\ALICE\.VANORA",
+        ] {
+            assert_eq!(
+                check_tool_root_ancestor_scope(path, PROFILES, &protected),
+                Ok(()),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\USERS",
+            r"C:\USERS\ALICE",
+            r"C:\WINDOWS\SYSTEM32",
+            r"C:\USERS\ALICE\.VANORA\AGENT",
+            r"C:\USERS\ALICE\.VANORA\AGENT\SESSIONS",
+        ] {
+            assert!(
+                check_tool_root_ancestor_scope(path, PROFILES, &protected).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_skips_record_entries_it_does_not_admit() {
+        const SID: &str = "S-1-5-11";
+        let temp = TempDir::new();
+        let root = temp.0.join("tool");
+        fs::create_dir_all(&root).unwrap();
+        let record = temp.0.join(r"agent\tool-roots.json");
+        let grant = ToolRootGrant {
+            root: root.clone(),
+            account_sid: SID.into(),
+        };
+        reconcile_tool_roots(&record, std::slice::from_ref(&grant), &[]).unwrap();
+        let sync = reconcile_tool_roots_admitting(&record, &[], &[], &|_, _| {
+            Err("not the sandbox account".into())
+        })
+        .unwrap();
+        assert_eq!(sync.skipped, ["not the sandbox account"]);
+        assert!(sync.revoked.is_empty());
+        // The folder keeps its entry; the record no longer lists it.
+        assert!(
+            has_inheritable_allow_ace(&root.to_string_lossy(), SID, READ_ROOT_PERMISSIONS).unwrap()
+        );
+        assert!(load_tool_root_record(&record).unwrap().grants.is_empty());
+    }
+
+    #[test]
+    fn workspace_containment_sees_binaries_below_a_workspace() {
+        let workspaces = [r"C:\WORK\REPO".to_owned(), r"D:\OTHER".to_owned()];
+        let inside = [r"C:\WORK\REPO\TARGET\RELEASE\SANDBOX-BROKER.EXE".to_owned()];
+        assert_eq!(
+            first_containing(&inside, &workspaces),
+            Some(r"C:\WORK\REPO")
+        );
+        let outside = [r"C:\WORK\REPO2\SANDBOX-BROKER.EXE".to_owned()];
+        assert_eq!(first_containing(&outside, &workspaces), None);
+    }
+
+    #[test]
+    fn policy_paths_move_with_the_workspace() {
+        let (from, to) = (r"C:\Work\Old", r"D:\New\Repo");
+        assert_eq!(rebase_policy_path(r"c:\work\old", from, to), to);
+        assert_eq!(
+            rebase_policy_path(r"C:\work\OLD\Certs\*.pem", from, to),
+            r"D:\New\Repo\Certs\*.pem"
+        );
+        assert_eq!(
+            rebase_policy_path(r"C:\Work\Old\a\..\b", from, to),
+            r"D:\New\Repo\B"
+        );
+        for unchanged in [r"C:\Windows", r"C:\Work\Older\x", "not a path"] {
+            assert_eq!(rebase_policy_path(unchanged, from, to), unchanged);
+        }
+    }
+
+    fn edited_catalog() -> Value {
+        json!({"schema_version": 1, "policies": [{
+            "id": "workspace",
+            "allowed_user_sids": ["S-1-5-21-1-2-3-1001"],
+            "policy": {
+                "workspace": r"C:\Work\Old",
+                "readRoots": [r"C:\Work\Old", r"C:\Windows", r"D:\Tools"],
+                "writeRoots": [r"C:\Work\Old"],
+                "denyRead": [r"C:\Work\Old\secrets\**"],
+                "denyWrite": [r"C:\Work\Old\.env", r"C:\Work\Old\certs\*.pem"],
+                "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
+                "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 64,
+                            "maxOutputBytes": 1048576, "timeoutMs": 600000},
+                "environment": {"allow": ["PATH", "MY_TOOL_HOME"]}
+            }
+        }]})
+    }
+
+    #[test]
+    fn reinstall_carries_administrator_edits_over() {
+        let caller = "S-1-5-21-1-2-3-1002";
+        let catalog = carry_over_policy(&edited_catalog(), r"C:\Work\New", caller).unwrap();
+        let policy = catalog.pointer("/policies/0/policy").unwrap();
+        assert_eq!(policy["workspace"], r"C:\Work\New");
+        assert_eq!(
+            policy["readRoots"],
+            json!([r"C:\Work\New", r"C:\Windows", r"D:\Tools"])
+        );
+        assert_eq!(policy["denyRead"], json!([r"C:\Work\New\secrets\**"]));
+        assert_eq!(
+            policy["denyWrite"],
+            json!([r"C:\Work\New\.env", r"C:\Work\New\certs\*.pem"])
+        );
+        assert_eq!(policy["process"]["maxProcesses"], 64);
+        let names = policy["environment"]["allow"].as_array().unwrap();
+        assert!(names.contains(&json!("MY_TOOL_HOME")));
+        assert!(names.contains(&json!("GIT_CONFIG_VALUE_1")));
+        assert_eq!(
+            catalog.pointer("/policies/0/allowed_user_sids").unwrap(),
+            &json!([caller])
+        );
+        // The same workspace again changes nothing an administrator set.
+        let again = carry_over_policy(&edited_catalog(), r"C:\Work\Old", caller).unwrap();
+        assert_eq!(
+            again.pointer("/policies/0/policy/denyWrite").unwrap(),
+            edited_catalog()
+                .pointer("/policies/0/policy/denyWrite")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_catalogs_are_not_carried_over() {
+        let mut unknown = edited_catalog();
+        unknown["policies"][0]["policy"]["surprise"] = json!(true);
+        let mut renamed = edited_catalog();
+        renamed["policies"][0]["id"] = json!("other");
+        let mut contradictory = edited_catalog();
+        contradictory["policies"][0]["policy"]["denyWrite"] = json!([r"C:\Work\Old"]);
+        for catalog in [json!({}), unknown, renamed, contradictory] {
+            assert!(
+                carry_over_policy(&catalog, r"C:\Work\New", "S-1-5-21-1-2-3-1002").is_err(),
+                "{catalog}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamps_are_utc_calendar_times() {
+        let at = |seconds| {
+            utc_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        };
+        assert_eq!(at(0), "19700101T000000Z");
+        assert_eq!(at(951_782_400), "20000229T000000Z");
+        assert_eq!(at(1_732_790_000), "20241128T103320Z");
+    }
+
+    #[test]
+    fn sid_text_is_recognized() {
+        assert!(is_sid_text("S-1-5-21-1004336348-1177238915-682003330-1001"));
+        assert!(is_sid_text("S-1-5-18"));
+        for text in [
+            "",
+            "S-1-",
+            "S-1-5-",
+            "S-1-5-21-x",
+            "S-1-5)(A;;FA;;;WD",
+            "s-1-5-18",
+        ] {
+            assert!(!is_sid_text(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn staging_installs_a_verified_copy() {
+        let temp = TempDir::new();
+        let source = temp.0.join("source.exe");
+        fs::write(&source, b"new").unwrap();
+        let mut permissions = fs::metadata(&source).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions).unwrap();
+        let destination = temp.0.join("installed.exe");
+        fs::write(&destination, b"old").unwrap();
+        let hash = stage_verified(&source, &destination).unwrap();
+        assert_eq!(hash, sha256(&source).unwrap());
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        // The copy is not read-only, so the next upgrade can replace it, and
+        // no staging file is left behind.
+        assert!(!fs::metadata(&destination).unwrap().permissions().readonly());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+        let mut permissions = fs::metadata(&source).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&source, permissions).unwrap();
+    }
+
+    #[test]
+    fn links_below_the_install_root_are_removed_not_followed() {
+        let temp = TempDir::new();
+        let outside = temp.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let root = temp.0.join("root");
+        fs::create_dir_all(root.join(r"temp\session")).unwrap();
+        junction(&root.join(r"temp\session\escape"), &outside);
+        let removed = remove_links_below(&root).unwrap();
+        assert_eq!(removed, [root.join(r"temp\session\escape")]);
+        assert!(root.join(r"temp\session").is_dir());
+        assert!(!root.join(r"temp\session\escape").exists());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn security_of_a_new_folder_names_its_owner() {
+        let temp = TempDir::new();
+        let security = read_security(&temp.0).unwrap();
+        assert!(is_sid_text(&security.owner), "{}", security.owner);
+        assert!(!security.aces.is_empty());
     }
 }
