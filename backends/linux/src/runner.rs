@@ -311,11 +311,6 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
                 return Err(format!("cannot monitor sandbox init: {error}"));
             }
         }
-        if ready > 0 && polls[0].revents != 0 {
-            // No more inbound packets are valid. EOF or any further input
-            // ends the sandbox rather than risking a broken control channel.
-            unsafe { libc::kill(init, libc::SIGKILL) };
-        }
         let mut status = 0;
         let waited = unsafe { libc::waitpid(init, &mut status, libc::WNOHANG) };
         if waited == init {
@@ -326,6 +321,11 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(format!("cannot reap sandbox init: {error}"));
             }
+        }
+        if ready > 0 && polls[0].revents != 0 {
+            // No more inbound packets are valid. EOF or any further input
+            // ends the sandbox rather than risking a broken control channel.
+            unsafe { libc::kill(init, libc::SIGKILL) };
         }
     }
 }
@@ -633,6 +633,15 @@ unsafe fn exec_child(
         if libc::chdir(cwd.as_ptr()) != 0 {
             return ExecFailure::last_exec_error();
         }
+        // Drop all Linux capabilities before installing seccomp and execing so
+        // a container root mapped via `0 0 1` cannot keep CAP_SYS_ADMIN across
+        // exec and unmount or remount read-only binds.
+        if let Err(errno) = drop_capabilities() {
+            return ExecFailure {
+                stage: ExecStage::Exec,
+                errno,
+            };
+        }
         // Last step before exec: from here the command can only reach what the
         // namespace and the filter allow. A failure means the sandbox cannot be
         // enforced, so it reports instead of running the command unguarded.
@@ -645,6 +654,95 @@ unsafe fn exec_child(
         libc::execve(executable.as_ptr(), argv.as_ptr(), env.as_ptr());
         ExecFailure::last_exec_error()
     }
+}
+
+/// Drops ambient, bounding, effective, permitted, and inheritable capabilities
+/// and locks securebits so uid 0 cannot regain capabilities across `execve`.
+/// Must be called after fork and before `seccomp::install` / `execve`.
+unsafe fn drop_capabilities() -> Result<(), libc::c_int> {
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    // SECBIT_NOROOT (0x01) | SECBIT_NOROOT_LOCKED (0x02) |
+    // SECBIT_NO_SETUID_FIXUP (0x04) | SECBIT_NO_SETUID_FIXUP_LOCKED (0x08) |
+    // SECBIT_KEEP_CAPS_LOCKED (0x20).
+    const SECUREBITS_LOCKED_NO_ROOT: libc::c_ulong = 0x2f;
+    const SECBIT_KEEP_CAPS: libc::c_ulong = 0x10;
+
+    unsafe {
+        // 1. Clear ambient capabilities (ignore EINVAL on kernels without them).
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        ) != 0
+        {
+            let errno = *libc::__errno_location();
+            if errno != libc::EINVAL {
+                return Err(errno);
+            }
+        }
+
+        // 2. Drop the capability bounding set while CAP_SETPCAP is still held.
+        for cap in 0..=63u64 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                let errno = *libc::__errno_location();
+                if errno == libc::EINVAL || errno == libc::EPERM {
+                    break;
+                }
+                return Err(errno);
+            }
+        }
+
+        // 3. Lock securebits (preserving any already-locked higher bits while
+        //    clearing SECBIT_KEEP_CAPS; ignore EPERM when unprivileged).
+        let current = libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0);
+        let desired = if current >= 0 {
+            ((current as libc::c_ulong) & !SECBIT_KEEP_CAPS) | SECUREBITS_LOCKED_NO_ROOT
+        } else {
+            SECUREBITS_LOCKED_NO_ROOT
+        };
+        if libc::prctl(libc::PR_SET_SECUREBITS, desired, 0, 0, 0) != 0 {
+            let errno = *libc::__errno_location();
+            if errno != libc::EPERM {
+                return Err(errno);
+            }
+        }
+
+        // 4. Zero effective, permitted, and inheritable capability sets.
+        let hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [CapUserData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        if libc::syscall(
+            libc::SYS_capset,
+            &hdr as *const CapUserHeader,
+            data.as_ptr(),
+        ) != 0
+        {
+            return Err(*libc::__errno_location());
+        }
+    }
+    Ok(())
 }
 
 /// Reaps every process in the namespace. When `main` exits, everything else
@@ -1191,5 +1289,75 @@ mod tests {
             exec_status(&reader).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn drop_capabilities_clears_capability_sets() {
+        let (reader, writer) = pipe().unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            drop(reader);
+            // Try entering a user namespace so we also exercise CAP_SETPCAP
+            // bounding-set and securebit lockdown when the kernel allows it.
+            let in_userns = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0;
+            if let Err(errno) = unsafe { drop_capabilities() } {
+                unsafe { libc::_exit(errno.clamp(1, 125)) };
+            }
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let flag = if in_userns {
+                "USERNS=1\n"
+            } else {
+                "USERNS=0\n"
+            };
+            let payload = format!("{flag}{status}");
+            let bytes = payload.as_bytes();
+            let mut written = 0;
+            while written < bytes.len() {
+                let n = unsafe {
+                    libc::write(
+                        writer.as_raw_fd(),
+                        bytes[written..].as_ptr().cast(),
+                        bytes.len() - written,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                written += n as usize;
+            }
+            unsafe { libc::_exit(0) };
+        }
+        drop(writer);
+        let mut output = String::new();
+        use std::io::Read;
+        std::fs::File::from(reader)
+            .read_to_string(&mut output)
+            .unwrap();
+        let mut status = 0;
+        loop {
+            if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let in_userns = output.starts_with("USERNS=1\n");
+        let field = |name: &str| {
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix(name).map(str::trim))
+                .unwrap_or_else(|| panic!("missing {name} in /proc/self/status"))
+        };
+        assert_eq!(field("CapInh:"), "0000000000000000");
+        assert_eq!(field("CapPrm:"), "0000000000000000");
+        assert_eq!(field("CapEff:"), "0000000000000000");
+        assert_eq!(field("CapAmb:"), "0000000000000000");
+        if in_userns {
+            assert_eq!(field("CapBnd:"), "0000000000000000");
+        }
     }
 }

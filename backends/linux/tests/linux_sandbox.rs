@@ -200,6 +200,9 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         echo x > .git/HEAD 2>/dev/null || echo git-refused
         echo SECRET=1 > .env 2>/dev/null || echo env-refused
         test -e .env && echo env-placeholder-present
+        mkdir .vanora 2>/dev/null || echo vanora-mkdir-refused
+        echo '{}' > .vanora 2>/dev/null || echo vanora-write-refused
+        test -e .vanora && echo vanora-placeholder-present
         for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
         # This workspace lives under /tmp, so its parent inside the sandbox is
         # the session's private /tmp: writable, but not the host's folder.
@@ -215,6 +218,9 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         "git-refused",
         "env-refused",
         "env-placeholder-present",
+        "vanora-mkdir-refused",
+        "vanora-write-refused",
+        "vanora-placeholder-present",
         "done",
     ] {
         assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
@@ -232,7 +238,70 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         !fixture.workspace.join(".env").exists(),
         "placeholder must be released after the command"
     );
+    assert!(
+        !fixture.workspace.join(".vanora").exists(),
+        "vanora placeholder must be released after the command"
+    );
     assert!(!fixture.root.join("x").exists());
+    engine.release_session(session).unwrap();
+}
+
+#[test]
+fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_dropped() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fs::create_dir_all(fixture.workspace.join(".vanora/plugins")).unwrap();
+    fs::write(fixture.workspace.join(".vanora/mcp.json"), b"{}\n").unwrap();
+    fs::create_dir_all(fixture.workspace.join(".git/modules/sub")).unwrap();
+    fs::create_dir_all(fixture.workspace.join("sub")).unwrap();
+    fs::write(
+        fixture.workspace.join("sub/.git"),
+        b"gitdir: ../.git/modules/sub\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.workspace.join(".gitmodules"),
+        b"[submodule \"sub\"]\n\tpath = sub\n",
+    )
+    .unwrap();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        r#"
+        echo '{}' > .vanora/mcp.json 2>/dev/null || echo vanora-edit-refused
+        touch .vanora/lsp.json 2>/dev/null || echo vanora-create-refused
+        echo 'gitdir: /tmp' > sub/.git 2>/dev/null || echo subgit-refused
+        grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status
+        "#,
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    for expected in [
+        "vanora-edit-refused",
+        "vanora-create-refused",
+        "subgit-refused",
+        "NoNewPrivs:\t1",
+        "CapInh:\t0000000000000000",
+        "CapPrm:\t0000000000000000",
+        "CapEff:\t0000000000000000",
+        "CapBnd:\t0000000000000000",
+        "CapAmb:\t0000000000000000",
+    ] {
+        assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(".vanora/mcp.json")).unwrap(),
+        "{}\n"
+    );
+    assert!(!fixture.workspace.join(".vanora/lsp.json").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("sub/.git")).unwrap(),
+        "gitdir: ../.git/modules/sub\n"
+    );
     engine.release_session(session).unwrap();
 }
 

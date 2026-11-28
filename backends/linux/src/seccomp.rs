@@ -107,7 +107,10 @@ fn arg_offset(index: usize) -> u32 {
 /// `io_uring` can open a socket from a ring without ever calling `socket`, and
 /// `request_key` asks a host helper to act on the command's behalf, outside
 /// both the namespace and this filter. The ptrace and pidfd accessors could
-/// expose another process's state, including the runner's descriptors.
+/// expose another process's state, including the runner's descriptors. Mount,
+/// chroot, and namespace syscalls are blocked as defense in depth so a command
+/// (including one mapped as container uid 0) cannot unmount, remount, or
+/// rearrange read-only binds or create new namespaces.
 const UNCONDITIONAL_DENIALS: &[libc::c_long] = &[
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
@@ -117,6 +120,19 @@ const UNCONDITIONAL_DENIALS: &[libc::c_long] = &[
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
     libc::SYS_pidfd_getfd,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_unshare,
+    libc::SYS_setns,
+    libc::SYS_open_tree,
+    libc::SYS_move_mount,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
 ];
 
 /// Syscalls denied when the sandbox runs offline.
@@ -684,6 +700,23 @@ mod tests {
                         }
                     } else if fd < 0 {
                         libc::_exit(4);
+                    }
+                    // Mount and namespace syscalls are refused with EPERM in all modes.
+                    if libc::unshare(libc::CLONE_NEWUSER) == 0
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(5);
+                    }
+                    if libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                    ) == 0
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(6);
                     }
                     libc::_exit(0);
                 }
