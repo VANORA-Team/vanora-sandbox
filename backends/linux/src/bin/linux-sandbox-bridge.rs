@@ -144,7 +144,15 @@ mod bridge {
     /// Blocks until process `pid` exits, through a pidfd when the kernel has
     /// one, else by polling.
     fn wait_for_exit(pid: u32) {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        // Guard against 0 or values exceeding pid_t::MAX: casting them to pid_t
+        // would signal our own process group, all processes, or an unrelated PGID.
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return;
+        };
+        if pid <= 0 {
+            return;
+        }
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd >= 0 {
             let mut poll = libc::pollfd {
                 fd: fd as i32,
@@ -157,7 +165,12 @@ mod bridge {
             unsafe { libc::close(fd as i32) };
             return;
         }
-        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+        // If pidfd_open reports ESRCH, the target has already exited; do not
+        // fall back to polling kill(pid, 0) against a potentially reused PID.
+        if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        while unsafe { libc::kill(pid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         {
             std::thread::sleep(Duration::from_millis(500));
@@ -168,9 +181,11 @@ mod bridge {
         match (args.next().as_deref(), args.next(), args.next()) {
             (None, _, _) => Ok(None),
             (Some("--parent-pid"), Some(pid), None) => pid
-                .parse()
-                .map(Some)
-                .map_err(|_| format!("invalid --parent-pid: {pid}")),
+                .parse::<libc::pid_t>()
+                .ok()
+                .filter(|&value| value > 0)
+                .map(|value| Some(value as u32))
+                .ok_or_else(|| format!("invalid --parent-pid: {pid}")),
             _ => Err("usage: linux-sandbox-bridge [--parent-pid <pid>]".into()),
         }
     }
@@ -804,6 +819,9 @@ mod tests {
         assert_eq!(parent_pid(args(&[])), Ok(None));
         assert_eq!(parent_pid(args(&["--parent-pid", "42"])), Ok(Some(42)));
         assert!(parent_pid(args(&["--parent-pid"])).is_err());
+        assert!(parent_pid(args(&["--parent-pid", "0"])).is_err());
+        assert!(parent_pid(args(&["--parent-pid", "-1"])).is_err());
+        assert!(parent_pid(args(&["--parent-pid", "4294967295"])).is_err());
         assert!(parent_pid(args(&["--parent-pid", "x"])).is_err());
         assert!(parent_pid(args(&["--other"])).is_err());
     }
