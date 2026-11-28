@@ -96,7 +96,7 @@ pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 pub const PROFILE: &str = "workspace";
 
 fn default_deny_write() -> Vec<String> {
-    vec![".env".into()]
+    vec![".env".into(), ".vanora".into()]
 }
 fn default_hidden_roots() -> Vec<String> {
     DEFAULT_HIDDEN_ROOTS
@@ -876,7 +876,10 @@ mod tests {
         .unwrap();
         assert_eq!(policy.policy.workspace, "/home/u/proj");
         assert_eq!(policy.policy.write_roots, vec!["/home/u/proj"]);
-        assert_eq!(policy.policy.deny_write, vec!["/home/u/proj/.env"]);
+        assert_eq!(
+            policy.policy.deny_write,
+            vec!["/home/u/proj/.env", "/home/u/proj/.vanora"]
+        );
         assert!(policy.hidden_roots.contains(&PathBuf::from("/home/u")));
         assert!(
             policy

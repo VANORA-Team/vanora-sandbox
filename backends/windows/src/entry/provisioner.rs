@@ -2874,7 +2874,7 @@ fn default_policy_catalog(workspace: &Path, system_root: &Path, caller_sid: &str
                 "readRoots": [workspace, system_root],
                 "writeRoots": [workspace],
                 "denyRead": [],
-                "denyWrite": [workspace.join(".env")],
+                "denyWrite": [workspace.join(".env"), workspace.join(".vanora")],
                 "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
                 "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128, "maxOutputBytes": 67108864, "timeoutMs": 1800000},
                 "environment": {"allow": WORKLOAD_ENVIRONMENT}
@@ -3835,6 +3835,20 @@ mod tests {
                 "environment": {"allow": ["PATH", "MY_TOOL_HOME"]}
             }
         }]})
+    }
+
+    #[test]
+    fn default_policy_catalog_protects_env_and_vanora() {
+        let workspace = Path::new(r"C:\Work\Project");
+        let system_root = Path::new(r"C:\Windows");
+        let catalog = default_policy_catalog(workspace, system_root, "S-1-5-21-1-2-3-1001");
+        validate_policy_catalog(&catalog).expect("default policy catalog is valid");
+        let deny_write = catalog
+            .pointer("/policies/0/policy/denyWrite")
+            .and_then(Value::as_array)
+            .expect("denyWrite array");
+        assert!(deny_write.contains(&json!(workspace.join(".env"))));
+        assert!(deny_write.contains(&json!(workspace.join(".vanora"))));
     }
 
     #[test]

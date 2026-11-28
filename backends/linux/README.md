@@ -300,7 +300,7 @@ session.
 | `writeRoots` | `[]` | Writable folders besides the workspace. None may contain your home folder, the sandbox state folder or this file. |
 | `hiddenRoots` | as above | Folders replaced by an empty read-only folder. Your home folder and `$XDG_RUNTIME_DIR` are always added. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox. |
-| `denyWrite` | `[".env"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. The workspace's `.git` path is also mounted read-only; see [Known limits](#known-limits) for aliases. A pattern costs a walk of the writable folders before and after every command; see [Performance](#performance). |
+| `denyWrite` | `[".env", ".vanora"]` | Exact paths or `*`/`?` patterns. `*` also matches `/`, and matching is case-sensitive. The workspace's `.vanora` path and existing `.git` paths (including submodules and nested repositories) are always mounted read-only; see [Known limits](#known-limits) for aliases. A pattern costs a walk of the writable folders before and after every command; see [Performance](#performance). |
 | `network` | `offline` | The network mode the trusted host policy permits: `offline`, `proxy-only`, or `unrestricted`. A frontend cannot use a proxy-only policy to request direct access. |
 | `proxyDomains` | `{}` | Domain rules for `proxy-only`. No allow rule means no egress. Repeated keys are invalid. |
 | `allowLocalBinding` | `false` | In `proxy-only`, enables connections to host loopback only when the destination also has an exact allow rule. Does not permit other private networks. |

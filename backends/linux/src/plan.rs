@@ -6,12 +6,13 @@
 //! mounts, so a link a command plants between planning and mounting makes the
 //! next command fail instead of redirecting a mount.
 
-use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob};
+use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize};
 use crate::spec::MountOp;
 use agent_sandbox_core::NetworkMode;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Lexical write roots paired with their canonical form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +129,11 @@ impl DenyScan {
         if roots.write.is_empty() {
             return Ok(scan);
         }
-        let mut exact = vec![roots.workspace.join(".git")];
+        let git_existing = collect_git_paths(roots)?;
+        let top_git = roots.workspace.join(".git");
+        // Always protect `<workspace>/.vanora` alongside `denyWrite` so even a
+        // custom policy cannot leave project MCP/LSP/plugin config writable.
+        let mut exact = vec![roots.workspace.join(".vanora")];
         for deny in ResolvedPolicy::paths(&policy.policy.deny_write) {
             if is_glob(&deny) {
                 scan.patterns
@@ -140,7 +145,7 @@ impl DenyScan {
         exact.sort();
         exact.dedup();
         for path in exact {
-            let is_git = path == roots.workspace.join(".git");
+            let is_git = path == top_git || git_existing.contains(&path);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(format!(
@@ -154,7 +159,8 @@ impl DenyScan {
                     }
                     scan.existing.push(path);
                 }
-                // Without a repository there is nothing to keep read-only.
+                // Without a repository there is nothing to keep read-only, and
+                // placing an empty `.git` file breaks git tools in non-git folders.
                 Err(error) if error.kind() == ErrorKind::NotFound && is_git => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let parent_exists = path
@@ -172,6 +178,9 @@ impl DenyScan {
                 }
             }
         }
+        scan.existing.extend(git_existing);
+        scan.existing.sort();
+        scan.existing.dedup();
         if !scan.patterns.is_empty() {
             let matches = scan.pattern_matches(roots, &scan.existing)?;
             scan.existing.extend(matches);
@@ -387,6 +396,386 @@ pub fn plan_mounts(
     Ok(plan)
 }
 
+const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
+const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
+const MAX_GITMODULES_DEPTH: usize = 4;
+const MAX_GITMODULES_ENTRIES: usize = 512;
+const NESTED_GIT_MAX_DEPTH: usize = 4;
+const NESTED_GIT_MAX_ENTRIES: usize = 10_000;
+const NESTED_GIT_BUDGET: Duration = Duration::from_millis(50);
+
+/// Directories skipped during the bounded nested `.git` scan so per-command
+/// planning stays fast on large workspaces. Declared submodules are still
+/// discovered directly via `.gitmodules`.
+const SKIPPED_GIT_SCAN_DIRS: &[&str] = &[
+    ".git",
+    ".vanora",
+    "node_modules",
+    "bower_components",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".nox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".next",
+    ".turbo",
+    ".cache",
+];
+
+/// Collects existing `.git` directories, gitfiles, and in-workspace `gitdir:`
+/// targets across the write roots: top-level `.git`, submodules declared in
+/// `.gitmodules` (including nested `.gitmodules`), and shallow nested `.git`
+/// entries found within a bounded walk.
+fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
+    let write_roots: Vec<PathBuf> = roots
+        .write
+        .iter()
+        .map(|(_, canonical)| canonical.clone())
+        .collect();
+    let mut found = Vec::new();
+    for root in &write_roots {
+        inspect_git_entry(&root.join(".git"), &write_roots, true, &mut found)?;
+        collect_gitmodules_entries(root, &write_roots, &mut found)?;
+        collect_nested_git_entries(root, &write_roots, &mut found);
+    }
+    Ok(without_covered_git_paths(found))
+}
+
+fn inspect_git_entry(
+    dot_git: &Path,
+    write_roots: &[PathBuf],
+    strict: bool,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let metadata = match std::fs::symlink_metadata(dot_git) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) if !strict => return Ok(()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", dot_git.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        if strict {
+            return Err(format!(
+                "protected path {} is a symbolic link; replace it with a file or folder",
+                dot_git.display()
+            ));
+        }
+        return Ok(());
+    }
+    found.push(dot_git.to_path_buf());
+    if metadata.is_file() && metadata.len() <= MAX_GITDIR_POINTER_BYTES {
+        if let Some(target) = resolve_gitdir_target(dot_git, write_roots, strict)? {
+            found.push(target);
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a `gitdir: <path>` gitfile target if it points to an existing
+/// location inside one of `write_roots`. Targets outside `write_roots` are
+/// already under the host's read-only bind.
+fn resolve_gitdir_target(
+    dot_git: &Path,
+    write_roots: &[PathBuf],
+    strict: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Ok(contents) = std::fs::read_to_string(dot_git) else {
+        return Ok(None);
+    };
+    let Some(target) = contents.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return Ok(None);
+    };
+    if target.is_empty() || target.contains(['\0', '\r', '\n']) {
+        return Ok(None);
+    }
+    let base = dot_git.parent().unwrap_or_else(|| Path::new("/"));
+    let Ok(normalized) = normalize(&base.join(target)) else {
+        return Ok(None);
+    };
+    let Some(containing_root) = write_roots
+        .iter()
+        .find(|root| normalized != **root && normalized.starts_with(root))
+    else {
+        return Ok(None);
+    };
+    if !has_no_symlinks_between(containing_root, &normalized) {
+        if strict {
+            return Err(format!(
+                "protected path {} traverses a symbolic link; replace it with a file or folder",
+                normalized.display()
+            ));
+        }
+        return Ok(None);
+    }
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            if strict {
+                return Err(format!(
+                    "protected path {} is a symbolic link; replace it with a file or folder",
+                    normalized.display()
+                ));
+            }
+            Ok(None)
+        }
+        Ok(_) => Ok(Some(normalized)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) if !strict => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", normalized.display())),
+    }
+}
+
+fn collect_gitmodules_entries(
+    root: &Path,
+    write_roots: &[PathBuf],
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut visited = BTreeSet::from([root.to_path_buf()]);
+    let mut processed = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let gitmodules = dir.join(".gitmodules");
+        let Ok(metadata) = std::fs::symlink_metadata(&gitmodules) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > MAX_GITMODULES_BYTES
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&gitmodules) else {
+            continue;
+        };
+        for relative in parse_gitmodules_paths(&text) {
+            if processed >= MAX_GITMODULES_ENTRIES {
+                return Ok(());
+            }
+            processed += 1;
+            let Some(sub_dir) = resolve_submodule_dir(&dir, &relative, write_roots) else {
+                continue;
+            };
+            inspect_git_entry(&sub_dir.join(".git"), write_roots, true, found)?;
+            if depth < MAX_GITMODULES_DEPTH && visited.insert(sub_dir.clone()) {
+                queue.push_back((sub_dir, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a relative submodule directory inside `write_roots` without leaving
+/// symlink components in the returned path (which the runner's `openat2`
+/// rejects with `ELOOP`).
+fn resolve_submodule_dir(base: &Path, relative: &Path, write_roots: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = base.join(relative);
+    let mut current = base.to_path_buf();
+    let mut saw_symlink = false;
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        current.push(part);
+        let metadata = std::fs::symlink_metadata(&current).ok()?;
+        if metadata.file_type().is_symlink() {
+            saw_symlink = true;
+            break;
+        }
+        if !metadata.is_dir() {
+            return None;
+        }
+    }
+    let resolved = if saw_symlink {
+        let canonical = std::fs::canonicalize(&candidate).ok()?;
+        if !canonical.is_dir() {
+            return None;
+        }
+        canonical
+    } else {
+        candidate
+    };
+    write_roots
+        .iter()
+        .any(|root| resolved != *root && resolved.starts_with(root))
+        .then_some(resolved)
+}
+
+/// Extracts sanitized relative `path = ...` values from `[submodule ...]`
+/// sections of a `.gitmodules` file.
+fn parse_gitmodules_paths(text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut in_submodule = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(after_open) = line.strip_prefix('[') {
+            if let Some(close) = after_open.find(']') {
+                let header = after_open[..close].trim();
+                in_submodule = header
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '"')
+                    .next()
+                    .is_some_and(|section| section.eq_ignore_ascii_case("submodule"));
+            }
+            continue;
+        }
+        if !in_submodule {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let Some(parsed) = parse_git_config_value(value) else {
+            continue;
+        };
+        if let Some(relative) = sanitize_relative_path(&parsed) {
+            paths.push(relative);
+            if paths.len() >= MAX_GITMODULES_ENTRIES {
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn parse_git_config_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return (!out.is_empty()).then_some(out),
+                '\\' => {
+                    let escaped = chars.next()?;
+                    out.push(escaped);
+                }
+                _ => out.push(ch),
+            }
+        }
+        return None;
+    }
+    let without_comment = trimmed
+        .split_once(['#', ';'])
+        .map_or(trimmed, |(value, _)| value)
+        .trim_end();
+    (!without_comment.is_empty()).then(|| without_comment.to_owned())
+}
+
+fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+/// Bounded breadth-first scan for nested `.git` directories or gitfiles not
+/// declared in `.gitmodules` (such as vendored or nested repositories).
+fn collect_nested_git_entries(root: &Path, write_roots: &[PathBuf], found: &mut Vec<PathBuf>) {
+    let started = Instant::now();
+    let mut entries = 0usize;
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(listing) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in listing {
+            entries += 1;
+            if entries > NESTED_GIT_MAX_ENTRIES || started.elapsed() > NESTED_GIT_BUDGET {
+                return;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == ".git" {
+                if depth > 0 {
+                    let _ = inspect_git_entry(&entry.path(), write_roots, false, found);
+                }
+                continue;
+            }
+            if file_type.is_dir()
+                && depth < NESTED_GIT_MAX_DEPTH
+                && !name
+                    .to_str()
+                    .is_some_and(|text| SKIPPED_GIT_SCAN_DIRS.contains(&text))
+            {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+}
+
+/// Whether every directory component strictly between `root` and `target` is a
+/// real directory rather than a symbolic link.
+fn has_no_symlinks_between(root: &Path, target: &Path) -> bool {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    if components.len() <= 1 {
+        return true;
+    }
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        current.push(part);
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sorts and deduplicates `found`, omitting entries already inside a protected
+/// directory (for example `.git/modules/sub` when `.git` is already mounted
+/// read-only recursively).
+fn without_covered_git_paths(mut found: Vec<PathBuf>) -> Vec<PathBuf> {
+    found.sort();
+    found.dedup();
+    let dirs: Vec<PathBuf> = found
+        .iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        .cloned()
+        .collect();
+    found.retain(|path| !dirs.iter().any(|dir| path != dir && path.starts_with(dir)));
+    found
+}
+
 fn canonical_existing(path: &Path) -> Result<Option<PathBuf>, String> {
     match std::fs::canonicalize(path) {
         Ok(path) => Ok(Some(path)),
@@ -449,7 +838,10 @@ mod tests {
         let deny = DenyScan::scan(&policy, &roots).unwrap();
         let workspace = temp.0.join("home/u/proj");
         assert_eq!(deny.existing, vec![workspace.join(".git")]);
-        assert_eq!(deny.placeable, vec![workspace.join(".env")]);
+        assert_eq!(
+            deny.placeable,
+            vec![workspace.join(".env"), workspace.join(".vanora")]
+        );
         let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
         assert_eq!(
             plan,
@@ -471,7 +863,116 @@ mod tests {
                 MountOp::ReadOnly {
                     path: workspace.join(".env")
                 },
+                MountOp::ReadOnly {
+                    path: workspace.join(".vanora")
+                },
             ]
+        );
+    }
+
+    #[test]
+    fn vanora_directory_is_protected_whether_existing_missing_or_unlisted() {
+        // Missing `.vanora` gets a placeholder and read-only mount, even when
+        // custom `denyWrite` omits it.
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_write = vec![];
+        let (temp, policy, roots) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert_eq!(deny.placeable, vec![workspace.join(".vanora")]);
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        assert!(plan.contains(&MountOp::ReadOnly {
+            path: workspace.join(".vanora")
+        }));
+
+        // Existing `.vanora` directory gets a direct read-only mount (no placeholder).
+        fs::create_dir_all(workspace.join(".vanora/plugins")).unwrap();
+        fs::write(workspace.join(".vanora/mcp.json"), b"{}").unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert!(deny.existing.contains(&workspace.join(".vanora")));
+        assert!(!deny.placeable.contains(&workspace.join(".vanora")));
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        assert!(plan.contains(&MountOp::ReadOnly {
+            path: workspace.join(".vanora")
+        }));
+
+        // Symlinked `.vanora` fails closed.
+        fs::remove_dir_all(workspace.join(".vanora")).unwrap();
+        symlink("/etc", workspace.join(".vanora")).unwrap();
+        assert!(
+            DenyScan::scan(&policy, &roots)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+    }
+
+    #[test]
+    fn missing_git_creates_no_placeholder_while_submodules_and_nested_git_are_protected() {
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_write = vec![".env".into()];
+        let (temp, policy, roots) = setup(config);
+        let workspace = temp.0.join("home/u/proj");
+
+        // Non-git workspace: missing top-level `.git` must not get a placeholder.
+        fs::remove_dir_all(workspace.join(".git")).unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert!(deny.existing.is_empty());
+        assert_eq!(
+            deny.placeable,
+            vec![workspace.join(".env"), workspace.join(".vanora")]
+        );
+
+        // Re-create top-level `.git` with a submodule declared in `.gitmodules`,
+        // an uninitialized submodule, a quoted submodule path, a custom gitdir
+        // inside the workspace, and an undeclared nested repository.
+        fs::create_dir_all(workspace.join(".git/modules/sub")).unwrap();
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::write(workspace.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        fs::create_dir_all(workspace.join("libs/my sub/.git")).unwrap();
+        fs::create_dir_all(workspace.join("uninit")).unwrap();
+        fs::create_dir_all(workspace.join("vendor/lib/.git")).unwrap();
+        fs::create_dir_all(workspace.join("custom-meta/repo")).unwrap();
+        fs::create_dir_all(workspace.join("work")).unwrap();
+        fs::write(workspace.join("work/.git"), "gitdir: ../custom-meta/repo\n").unwrap();
+        fs::write(
+            workspace.join(".gitmodules"),
+            r#"
+[submodule "sub"]
+    path = sub
+    url = https://example.invalid/sub.git
+[submodule "quoted"]
+    path = "libs/my sub"
+[submodule "uninit"]
+    path = uninit
+[submodule "escape"]
+    path = ../outside
+"#,
+        )
+        .unwrap();
+
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert_eq!(
+            deny.existing,
+            vec![
+                workspace.join(".git"),
+                workspace.join("custom-meta/repo"),
+                workspace.join("libs/my sub/.git"),
+                workspace.join("sub/.git"),
+                workspace.join("vendor/lib/.git"),
+                workspace.join("work/.git"),
+            ]
+        );
+        // Uninitialized submodule `.git` is never turned into a placeholder.
+        assert!(!deny.placeable.contains(&workspace.join("uninit/.git")));
+        assert!(!deny.existing_exact.contains(&workspace.join("sub/.git")));
+
+        // A symlinked submodule `.git` fails closed.
+        fs::remove_file(workspace.join("sub/.git")).unwrap();
+        symlink("/etc/hostname", workspace.join("sub/.git")).unwrap();
+        assert!(
+            DenyScan::scan(&policy, &roots)
+                .unwrap_err()
+                .contains("symbolic link")
         );
     }
 
