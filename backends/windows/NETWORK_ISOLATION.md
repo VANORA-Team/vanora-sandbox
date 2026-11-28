@@ -1,158 +1,138 @@
-# Network isolation
+# Windows network isolation
 
-Sandboxed commands have no network by default. The broker enforces this with
-Windows Filtering Platform (WFP) filters that match the sandbox account, not
-with Windows Defender Firewall rules. This document explains which filters are
-installed, how they are checked, and what was observed on a real machine.
+Sandboxed commands on Windows run without network access by default. The broker
+enforces network policy directly through persistent **Windows Filtering
+Platform (WFP)** ALE filters scoped to the sandbox account (`VanoraSandboxRuntime`)
+rather than Windows Defender Firewall rules.
 
-## What Vanora gets
+## Default offline posture
 
-The installed policy is `offline` with `allowLocalBinding: false`:
+The default provisioned policy (`state\policies.json`) sets `mode: "offline"`
+and `allowLocalBinding: false`:
 
-- no outbound connection, including to `127.0.0.1` and `::1`;
-- no accepted inbound connection;
-- no listening socket, so a dev server fails with `listen EACCES`;
-- no UDP from the command's own sockets.
+- Outbound TCP and UDP connections initiated by the sandbox account are
+  blocked, including to `127.0.0.1` and `::1`.
+- Listening sockets and accepted inbound connections are blocked (local servers
+  fail with `EACCES`).
+- Direct UDP datagrams and direct DNS queries sent from the command's own
+  sockets are blocked.
+- Direct execution bypasses via BITS, WebDAV, scheduled tasks, and WMI
+  `Win32_Process.Create` are refused by the restricted token and account
+  permissions.
 
-The filters match the connections the sandbox account makes. Traffic that a
-Windows service makes on a command's behalf is that service's, and they do
-not match it. Probed from a sandboxed session on Windows 11 (26200):
+### System-service scope boundaries
 
-| Path | Result |
+WFP `ALE_USER_ID` filters match socket operations initiated directly by
+`VanoraSandboxRuntime`. Traffic originated by Windows system services on a
+command's behalf runs under system identities and is outside per-account ALE
+filters:
+
+- **DNS Client service**: Name resolution through standard OS resolvers
+  (`getaddrinfo`, `Resolve-DnsName`, `Dns.GetHostAddresses`) is issued by the
+  DNS Client service and can resolve names against configured resolvers (which
+  means data could be encoded into DNS lookups). Direct UDP DNS from a sandbox
+  socket is blocked.
+- **SMB redirector**: UNC paths (`\\host\share`) cause the kernel SMB
+  redirector to initiate a network connection to the named host before the
+  remote server evaluates credentials.
+
+Filtering these system services per account would require altering host-wide
+DNS or SMB behavior, which the sandbox does not do. Treat Windows network
+isolation as blocking downloads, uploads, direct sockets, and local listeners —
+not as a guarantee against DNS-based exfiltration.
+
+## Network modes
+
+Callers can only narrow the administrator's published policy (`offline` always
+wins over a looser request; requesting `NetworkMode::Offline` or
+`NetworkMode::ProxyOnly` via `WindowsHostTransport` maps to `constraints.offline
+= true`, while `NetworkMode::Unrestricted` defers to the catalog policy). An
+administrator may configure `network` in `state\policies.json`:
+
+| Setting | Permitted traffic |
 | --- | --- |
-| Name lookup through the DNS Client service (`Resolve-DnsName`, `getaddrinfo`, `Dns.GetHostAddresses`) | **Resolves.** The service queries the configured resolver for the command. |
-| Direct DNS over UDP (`nslookup <name> 1.1.1.1`) | Blocked. |
-| SMB through the redirector (`net use \\127.0.0.1\IPC$`) | **Reaches the server**, which then refuses the sandbox account's credentials. |
-| WebDAV (`\\host@SSL\DavWWWRoot`), BITS (`Start-BitsTransfer`) | Access denied. |
-| A scheduled task (`schtasks /create /np`), WMI `Win32_Process.Create` | Refused, so no process outside the session's Job. |
+| `mode: "offline"`, `allowLocalBinding: false` *(default)* | None. |
+| `mode: "proxy-only"`, `proxyPorts: [...]` | Outbound TCP to the listed loopback ports (`127.0.0.1` / `::1`) for a host-side proxy. |
+| `allowLocalBinding: true` *(with `proxyPorts`)* | Listening on, accepting loopback connections on, and connecting to the listed loopback TCP ports. |
 
-So a sandboxed command can leak data in the names it looks up, and can make
-the SMB redirector open a connection to a host it names. Neither can be
-filtered per account without changing the machine's DNS or SMB for everyone,
-which the sandbox does not do. Treat the network as closed to downloads,
-uploads and servers, not as a guarantee against exfiltration through DNS.
+Validation rules:
 
-A caller can only make a policy stricter, so Vanora's `networkAccess: true`
-does not change this. An administrator can publish a policy with a different
-network mode in `state\policies.json`:
+- Duplicate ports, port `0`, and lists exceeding **256 ports** are rejected;
+  port lists are normalized in sorted order.
+- `proxy-only` and `allowLocalBinding: true` both require at least one explicit
+  port.
+- `offline` with `allowLocalBinding: false` rejects non-empty `proxyPorts`
+  (every listed port generates an outbound loopback permit, which would
+  otherwise behave like `proxy-only`).
+- `allowLocalBinding: true` is refused on the `AppContainer` backend.
 
-| Mode | Allows |
-| --- | --- |
-| `offline` | Nothing. |
-| `proxy-only` | Outbound TCP to the listed loopback ports, for a local proxy that decides what goes further. |
-| `allowLocalBinding` (with either mode) | Listening and accepting on the listed loopback ports, and connecting to them, so a test can reach a server the command started. |
+## WFP filter architecture
 
-Every listed port gets an outbound permit, so the policy check refuses an
-`offline` policy that lists ports without `allowLocalBinding`; it would
-otherwise behave like `proxy-only`.
+A network plan is compiled into persistent WFP objects under provider
+`WindowsAgentSandbox-WFP:<firewall_group>` (using `firewall_group` from
+`provisioning.json`) and a single deterministic sublayer across six ALE layers:
 
-## The filters
+- `FWPM_LAYER_ALE_AUTH_CONNECT_V4` and `FWPM_LAYER_ALE_AUTH_CONNECT_V6`
+- `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4` and `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6`
+- `FWPM_LAYER_ALE_AUTH_LISTEN_V4` and `FWPM_LAYER_ALE_AUTH_LISTEN_V6`
 
-A network plan is stored as intent: the plan version, the account SID, the mode,
-the ports and `allowLocalBinding`. Ports are sorted and deduplicated; port 0,
-more than 256 ports, or a mode that needs ports without listing any are
-rejected.
+Filter semantics:
 
-The plan becomes filters at six ALE layers: connect, accept and listen, each for
-IPv4 and IPv6.
+- **Default block (weight `1`)**: Installed on all six layers matching
+  `FWPM_CONDITION_ALE_USER_ID == VanoraSandboxRuntime`.
+- **Loopback TCP permits (weight `100`)**: Added only for explicitly listed
+  ports:
+  - *Connect*: `ALE_USER_ID`, `IP_PROTOCOL = TCP (6)`, loopback remote address
+    (`127.0.0.1` / `::1`), and matching `IP_REMOTE_PORT`.
+  - *Listen*: `ALE_USER_ID`, loopback local address, and matching
+    `IP_LOCAL_PORT`. Wildcard binds (`0.0.0.0` / `::`) are never permitted.
+  - *Recv/Accept*: `ALE_USER_ID`, `IP_PROTOCOL = TCP (6)`, loopback local and
+    remote addresses, and matching `IP_LOCAL_PORT`.
+- **No UDP exceptions**: UDP is never exempted by port rules.
+- **Persistence**: Provider, sublayer, and filters are persistent (`FWPM_*_FLAG_PERSISTENT`),
+  so a broker crash cannot drop active network blocks while a workload exits.
 
-- Each layer blocks the sandbox account. The account is matched through an
-  `ALE_USER_ID` condition, so the filters apply to every process the account
-  runs and to nobody else.
-- Permits for listed ports have a higher weight than the block. Connect permits
-  match the remote port on loopback. Listen permits match the local port and a
-  loopback local address; accept permits also require a loopback remote address.
-  A wildcard listen is never permitted, and UDP has no exception.
+## Sublayer weight and verification
 
-The filters, their sublayer and their provider are persistent. They are not
-removed when the broker crashes, so a crash can never lift a block while a
-command's processes are still running.
+When installing the sublayer, the broker requests the highest available weight
+and records the actual assigned weight in the sublayer's `providerData` (the
+2-byte little-endian weight followed by
+`WindowsAgentSandbox/WFP/sublayer/v2\0<prefix>`) within the same transaction.
+If Windows assigns a weight below `0xe000`, installation fails closed and no
+session is created.
 
-WFP replaced Defender Firewall rules because Defender cannot express "block
-everything except these loopback ports": an overlapping block always wins over
-an allow, and Defender refused rules that mixed `127.0.0.1` and `::1` or used
-port conditions with any protocol.
+Verification compares every field of each filter (provider, layer, sublayer,
+SID condition, action, weight, conditions, and flags, ignoring only the
+kernel-managed `INDEXED` flag) in two tiers:
 
-## Priority and verification
+| Tier | Frequency | Scope |
+| --- | --- | --- |
+| **By-key verification** (`verify_filters`) | Before every command spawn | Looks up the sublayer and every required filter by deterministic GUID; catches missing or modified filters. |
+| **Full enumeration** (`verify`) | At plan installation and every 5 seconds in the service health check | Enumerates machine filters to detect both missing/modified filters and unauthorized extra filters inside the sandbox sublayer or using its name prefix. |
 
-The provider's name is derived from the firewall group in `provisioning.json`,
-and all keys are derived deterministically from it and the plan. The broker asks
-for the highest sublayer weight; Windows may adjust it, so the weight actually
-assigned is stored in the sublayer's `providerData` in the same transaction. A
-weight below `0xe000` makes the plan installation fail, so the session is not
-created.
+A failed full verification in the health check transitions the service to
+`degraded` and stops it. The broker also checks at startup and session creation
+that all three Windows Defender Firewall profiles (Domain, Private, Public) are
+enabled.
 
-Verification compares the provider, layer, sublayer, SID condition, action,
-weight, conditions and flags of every filter, tolerating only the `INDEXED` flag
-Windows adds itself. It runs in two forms:
+Because WFP evaluates sublayers across providers, another provider's block
+stacks cleanly with the sandbox, whereas a higher-weight permit installed by
+another WFP provider or enterprise Group Policy can override sandbox filters
+and must be accounted for by host administrators.
 
-| Check | When | Cost | Finds |
-| --- | --- | --- | --- |
-| By key | Before every command | under 1 ms | A removed or changed filter or sublayer. |
-| Full listing | When a plan is installed, and every 5 seconds in the health check | about 115 ms | The above, plus extra filters in the plan's sublayer or named with the plan's prefix. |
+## Plan lifetime and crash recovery
 
-Windows cannot list filters by provider across layers, so the full check lists
-every filter on the machine. Doing that before every command took 115 ms of a
-157 ms command, which is why it moved to the health check. A failed full check
-in the health check stops the service.
-
-Another provider's block still applies on top of these filters, as intended. A
-higher-weight permit added by an administrator or by group policy is outside the
-broker's control and has to be checked on the machine that matters.
-
-## Lifetime
-
-All sessions of one account and plan share the same filters. The coordinator
-counts how many sessions use a plan. When the last one ends, the filters stay:
-they only constrain an account that is then running nothing, and the next
-session skips a WFP transaction. They are removed when a different plan has to
-be installed for the account, or when the service stops. Two different plans for
-the same account cannot be active at once.
-
-## Recovery
-
-The coordinator records the plan in the recovery journal before it creates any
-WFP object. Restrictions are lifted only after the Job object reports no
-running processes and the command's processes have exited; the broker holds
-handles to those processes and waits for them, which covers a main process that
-exited while a child still runs. If that wait fails, the filters, the session's
-other grants and the journal entry are kept.
-
-On start, the broker first deals with leftover runners from the journal, then
-removes filters and sublayers in its own provider that no active session uses,
-and leaves other providers' objects alone. A failure here keeps the service from
-becoming ready. Defender's own profile state (Domain, Private, Public) is still
-checked at start, and old Defender rules from earlier versions are removed by
-group and name.
-
-## Tested behaviour
-
-```powershell
-.\scripts\windows-wfp-e2e.ps1   # elevated
-```
-
-The harness never restricts your own account. The filter tests use random,
-unassigned SIDs: creation, repeated application, plans for several accounts at
-once, verification after reopening the engine, removal of stale filters while
-keeping active and foreign ones, and cleanup. The traffic tests create a
-temporary local account with a random in-memory password, start a test process
-as that account (suspended, checked, placed in a kill-on-close Job, then
-resumed), and remove the rules and the account afterwards. All traffic stays on
-loopback or the machine's own address.
-
-Observed on the development machine: a permitted port reaches its listener while
-other ports are refused; the machine's own non-loopback address is refused; UDP
-delivery is refused; listening is refused by default; offline mode blocks
-everything; access returns after the plan is removed; an explicitly allowed
-loopback port can listen and accept; a wildcard listen is refused. On that
-machine IPv6 loopback was already blocked by host policy, so the IPv6 results
-are recorded as `skipped-host-policy`, not as passes. UDP `WSASend` can report
-success before WFP decides, so the tests check what a real receiver got.
-
-Reports are written to `target\windows-wfp-{schema,metadata,traffic}.json` and
-copied to `target\windows-wfp-elevated\` after a successful elevated run, so a
-later non-elevated run cannot overwrite them.
-
-Not covered: extra network adapters, enterprise group policy and third-party
-firewall providers, and the removal of old Defender rules on a live
-installation. Results from one machine do not establish isolation on another.
+- **Reference-counted sharing**: All sessions of `VanoraSandboxRuntime` using
+  the same network plan share one set of WFP filters. Two conflicting network
+  plans for the same account cannot be active concurrently.
+- **Idle retention**: When the last session using a plan ends, its filters
+  remain installed (constraining an idle account) until a different plan is
+  required or the service stops cleanly.
+- **Journal-first recovery**: The coordinator records the network plan in
+  `state\recovery.json` before creating WFP objects. Restrictions are lifted
+  only after the session Job reports no remaining processes and all held
+  process handles have exited; if that wait fails, the filters and journal
+  entry remain in place. On startup after a crash, the broker terminates any
+  leftover runners from the journal, removes orphaned filters and sublayers
+  under its own provider without touching other providers, and refuses to
+  become ready if cleanup fails.

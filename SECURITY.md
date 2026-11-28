@@ -1,361 +1,260 @@
 # Security model
 
-This document describes what the sandbox protects against, how each protection
-is enforced on Windows and on Linux, and where the limits are. It is written
-against the current code. Anything that is not enforced is listed under
-[Known limits](#known-limits) rather than left out.
-
-Both platforms use different mechanisms for the same default policy: a
-writable project, write protection at `.git` and denied paths, the network
-off, and nothing left running. On Windows, commands run as a separate,
-locked-down account, and a privileged service owns every object that confines
-them. On Linux, commands run in fresh unprivileged namespaces with your own
-uid but without access to anything outside the view the sandbox builds for
-them. There is no macOS backend yet; its crate refuses every operation.
+This document defines the Vanora Sandbox threat model, details the confinement
+mechanisms enforced on each platform, explains how to inspect an installation's
+posture, and lists known boundaries and limitations.
 
 ## Threat model
 
-The command is untrusted. The agent may have been talked into running something
-harmful by a file or web page it read, or may simply make a mistake. The sandbox
-has to keep the command inside the policy no matter what its text says.
+Every command run inside the sandbox is treated as untrusted — whether
+influenced by untrusted repository files, prompt injection, or an agent error.
+Confinement is enforced by operating-system boundaries regardless of the command
+text.
 
 A sandboxed command must not:
 
-- act on your behalf: use your credentials, your token or your home folder, or
-  signal your processes;
-- write outside the project's allowed write roots and its own temp folder,
-  or write through the protected `.git` and `denyWrite` paths (see
-  [Known limits](#known-limits) for writable aliases on Linux);
-- leave something that another session would execute (on Windows, in the
-  sandbox account's own profile or registry);
-- read your home folder or the other places the platform keeps from it (on
-  Windows, anything your account can read but a standard local user cannot);
-- reach the network or listen on a port;
-- see or disturb another session's processes or temp folder (on Windows also
-  its desktop, clipboard or window station);
-- outlive its command, or keep running after the process that started it
-  crashes;
-- widen its own policy, name an arbitrary program as the first thing to start,
-  or act on another caller's session.
+- **Act with your identity**: read your home directory, credentials, or tokens,
+  or signal your processes.
+- **Write outside allowed roots**: modify files outside the workspace's
+  configured write roots and the session's private temporary directory, or
+  modify protected `.git`, `.env`, and `.vanora` paths.
+- **Persist code across sessions**: write startup hooks or configuration into
+  shared account profiles or registries that later sessions execute.
+- **Reach unauthorized networks**: open outbound connections, listen on ports,
+  or bypass a `proxy-only` destination policy.
+- **Interfere with sibling sessions**: inspect or tamper with another session's
+  processes, temporary files, clipboard, or window station.
+- **Outlive its invocation**: keep background or detached processes running
+  after the command ends or after the host crashes.
+- **Escalate policy or caller scope**: widen policy limits, execute
+  unregistered entry binaries, or control another caller's session.
 
-Out of scope: administrators (root on Linux), SYSTEM, kernel and driver
-vulnerabilities, firmware, physical access, and the Vanora process itself. The
-sandbox confines what it starts; it does not defend the machine against someone
-who already has administrator rights.
+### Out of scope
 
-## What is enforced
+The sandbox confines unprivileged workloads started by an authorized host. It
+does **not** defend against an attacker who already holds administrator, root,
+or `SYSTEM` privileges, kernel or driver vulnerabilities, firmware compromise,
+physical access, or a compromised host process itself.
 
-### Windows
+## Core invariants
 
-| Area | How |
+- **Fail-closed execution**: If any setup, verification, or policy check fails,
+  the command is refused. The sandbox never falls back to the caller's token,
+  fewer namespaces, disabled seccomp filters, or direct networking.
+- **Monotonic narrowing**: Callers reference an administrator- or host-trusted
+  policy and may only tighten it (narrower roots, lower limits, stricter
+  network mode, or `read-only`).
+- **Verified runner boundaries**: On Windows, `sandbox-runner.exe` is hashed
+  against the setup marker at service startup, launched suspended with
+  `SYSTEM`-only process/thread DACLs, bound to a Job object, and verified via
+  its `SpawnReady` handshake (session ID, PID, policy hash, image hash) before
+  accepting work. On Linux, the host computes the entire mount plan and checks
+  that the runner binary resides outside all writable roots; the runner
+  validates canonical absolute paths and makes no policy decisions.
+
+## Enforcement by platform
+
+### Windows enforcement
+
+| Domain | Mechanism |
 | --- | --- |
-| Identity | Commands run as the dedicated local account `VanoraSandboxRuntime`, never as you. Each session logs that account on separately, so each session has its own logon SID. |
-| Token | A write-restricted token with every privilege removed except the traverse right Windows always keeps. A write must pass two checks, one against the token's normal identities and one against a short list of restricting identities that includes the session's own random SIDs. |
-| Project writes | The account is a member of a per-workspace group that has a permanent allow on the project. A session's token lists only its own workspace's group among its restricting identities, so a session can write only its own project. The project's parent folder carries a deny that stops the sandbox from deleting or renaming the project itself. A workspace's group is deleted when its folder is gone (and, at service start, every group of a workspace the service no longer knows), and the broker refuses to add the account to more than 512 such groups, since Windows caps the groups in a logon token. |
-| Workspaces | The installer publishes a policy for one folder. A command in another folder makes the broker open that folder as a workspace, with the published policy moved to it. The broker opens a folder only when the caller's own token may change the folder's permissions, so it grants nothing the caller could not grant itself; when the path is the folder's real path, with no junction or link on it; and when the folder is not a drive root, a system folder, the profiles folder, a whole profile, a profile's `AppData`, a folder that holds credentials or code you run (`.ssh`, `.aws`, `.vanora`, `.cargo`, `.rustup`, `.m2`, `.gradle`, `.nuget`, `scoop`, `.local\bin`, `go\bin`, PowerShell profile folders and others), a folder that contains one, the broker's own folders, or overlapping another workspace. Every ACL the broker writes is written through a handle to the checked folder, opened without following reparse points; a folder swapped for a junction meanwhile is detected and its old permissions restored. |
-| Protected files | `.git` carries an inherited deny-write for the account, and so does the `.git` of every repository nested in the workspace that you own (found by a bounded walk that skips folders such as `node_modules` and `target`); a repository the sandbox cloned itself stays its own. The policy's `denyWrite` entries (by default the project's `.env`) carry a deny as well; a missing exact path is occupied by a placeholder while a command runs, and new files matching a denied pattern are quarantined when the command ends. A guarded object the sandbox account owns is first given to Administrators, since an owner could rewrite its permissions. Placeholders and quarantine moves work through handles to folders pinned from the volume root, never through a junction. |
-| Read-only sessions | The token of a read-only session leaves the per-workspace group out of its restricting identities. The project's allow names only that group, so every write to the project fails the second check, while reads, which use the first check only, still pass. Only the session's temp folder is writable. The protections for `.git` and `denyWrite` stay in place. |
-| Reads | Limited by the account's own Windows permissions. Your profile grants it nothing. The policy's `denyRead` entries get an explicit deny. |
-| Account profile | The sandbox account's own profile folder and registry hive are read-only for every session, so one session cannot plant a startup script (for example `cmd`'s `AutoRun`) for another. Commands get a private home (`HOME`, `APPDATA`, `LOCALAPPDATA`) in the session's temp folder, which the broker creates once before the session's first command, so a junction a command leaves there cannot redirect a broker write in a later command. |
-| Network | Persistent Windows Filtering Platform (WFP) filters block the account at connect, accept and listen, for IPv4 and IPv6. |
-| Processes | Every command runs in a Job object. When its main process exits, the whole tree is killed before the end is reported. Kill-on-close means a crashed runner or broker takes its commands with it. The broker does not take the runner's word for an end: before it releases anything, it lists the session's Job and kills it whole if any process besides the runner is left. It also enforces each command's timeout itself, a few seconds after the runner should have. |
-| Runner | The runner and its threads are open to SYSTEM alone, and so is everything it creates later (its token's default DACL). Each command starts with a copy of the runner's token whose default DACL grants the session's own SIDs, so a command can manage its own processes (Git Bash needs this) but cannot open the runner, read or write its memory, take its handles, or speak on its pipe. |
-| Desktop | Each session gets its own non-interactive window station and desktop, so the clipboard, global atoms and windows are private to it. |
-| Sessions | Session objects (processes, threads, temp folder, window station, desktop, the runner's pipe) are granted only to that session's own logon SID and its random SIDs. Another session can neither read nor change them. One caller may hold at most 32 sessions, so it cannot exhaust session 0's desktop heap for everyone. |
-| Callers | The broker impersonates the client at the other end of the named pipe, reads its user SID and integrity level, and admits only the configured user at medium integrity or higher. Request bodies cannot claim an identity. |
-| Policy | The administrator's catalog is the authority. A caller names a policy by id and hash and can only make it stricter. A workspace it opens gets the published policy with the folder in place of the published workspace, and nothing else changes. |
-| Recovery | Every change is journalled before it is made. A restarted broker restores or removes what a crashed one left and does not accept work until that is done. |
+| **Identity** | Commands run under the dedicated local account `VanoraSandboxRuntime`, never the calling user. Each session performs a fresh batch logon (`LogonUserW`), yielding a unique logon SID. |
+| **Token** | Write-restricted token (`DISABLE_MAX_PRIVILEGE \| WRITE_RESTRICTED`). Writes must pass both the normal SID check and a restricting SID list (`account`, `workspace` unless read-only, random `session`/`temp`/`network` SIDs, `RESTRICTED`, and `Everyone`). |
+| **Workspace writes** | Each workspace has a standing local group (`AgentSandbox-workspace-<key>`) with persistent read/write/execute (no `DELETE` on root, no `FILE_DELETE_CHILD` anywhere). Only the session's own workspace group enters its restricting SIDs. The workspace's parent folder and each exact `denyWrite` parent folder carry a non-inheritable `DENY FILE_DELETE_CHILD` for the sandbox account. Deleted workspaces have their groups removed, and broker group memberships are capped at 512. |
+| **Runtime workspace admission** | `OpenWorkspace` resolves the folder's canonical path (rejecting reparse points and 8.3 short names) and verifies `WRITE_DAC` with the caller's impersonation token. It rejects drive roots, UNC paths, system directories, the profiles directory, whole user profiles, broker directories, and 24 sensitive profile directories (`AppData`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.pki`, `.vanora`, `.cargo`, `.rustup`, PowerShell profile folders, `.local\bin`, `scoop`, `.dotnet\tools`, `go\bin`, `.m2`, `.gradle`, `.nuget`, `.vscode`) — both inside and containing them — with an explicit exception for checkouts strictly below `<profile>\.vanora\subagent-worktrees\`. Outer workspaces containing inner workspaces inherit all inner `denyRead`/`denyWrite` entries. Active opened workspaces are capped at 256 (1,024 recorded). |
+| **Protected files** | Top-level `.git` (directory or `gitdir:` file and its in-workspace target) and nested/submodule `.git` entries owned outside the sandbox account (discovered by a bounded walk) carry an inherited deny-write ACE. Default `denyWrite` protects `<workspace>\.env` and `<workspace>\.vanora`. Ownership of guarded objects owned by the sandbox account, `Everyone`, or `RESTRICTED` is transferred to `Administrators` before applying denies. All ACL mutations run through handle-pinned `BoundObject` checks without following reparse points; missing exact paths are guarded during execution by handle-pinned hidden placeholders (`.vanora-sandbox-placeholder-<uuid>` with `:vanora-sandbox-sentinel` ADS); newly created glob matches or replaced protected identities are quarantined via handle-pinned moves at command end. |
+| **Read-only sessions** | Omits the workspace group SID from restricting SIDs (requires the `SnapshotAcl` backend). Workspace writes fail the restricting check while reads continue to pass normal SID checks; only the session's temp directory remains writable. |
+| **Reads** | Governed by `VanoraSandboxRuntime`'s standard Windows ACLs (which have no access to the calling user's profile) plus explicit `denyRead` ACEs. |
+| **Account profile & registry** | At service startup, `VanoraSandboxRuntime`'s profile folder and every key under `HKEY_USERS\<sid>` and `HKEY_USERS\<sid>_Classes` receive inheritable deny-write ACEs so sessions cannot plant persistent startup hooks (such as `cmd` `AutoRun`). Commands receive a private session home (`HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`) under the session temp folder, created once before the first command. |
+| **Network** | Persistent Windows Filtering Platform (WFP) filters across 6 ALE layers (IPv4 and IPv6 connect, accept, listen) matching `ALE_USER_ID` for `VanoraSandboxRuntime`. Verified by key before every command and fully enumerated every 5 seconds. |
+| **Processes** | Every command runs in a kill-on-close Job object. The runner kills the Job and waits for full process-tree exit before reporting completion; the broker independently inspects remaining Job members and enforces a broker-side workload deadline (`timeout + 5 s`). |
+| **Runner isolation** | `sandbox-runner.exe` and its primary thread are created with `SYSTEM`-only DACLs, and its primary token DACL grants only `SYSTEM` and limited `TOKEN_QUERY \| TOKEN_DUPLICATE` to the session's logon SID. For each command, the runner derives a separate workload primary token (`RestrictedToken::for_workload`) granting `SYSTEM`, the session's logon SID, the session SID, and `OWNER RIGHTS: READ_CONTROL`. Commands cannot open the runner, inspect its memory, duplicate its handles, or access its pipe. |
+| **Desktop** | Each session receives a private non-interactive window station (`CWF_CREATE_ONLY`, `WSF_VISIBLE == 0`) and private desktop granted only to its logon SID and session SID (`WinSta0` is never modified). |
+| **Caller & session isolation** | Control pipe uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, no `FILE_CREATE_PIPE_INSTANCE` for clients, and per-frame `ImpersonateNamedPipeClient` requiring the provisioned user SID at Medium integrity or higher. Sessions are owned by their creator SID and pipe connection (max 32 active sessions per caller, 64 connections). |
+| **Crash recovery** | Every privileged mutation is written to `recovery.json` before execution. A restarted broker terminates leftover runners, rebuilds the shared ACL ledger, removes stale filters and desktops, deletes orphaned temp folders, and reconciles the profile guardian lease before accepting traffic. |
 
-### Linux
+### Linux enforcement
 
-| Area | How |
+| Domain | Mechanism |
 | --- | --- |
-| Identity | Commands run in a private user namespace that maps only your uid and gid. After `exec` the command holds no capability, runs under `no_new_privs`, and gets a new, empty session keyring, so it does not possess yours. |
-| File system | Every command gets a fresh mount namespace: the whole host tree bound read-only with `nosuid` and `nodev`, a private `/tmp` and `$HOME` (the session's temp folder), a fresh `/proc` and a minimal `/dev`. The original tree is detached with `pivot_root`. |
-| Project writes | The workspace and the policy's write roots are bound read-write. A write root may not contain your home folder, the sandbox's state folder or its policy file, also after resolving symbolic links. |
-| Protected files | `.git` and the policy's `denyWrite` entries (by default the project's `.env`) are bound read-only at their protected paths, not at every alias. A missing exact path gets an empty placeholder, bound read-only while a command runs; new files matching a denied pattern are quarantined when the command ends. A protected path that is a symbolic link refuses the command. |
-| Read-only sessions | The workspace is bound read-only and the policy's write roots are dropped. Nothing on the host is writable; only the session's private `/tmp` is. No placeholder is put in the workspace. |
-| Reads | Your home folder, `$XDG_RUNTIME_DIR`, `/root`, `/run`, `/mnt` and `/media` are hidden behind empty read-only tmpfs mounts; read roots (tool folders) are bound back read-only. A read root may not contain your home folder, Vanora's configuration or a credential store such as `~/.ssh`, `~/.config` or `~/.cargo/credentials.toml`. `denyRead` entries are masked. |
-| Mount safety | Every mount source and target is opened with `RESOLVE_NO_SYMLINKS` and mounted through its `/proc/self/fd` path, so a link a command plants cannot redirect a later mount. Mounts copied into the user namespace are locked: a nested namespace cannot undo them. |
-| Network | `offline` and `proxy-only` use a private network namespace plus seccomp. The host-managed proxy checks each `proxy-only` destination. Direct networking requires a trusted `unrestricted` policy; it is not a fallback for a failed proxy. |
-| Processes | The command runs in its own PID namespace and sees only its own processes. When its main process exits, PID 1 of the sandbox kills every other process and only then reports the end. When PID 1 dies, the kernel kills the whole namespace. `RLIMIT_NPROC` limits threads inside the sandbox's own user namespace. |
-| Sessions | Each session has its own temp folder (mode 0700) and its own namespaces per command; sessions share no writable path, no process and no `/tmp`. |
-| Desktop and IPC | `/run` and `/tmp` are hidden or private, which removes X11, Wayland and D-Bus sockets; IPC and UTS namespaces are private. |
-| Callers | There is no service and no listening endpoint. The bridge runs as you and talks to its runner over a private socketpair. |
-| Policy | Your policy file and Vanora's `toolRoots` are the authority. Both are under your home folder, which every sandbox hides. A request can only make the policy stricter. |
-| Recovery | A killed bridge's runner sees its control socket close and kills the sandbox. Session folders hold an `flock`; a bridge that starts releases the sessions whose owner died. Placeholders are journalled and marked with the extended attribute `user.vanora-sandbox-placeholder`, so one left by an operating-system crash is still recognized, and a user's own file never is. |
+| **Identity & capabilities** | Private user namespace mapping only the calling UID and GID (`setgroups = deny`). Before `execve`, the child clears ambient capabilities, drops the entire bounding set (`0..=63`), locks `SECBIT_NOROOT` / `NO_SETUID_FIXUP` / `KEEP_CAPS`, zeroes effective/permitted/inheritable capability sets via `capset`, sets `PR_SET_NO_NEW_PRIVS`, sets `RLIMIT_CORE = 0`, joins an empty session keyring, and closes inherited descriptors above stderr (`close_range`). |
+| **Syscall filtering (seccomp)** | Native-ABI seccomp BPF filter (`x86_64` with x32 blocked, `aarch64`, `loongarch64`, `riscv64`) returning `EPERM` on 21 dangerous syscalls in all modes (`io_uring_*`, `request_key`, `ptrace`, `process_vm_readv`/`writev`, `pidfd_getfd`, `mount`, `umount2`, `pivot_root`, `chroot`, `unshare`, `setns`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`), plus socket/network restrictions in `offline` and `proxy-only` modes. |
+| **Filesystem & mounts** | Fresh mount namespace per command: host root recursively bind-mounted read-only (`MOUNT_ATTR_RDONLY \| MOUNT_ATTR_NOSUID \| MOUNT_ATTR_NODEV`), private session `/tmp` and `/var/tmp` (`HOME=/tmp/home`), fresh `/proc` (`nosuid,nodev,noexec`), minimal read-only `/dev`, and `pivot_root` detaching the original root. Every mount source and target is opened via `openat2` (`O_PATH \| O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`) and applied via `/proc/self/fd` and `mount_setattr`. Mounts inherited into the user namespace are kernel-locked. |
+| **Workspace & root boundaries** | Workspace and `writeRoots` are bound read-write. No read or write root may be `/`, contain `$HOME`, or overlap the sandbox state directory, policy files, or 17 sensitive home paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `.cargo/credentials*`, `.config`, `.local/share/keyrings`, `.mozilla`, `.vanora`), checked both lexically and canonically. |
+| **Protected files** | `.git` across write roots, `.gitmodules` submodules (strict), bounded undeclared nested `.git` directories, `<workspace>/.vanora`, and `denyWrite` entries (default `[".env", ".vanora"]`) are bind-mounted read-only. Missing exact paths receive `0600` placeholders stamped with `user.vanora-sandbox-placeholder` and bound read-only during execution. Symlinked protected exact paths or strict `.git` paths fail closed. Newly appeared glob matches and unplaceable exact paths are quarantined after command exit. |
+| **Read-only sessions** | `writeRoots` are dropped, the workspace is mounted read-only, and no placeholders are created. Only the session's private `/tmp` and `/var/tmp` are writable. |
+| **Reads** | `$HOME`, `$XDG_RUNTIME_DIR`, `/home`, `/root`, `/run`, `/mnt`, and `/media` are hidden behind empty read-only `tmpfs` mounts. Explicit `readRoots` (tool directories) are bound back read-only; exact `denyRead` entries are masked (symlinks fail closed). |
+| **Network** | `offline` uses a private network namespace (`CLONE_NEWNET`) plus seccomp blocking IP sockets and network syscalls (`socket`/`socketpair` limited to `AF_UNIX`). `proxy-only` also uses `CLONE_NEWNET` and seccomp (`socket` limited to `AF_INET`/`AF_INET6`; `socketpair` limited to `AF_UNIX` stream/seqpacket), handing a sandbox-loopback listener fd via `SCM_RIGHTS` to a host-side HTTP proxy that enforces `proxyDomains`, rejects non-public IPs (unless `allowLocalBinding` with an exact loopback allow rule), and dials strictly from vetted DNS answers. `unrestricted` requires explicit host policy opt-in and is never used as a fallback. |
+| **Processes, IPC & desktop** | Private PID, IPC, UTS, and cgroup namespaces; `/run` and `/tmp` hiding removes host X11, Wayland, Docker, and D-Bus sockets. PID 1 arms `PR_SET_PDEATHSIG=SIGKILL`, enforces `RLIMIT_NPROC`, and kills every remaining process in the namespace when the main process exits. |
+| **Crash recovery** | Closing the control socket causes `linux-sandbox-runner` to kill init and collapse the namespaces. Session folders hold an `flock` so subsequent startups clean up dead sessions and journalled placeholders; xattr markers identify OS-crash orphans without touching user files. |
 
-Two rules hold throughout:
+### macOS
 
-- **A failure is a refusal.** If any step of creating a session or starting a
-  command fails, the command does not run. Nothing falls back to your token,
-  to a weaker token, to fewer namespaces, or to wider permissions.
-- **The runner is checked before it runs.** On Windows it starts suspended,
-  joins its Job object, and must prove its session id, process id, policy hash
-  and image hash in its first message before it is used. A runner that cannot
-  make its commands' token sends the reason instead, which the caller sees.
-  After that, nothing the command does can reach it (see Runner above). On Linux the bridge
-  computes every decision; the runner validates that every path in its plan is
-  absolute and canonical and makes no policy decision of its own.
+`macos-agent-sandbox` is a fail-closed placeholder that reports every security
+domain as `Unavailable` and returns `Unsupported` for all operations.
 
-## What Vanora adds
+## Host integration layer (Vanora)
 
-The sandbox is one layer. The Vanora extension adds the decisions a person has
-to make:
+When used inside Vanora, host-side controls complement OS confinement:
 
-- **Running outside the sandbox needs your approval.** When the agent asks to
-  run a command outside (for example `git commit`), or the sandbox cannot run a
-  command at all, Vanora shows the command and the reason and waits for you.
-  You can approve once, approve every command with the same prefix for this
-  session or permanently, or refuse. A prefix rule never covers a compound
-  command (anything with `;`, `&&`, `|`, redirection or substitution), so
-  `git commit` does not also allow `git commit -m x; curl ... | sh`.
-- **Protected paths for file tools.** The `write` and `edit` tools run in
-  Vanora's own process with your permissions, so Vanora asks before they change
-  `.git` or the project's `.env`.
-- **Folder trust for git (Windows).** Vanora tells sandboxed git to accept the repository
-  only after you trust the folder (`/trust`), because that also lets git run the
-  repository's hooks and config inside the sandbox. This is a consent step, not
-  a boundary: the host client points git's global configuration at
-  `.gitconfig` in the working directory, which the sandbox can write, so a
-  sandboxed command could add the setting itself. Either way, the hooks and
-  config run inside the sandbox.
-  On Linux, sandboxed commands keep your uid, so git accepts your repository
-  without this step and Vanora does not ask.
+- **Out-of-sandbox approvals**: Commands that require modifying `.git` (such as
+  `git commit`) or reaching blocked networks require approval under the
+  session's approval policy. Standing prefix rules apply only to literal
+  commands and never match compound shell operators (`;`, `&&`, `|`,
+  redirection, or command substitution).
+- **Host file-tool guards**: Vanora's host-side `write` and `edit` tools treat
+  `.git` and `.env` as protected paths and write-protect `<workspace>/.vanora`
+  by default.
+- **Git repository trust (Windows)**: Because sandboxed commands run as
+  `VanoraSandboxRuntime`, Git refuses untrusted repositories owned by another
+  user. Vanora automatically grants `safe.directory` for repositories you own or
+  already trust in your global Git configuration, and provides `vanora sandbox
+  trust` (`/sandbox trust`) for other repositories. `GIT_CONFIG_GLOBAL` is
+  isolated to `NUL` (Windows) and `/dev/null` (Unix) so sandboxed commands
+  cannot inject global Git configuration through a workspace `.gitconfig`. Any
+  repository hooks or local config honored by sandboxed Git still execute inside
+  the sandbox.
 
-## Checking the posture
+## Posture and readiness inspection
 
-### Windows
+### Windows inspection
 
-Two read-only commands report the state of an installation without changing it
-and without printing paths, SIDs, passwords or command lines:
+Run from an elevated prompt (read-only; outputs redacted JSON containing no
+passwords, command arguments, or private paths):
 
 ```powershell
 $config = 'C:\ProgramData\Vanora\Sandbox\provisioning.json'
 & 'C:\ProgramData\Vanora\Sandbox\broker\sandbox-broker.exe' --print-security-posture --config $config
 & 'C:\ProgramData\Vanora\Sandbox\broker\sandbox-broker.exe' --audit-recovery --config $config
+& 'C:\ProgramData\Vanora\Sandbox\broker\sandbox-broker.exe' --audit-capabilities --config $config
 ```
 
-`--print-security-posture` reports the read-isolation backend, the protocol
-versions and short identifiers for the limits listed under
-[Known limits](#known-limits). `--audit-recovery` lists open recovery leases,
-pending permission changes and shared grants. Both read the state folder, which
-only administrators can open.
+- `--print-security-posture`: Reports protocol versions, active read-isolation
+  backend, enforcement status, and machine-readable limitation identifiers.
+- `--audit-recovery`: Lists pending recovery leases, shared grants, and
+  unresolved cleanup items.
+- `--audit-capabilities`: Summarizes persisted capability state.
 
-### Linux
+### Linux inspection
 
 ```sh
 linux-sandbox-bridge --probe --workspace /path/to/project
 ```
 
-prints one JSON line and changes nothing in the project. It reports whether
-the kernel allows the namespaces, whether the runner is in place, whether the
-policy resolves for the workspace (with the read and write roots, `denyWrite`
-entries and network mode it would use), and whether a real sandbox can be built
-and run, using a throwaway folder under the system temp folder.
+Prints one JSON line without modifying the project, verifying user-namespace
+creation in the calling context, configuration loading, runner availability and
+path trust, workspace policy resolution, and end-to-end execution in an
+isolated scratch directory. Rust hosts can perform a lightweight readiness
+check without opening a workspace via `Sandbox::probe`.
 
 ## Known limits
 
-### Both platforms
+### Shared limitations
 
-**Project files can carry code into your own runs.** The project is writable by
-design, so a sandboxed command can change anything you later run from it:
-`package.json` scripts, build files, test configuration, or hooks that tools
-such as husky install. Review what the agent changed before running it yourself.
+- **Writable workspaces can influence future unsandboxed runs**: Because a
+  `workspace-write` session can modify project files (`package.json`, build
+  scripts, Makefiles, Git hooks under `.husky/`), review agent edits before
+  running project scripts or approving out-of-sandbox commands such as `git
+  commit` outside the sandbox.
+- **`denyWrite` glob matches exist until command exit**: Files created during a
+  command that match a `denyWrite` glob pattern (such as `*.pem`) are moved to
+  quarantine only after the command's process tree exits. Exact paths (`.env`,
+  `.vanora`) are protected live via placeholders.
+- **Nested `.git` discovery is bounded**: Undeclared nested repositories deeper
+  than the walk limits (Linux: depth 4, 10,000 entries, 50 ms; Windows: depth
+  8, 50,000 entries, 200 ms) or located inside skipped build/cache directories
+  (such as `node_modules`, `target`, `.venv`, `.cache`) are not automatically
+  write-protected.
 
-**Files matching a denied pattern exist until the command ends.** A file that
-matches a denied glob and appears during a command is moved to quarantine only
-after the command's process tree has exited; meanwhile your own tools could read
-it. A file you create between commands is never moved. Exact paths such as
-`.env` do not have this gap, because a placeholder occupies the name while a
-command runs. On Windows, while that placeholder exists, a tool that creates the file with
-`CREATE_ALWAYS` (Node, Python, cmd redirection) fails, because the placeholder
-is hidden. Git in the sandbox treats it as an ignored file (the session's home
-has a git ignore file that names it), so a sandboxed `git status` does not list
-it. Your own git still lists it while a command runs. On Linux the placeholder is an
-ordinary empty file that exists only while a command runs.
+### Windows limitations
 
-**Git commands that write `.git` run outside the sandbox.** When you approve
-`git commit` outside the sandbox, the repository's hooks (for example `.husky/`)
-run with your rights, and the sandbox could have written them.
+- **Reads follow account ACLs rather than `readRoots`**: The default
+  `SnapshotAcl` backend does not restrict reads to an explicit allowlist. Any
+  path readable by a standard local user (for example `C:\Program Files` or a
+  folder granting `Users` read access) is readable unless explicitly denied via
+  `denyRead` or host ACLs.
+- **Opened workspaces are readable across sessions**: Because
+  `VanoraSandboxRuntime` is a permanent member of each workspace's standing
+  group and Windows evaluates reads against normal SIDs only, a session in one
+  workspace can read files (including `.env`) in other opened workspaces.
+  Writes remain restricted to the session's own workspace.
+- **Git Bash processes can see and signal Git Bash in sibling sessions**:
+  MSYS2 creates signal pipes using the account SID, which must remain in
+  restricting SIDs for Git Bash to function. As a result, `ps` and `kill` in
+  Git Bash can observe and signal Git Bash processes in concurrent sessions.
+  Native Windows cross-session process access is refused.
+- **`Everyone`-writable objects are writable**: `Everyone` and `RESTRICTED`
+  must remain restricting SIDs so `user32`, .NET, and MSYS2 initialize in
+  session 0. Any machine path granting `Everyone` write access is writable from
+  the sandbox; add known paths to `denyWrite` if needed.
+- **Read-only sessions have specific NTFS exceptions**: Removing the workspace
+  SID blocks ordinary writes to the workspace, but does not prevent:
+  - rewriting permissions on files owned by `VanoraSandboxRuntime` (such as
+    files created by an earlier writable session), because Windows grants owners
+    implicit `WRITE_DAC`;
+  - writing to directories that grant `Everyone` write access;
+  - deleting entries inside directories that grant `FILE_DELETE_CHILD` (part of
+    `Full Control`, not `Modify`) to `Users` or `Authenticated Users` (except
+    the workspace parent and exact `denyWrite` parent folders, which carry an
+    explicit deny).
+- **Default installed policy is offline and non-listening**: Callers cannot
+  enable networking or local listening unless an administrator publishes a
+  policy permitting it.
+- **DNS Client service and SMB redirector bypass per-account WFP filters**:
+  WFP `ALE_USER_ID` filters match connections initiated by
+  `VanoraSandboxRuntime` directly. Name lookups performed by the system DNS
+  Client service and `\\host\share` requests sent through the SMB redirector
+  originate from system services and are not blocked by per-account filters. Do
+  not rely on the Windows firewall layer to prevent DNS-based exfiltration.
+- **Host WFP provider precedence**: Another WFP provider or Group Policy rule
+  with a higher-weight permit can override sandbox filters.
+- **Unexpected extra firewall filters are detected periodically**: Pre-command
+  verification checks every required filter by key; full machine filter
+  enumeration to detect unauthorized extra filters in the sandbox sublayer runs
+  at plan installation and every 5 seconds in the service health check.
+- **Profile load/unload is not power-loss atomic**: The profile guardian
+  unloads `VanoraSandboxRuntime`'s hive on normal stop or broker crash. After a
+  power loss (or if both processes terminate before unload completes), the next
+  broker startup adopts the still-loaded hive until the next reboot.
+- **Provisioning does not harden the host OS**: The provisioner configures only
+  the sandbox accounts, service, install tree, policy catalog, and WFP
+  namespace.
 
-### Windows
+### Linux limitations
 
-**Reads are not limited to a list of folders.** The policy names readable
-folders, but enforcement comes from the sandbox account's own permissions plus
-explicit denies. Anything a standard local user can read, the sandbox can read,
-for example most of `C:\Program Files` and folders like `C:\Data` that grant
-`Users` read access. Put denies on sensitive paths outside your profile, or keep
-them where `Users` has no access.
-
-**Every workspace is readable from every session.** The sandbox account is a
-permanent member of each workspace's group, and Windows checks reads against a
-token's normal identities only. A command in one project can therefore read
-every other folder the broker opened as a workspace, including files such as
-`.env` that are only protected from writes. Writes stay limited to the
-session's own workspace. Opened workspaces keep their grants until uninstall.
-
-**Git Bash can see and signal Git Bash in another session.** All sessions run
-as the same account. Each session has its own logon, but the account's own SID
-has to stay in every token because MSYS2 (Git Bash) creates its signal pipes
-with a descriptor that names only the user. As a result, `ps -ef` in one session
-lists Git Bash processes of another session with their command lines, and
-`kill -9` ends them. Native process access between sessions is refused. Closing
-this needs a different Windows account per concurrent session, which is not
-planned.
-
-**Objects writable by Everyone are writable.** The token lists `Everyone` and
-`RESTRICTED` as restricting identities, because without them `user32`,
-PowerShell and Git Bash cannot start. Anything on the machine that grants
-`Everyone` write access is therefore writable from the sandbox, as it is for any
-other process. Windows has few such locations, but some third-party software
-creates them; add them to `denyWrite` if you know of any.
-
-**A read-only session is not read-only for everything.** It removes the one
-permission that makes the project writable. What the sandbox account can write
-for another reason stays writable:
-
-- *Files an earlier sandboxed command created.* The sandbox account owns them,
-  and Windows lets an owner rewrite a file's permissions. A read-only command
-  that does this (`icacls <file> /grant Everyone:F`) can then write that file.
-  A command does not do this by accident; ordinary writes fail with "Access is
-  denied". Files you created or edited with your own tools, including Vanora's
-  `write` and `edit`, are owned by you and are not affected.
-- *Anything writable by `Everyone`* (see the previous limit), including a
-  project folder that grants `Everyone` write access.
-- *Entries of a folder that grants "delete subfolders and files"* (part of
-  `Full control`, not of `Modify`) to a group the account belongs to, such as
-  `Users` or `Authenticated Users`: they can be deleted. The folders that hold
-  a `denyWrite` path, such as the workspace for `.env`, are the exception: the
-  broker denies the account that right on them, in every session, so a
-  protected file and its placeholder cannot be deleted or replaced through
-  their folder. A command in a workspace that contains another can still
-  rename the inner workspace's folder; whatever it then puts at a protected
-  path is moved to the quarantine when the command ends.
-
-On Linux a read-only session has none of these gaps, because the workspace is
-mounted read-only.
-
-**The installed policy is offline and cannot listen.** A caller can only make a
-policy stricter, so Vanora's `networkAccess: true` cannot turn the network on.
-`npm install` from a registry, `git fetch` and dev servers that listen on
-`127.0.0.1` fail inside the sandbox and need an approval to run outside it.
-
-**DNS lookups and the SMB redirector are not blocked.** The firewall filters
-match the sandbox account's own connections. Name lookups go through the DNS
-Client service, and `\\host\share` paths through the SMB redirector, which
-connect as the system, so a sandboxed command can still resolve names (and leak
-data in them) and make the redirector contact a host. Direct TCP and UDP, BITS,
-WebDAV, scheduled tasks and WMI process creation are refused; see
-`backends/windows/NETWORK_ISOLATION.md` for the probes.
-
-**Network enforcement depends on the machine.** Another WFP provider can add a
-higher-priority permit, and group policy, IPv6 policy, extra network adapters
-and proxies change the outcome. Validate on the machine that matters, not only on
-a development machine.
-
-**Unexpected extra firewall filters are found within five seconds, not per
-command.** Before each command the broker checks, by key, every filter the
-network plan needs, so a removed or changed filter stops the next command. A
-complete listing, which also finds an extra filter an administrator added to the
-plan's own sublayer, takes about 115 ms and runs when the plan is installed and
-every five seconds in the health check.
-
-**Loading the account profile is not power-loss atomic.** The guardian finishes
-the profile unload when the broker is killed. When both are gone before the
-unload was confirmed (a power loss, or the guardian killed too), the next broker
-adopts the hive that is still loaded, and it stays loaded until the next reboot.
-Windows offers no transaction for loading and unloading a profile that this
-project could rely on across a power loss.
-
-**Installation is not hardening.** The installer creates the accounts, the
-directories with their permissions, the policy, the firewall namespace and the
-service in a default layout. It does not audit or harden the rest of the
-machine.
-
-### Linux
-
-**Commands run with your uid.** Isolation comes from namespaces, not from a
-separate account. Anything the kernel checks against the uid alone, and that is
-reachable inside the sandbox, behaves as it does for you.
-
-**Path-based write protection does not guarantee file integrity.** A
-read-only bind protects access through the mounted path, not the underlying
-object. A pre-existing alias reachable through a writable mount, such as a
-hard link or a bind mount, can still let the command change the same data.
-Review the workspace and extra write roots for aliases to protected data
-before granting write access. Use a read-only session if host writes are
-unnecessary. If writes are needed and the workspace cannot be trusted, use
-a disposable workspace with independent copies and keep authoritative data
-and any aliases to it outside the writable roots.
-
-**Reads are limited by hiding folders, not by an allow list.** Everything
-outside the hidden folders that you can read, the sandbox can read too. Hide
-folders with sensitive data (`hiddenRoots`), or list them under `denyRead`.
-
-**Unrestricted networking can reach host Unix sockets.** A read-only mount
-cannot stop `connect()`. The defaults hide `/run`, `/tmp` and your home folder,
-which hold the usual filesystem sockets; hide or deny other socket paths
-when granting this mode. Host abstract Unix sockets may also be reachable.
-Offline and proxy-only commands do not get standalone Unix-socket connections.
-
-**Proxy rules constrain TCP destinations, not application behavior.** The
-host uses the checked address directly and refuses non-public addresses by
-default. An explicit host-loopback exception can expose a local service to
-the workload. An allowed remote server can relay traffic, and CONNECT does
-not inspect TLS names or content. See the [Linux proxy guide](backends/linux/README.md#proxy-only-egress).
-
-**Placeholder markers need user extended attributes.** On a file system without
-them a placeholder is identified by its journal alone, so after an
-operating-system crash one may be left behind as an empty file. ext4, tmpfs and
-WSL's drvfs support them.
-
-**Host policy must permit namespace creation in both startup contexts.**
-The startup probe forks from the calling host process (the bridge, or an
-application embedding the backend) without executing the runner. Where
-AppArmor restricts user namespaces, a profile that permits them only for
-`linux-sandbox-runner` does not authorize that probe. Verify readiness from
-the actual launch context as described in the [Linux readiness guide](backends/linux/README.md#checking-readiness).
-If namespace creation is refused, keep the backend unavailable until it can
-run under an approved host policy; it does not fall back to unsandboxed execution.
-
-## How this is tested
-
-### Windows
-
-- `cargo test --workspace --locked --all-targets` covers policy resolution and
-  hashing, the control and runner protocols, permission snapshots and the shared
-  ledger, firewall plans, recovery and input validation, and runs real runner,
-  desktop, Job, firewall and workspace-grant tests on Windows. The
-  workspace-grant tests run commands under the tokens of a writable and a
-  read-only session, and pin the read-only limit for files the account owns.
-- The administrator harnesses in `backends/windows/scripts` test an installed
-  service: start, stop, a killed service process and its recovery, a client over
-  the control pipe, the compatibility matrix, and the firewall filters with real
-  traffic.
-- The sandbox's development history ([ROADMAP.md](backends/windows/ROADMAP.md))
-  records the cross-session probes, the regression suites and the crash tests
-  run after each change.
-
-### Linux
-
-- `cargo test -p linux-agent-sandbox` covers policy resolution and narrowing,
-  mount planning, placeholders (including orphans recognized by their marker and
-  user files that must survive), quarantine and recovery, and runs real
-  sandboxes: write and read isolation, `.git` and `.env` protection, process-tree
-  cleanup, offline networking, timeouts and limits, symbolic-link refusal and
-  concurrent sessions. Proxy integration tests use a loopback fixture and
-  check both allowed and refused traffic. Tests requiring real sandbox
-  commands need a host that allows the runner's namespaces; a run that skips
-  them is not evidence of end-to-end isolation.
-- The acceptance harnesses in `backends/linux/scripts` run the release bridge
-  as Vanora does: `crash-e2e.py` (killed bridge, runner and PID 1, a vanished
-  host, an operating-system crash), `isolation-e2e.py` (16 isolation facts per
-  session, alone and with 20 concurrent sessions) and `protocol-e2e.py` (the
-  bridge protocol shared with Windows).
-- Vanora's own tests drive the real bridge through its bridge pool and its agent
-  loop when a built bridge is available.
-
-Results from one machine describe that machine. Group policy, another Windows
-build, another network provider or a profile with different permissions can
-change them, so repeat the harnesses on the machines you rely on.
+- **Commands run under your UID**: Isolation is provided by namespaces, mount
+  views, capability drops, and seccomp rather than a separate OS account.
+- **Path-based write protection does not defeat pre-existing aliases**: Read-only
+  bind mounts protect access through the mounted path (`.git`, `.env`,
+  `.vanora`), not the underlying inode if a pre-existing hard link or bind
+  mount inside a writable root points to the same data. Use `read-only` mode or
+  a disposable copy when working with untrusted directory trees.
+- **Reads use denylist hiding (`hiddenRoots` + `denyRead`)**: Anything outside
+  hidden paths that your user can read remains readable inside the sandbox
+  (including configuration files if `$XDG_CONFIG_HOME` or `$VANORA_AGENT_DIR`
+  is placed outside `$HOME` and `hiddenRoots`, though they remain read-only).
+- **`unrestricted` networking can reach host Unix sockets**: When host policy
+  explicitly enables `unrestricted` networking, commands share the host network
+  namespace and may reach host abstract Unix sockets or any non-hidden
+  filesystem Unix socket (`connect()` is not blocked by read-only mounts).
+  `offline` and `proxy-only` modes block standalone Unix-socket connections.
+- **`proxy-only` enforces destination rules, not application payloads**:
+  `CONNECT` tunnels are opaque (no TLS SNI or payload inspection), and an
+  allowed upstream service may relay traffic. Enabling `allowLocalBinding`
+  exposes host loopback services for explicitly exact-allowed loopback names or
+  IPs. Only `CONNECT` and bodyless HTTP `GET`/`HEAD` are supported.
+- **Extra `writeRoots` do not auto-protect `.vanora`**: `<workspace>/.vanora`
+  is always protected, whereas additional `writeRoots` only protect `.vanora`
+  if matched by `denyWrite`.
+- **Orphan placeholder recovery across OS crashes requires user xattrs**: On
+  filesystems without `user.*` extended attributes, a placeholder whose journal
+  was lost during a power failure may remain as an empty file. Common
+  filesystems (`ext4`, `tmpfs`, WSL `drvfs`) support user xattrs.
+- **Host LSM policy must allow namespaces in both probe and runner contexts**:
+  The readiness probe forks from the host process without executing
+  `linux-sandbox-runner`. On systems where AppArmor restricts unprivileged user
+  namespaces, permitting namespaces only for `linux-sandbox-runner` does not
+  authorize the host probe. Keep confinement fail-closed until host policy
+  permits the actual launch context.
+- **Supported architectures**: Seccomp BPF filters target `x86_64`, `aarch64`,
+  `loongarch64`, and `riscv64`.

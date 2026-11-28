@@ -1,161 +1,152 @@
-# Service lifecycle
+# Windows service and profile guardian lifecycle
 
-The broker runs as the Windows service `WindowsAgentSandboxBroker` under
-LocalSystem. This document covers how it is installed, how it starts and stops,
-what happens when it crashes, and the profile guardian that keeps the sandbox
-account's profile consistent through all of that.
+On Windows, the sandbox broker runs as the `LocalSystem` Windows service
+`WindowsAgentSandboxBroker` (display name `"Vanora Agent Sandbox Broker"`).
+This document details service registration, startup and shutdown transactions,
+crash recovery, account verification, and the out-of-process profile guardian.
 
-## Installation and removal
+## Service registration and CLI modes
 
-The installer registers the service by calling the broker's service code as a
-library. `sandbox-broker.exe` also accepts `--install-service`,
-`--uninstall-service`, `--service` and `--service-name` for running these steps
-by hand. `--config <path to provisioning.json>` defaults to
-`SANDBOX_PROVISIONING_CONFIG`, then to
-`C:\ProgramData\Vanora\Sandbox\provisioning.json`. The installed command line holds the service name and the absolute path
-of `provisioning.json`, and the name is validated before any call to the service
-manager. Installation creates a new service and refuses to replace an existing
-one.
+`sandbox-provisioner.exe` registers and configures the service via the broker's
+service-host library. `sandbox-broker.exe` also exposes explicit management and
+execution flags (direct invocation without a mode flag exits fail-closed with
+code `78`):
 
-The service starts at boot. It depends on the Base Filtering Engine (`BFE`),
-which holds its firewall filters, Windows Defender Firewall (`MpsSvc`), whose
-profiles it checks, and the User Profile service (`ProfSvc`), which loads the
-sandbox account's profile, so Windows starts those first. An upgrade applies the
-same start type and dependencies to an existing service.
+- `--service` — run under the Windows Service Control Manager (SCM).
+- `--install-service` / `--uninstall-service` — register or remove the service.
+- `--sidecar --config <path> --control-pipe <pipe> --parent-pid <pid>` — run
+  a parent-bound non-SCM broker instance for embedded sidecar configurations.
+- `--service-name <name>` — override the service name (default
+  `WindowsAgentSandboxBroker`; validated before calling SCM).
+- `--config <path>` — path to `provisioning.json` (defaults to
+  `SANDBOX_PROVISIONING_CONFIG`, then
+  `C:\ProgramData\Vanora\Sandbox\provisioning.json`).
+- `--print-security-posture`, `--audit-recovery`, `--audit-capabilities` —
+  read-only administrative inspection commands.
+- `--profile-guardian ...` — internal elevated helper mode launched by the
+  broker (must be `argv[1]`).
 
-Crash recovery is bounded: one restart after 5 seconds, a second after 30
-seconds, then none, with the count reset daily. There is no reboot action and no
-command action. A service that stops itself with an error, for example because
-the runner hash does not match, is not restarted, since restarting would fail the
-same way. If configuring recovery fails, the installer deletes the service it
-just created.
+### Start type, dependencies, and failure recovery
 
-## Starting
+- **Start type**: `SERVICE_AUTO_START` (applied on install and `--upgrade`).
+- **Dependencies**: Base Filtering Engine (`BFE`), Windows Defender Firewall
+  (`MpsSvc`), and User Profile Service (`ProfSvc`), ensuring the kernel WFP
+  stack, firewall profiles, and profile loader start before the broker.
+- **Installed binary path**: `"<broker>" --service --service-name <name> --config "<config>"`.
+- **Bounded crash recovery**: Configured with `fFailureActionsOnNonCrashFailures
+  = 0` and a 24-hour reset period (`dwResetPeriod = 86400`):
+  1. First crash: restart after **5 seconds**.
+  2. Second crash: restart after **30 seconds**.
+  3. Further crashes within the reset window: take **no action**.
 
-The service manager expects a starting service to report progress. While the
-broker runs its startup transaction (described in
-[ARCHITECTURE.md](ARCHITECTURE.md#starting)), a heartbeat reports
-`START_PENDING` with an increasing checkpoint every second and a 30-second wait
-hint, and does the same with `STOP_PENDING` while stopping. The heartbeat is
-stopped and joined before the final state is written, so a late heartbeat can
-never overwrite Running or Stopped.
+  Intentional non-zero exits (such as a failed runner hash verification or
+  corrupted state file) do not trigger restart loops. If configuring SCM
+  failure actions fails during installation, the newly created service is
+  deleted immediately.
 
-The service reports Running only when all of these succeeded: the setup marker
-and runner hash, the account logon, the profile lease, the host and recovery
-checks, the control pipe, the diagnostics log and the state file. The control
-pipe starts accepting connections only after the service manager shows Running.
+## Startup and shutdown
 
-Startup cannot be cancelled while it runs, and reading the configuration before
-the service dispatcher starts is not covered by the heartbeat.
+### Starting
 
-## Stopping
+While `ProvisionedServiceApplication::start()` executes (see
+[ARCHITECTURE.md](ARCHITECTURE.md#starting)), `PendingStatusPump` reports
+`SERVICE_START_PENDING` to SCM with an incrementing checkpoint every **1
+second** and a **30-second** wait hint. The pump thread is stopped and joined
+before writing the final service state so a late heartbeat can never overwrite
+`SERVICE_RUNNING` or `SERVICE_STOPPED`.
+
+The service transitions to `SERVICE_RUNNING` only after every startup gate
+passes: policy catalog and workspace validation, setup marker and runner
+SHA-256 verification, sandbox account logon, profile guardian lease, host
+checks, recovery journal replay, diagnostics initialization, and control pipe
+creation. Connections on the control pipe are accepted only after SCM receives
+`SERVICE_RUNNING`.
+
+### Stopping
 
 ```text
-stop accepting connections
-  -> stop the control listener and wait for its threads
-  -> for every open session: ask the runner to terminate, wait up to 5 seconds,
-     then kill the Job object and wait for its processes
-  -> stop the read monitors
-  -> release firewall users, permissions, temp folders, desktops and capabilities
-  -> remove firewall plans no session uses
-  -> unload the profile through the guardian
-  -> write "stopped" and report SERVICE_STOPPED
+Stop accepting control-pipe connections
+  -> Drain and join all control-pipe worker threads
+  -> For every active session: request runner termination (up to 5 s wait),
+     then kill the Job object and wait for process exit
+  -> Stop read-isolation monitors
+  -> Release WFP plan references, shared ACL grants, temp folders, desktops, and capabilities
+  -> Remove idle WFP plans no longer referenced
+  -> Signal the profile guardian to unload the account hive and wait for confirmation
+  -> Write "stopped" to state\service-state.json and report SERVICE_STOPPED
 ```
 
-If any step fails, the recovery journal and the diagnostics keep what is left;
-nothing is dropped from the journal just because the service is stopping.
+If any cleanup step fails during shutdown, unresolved entries remain in
+`state\recovery.json` and diagnostics so the next startup reconciles them.
 
-## The sandbox account
+## Account logon and runner verification
 
-The password is read from the machine-scope DPAPI blob and passed to
-`LogonUserW` as its own NUL-terminated UTF-16 copy. Both copies are zeroed after
-use, and neither is ever printed. (A missing terminator once caused error 1326 in
-the real service.) The broker logs on once at start, for its own work, and once
-more for every session (see
-[ARCHITECTURE.md](ARCHITECTURE.md#one-logon-per-session)).
-
-The runner's path comes from `GetFinalPathNameByHandleW` on the file the broker
-already hashed, so the path that is checked is the path that runs.
-
-The broker creates the standing workspace group at the first session of a
-workspace, only if it does not exist. An existing group is used only if its
-description shows the broker created it, so an unrelated group with the same
-name is never taken over.
+- **DPAPI password handling**: `state\password.dpapi` is decrypted with
+  machine-scope DPAPI and copied into a NUL-terminated UTF-16 buffer for
+  `LogonUserW`. All decrypted buffers are zeroed immediately after use and are
+  never logged. The broker performs one logon at startup and one dedicated
+  batch logon per session (see
+  [ARCHITECTURE.md](ARCHITECTURE.md#one-logon-per-session)).
+- **Verified runner execution**: The runner executable is opened once, hashed
+  against `setup.json`, and resolved via `GetFinalPathNameByHandleW` on that
+  open handle so the exact verified file is what executes.
+- **Standing local groups**: When creating or reusing a per-workspace
+  `AgentSandbox-workspace-<key>` group, the broker checks its comment
+  (`"windows-agent-sandbox capability"`) and refuses to adopt an unrelated
+  pre-existing local group.
 
 ## The profile guardian
 
-Windows only lets a process load another account's profile with the backup and
-restore privileges, and the loaded profile must be unloaded exactly once. If the
-broker held the profile itself, a killed broker would leave it loaded with no
-owner. The guardian solves this.
+Loading another account's registry profile (`LoadUserProfileW`) requires
+`SeBackupPrivilege` and `SeRestorePrivilege`, and every loaded hive must be
+unloaded cleanly. If the broker held the profile handle directly, an abrupt
+broker crash would leave the hive loaded without an owner. The **profile
+guardian** decouples hive ownership from the broker process:
 
-The guardian is the broker binary started with `--profile-guardian`. It runs
-elevated, never as a restricted or sandboxed identity, and never runs a command.
-It inherits only the handles it needs: the account token, the broker process, a
-few events and an exclusive lease lock. It is not in any command's Job object,
-so a dying broker cannot interrupt its unload.
+- Launched by the broker as `sandbox-broker.exe --profile-guardian ...` with
+  `CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_BREAKAWAY_FROM_JOB`
+  so closing the broker's Job objects cannot kill it.
+- Runs elevated (never restricted or AppContainer), inherits only an explicit
+  handle list (`--token`, `--owner`, `--authorize`, `--ready`, `--release`,
+  `--lock`), and never executes user workloads.
+- Validates that the lease directory and its ancestors are owned by
+  administrators, contain no reparse points, and grant no untrusted write
+  access, then holds an exclusive lock on `.profile-lock`.
 
-1. Before loading, the guardian writes `<service-state>.profile-lease.json` with
-   a random lease id, the account SID, both process ids and both creation times.
-2. It loads the profile and holds the only handle to the hive. The broker
-   reports ready only after the lease records `Loaded`.
-3. On a normal stop, after every session is gone, the broker asks the guardian
-   to unload. A failed unload is retried; the broker does not report a clean
-   stop until it is done.
-4. If the broker is killed, its Job objects close and the commands die. The
-   guardian notices that the broker process is gone, unloads the profile, writes
-   `Unloaded` and exits.
-5. A new broker waits on the lease lock until the old guardian has finished,
-   checks the old lease's final state, and only then loads the profile again.
+### Lease state machine
 
-If neither the broker nor the guardian is still running but the old lease never
-recorded an unload (a power loss, or both processes killed), the new broker
-accepts the lease, because nothing holds it any more. If the hive is still
-loaded, it adopts it and logs that; the stale reference keeps the hive loaded
-until the next reboot and grants nothing.
+1. The **broker** writes `state\service-state.profile-lease.json` in state
+   `Launching` with a random lease ID, account SID, and broker PID + creation
+   time, then spawns the guardian.
+2. The **broker** records the guardian's PID + creation time, advances the
+   durable lease to `Authorized`, and signals the `--authorize` event.
+3. The **guardian** verifies the durable `Authorized` lease (rejecting unknown
+   fields or files exceeding 8 KiB), calls `LoadUserProfileW`, writes `Loaded`,
+   and signals `--ready`. The broker becomes ready only after `Loaded` is
+   confirmed.
+4. On clean shutdown, after all sessions exit, the broker signals `--release`.
+   The guardian transitions to `Unloading`, retries `UnloadUserProfile` every
+   second until it succeeds, writes `Unloaded`, and exits.
+5. If the broker crashes, its Job objects terminate active workloads and the
+   `--owner` handle signals. The guardian unloads the profile, writes
+   `Unloaded`, and exits.
+6. A newly starting broker waits on `.profile-lock` until any prior guardian
+   exits, inspects the prior lease (matching processes by PID and 100 ns
+   creation time so recycled PIDs are never misidentified), and loads the
+   profile again.
+7. If both the previous broker and guardian are dead and unload was never
+   confirmed (for example after a power loss), the new broker accepts the stale
+   lease and adopts the still-loaded hive rather than blocking until reboot.
 
-The lease folder and its parents must be owned by administrators, may not be
-junctions, and may not let other users change them. Lease files are at most
-8 KiB, unknown fields are rejected, and a reused process id is never mistaken
-for the original process. Nothing is killed just because a record names its
-process id.
+Both the 100 ms service health check and pre-command session checks verify the
+guardian's health.
 
-The health check asks the guardian for its state, and every command checks the
-profile's health before it starts.
+## Operational constraints
 
-## Testing the lifecycle
-
-```powershell
-# Elevated. Needs an installation whose account, password and policy exist.
-.\scripts\windows-service-e2e.ps1 `
-  -ConfigPath   C:\ProgramData\Vanora\Sandbox\provisioning.json `
-  -BrokerBinary C:\ProgramData\Vanora\Sandbox\broker\sandbox-broker.exe `
-  -ResetExisting -KeepInstalled
-```
-
-The script does not create accounts or secrets. It installs the service from
-`-BrokerBinary` and checks:
-
-- the state file goes from `starting` to `ready`;
-- a clean stop writes the stopped marker;
-- after the service process is killed, starting the service again reaches
-  `ready`, which exercises the recovery replay and the profile lease handover.
-
-It refuses an existing service unless `-ResetExisting` is given, and removes the
-service it installed at the end unless `-KeepInstalled` is given. The restart
-after the kill is a `Start-Service` from the script, so the service manager's
-own restart actions are not tested. Use it on a test machine.
-
-`windows-service-isolated-e2e.ps1` runs this script, then
-`windows-control-e2e.ps1` and `windows-compatibility-e2e.ps1` against the same
-installation, then `cargo test` (skip it with `-SkipRustTests`). It passes
-`-KeepInstalled` to the first script, so the service stays installed for the
-later steps and afterwards.
-
-## Known gaps
-
-- Startup cannot be cancelled from the service manager while it runs.
-- Loading and unloading a profile is not atomic across a power loss; the next
-  start adopts a hive that is still loaded, which stays loaded until reboot.
-- No script tests a wrong runner hash, the service manager's restart actions,
-  or a profile guardian killed together with the broker.
+- **Startup cancellation**: SCM startup cannot be cancelled mid-transaction
+  once `ProvisionedServiceApplication::start()` begins; configuration loading
+  before `StartServiceCtrlDispatcher` runs outside the SCM heartbeat.
+- **Power-loss atomicity**: Windows `userenv` provides no power-loss-atomic
+  transaction for `LoadUserProfileW` / `UnloadUserProfile`; an adopted hive
+  after a power loss remains loaded until the next reboot without granting
+  additional rights.

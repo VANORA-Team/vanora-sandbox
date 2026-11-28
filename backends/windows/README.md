@@ -1,121 +1,145 @@
 # Windows backend guide
 
-This guide is for people who install, operate or develop the sandbox. It covers
-what the installer creates, how to upgrade and remove it, how to let sandboxed
-commands use tools from your profile, how to see what the sandbox is doing, and
-how to run the tests. How the pieces work is described in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+This guide covers installing, operating, configuring, and troubleshooting the
+Windows sandbox backend (`windows-agent-sandbox`). For internal broker and
+kernel mechanisms, see [ARCHITECTURE.md](ARCHITECTURE.md). For network,
+desktop, and service lifecycle specifics, see
+[NETWORK_ISOLATION.md](NETWORK_ISOLATION.md),
+[DESKTOP_SCOPE.md](DESKTOP_SCOPE.md), and
+[SCM_LIFECYCLE.md](SCM_LIFECYCLE.md).
+
+## Requirements
+
+- Windows 10, 11, or Windows Server (`x86_64`).
+- Administrator privileges for initial provisioning, upgrades, reinstallation,
+  and uninstallation (regular command execution and tool-root syncing run
+  without elevation).
+
+Rust hosts (including Vanora) connect to the broker service in-process via
+`agent-sandbox` and package `sandbox-broker.exe`, `sandbox-runner.exe`, and
+`sandbox-provisioner.exe`. Non-Rust hosts can use `sandbox-bridge.exe` over
+JSON lines.
 
 ## What gets installed
 
-`sandbox-provisioner.exe` sets up everything in one elevated run. Vanora's
-`/sandbox install` calls it for you.
+`sandbox-provisioner.exe` provisions the host in one elevated run (invoked
+automatically by `vanora sandbox install` / `/sandbox install`):
 
-| Item | Details |
+| Component | Details |
 | --- | --- |
-| Account `VanoraSandboxRuntime` | The local account sandboxed commands run as. It gets the right to log on as a batch job. Its password is random and stored only as a machine-scope DPAPI blob. |
-| Account `VanoraSandboxOffline` | Created alongside and recorded in the setup marker; the current service does not use it. |
-| Service `WindowsAgentSandboxBroker` | Runs `sandbox-broker.exe --service` as LocalSystem. Starts at boot, after the Base Filtering Engine (`BFE`), Windows Defender Firewall (`MpsSvc`) and User Profile (`ProfSvc`) services. Restarts after a crash: once after 5 seconds, once after 30 seconds, then gives up until the next day. |
-| Named pipe `\\.\pipe\agent-sandbox-control` | Where the bridge connects. Only the user who ran the install, at medium integrity or higher, may connect. |
-| Folder `C:\ProgramData\Vanora\Sandbox` | Full control for SYSTEM and Administrators only. The sandbox account may read and run the root, `broker\` and `runner\`; `state\` and `temp\` are closed to it. Layout below. |
+| Local account `VanoraSandboxRuntime` | Dedicated local account under which sandboxed commands execute (`SeBatchLogonRight`, non-expiring, user cannot change password). Its random password is encrypted with machine-scope DPAPI in `state\password.dpapi`. |
+| Local account `VanoraSandboxOffline` | Provisioned alongside and recorded in `setup.json`; currently unused by the broker. |
+| Service `WindowsAgentSandboxBroker` | Runs `sandbox-broker.exe --service` as `LocalSystem` with `SERVICE_AUTO_START`, depending on `BFE`, `MpsSvc`, and `ProfSvc`. Configured for bounded crash recovery (restart after 5 s, then 30 s, then stop; daily reset). |
+| Control pipe `\\.\pipe\agent-sandbox-control` | Local named pipe (`PIPE_REJECT_REMOTE_CLIENTS`) admitting only the provisioned user at Medium integrity or higher, with client pipe-instance creation withheld. |
+| Install root `C:\ProgramData\Vanora\Sandbox` | Owned by `Administrators` with an explicit protected DACL. `SYSTEM` and `Administrators` have full control; `VanoraSandboxRuntime` has read/execute on the root, `broker\`, and `runner\`; `state\` and `temp\` are closed to it. |
 
-The broker creates the rest when the first session of a workspace starts:
+Additional per-workspace objects are created by the broker on first use:
 
-| Item | Details |
+| Runtime object | Details |
 | --- | --- |
-| Group `AgentSandbox-<key>` | One per workspace; the runtime account is a member, and the workspace's write grant names this group. Uninstall removes the grant but leaves the group. |
-| Permissions on the workspace | A write grant for the workspace group, a delete guard on the workspace's parent folder, and a deny-write on `.git`. |
-| Firewall provider and filters | The WFP provider, sublayer and filters for the network plan. They stay installed until the plan changes or the service stops. |
+| Local group `AgentSandbox-workspace-<key>` | One standing local group per workspace; `VanoraSandboxRuntime` is a member and the workspace write grant names this group. Deleted automatically when the workspace disappears or on uninstall. |
+| Workspace NTFS guards | Persistent read/write/execute grant for the workspace group (no `DELETE` on root, no `FILE_DELETE_CHILD` anywhere), non-inheritable `DENY FILE_DELETE_CHILD` on the workspace's parent folder and exact `denyWrite` parent folders, and inherited deny-write on `.git` (including nested/submodule repositories). |
+| WFP firewall objects | Persistent WFP provider, sublayer, and ALE filters implementing the active network plan. |
+
+### Installation directory layout
 
 ```text
 C:\ProgramData\Vanora\Sandbox\
-  provisioning.json     service configuration: paths, account, pipe, caller SID,
-                        firewall group, policy catalog location
-  broker\               sandbox-broker.exe (the service binary)
-  runner\               sandbox-runner.exe; its SHA-256 is recorded in the setup marker
+  provisioning.json             Service config: paths, accounts, pipe, caller SID, firewall group, catalog path
+  broker\
+    sandbox-broker.exe          Staged service binary (SHA-256 recorded in setup.json)
+  runner\
+    sandbox-runner.exe          Staged runner binary (SHA-256 recorded in setup.json)
   state\
-    setup.json          setup marker: account names, runner hash, firewall rule version
-    policies.json       the policy catalog (see below)
-    workspaces.json     the folders the broker opened as workspaces (see below)
-    password.dpapi      the runtime account's password, encrypted for this machine
-    recovery.json       the recovery journal of open sessions
-    service-state.json  starting / ready / degraded / stopping / stopped
-    quarantine\         files that matched a denied pattern, by session
-  temp\                 one folder per open session, deleted when it ends
+    setup.json                  Setup marker: account names, broker & runner SHA-256 hashes, firewall version
+    policies.json               Administrator policy catalog
+    workspaces.json             Workspaces opened at runtime
+    password.dpapi              Machine-scope DPAPI blob for VanoraSandboxRuntime
+    recovery.json               Crash-recovery journal of active sessions
+    capabilities.json           Persisted capability metadata
+    service-state.json          Current lifecycle state (starting / ready / degraded / stopping / stopped)
+    service-state.events.jsonl  Rotating diagnostic event log (max 4 MiB + .1)
+    service-state.profile-lease.json  Profile guardian lease state (paired with .profile-lock)
+    quarantine\<session>\       Quarantined files matching denyWrite globs or replaced paths, plus manifest.tsv
+  temp\                         Per-session temporary folders and private homes (deleted on session release)
 ```
 
-## Installing, upgrading and removing
+## Installing, upgrading, and uninstalling
 
-| Task | From Vanora | By hand, from an elevated prompt |
+All path arguments passed to `sandbox-provisioner.exe` must be absolute.
+
+| Operation | Via Vanora | Standalone elevated `sandbox-provisioner.exe` |
 | --- | --- | --- |
-| Install | `/sandbox install` | `sandbox-provisioner.exe --install-root C:\ProgramData\Vanora\Sandbox --broker <path>\sandbox-broker.exe --runner <path>\sandbox-runner.exe --workspace <project>` |
-| Upgrade the binaries | `/sandbox upgrade` | `sandbox-provisioner.exe --upgrade --install-root C:\ProgramData\Vanora\Sandbox --broker <path>\sandbox-broker.exe --runner <path>\sandbox-runner.exe` |
-| Rebuild the installation | `/sandbox reinstall` | the install command with `--reinstall` |
-| Remove everything | `/sandbox uninstall` | `sandbox-provisioner.exe --uninstall --install-root C:\ProgramData\Vanora\Sandbox --tool-roots-record <record>` |
+| **Install** | `vanora sandbox install` (`/sandbox install`) | `sandbox-provisioner.exe --install-root C:\ProgramData\Vanora\Sandbox --broker <abs>\sandbox-broker.exe --runner <abs>\sandbox-runner.exe --workspace <abs-project>` |
+| **Upgrade binaries** | `vanora sandbox upgrade` (`/sandbox upgrade`) | `sandbox-provisioner.exe --upgrade --install-root C:\ProgramData\Vanora\Sandbox --broker <abs>\sandbox-broker.exe --runner <abs>\sandbox-runner.exe` |
+| **Reinstall from scratch** | `vanora sandbox reinstall` (`/sandbox reinstall`) | Install command with `--reinstall` |
+| **Uninstall** | `vanora sandbox uninstall` (`/sandbox uninstall`) | `sandbox-provisioner.exe --uninstall --install-root C:\ProgramData\Vanora\Sandbox [--tool-roots-record <abs-record>]` |
 
-All paths given to the installer must be absolute. `--output-file <path>`
-copies everything the provisioner prints to a new file (it refuses an existing
-file or a link); Vanora uses it because it starts the provisioner itself with
-UAC, so the prompt names `sandbox-provisioner.exe`, and an elevated console
-cannot be redirected.
+Optional flags:
 
-Before it stages anything, the installer checks where its programs come from
-and where they go:
+- `--pipe <name>` and `--service-name <name>` override the default control pipe
+  and service name on install/reinstall (`--service-name` is also accepted by
+  `--upgrade` and `--uninstall`).
+- `--output-file <abs-path>` creates a new file (refusing existing files and
+  reparse points) and mirrors stdout, stderr, and panic output for elevated UAC
+  invocations where console redirection is unavailable.
+- `--force` (with `--uninstall`) proceeds even if `recovery.json` still lists
+  pending leases, though uninstall still refuses while any `sandbox-runner.exe`
+  process is alive.
 
-- The broker, the runner and the provisioner itself must not lie inside the
-  workspace being installed, the published workspace or any workspace the
-  broker opened, and neither the files nor their folder may be owned by, or
-  grant write access to, `Everyone`, `Users`, `Authenticated Users`,
-  `RESTRICTED`, the sandbox account or a workspace group: whoever can change
-  them could have the service run their program as LocalSystem. Install from a
-  release folder outside every workspace, such as one under your profile.
-- The install root and every folder above it must be owned by SYSTEM,
-  Administrators or TrustedInstaller. The installer creates missing folders
-  itself, re-owns the whole install root to Administrators and gives it an
-  exact, protected permission list before it copies anything in.
-- Each program is hashed, copied to a temporary file, hashed again and renamed
-  into place; the broker's and the runner's hashes go into the setup marker.
+### Source binary trust checks
 
-- **Install** creates the accounts, the folder, the policy for the given
-  workspace and the service, then starts it. `--pipe` and `--service-name`
-  override the defaults. Other folders become workspaces when commands run in
-  them (see [Workspaces](#workspaces)).
-- **Upgrade** stops the service, replaces the broker and runner, records the new
-  runner hash, adds environment names that newer versions of the host client
-  send to the policy, sets the service to start at boot (installations from
-  before this change were manual-start), and starts the service again. If the service does not
-  come back, it restores the previous binaries; if a restore fails it keeps
-  the backup, names it, leaves the service stopped and exits with an error. Accounts, the password, the
-  policy and the recovery state are kept. Upgrade refuses to run while sessions
-  are open; Vanora closes its bridges first.
-- **Reinstall** rebuilds the managed state. It keeps a timestamped backup of
-  `policies.json` (`policies.json.<time>.bak`) and carries a valid existing
-  catalog over, with its paths moved to the new workspace, so `denyRead`,
-  `denyWrite` and network edits survive; the output says which it did. The new
-  account password is written, protected, to a pending file before it is set,
-  and the previous one is restored if storing it fails. When it is given another
-  `--workspace` than before, the old one's grant, parent guard and `.git` deny
-  are removed. Workspaces the broker opened stay. It first stops the service and
-  waits for its runners to exit, which ends running commands, and refuses if the
-  recovery journal still has open sessions afterwards.
-- **Uninstall** stops and deletes the service, revokes the permissions of the
-  installed workspace, of every workspace in `workspaces.json` and of the tool
-  roots, deletes the broker's local groups, and deletes the accounts and the
-  folder (removing links inside it first, so nothing outside is deleted). It
-  revokes only tool-root entries that name the sandbox account and a root in
-  scope; others in the record are reported and skipped. It refuses while
-  the recovery journal still has open sessions; `--force` overrides that, but not
-  while a runner process is still alive. In Vanora, `/sandbox uninstall` also
-  deletes `sandbox.json`.
+Before staging binaries or elevating, `sandbox-provisioner.exe` verifies
+`--broker`, `--runner`, and its own executable:
 
-Vanora's bridge is not installed: Vanora runs it from the build output or the
-packaged binaries. A running bridge locks its own executable, which is why
-Vanora closes all bridges before it rebuilds or upgrades.
+- None of the binaries may reside inside the workspace being provisioned, the
+  published workspace, or any runtime-opened workspace.
+- Neither the binaries nor their parent directories may be owned by or grant
+  write/delete/ACL-modification rights to `Everyone`, `Users`,
+  `Authenticated Users`, `RESTRICTED`, `VanoraSandboxRuntime`, or any
+  `AgentSandbox-*` workspace group.
+- Each binary is hashed before copying, copied to a staging file, re-hashed to
+  confirm integrity, atomically renamed into place, and recorded in `setup.json`.
 
-## The policy
+Never install directly from a workspace's `target\release` build output; copy
+the binaries to a trusted directory outside all workspaces first.
 
-`state\policies.json` holds the policy the service enforces. The installer
-writes one policy, `workspace`, for the workspace you installed with:
+### Lifecycle behavior
+
+- **Install**: Creates the local accounts, sets protected install-root ACLs,
+  stages verified binaries, writes `policies.json`, registers system shells and
+  discovered tools (`powershell`, `cmd`, Git for Windows `bash`, `node`, `git`),
+  denies `VanoraSandboxRuntime` read access to Visual Studio's `VCTIP.EXE`
+  telemetry helper (preventing build delays), installs `WindowsAgentSandboxBroker`,
+  and starts it.
+- **Upgrade**: Refuses while `recovery.json` has active sessions. Stops the
+  service, backs up existing binaries, verifies and stages the new broker and
+  runner, updates `setup.json` hashes, adds newly required environment variable
+  names to `policies.json`, updates `VCTIP.EXE` denies, ensures
+  `SERVICE_AUTO_START` and service dependencies, and restarts the service —
+  rolling back automatically if the new service fails to start. Accounts,
+  DPAPI secrets, workspace records, and policy customizations are preserved.
+  Run `upgrade` after updating Vanora or installing/updating Visual Studio.
+- **Reinstall**: Stops the service, waits up to 30 seconds for runners to exit,
+  refuses if `recovery.json` still has open sessions, saves a timestamped
+  backup (`policies.json.<UTC>.bak`), carries over valid administrator policy
+  customizations rebased to the new workspace, revokes grants on the old
+  published workspace if changed, rotates the account password safely, and
+  restarts the service.
+- **Uninstall**: Stops and deletes the service, revokes workspace grants on the
+  published workspace and all workspaces in `workspaces.json`, revokes verified
+  tool-root grants from `--tool-roots-record`, deletes all broker-owned
+  `AgentSandbox-*` local groups, removes `VCTIP.EXE` denies, cleans empty WFP
+  objects, revokes `SeBatchLogonRight`, deletes the accounts, and safely
+  deletes `C:\ProgramData\Vanora\Sandbox` (removing internal links first).
+  When invoked through `vanora sandbox uninstall`, `~/.vanora/sandbox.json` is
+  kept and `sandbox-tool-roots.json` is removed.
+
+## Policy and workspaces
+
+`C:\ProgramData\Vanora\Sandbox\state\policies.json` is the authoritative policy
+catalog loaded by the broker at startup. Provisioning writes a default
+`workspace` profile:
 
 ```json
 {
@@ -126,188 +150,200 @@ writes one policy, `workspace`, for the workspace you installed with:
     "readRoots": ["C:\\work\\project", "C:\\Windows"],
     "writeRoots": ["C:\\work\\project"],
     "denyRead": [],
-    "denyWrite": ["C:\\work\\project\\.env"],
-    "network": {"mode": "offline", "proxyPorts": [], "allowLocalBinding": false},
-    "process": {"tty": true, "preserveDescendants": false, "maxProcesses": 128,
-                "maxOutputBytes": 67108864, "timeoutMs": 1800000},
-    "environment": {"allow": ["PATH", "PATHEXT", "SYSTEMROOT", "..."]}
+    "denyWrite": [
+      "C:\\work\\project\\.env",
+      "C:\\work\\project\\.vanora"
+    ],
+    "network": {
+      "mode": "offline",
+      "proxyPorts": [],
+      "allowLocalBinding": false
+    },
+    "process": {
+      "tty": true,
+      "preserveDescendants": false,
+      "maxProcesses": 128,
+      "maxOutputBytes": 67108864,
+      "timeoutMs": 1800000
+    },
+    "environment": {
+      "allow": ["PATH", "PATHEXT", "SYSTEMROOT", "..."]
+    }
   }
 }
 ```
 
-The service reads the catalog at start. To change it, edit the file as an
-administrator and restart the service. Callers can only make a policy stricter:
-narrower read or write roots, a shorter timeout, a smaller output budget,
-offline, read-only. They cannot add paths, ports or environment names. A command
-that asks for a timeout longer than `timeoutMs` (30 minutes) is refused.
+Edit `policies.json` as an administrator and restart `WindowsAgentSandboxBroker`
+to change defaults. Callers can only narrow a policy (stricter roots, smaller
+output budget, shorter timeout, `offline`, or `read-only`); a command asking
+for a timeout above `timeoutMs` is refused upfront.
 
-`denyWrite` and `denyRead` accept exact paths and glob patterns such as
-`C:\work\project\**\*.pem`. `denyWrite` patterns are matched inside the write
-roots, `denyRead` patterns inside the read roots.
+`denyWrite` and `denyRead` accept exact paths and glob patterns (such as
+`C:\work\project\**\*.pem`).
 
 ### Workspaces
 
-The policy names one workspace, but commands may run in other folders too. The
-bridge asks the broker for the workspace of each command's folder. The broker
-returns the workspace that contains the folder; when none does, it opens a new
-one: the root of the git repository the folder is in, or else the folder
-itself. A new workspace gets the published policy with its folder in place of
-the published workspace, so `C:\work\other` gets `readRoots`
-`["C:\\work\\other", "C:\\Windows"]`, `writeRoots` `["C:\\work\\other"]` and
-`denyWrite` `["C:\\work\\other\\.env"]`, and everything else unchanged. Its
-first command waits for the workspace grant, like the installed workspace's
-first command.
+Commands are not restricted to the single folder passed at install time. When a
+client opens a folder, the broker resolves `OpenWorkspace`:
 
-The broker opens a folder only when:
+- If the folder lies inside an existing workspace, the innermost matching
+  workspace is used.
+- Otherwise, the broker derives a new workspace grant from the published
+  profile (moving `readRoots`, `writeRoots`, and `denyWrite` entries under the
+  new folder) and records it in `state\workspaces.json` before any session uses
+  it.
 
-- you may change the folder's permissions yourself (checked with the token
-  your request arrives with), so the broker grants nothing you could not;
-- the path is the folder's real path: no junction or link on it, and no short
-  (8.3) names;
-- it is not a drive root, a network path, the Windows folder, a Program Files
-  folder, ProgramData, the profiles folder, a whole profile, or inside a
-  profile's `AppData`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`,
-  `.config`, `.pki` or `.vanora` folder;
-- it overlaps no other workspace and none of the service's own folders.
+A folder is admitted as a new workspace only when:
 
-Otherwise the command gets an error that lists each reason, and Vanora offers to
-run it outside the sandbox. Opened folders are recorded in
-`state\workspaces.json` before a session uses them; the service opens them
-again when it starts, and uninstall removes their grants. The broker keeps at
-most 256. Every session can read every workspace, see
-[SECURITY.md](../../SECURITY.md#windows-2).
+1. the caller's own Windows token holds `WRITE_DAC` on the folder (checked via
+   `AccessCheck` under client impersonation);
+2. the path is canonical (no junctions, symbolic links, or 8.3 short names);
+3. it is not a drive root, UNC/network path, system folder (`Windows`,
+   `Program Files`, `ProgramData`), the profiles root (`C:\Users`), a whole
+   user profile, or any broker directory;
+4. it neither resides inside nor contains any of the 24 protected profile
+   directories (`AppData`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`,
+   `.docker`, `.config`, `.pki`, `.vanora`, `.cargo`, `.rustup`, PowerShell
+   profile folders including under OneDrive, `.local\bin`, `scoop`,
+   `.dotnet\tools`, `go\bin`, `.m2`, `.gradle`, `.nuget`, `.vscode`) — with an
+   explicit exception for isolated checkouts strictly below
+   `<profile>\.vanora\subagent-worktrees\`.
+
+An outer folder may contain existing inner workspaces; the outer workspace
+inherits every `denyRead` and `denyWrite` entry from the contained workspaces
+below it, while commands run inside an inner folder continue using the inner
+workspace. Up to 256 active opened workspaces (1,024 recorded) and 512 broker
+local groups are supported; deleted folders are pruned automatically.
+
+First use of a new workspace propagates read/write/execute ACLs to existing
+files once; in large trees (such as repositories with build artifacts) this can
+take minutes, after which subsequent sessions start rapidly. Every session can
+read all opened workspaces; see [SECURITY.md](../../SECURITY.md#windows-limitations).
 
 ### Read-only sessions
 
-A read-only session comes from the same policy. Vanora asks for one with
-`/sandbox mode read-only`, and the bridge passes it on as a constraint: the
-session's commands can read the workspace but not change it, and only their
-temp folder is writable. Add `"readOnly": true` to a policy to make every
-session of it read-only. [ARCHITECTURE.md](ARCHITECTURE.md#read-only-sessions)
-explains the mechanism and what such a session can still write.
+Read-only mode uses the same published policy with the `read_only` constraint
+(in Vanora, choose the `read-only` preset in `/permissions` or pass
+`--sandbox-mode read-only`; in Rust, call `SandboxConfig::read_only(true)`).
+An administrator can also set `"readOnly": true` on a policy in `policies.json`
+to make every session under that policy read-only.
 
-## Letting sandboxed commands use your tools
+See [ARCHITECTURE.md](ARCHITECTURE.md#read-only-sessions) and
+[SECURITY.md](../../SECURITY.md#windows-limitations) for the token mechanism
+and its NTFS edge cases.
 
-Your user profile grants nothing to the sandbox account, so tools installed
-under `%USERPROFILE%` (Scoop, `.cargo\bin`, pnpm, uv) cannot run in the sandbox
-even when they are on `PATH`. Grant their folders as *tool roots*. You own those
-folders, so this needs no elevation:
+## Tool roots
+
+Because `VanoraSandboxRuntime` has no access to your user profile, tools
+installed under `%USERPROFILE%` (Scoop, `%USERPROFILE%\.cargo\bin`, pnpm, uv,
+nvm) cannot run inside the sandbox until granted as *tool roots*. Since you own
+these folders, syncing requires no elevation:
 
 ```powershell
-# Propose folders from your PATH. Prints JSON and changes nothing.
+# Inspect PATH under %USERPROFILE% and print JSON proposals (changes nothing):
 sandbox-provisioner.exe --suggest-tool-roots `
   --tool-roots-record $env:USERPROFILE\.vanora\agent\sandbox-tool-roots.json
 
-# Make this list the complete set: grant new folders, revoke ones no longer listed.
+# Synchronize the complete granted set (grants additions, revokes removals):
 sandbox-provisioner.exe --sync-tool-roots `
   --tool-roots-record $env:USERPROFILE\.vanora\agent\sandbox-tool-roots.json `
   --tool-root C:\Users\me\scoop\apps\nodejs --tool-root C:\Users\me\.cargo\bin
 ```
 
-In Vanora, `/sandbox suggest` lets you pick from the proposals and saves them in
-`toolRoots`; Vanora syncs them at every start and on `/sandbox sync`.
+In Vanora, run `vanora sandbox suggest --add` (`/sandbox suggest add`) to
+append suggested tool folders to `toolRoots` and synchronize immediately, or
+edit `toolRoots` in `~/.vanora/sandbox.json` and run `vanora sandbox sync`
+(`/sandbox sync`).
 
-What a sync does:
+How tool-root grants work:
 
-- Each tool root gets one inherited read-and-execute entry for the sandbox
-  account. Roots that already have it are skipped, because re-granting would walk
-  the whole tree again.
-- Each folder between your profile and a tool root (for
-  `C:\Users\me\scoop\apps\nodejs`, that is `scoop` and `scoop\apps`) gets a
-  read-attributes entry, without inheritance. It lets path resolution step
-  through the folder, which Node needs before it loads `npm-cli.js`, but does not
-  allow listing it or reading anything in it.
-- Every folder that may hold an entry is recorded before anything changes, so an
-  interrupted sync is finished by the next one, and uninstall can revoke
-  everything.
-- One failing folder does not stop the others; the command exits non-zero and
-  prints the reason.
+- Each tool root receives an inherited read-and-execute ACE for
+  `VanoraSandboxRuntime` (existing matching roots are skipped to avoid
+  re-walking large trees).
+- Ancestor folders between `%USERPROFILE%` and each tool root (for example
+  `scoop` and `scoop\apps`) receive a non-inherited
+  `FILE_READ_ATTRIBUTES | SYNCHRONIZE` grant so tools like Node can resolve
+  real paths without gaining directory listing or file read access.
+- Every modified folder is recorded in the tool-roots record before ACLs are
+  changed so interrupted syncs can resume and uninstall revokes everything.
+- Drive roots, UNC paths, `C:\Users`, whole user profiles, `AppData` (`Local`,
+  `LocalLow`, `Roaming`), the install root, the record folder (`.vanora`), and
+  junctions are refused. Grant narrow tool directories only — never grant
+  `%USERPROFILE%\.cargo` (which holds `credentials.toml`) or `.ssh`.
+- `--suggest-tool-roots` maps Scoop's moving `apps\<app>\current` junctions to
+  the stable `apps\<app>` parent, follows Scoop shims, proposes `RUSTUP_HOME`
+  (or `%USERPROFILE%\.rustup`) when `rustup.exe` is present in `.cargo\bin`,
+  and skips `WindowsApps` aliases.
 
-Some folders are refused: drive roots, network paths, the profiles folder, a
-whole profile, `AppData` and its `Local`, `LocalLow` and `Roaming` children, the
-installation folder, the folder holding the record (Vanora keeps credentials
-there), and folders that are junctions. Grant tool folders only. In particular,
-do not grant `%USERPROFILE%\.cargo` as a whole (`credentials.toml` holds
-registry tokens), or `.ssh`.
+## Supported workflows and expected refusals
 
-How suggestions are chosen:
+### Supported inside the sandbox
 
-- Only `PATH` folders under your profile are considered; machine-wide folders
-  are normally readable already.
-- Scoop's `apps\<app>\current` is a junction that moves on every update, so the
-  stable root `apps\<app>` is proposed instead. Scoop shims are followed to the
-  application they point at.
-- If `.cargo\bin` contains `rustup.exe`, the rustup home is proposed too.
-- `WindowsApps` is skipped, because its aliases only work for the user who
-  installed them.
-- Only the folder holding the executable is covered. A launcher that runs
-  something from a parent folder (VS Code's `bin\code.cmd` runs `..\Code.exe`)
-  needs that folder added by hand.
+- **Shells**: Git for Windows `bash` (installed for all users under Program
+  Files or on `PATH` at provisioning time), Windows PowerShell (`powershell`),
+  and `cmd` — including pipes, subshells, here-documents, multi-line scripts,
+  and per-session `/tmp` / `%TEMP%`.
+- **Developer toolchains**: Read-only Git (`status`, `diff`, `log`, `show`,
+  `blame`, `grep`, `branch`, `rev-parse`, `worktree list`), Node.js, offline
+  npm/pnpm, TypeScript, Rust/Cargo, MSVC (`cl.exe`/`link.exe`), Python, and
+  native test runners.
+- **Process control**: Live stdout/stderr streaming, interactive cancellation,
+  per-command timeouts, and guaranteed cleanup of background or detached
+  children (`start /b`, `Start-Process`, `nohup`, `setsid`, Node `detached`).
+- **ConPTY**: Supported through `Command::tty(true)` in the Rust API. Under
+  ConPTY, stderr merges into stdout, output includes terminal control
+  sequences, and closing input sends a hang-up rather than pipe EOF; commands
+  requiring clean EOF or separate streams should use pipes.
 
-## Seeing what the sandbox does
+### Refused by design
 
-| Question | Where to look |
+| Operation | Reason | Resolution |
+| --- | --- | --- |
+| `git add`, `commit`, `checkout`, `merge`, `rebase`, `stash` | `.git` is write-protected | Approve running the command outside the sandbox. |
+| `npm install` from registry, `git fetch`, `curl`, `Invoke-WebRequest` | Default policy is `offline` | Approve running outside the sandbox, or publish a `proxy-only` policy. |
+| Dev servers (`vite`, `next dev`, `node server.js`) | Default policy sets `allowLocalBinding: false` | Run outside the sandbox, or publish a policy permitting specific loopback ports. |
+| Writing `<workspace>\.env` or `<workspace>\.vanora` | Protected in default `denyWrite` | Edit directly or approve host-side file tools. |
+| Writing outside the workspace or into `%USERPROFILE%` | Only workspace write roots and session temp are writable | Target the workspace or approve outside execution. |
+| Writing workspace files in `read-only` mode | Workspace write capability is withheld | Switch to `workspace-write` (e.g., `/permissions` in Vanora). |
+| Visible GUI windows | Sessions run on a private non-interactive desktop | Run GUI tools outside the sandbox. |
+
+## Diagnostics and inspection
+
+Reading files under `C:\ProgramData\Vanora\Sandbox\state\` requires
+administrator rights.
+
+| Need | Command or file |
 | --- | --- |
-| Is the service ready? | `/sandbox status` or `sc.exe query WindowsAgentSandboxBroker` show whether it runs. A service that fails at start or in a health check stops itself with a nonzero `WIN32_EXIT_CODE`, which `/sandbox status` reports; `state\service-state.json` then says `degraded`, with an error summary. |
-| Does the service answer, and does it support read-only sessions? | `sandbox-bridge.exe --probe` (add `--pipe <name>` for a pipe other than the default). It prints one JSON line, with `"features":["read-only"]` when both the bridge and the installed service support them, and creates no session. |
-| What is enforced, and which limits apply? | `sandbox-broker.exe --print-security-posture --config <install-root>\provisioning.json` (elevated, read-only). |
-| Are sessions or permission changes left over? | `sandbox-broker.exe --audit-recovery --config ...` (elevated, read-only). |
-| What did the sandbox quarantine? | `state\quarantine\<session>\manifest.tsv` lists each moved file and where it came from. |
-| Where does session time go? | Create `state\phase-timing.enabled` and restart the service. Each phase is appended to `state\phase-timing.log` as tab-separated `<session> <phase> <microseconds>`. Delete the file and restart to turn it off. |
-| Where does a command's time go? | Run the bridge with `SANDBOX_BRIDGE_TIMING=1`; it adds a `timing` line per request: when the spawn was accepted, when the process started, first output, end. |
+| Service and readiness status | `vanora sandbox status` (`/sandbox status`) or `sc.exe query WindowsAgentSandboxBroker`. On startup or health-check failure, the service stops with a nonzero exit code and writes `degraded` plus a redacted summary to `state\service-state.json` (history in `state\service-state.events.jsonl`). |
+| Pipe handshake and features | `sandbox-bridge.exe --probe [--pipe <name>]` prints one JSON line reporting `"features": ["read-only"]` without creating a session. |
+| Security posture | `sandbox-broker.exe --print-security-posture --config C:\ProgramData\Vanora\Sandbox\provisioning.json` (elevated, read-only). |
+| Pending recovery / capability audit | `sandbox-broker.exe --audit-recovery --config ...` and `--audit-capabilities --config ...` (elevated, read-only). |
+| Quarantined files | `state\quarantine\<session>\manifest.tsv` maps each quarantined file back to its original path. |
+| Session stage timing | Create an empty `state\phase-timing.enabled` file and restart the service to append `<session>\t<phase>\t<microseconds>` rows to `state\phase-timing.log`. Delete the file and restart to disable. |
+| Bridge per-request timing | Run `sandbox-bridge.exe` with `SANDBOX_BRIDGE_TIMING=1` to emit a `timing` JSON line before `done`. |
 
-Reading the installation folder needs administrator rights.
+### Maintenance utilities
+
+If an interrupted manual setup leaves host artifacts behind, two elevated
+helpers on `sandbox-provisioner.exe` clean them up safely:
+
+- `sandbox-provisioner.exe --cleanup-empty-firewall` removes the sandbox WFP
+  provider when no filters remain under it.
+- `sandbox-provisioner.exe --revoke-batch-right <SID>` revokes
+  `SeBatchLogonRight` from the specified account SID.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Vanora says the sandbox is unavailable | The service is not running or not installed. Run `/sandbox status`: it says whether the service is missing, was never started since boot (installations from before automatic start; run `/sandbox upgrade` once), or stopped after an error. Start it with `sc.exe start WindowsAgentSandboxBroker` from an elevated prompt, or run `/sandbox install` if it is missing. After an error, `state\service-state.json` names the failing check. |
-| `/sandbox mode read-only` says the sandbox does not support read-only mode | The installed service is older than Vanora's bridge, or the bridge itself is. Run `/sandbox upgrade`. `sandbox-bridge.exe --probe` shows what the pair supports. |
-| Every write fails with "Access is denied" | The session is read-only. Switch back with `/sandbox mode workspace-write`. |
-| `git` fails with "detected dubious ownership" | The repository is not trusted. Run `/trust` in Vanora. |
-| `git add` or `git commit` fails with "Permission denied" on `.git` | By design. The agent should ask to run it outside the sandbox; approve it there. |
-| A tool works in your terminal but not in the sandbox ("command not found", `EPERM`) | Its folder is under your profile and not a tool root. Run `/sandbox suggest`. |
-| `npm install`, `git fetch` or a dev server fails with `EACCES` | The policy is offline and does not allow listening. Run the command outside the sandbox. |
-| Your editor or `node` cannot create `.env` while a command runs | The placeholder occupies the name during the command. It disappears when the command ends. |
-| A file you created disappeared | It matched a denied pattern while a sandboxed command ran and was quarantined. It is in `state\quarantine`. |
-| Upgrade fails with "access denied" on `sandbox-bridge.exe` | A bridge is still running. Close Vanora sessions, or wait 30 seconds for idle bridges to exit. |
-
-## Developing
-
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked --all-targets
-```
-
-The tests run without elevation. They start real runner processes, create
-private desktops, Job objects, pipes and firewall plans with test SIDs, and
-apply workspace grants in temporary folders. `windows_workspace_grant.rs` runs
-`cmd` under the tokens of a writable and a read-only session;
-`windows_bridge.rs` runs the real bridge against a broker that only records
-what it is asked and can be made slow, for `read_only` and for a cancel that
-arrives while a session is still being created.
-
-The administrator harnesses in [`scripts`](scripts) need an elevated
-PowerShell and an installation that already has its account, password and
-policy (the installer creates those):
-
-| Script | What it does |
-| --- | --- |
-| `windows-service-e2e.ps1` | Installs a service from `-BrokerBinary` for `-ConfigPath`, checks `starting` then `ready`, a clean stop with the stopped marker, and that a killed service process recovers to `ready` after a restart. It refuses an existing service unless `-ResetExisting` is given, and removes the service afterwards unless `-KeepInstalled` is given. Use it on a test machine. |
-| `windows-control-e2e.ps1` | A client over the control pipe: `Hello`, the policy list, a session, two `cmd` commands with events until each exits, release. `-Mode LeaveActive` leaves the session open. |
-| `windows-compatibility-preflight.ps1` | Reports which tools exist, without starting them, to `compatibility-preflight.json` in the current folder. |
-| `windows-compatibility-e2e.ps1` | Runs the compatibility matrix through the service. `-IncludeConPty` adds ConPTY rows. |
-| `windows-service-isolated-e2e.ps1` | Runs the service script (with `-KeepInstalled`), then the control and compatibility scripts against that service, then `cargo test` (skip it with `-SkipRustTests`). The service stays installed afterwards. |
-| `windows-wfp-e2e.ps1` | Firewall filters with throwaway SIDs, and real loopback traffic with a temporary account; writes its reports under `target\`. |
-
-The control and compatibility scripts write a JSON report when given
-`-ReportPath`. See [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) for the
-matrix and [ARCHITECTURE.md](ARCHITECTURE.md#code-map) for where things live in
-the code.
-
-Two maintenance helpers exist for cleanup after a failed installation:
-`--cleanup-empty-firewall` removes the sandbox's firewall provider when it no
-longer holds any filters, and `--revoke-batch-right <SID>` takes the batch logon
-right away from an account.
+| Sandbox reported unavailable | The service is missing or stopped. Run `vanora sandbox status` to see whether to run `vanora sandbox install`, start the service (`sc.exe start WindowsAgentSandboxBroker` elevated), or inspect `state\service-state.json` after an error. |
+| `read-only` mode unavailable | The installed service predates `read-only` support. Run `vanora sandbox upgrade` (or `sandbox-provisioner.exe --upgrade`). |
+| All workspace writes fail with `Access is denied` | The session is running in `read-only` mode. Switch to `workspace-write` in `/permissions` (or pass `--sandbox-mode workspace-write`). |
+| `git` fails with `detected dubious ownership` | The repository is neither owned by your account nor listed in your global `safe.directory`. Run `vanora sandbox trust` (`/sandbox trust`) in the repository. |
+| `git add` / `git commit` fails with `Permission denied` on `.git` | Expected: `.git` is write-protected inside the sandbox. Approve out-of-sandbox execution when prompted. |
+| Program works in your shell but fails inside the sandbox (`command not found` / `EPERM`) | The tool lives under `%USERPROFILE%` outside granted `toolRoots`. Run `vanora sandbox suggest --add` (`/sandbox suggest add`). |
+| Git Bash unavailable after installing Git for Windows | The sandbox registers shells at provisioning time (for all-users Git installs). Run `vanora sandbox reinstall` to register Git Bash. |
+| `npm install`, `git fetch`, or a dev server fails with `EACCES` | The default policy is `offline` with `allowLocalBinding: false`. Run the command outside the sandbox or publish a custom policy. |
+| Editor or Node cannot create `.env` during a running command | A command-scoped hidden placeholder occupies `.env` while a sandboxed command is running; it is released as soon as the command finishes. |
+| Newly created file disappeared after a command | It matched a `denyWrite` glob pattern while a command ran and was quarantined under `state\quarantine\<session>\`. |
+| Build links (`cl.exe` / `link.exe`) run slower after a Visual Studio update | Visual Studio replaced `VCTIP.EXE`. Run `vanora sandbox upgrade` to reapply the read-deny entry. |

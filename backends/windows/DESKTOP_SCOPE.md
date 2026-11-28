@@ -1,79 +1,76 @@
-# Private window station and desktop
+# Windows private window station and desktop
 
-Every session gets its own window station with one private desktop in it.
-Commands are console programs, but many of them still load `user32.dll`, and
-anything that does belongs to a window station and a desktop. Sharing those
-between sessions would share the clipboard, the global atom table and the
-windows, which is enough for one session to inject hooks or send window messages
-into another. A private station and desktop per session prevents that.
+Every Windows sandbox session receives its own non-interactive window station
+and private desktop. Even console developer tools frequently load `user32.dll`
+(for example PowerShell, .NET runtimes, and Git Bash); every process that loads
+`user32.dll` attaches to a window station and desktop. Isolating each session
+in its own station and desktop prevents cross-session access to the clipboard,
+global atom table, windows, window messages, and desktop hooks.
 
-## What is created
+## Object creation
 
-- A named, non-interactive window station, created with `CREATE_ONLY` so it can
-  never be an existing object someone else owns. After creation the broker
-  checks that `WSF_VISIBLE` reads back as false.
-- A desktop inside that station.
+For each session, the broker creates:
 
-The interactive station `WinSta0` is never modified, and the broker never calls
-`SwitchDesktop`. The runner and every command it starts are launched with
-`station\desktop` as their desktop.
+- A uniquely named, non-interactive window station (`AgentSandbox-Ws-<uuid>`)
+  with `CWF_CREATE_ONLY`, guaranteeing it can never attach to a pre-existing
+  station owned by another principal. Immediately after creation, the broker
+  verifies `WSF_VISIBLE` reads back as `false`.
+- A private desktop (`<prefix>-<session_id>`) inside that window station.
 
-## Who may use them
+The interactive station (`WinSta0`) is never modified, and the broker never
+calls `SwitchDesktop`. `sandbox-runner.exe` and every workload it spawns launch
+with `lpDesktop` set to `<station>\<desktop>`.
 
-The broker keeps `READ_CONTROL` and `WRITE_DAC` so it can save the original
-DACLs and restore them when the session ends. The session's two identities, its
-logon SID and its session SID, get:
+## Access control
 
-| Object | Granted | Withheld |
+Newly created stations and desktops receive a protected DACL granting full
+control to `SYSTEM` and the broker owner SID, plus narrow participant grants
+scoped exclusively to the session's **logon SID** and **session SID** (and
+AppContainer package SID when applicable):
+
+| Object | Granted rights | Withheld rights |
 | --- | --- | --- |
-| Window station | Enumerate it and its desktops, read attributes, the clipboard, global atoms, `WINSTA_EXITWINDOWS` | Creating desktops, writing attributes, reading the screen, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
-| Desktop | Read and write objects, create windows and menus, hooks on this desktop, enumerate | Journal record and playback, switching desktops, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
+| **Window station** (`READ_CONTROL \| 0x0167`) | Enumerate station and desktops, read attributes, clipboard, global atoms, `WINSTA_EXITWINDOWS` (`0x40`) | Create desktops, write attributes, read screen, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
+| **Desktop** (`READ_CONTROL \| 0x00cf`) | Read/write desktop objects, create windows and menus, install hooks on this desktop, enumerate | Journal record/playback, `SwitchDesktop`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER` |
 
-`WINSTA_EXITWINDOWS` looks surprising. Without it, `user32` fails to initialize
-under the restricted token (`STATUS_DLL_INIT_FAILED`), so PowerShell and Git Bash
-cannot start. The right applies only to the session's own non-interactive
-station, and the token holds no shutdown privilege.
+Two grant choices are load-bearing:
 
-The account SID is never granted. It is in every session's token, both as a
-normal and as a restricting SID, so granting it would grant every session. Before
-this was changed, a probe from one session could open another session's station
-with clipboard and atom rights and its desktop with hook, write and window
-creation rights. Now those opens are refused, and so is enumerating another
-session's station.
+- **`WINSTA_EXITWINDOWS`**: Required for `user32.dll` initialization under a
+  write-restricted token (without it, `user32` fails with
+  `STATUS_DLL_INIT_FAILED`, preventing PowerShell and Git Bash from starting).
+  The right is scoped strictly to the session's non-interactive station and the
+  token holds no shutdown privileges.
+- **No `VanoraSandboxRuntime` account SID grant**: Because the account SID is
+  present in every session's token, granting it access to window stations or
+  desktops would allow cross-session clipboard, atom, hook, and window access.
+  Granting only `logon_sid` and `session_sid` keeps every session's station and
+  desktop inaccessible to sibling sessions.
 
-## Thread and process context
+## Thread and process context safety
 
-`CreateDesktop` uses the calling process's current window station and can tie
-the calling thread to it, so switching stations, restoring the broker's own
-station and thread desktop, and creating a desktop share one lock. If restoring
-the context ever fails, later launches are refused rather than made from an
-unknown context.
+`CreateDesktopW` binds to the calling process's active window station and
+associates the calling thread with it. Switching the broker's station to create
+a desktop and restoring the broker's original station and thread desktop are
+therefore serialized under a single `STATION_CONTEXT` mutex guarded by a
+`CONTEXT_VALID` latch. If restoring the broker's context ever fails, the latch
+trips and all subsequent desktop operations fail closed rather than executing
+under an unknown station context.
 
-The runner is started with the full `station\desktop` name and does not need the
-broker to switch stations, so starting runners does not take that lock. This
-removed up to 16 ms of lock waiting per session under load.
+Because `sandbox-runner.exe` is launched with an explicit `<station>\<desktop>`
+string in `STARTUPINFO`, spawning runners does not switch the broker's window
+station or contend on `STATION_CONTEXT`.
 
-## Why stations are not reused
+## Per-session lifecycle
 
-Creating a station costs about 0.5 ms and a desktop about 0.2 ms, against tens to
-hundreds of milliseconds for a whole session. Reusing them would save less than
-a millisecond, while handing a station to the next session would carry over
-clipboard contents and atoms that cannot be reliably cleared. They are created
-per session and closed when it ends; Windows deletes them once the last handle is
-gone.
+Window stations and desktops are never pooled or reused across sessions.
+Reusing a window station would risk leaking clipboard contents or global atoms
+from one session to the next, whereas per-session stations are torn down by the
+kernel automatically once all process and broker handles close.
 
-## Recovery
+## Crash recovery
 
-The recovery journal records the station name, the desktop name and both
-original DACLs. A restarted broker reopens them, restores the descriptors and
-closes them. A restore keeps the `DACL_PROTECTED` flag and is refused for a
-descriptor that is not bound to a station the broker created.
-
-## Tests
-
-`cargo test --locked --test windows_desktop` creates private stations and
-desktops without elevation and checks DACL capture, grant and restore, reopening
-for recovery, and refusal of a duplicate object. That GUI code runs under the
-sandbox's real token is shown by the installed service: PowerShell, .NET,
-`Add-Type` and Git Bash, which all load `user32`, start and exit normally (see
-[COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
+Before returning a station and desktop to the session, the broker records their
+names and captured original DACLs (preserving `DACL_PROTECTED`) in
+`state\recovery.json`. On normal session release or startup crash recovery, the
+broker reopens the objects, validates that the descriptor belongs to a
+broker-created station, restores the original DACLs, and closes the handles.

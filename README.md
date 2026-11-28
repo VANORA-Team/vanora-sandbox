@@ -1,340 +1,312 @@
 # Vanora Sandbox
 
-Vanora Sandbox is the part of the Vanora coding agent that runs the agent's
-shell commands in a sandbox, on Windows and on Linux. Every `bash` (or, on
-Windows, `powershell`) command the agent runs is confined to your project. The
-command can build, test and edit your project. It cannot read your SSH keys,
-rewrite your git history, reach the network, or leave a process running after
-it ends, even when the agent has been talked into trying.
+**Vanora Sandbox** (`agent-sandbox`) is a cross-platform, fail-closed OS-level
+command sandbox built in Rust. It confines shell commands and developer tools to
+a project workspace so automated agents can build, test, and edit code without
+accessing user credentials, modifying Git metadata or workspace configuration,
+reaching unauthorized networks, or leaving stray background processes behind.
 
-Both platforms enforce the same policy and speak the same protocol to Vanora,
-with the mechanisms each operating system offers:
+It powers the built-in OS sandbox in
+[Vanora](https://github.com/VANORA-Team/vanora) and can also be embedded
+directly as a Rust library, called through its C ABI, or driven from non-Rust
+hosts via standalone JSON-lines bridge executables.
 
-| Platform | How a command is confined | Setup |
+## Platform support
+
+Every platform enforces the same fail-closed contract: if confinement cannot be
+established, the command is refused rather than run unsandboxed.
+
+| Platform | Isolation mechanism | Host setup |
 | --- | --- | --- |
-| Windows 10, 11, Server (x64) | A separate, locked-down Windows account; a service owns every privileged object (logons, file permissions, firewall filters, desktops, Job objects). | `/sandbox install`, one administrator prompt |
-| Linux 5.12+ (x64; arm64 builds are packaged but untested), including WSL2 | Fresh unprivileged namespaces per command: a read-only view of the system, the project writable, your home folder hidden, and networking off by default. No service and no separate account. | `/sandbox install`, no administrator rights |
-| macOS | Not implemented. The backend crate refuses every operation, so nothing runs unsandboxed by mistake. | |
-
-The Vanora side, which decides when to use the sandbox and asks you before
-anything runs outside it, lives in the Vanora repository under
-`packages/coding-agent/src/extensions/sandbox`.
+| **Windows** 10, 11, Server (`x86_64`) | Dedicated locked-down local account (`VanoraSandboxRuntime`) managed by a privileged broker service (`WindowsAgentSandboxBroker`) owning per-session logons, write-restricted tokens, NTFS ACLs, WFP firewall filters, private window stations/desktops, and Job objects. | One elevated provisioning step (`vanora sandbox install` or `sandbox-provisioner.exe`). |
+| **Linux** 5.12+ (`x86_64`, `aarch64`, `loongarch64`, `riscv64`; including WSL2) | Fresh unprivileged namespaces per command (user, mount, PID, IPC, UTS, cgroup, and network), full user-namespace capability drop, `no_new_privs`, seccomp BPF syscall filtering, and optional host-managed HTTP proxy egress. | None. No root, setuid helper, or background daemon. |
+| **macOS** | Not yet implemented. `macos-agent-sandbox` refuses every operation fail-closed. | — |
 
 ## What a sandboxed command can and cannot do
 
-| The command tries to... | Result |
+| Action | Default policy (`workspace-write`) |
 | --- | --- |
-| Create, edit, rename or delete files in the project | Allowed |
-| Run git commands that only read (`status`, `diff`, `log`, `blame`) | Allowed (on Windows, in folders you trusted) |
-| Run git commands that write `.git` (`add`, `commit`, `checkout`) | Refused; the agent is told to request running them outside the sandbox, which asks you |
-| Write the project's `.env` | Refused |
-| Write anywhere outside the project, including your home folder | Refused |
-| Read your home folder (`.ssh`, browser data, `.gitconfig`) | Refused |
-| Read system folders, such as `C:\Windows` and `C:\Program Files`, or `/usr` and `/etc` | Allowed, read-only |
-| Connect to the network, or listen on a local port | Refused by default. Linux can grant restricted outbound access through its host-managed proxy. |
-| Leave a background process running | The process is killed when the command ends |
-| See or touch another sandboxed session's processes or temp files | Refused (on Windows, with one exception for Git Bash, see [SECURITY.md](SECURITY.md)) |
+| Create, edit, rename, or delete files inside the workspace | Allowed (`read-only` mode blocks workspace writes while keeping session temp writable) |
+| Run read-only Git commands (`status`, `diff`, `log`, `blame`) | Allowed (on Windows, for repositories you own or trust) |
+| Write to `.git` (including submodules and nested repositories) | Refused |
+| Write to `<workspace>/.env` or `<workspace>/.vanora` | Refused (protected even when absent via command-scoped placeholders) |
+| Write outside the workspace and session temporary directory | Refused |
+| Read your home directory (`.ssh`, `.aws`, browser data, credentials) | Refused |
+| Read standard system directories (`C:\Windows`, `C:\Program Files`, `/usr`, `/etc`) | Allowed, read-only |
+| Connect to the network or listen on a port | Refused by default (`offline`). Linux supports host-managed `proxy-only` domain allowlisting; Windows supports administrator-published `proxy-only` / loopback port policies. |
+| Leave background or detached processes running | Killed when the main process exits, is cancelled, or times out |
+| Access another session's processes, temp directory, or desktop | Refused (with one documented Git Bash caveat on Windows; see [SECURITY.md](SECURITY.md#windows-limitations)) |
 
-Reads are not limited to a list of folders. On Windows they are limited by the
-sandbox account's own permissions: anything a standard local user can read,
-the sandbox can read too, and so are all your workspaces (see below). On Linux the sandbox hides your home folder, `/root`,
-`/run`, `/mnt` and `/media`, and everything else you can read stays readable.
-[SECURITY.md](SECURITY.md) explains exactly what is enforced on each platform
-and where the limits are.
+See [SECURITY.md](SECURITY.md) for the full threat model, exact enforcement
+mechanisms, and known platform limitations.
 
-## How it fits together
+## Architecture overview
 
-Vanora starts one bridge per parallel command and talks to it with one JSON
-line per command. The bridge is the same program on both platforms in what it
-accepts and reports; behind it, the platforms differ.
+Rust hosts (including Vanora) link the portable `agent-sandbox` crate
+in-process. Non-Rust hosts can drive the same core engine through the
+platform's JSON-lines bridge executable or link the C ABI.
 
-On Windows, a service does the privileged work:
+**Windows** separates unprivileged callers from a privileged local service:
 
 ```text
-Vanora: bash / powershell tool, or a ! command you type
-   |   one JSON line per command
+Host application (in-process `agent-sandbox`, or `sandbox-bridge.exe`)
+   |  authenticated local named pipe (Control Protocol v2, no network port)
    v
-sandbox-bridge.exe      kept running between commands; one per parallel command
-   |   authenticated local named pipe (no network, no port)
+sandbox-broker.exe       LocalSystem Windows service; owns logons, ACLs,
+   |                     WFP filters, private desktops, Job objects, journal
    v
-sandbox-broker.exe      Windows service running as LocalSystem; does all privileged work
-   |   per session: Windows logon, temp folder, file permissions,
-   |   firewall filters, private desktop, Job object
+sandbox-runner.exe       runs as VanoraSandboxRuntime; one per session
+   |                     derives per-workload token & Job object
    v
-sandbox-runner.exe      runs as the sandbox account, starts one command at a time
-   |
-   v
-your command            bash -c ... or powershell -Command ...
+Confined command         bash -c ... | powershell ... | cmd /d /s /c ...
 ```
 
-On Linux, nothing is privileged:
+**Linux** runs entirely without privilege:
 
 ```text
-Vanora: bash tool, or a ! command you type
-   |   one JSON line per command
+Host application (in-process `agent-sandbox`, or `linux-sandbox-bridge`)
+   |  SOCK_SEQPACKET control socket (Runner Protocol v2) + stdio / PTY
    v
-linux-sandbox-bridge    runs as you; kept running between commands; plans the mounts
-   |   socketpair + stdio pipes, per command
-   v
-linux-sandbox-runner    runs as you; creates user, mount, PID, IPC, UTS, cgroup
-   |                    and (offline) network namespaces
-   v
-init (PID 1)            builds the read-only view, starts the command, kills what is left
+linux-sandbox-runner     unprivileged monitor; creates namespaces & proxy handoff
    |
    v
-your command            bash -c ..., your uid, no capabilities, no_new_privs
+init (PID 1)             builds read-only mount tree via openat2 + pivot_root,
+   |                     drops capabilities, installs seccomp, reaps all children
+   v
+Confined command         your uid in private userns, zero capabilities, no_new_privs
 ```
 
-The first command in a burst of agent activity creates a *session*: a private
-temp folder and home, the policy and the network mode (on Windows also a
-logon, permissions, firewall filters, a desktop and a runner). Later commands
-reuse it, so a short command takes about 60 ms on Windows and about 5 ms on
-Linux (with the default `denyWrite`; a pattern such as `*.pem` adds a walk of
-the project, see the [Linux README](backends/linux/README.md#denywrite-patterns)). A session is closed after 30 seconds without a command.
-[ARCHITECTURE.md](ARCHITECTURE.md) follows one command through all of this.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete execution lifecycle,
+workspace rules, crash recovery, and wire protocols.
 
-The writable folder of a command is its *workspace*. On Linux it is the folder
-Vanora runs in, sent with every request. On Windows the bridge works it out
-from the command's folder: the workspace that already contains the folder, or
-else a new one, which is the root of the git repository the folder is in, or
-the folder itself. The service opens a new workspace only for a folder whose
-permissions you could change yourself, and never for a drive root, a system
-folder, a whole profile or a profile's `AppData` and credential folders. The
-first command in a new workspace waits while the sandbox is granted access to
-every file in it. Workspaces stay until uninstall, and every session can read
-all of them; [SECURITY.md](SECURITY.md#windows-2) has the details.
+## Embedding as a Rust library
 
-## Using it from Vanora
-
-Vanora uses the sandbox automatically once it is installed. The status line
-shows `Sandbox: workspace-write` when it is active.
-
-| Command | Windows | Linux |
-| --- | --- | --- |
-| `/sandbox install` | Downloads the binaries when they are not on the machine, then installs the service. Asks for administrator rights once. Each project folder becomes a workspace the first time a command runs in it, without another prompt. | Downloads, builds or verifies the bridge and runner, then checks with `--probe` that a command can run. No administrator rights. |
-| `/sandbox status` | Shows the configuration, the trust decision for the current repository and whether the service is running; when it is stopped, says whether it stopped after an error or was never started since boot. | Shows the configuration and re-runs the probe for the current folder, with the reason when commands cannot run. |
-| `/sandbox mode` | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. `read-only` needs a service that supports it: after updating Vanora, run `/sandbox upgrade` once. | Sets the mode of the current session: `workspace-write`, `read-only` or `full-access`. |
-| `/sandbox approvals` | Chooses who answers this session's outside-sandbox requests: `user` or `auto-review`. | Same. |
-| `/sandbox approve` | Lists commands auto-review denied and allows one, exactly as written, for one retry. | Same. |
-| `/sandbox upgrade` | Replaces the service binaries in place, keeping accounts, policy and state. | Same as install. |
-| `/sandbox reinstall` | Rebuilds the whole installation. Running commands are stopped; workspaces stay. | Same as install. |
-| `/sandbox uninstall` | Removes the service, the sandbox accounts and their permissions, and deletes `sandbox.json`, including `toolRoots` and saved approvals, and a downloaded runtime. | Deletes `sandbox.json` and a downloaded runtime; there is no service or account. The quarantine is kept. |
-| `/sandbox suggest` | Proposes tool folders under your profile (Scoop, Cargo, pnpm) that sandboxed commands need. | Proposes `PATH` folders under your home folder (`~/.cargo/bin`, `~/.nvm/versions/node/<v>`, `~/.local/bin`) and `~/.rustup` with Cargo. |
-| `/sandbox sync` | Applies `toolRoots` after you edit `sandbox.json` by hand. | Checks `toolRoots`; they apply from the next command. |
-| `/trust` | Trusts the repository so sandboxed git can use it. Vanora also asks once when you open an undecided repository. | Not needed: sandboxed commands keep your user id, so git accepts your repository. |
-
-When `root` or `sourceRoot` in `sandbox.json` (or `VANORA_SANDBOX_SOURCE_ROOT`)
-points at a checkout of this repository, install builds the binaries first;
-otherwise it uses the binaries packaged with Vanora or, when there are none,
-downloads the release archive that `downloadUrls` names. Start Vanora with
-`--no-sandbox` to run commands with your own permissions instead.
-
-Some commands are refused by design, such as `git commit`. Vanora tells the
-agent to request running such a command outside the sandbox, with a reason;
-Vanora then shows you the command and waits. Vanora also offers this when the
-sandbox itself cannot run a command. A command that simply fails inside the
-sandbox does not prompt you. You can allow a request once, allow every command
-that starts the same way for this session, allow it permanently, or refuse. The
-`write` and `edit` tools also ask before changing `.git` or the project's
-`.env`.
-
-Vanora keeps its settings in `~/.vanora/agent/sandbox.json`
-(`%USERPROFILE%\.vanora\agent\sandbox.json` on Windows):
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | Use the sandbox for shell commands. |
-| `autoInstall` | `true` | When Vanora starts and the sandbox is not installed or its files are corrupted, offer to install or reinstall it. `Do not show again` in that prompt sets it to `false`. |
-| `downloadUrls` | release archives | The archive `/sandbox install` downloads when the binaries are not on the machine, per platform: `{ "win32-x64": "https://...zip", "linux-x64": "https://...tar.gz" }`. An entry replaces the built-in URL (this repository's GitHub release) for that platform; `linux-arm64` has no built-in URL. |
-| `mode` | `workspace-write` | The default for a session: `workspace-write`, `read-only` (commands can read the project but not change it; only their temp folder is writable) or `danger-full-access`, which turns the sandbox off. `/sandbox mode` changes it for one session. What a read-only session can still change on Windows is listed in [SECURITY.md](SECURITY.md#windows-2). |
-| `approvalPolicy` | `on-request` | `never` refuses every outside-sandbox request without asking (saved prefixes included) and blocks `write`/`edit` on `.git` and `.env`. |
-| `approvalsReviewer` | `user` | Who answers an outside-sandbox request while `approvalPolicy` is `on-request`: you, or `auto-review`, a reviewer model that approves routine requests and denies risky ones. `/sandbox approvals` changes it for one session. |
-| `autoReviewPolicy` | built in | Replaces the policy text the automatic reviewer decides by. |
-| `toolRoots` | `[]` | Folders under your home folder whose tools sandboxed commands may run, such as `C:\Users\me\scoop\apps\nodejs` or `~/.cargo/bin`. |
-| `outsidePrefixes` | `[]` | Command prefixes you allowed permanently, such as `git commit`. |
-| `networkAccess` | `false` | Legacy request for unrestricted networking; does not grant access by itself. |
-| `network.mode` | unset | Current Vanora clients can request `offline`, `proxy-only` (Linux only), or `unrestricted` instead of using `networkAccess`. |
-
-Tools installed under your home folder are invisible to the sandbox until you
-list their folder in `toolRoots`. This is the most common reason a command
-works outside the sandbox and fails inside it with "command not found" or
-`EPERM`. Run `/sandbox suggest` once after installing. On Linux, a tool root
-may not contain your home folder or a credential store: list `~/.cargo/bin`,
-not `~/.cargo`, which holds `credentials.toml`.
-
-On Linux, network grants, extra writable folders, `denyRead`/`denyWrite` and
-limits are set in `~/.config/vanora/sandbox/linux-policy.json`. For controlled
-egress, request `proxy-only` in Vanora and separately grant `proxy-only` with
-an allowlist in that host policy. See the [Linux proxy guide](backends/linux/README.md#proxy-only-egress).
-
-## Building and installing by hand
-
-You need Rust 1.85 or newer.
-
-### Windows
-
-Windows 10, 11 or Server (x64), and administrator rights for the installation
-step.
-
-```powershell
-cargo build --release --locked -p windows-agent-sandbox `
-  --bin sandbox-bridge --bin sandbox-broker --bin sandbox-provisioner --bin sandbox-runner
-
-# From an elevated prompt; every path must be absolute.
-.\target\release\sandbox-provisioner.exe `
-  --install-root C:\ProgramData\Vanora\Sandbox `
-  --broker "$PWD\target\release\sandbox-broker.exe" `
-  --runner "$PWD\target\release\sandbox-runner.exe" `
-  --workspace C:\work\my-project
-```
-
-This is what `/sandbox install` runs. The
-[Windows backend guide](backends/windows/README.md) covers what the installer
-creates, upgrades, tool roots, diagnostics and troubleshooting.
-
-### Linux
-
-Linux 5.12 or newer with unprivileged user namespaces (on Ubuntu 24.04 and
-newer, see the AppArmor note in the
-[Linux backend guide](backends/linux/README.md#requirements)).
-
-```sh
-cargo build --release --locked -p linux-agent-sandbox \
-  --bin linux-sandbox-bridge --bin linux-sandbox-runner
-
-# Keep both binaries in one folder. This runs a real sandboxed command:
-./target/release/linux-sandbox-bridge --probe --workspace ~/work/my-project
-```
-
-There is nothing to install beyond the two binaries; this is what
-`/sandbox install` runs. The [Linux backend guide](backends/linux/README.md)
-covers the policy file, the bridge, crash recovery, limits and tests.
-
-## Using it as a library
-
-Rust code depends on one crate:
+Downstream Rust code depends only on the `agent-sandbox` facade crate (MSRV
+Rust `1.85`, edition `2024`):
 
 ```toml
 [dependencies]
 agent-sandbox = "0.2"
 ```
 
-The same code runs on every platform:
+The root API is portable across targets and selects the build target's backend
+automatically:
 
 ```rust
-use agent_sandbox::{Command, Sandbox, SandboxConfig, SandboxEvent};
+use std::time::Duration;
+use agent_sandbox::{Command, NetworkMode, Sandbox, SandboxConfig, SandboxEvent};
 
-let sandbox = Sandbox::open(SandboxConfig::new("/path/to/project"))?;
+let config = SandboxConfig::new("/path/to/project");
 
-// Collect everything:
-let output = sandbox.output(&Command::shell("cargo test"))?;
+// Verify runtime availability without opening or modifying a workspace:
+let probe = Sandbox::probe(&config)?;
+let config = config.read_only(probe.supports_read_only());
 
-// Or stream events:
+let sandbox = Sandbox::open(config)?;
+
+// Collect full output (stdin is closed immediately unless `.stdin(...)` is set):
+let output = sandbox.output(
+    &Command::shell("cargo check")
+        .network(NetworkMode::Offline)
+        .timeout(Duration::from_secs(120)),
+)?;
+println!("exit code: {:?}", output.code);
+
+// Or stream events incrementally:
 let mut run = sandbox.run(&Command::new(["git", "status"]).cwd("crates/app"))?;
 for event in run.events() {
     if let SandboxEvent::Stdout { bytes, .. } = event? {
         print!("{}", String::from_utf8_lossy(&bytes));
     }
 }
+
 sandbox.close()?;
 ```
 
-`agent-sandbox` links the backend for the build target (`windows-agent-sandbox`,
-`linux-agent-sandbox`, or `macos-agent-sandbox`, which refuses everything) and
-makes the platform decisions itself:
+Key library behaviors:
 
-- `Sandbox::open` connects to the installed broker service and opens the folder
-  as a workspace on Windows, and starts the in-process engine on Linux. A
-  platform that cannot sandbox returns an error; nothing runs unsandboxed.
-- `Command::shell` uses the platform's shell (PowerShell on Windows, bash
-  elsewhere); `Command::new` runs a registered tool by name. Commands are
-  offline unless `network` asks for more and the policy allows it.
-- What a platform enforces is data: `Sandbox::capabilities`.
-- A sandbox keeps its sessions between commands, one command at a time. A
-  handle can be cloned to cancel from another thread. A cancelled, timed-out or
-  dropped command is ended, and its end is read before its session runs the
-  next command; a connection that broke while the sandbox was idle (a broker
-  restart) is opened again once. A command is never sent twice: when the
-  connection breaks after the broker may have received it, the command fails
-  with `WorkloadStartFailed` instead, and the broker ends whatever started.
-- `tests/windows_real_broker.rs` runs these cases against the installed
-  Windows service:
-  `cargo test -p agent-sandbox --test windows_real_broker -- --ignored --test-threads=1`
-  (add `AGENT_SANDBOX_RESTART_BROKER=1` to include a service restart, which
-  asks for administrator rights).
-- Overrides named after a platform (`broker_pipe`, `sidecar_broker`, `runner`)
-  are optional and ignored elsewhere, so portable code may set them.
+- **Fail-closed opening and probing**: `Sandbox::probe` checks runtime
+  readiness without opening a workspace; `Sandbox::open` connects to the
+  installed Windows broker service (and opens the folder as a workspace) or
+  starts the in-process Linux engine. Unsupported or unready platforms return a
+  `HostError` and never run commands unsandboxed.
+- **Portable command builders**: `Command::shell` runs in the platform's
+  `DEFAULT_SHELL` (`powershell` on Windows, `bash` elsewhere); `Command::shell_with`
+  selects a registered shell; `Command::new` executes a registered tool without
+  shell parsing. Commands default to `NetworkMode::Offline`.
+- **Session reuse and concurrency**: A `Sandbox` retains one session per
+  `NetworkMode` across commands (one active command per network mode at a time;
+  open additional `Sandbox` instances for parallel commands in the same mode).
+  `Sandbox::run_unless` supports cancellation before execution starts, and an
+  idle connection broken by a Windows broker restart reconnects automatically
+  once without ever dispatching a command twice.
+- **Data-driven capabilities**: `Sandbox::capabilities` returns
+  `BackendCapabilities` describing what the active backend enforces.
+- **Platform overrides**: `SandboxConfig::broker_pipe`, `sidecar_broker`, and
+  `runner` are optional and ignored on other operating systems, so portable code
+  can configure them unconditionally.
+- **Packaging helper executables**: Hosts that ship the sandbox helper binaries
+  alongside their own executable can enable `windows-programs` (Windows) or
+  `linux-programs` (Linux) to re-export the matching entry points under
+  `agent_sandbox::programs` (`broker`, `provisioner`, `runner` on Windows;
+  `runner` on Linux).
+- **Advanced modules**: `agent_sandbox::platform` exposes the selected backend
+  crate, and `agent_sandbox::contract` exposes `agent-sandbox-core` for hosts
+  implementing custom transports.
 
-Two modules are deliberately not portable: `agent_sandbox::platform` is the
-selected backend crate, and `agent_sandbox::contract` is the contract the
-backends implement, for a program that brings its own transport.
+### C ABI and non-Rust hosts
 
-The crates depend in one direction:
+- **C ABI (`agent_sandbox::host_client_ffi`)**: Provides a panic-safe C ABI
+  (v1.1) around a Rust-opened `Sandbox` (`HostHandle::from_sandbox`) using
+  caller-owned buffers with no cross-ABI heap ownership:
+  `agent_sandbox_host_abi_version`, `agent_sandbox_host_run_json`,
+  `agent_sandbox_host_next_event`, `agent_sandbox_host_last_error`, and
+  `agent_sandbox_host_free`.
+- **JSON-lines bridges**: Non-Rust hosts can spawn `sandbox-bridge.exe`
+  (Windows) or `linux-sandbox-bridge` (Linux), which wrap `SandboxHost` behind a
+  shared JSON-lines protocol (see [ARCHITECTURE.md](ARCHITECTURE.md#protocols)
+  and the [Linux bridge reference](backends/linux/README.md#using-the-bridge)).
+- **Interface discovery**: Running `agent-sandbox --print-interface` prints a
+  JSON description of the compiled crate's platform backend, protocol versions,
+  and supported transports.
 
-```text
-downstream code
-      │
-      v
-agent-sandbox ───────────> backends/<target os>
-      │                            │
-      └────> agent-sandbox-core <──┘
+## Using with Vanora
+
+Vanora integrates `agent-sandbox` in-process and packages the required native
+helper executables next to the `vanora` binary (`sandbox-broker.exe`,
+`sandbox-runner.exe`, and `sandbox-provisioner.exe` on Windows;
+`linux-sandbox-runner` on Linux). Neither bridge executable is needed by Vanora.
+
+Manage the host installation from the CLI (`vanora sandbox <subcommand>`) or
+the TUI (`/sandbox <subcommand>`):
+
+| Subcommand | Description |
+| --- | --- |
+| `status` *(default)* | Probes readiness and prints active settings, features, and (on Windows) service status, tool roots, and Git trust. |
+| `install` | **Windows:** provisions the sandbox account and broker service (single UAC prompt), starts the service, and syncs tool roots. |
+| `upgrade` | **Windows:** replaces staged broker and runner binaries in place while keeping the account, policy, and state. |
+| `reinstall` | **Windows:** rebuilds the installation from scratch while preserving valid administrator policy customizations. |
+| `uninstall` | **Windows:** revokes tool-root and workspace grants and removes the service, accounts, local groups, and install folder (`sandbox.json` is kept). |
+| `suggest [--add]` | **Windows:** lists `PATH` folders under your user profile that sandboxed commands cannot access (`--add` / `/sandbox suggest add` appends and syncs them). |
+| `sync` | **Windows:** applies `toolRoots` read/execute grants and revokes removed entries (no UAC). |
+| `trust` | **Windows:** records the current Git repository in `gitTrustedFolders` so sandboxed Git trusts repositories not owned by your account. |
+
+Session confinement mode (`workspace-write`, `read-only`, `danger-full-access`)
+and approval policies (`on-request`, `untrusted`, `never`, `granular`) are
+configured in Vanora via `/permissions` or CLI flags (`--sandbox-mode`,
+`--approval-policy`, `--permission-preset`, `--auto-review`).
+
+Vanora stores sandbox settings in `~/.vanora/sandbox.json` (falling back to
+`$VANORA_AGENT_DIR/sandbox.json`, default `~/.vanora/agent/sandbox.json`, when
+only the legacy file exists). On Linux, host-enforced policy options — including
+`readRoots`, `writeRoots`, `hiddenRoots`, `denyRead`, `denyWrite`, and
+`proxy-only` egress rules — live in `~/.config/vanora/sandbox/linux-policy.json`
+(honoring `$XDG_CONFIG_HOME`).
+
+## Installation and building from source
+
+### Prebuilt releases
+
+Official release archives are published on GitHub with `SHA256SUMS`:
+
+- **Windows (`x86_64`)**: `agent-sandbox-<tag>-win32-x64.zip` containing
+  `sandbox-broker.exe`, `sandbox-runner.exe`, `sandbox-provisioner.exe`,
+  `sandbox-bridge.exe`, `LICENSE`, and `README.md`.
+- **Linux (`x86_64`)**: `agent-sandbox-<tag>-linux-x64.tar.gz` containing
+  statically linked musl binaries `linux-sandbox-runner` and
+  `linux-sandbox-bridge`, `LICENSE`, and `README.md`.
+
+### Building from source
+
+Requires **Rust 1.85** or newer.
+
+#### Windows
+
+Windows 10, 11, or Server (`x86_64`); administrator rights are required for
+provisioning.
+
+```powershell
+cargo build --release --locked -p windows-agent-sandbox `
+  --bin sandbox-broker --bin sandbox-runner --bin sandbox-provisioner --bin sandbox-bridge
 ```
 
-`agent-sandbox-core` is internal: it holds what the facade and the backends
-share (`SandboxBackend`, `HostTransport`, `SandboxHost`, `RunOptions`,
-`WorkloadHandle`, policy and event types, and the shell and git handling of a
-command request) and depends on no backend.
+Copy the built binaries to a trusted directory outside every sandbox workspace
+and writable root (never install directly from a checkout's `target\release`),
+then provision from an elevated PowerShell prompt using absolute paths:
 
-## Repository layout
+```powershell
+C:\path\to\release\sandbox-provisioner.exe `
+  --install-root C:\ProgramData\Vanora\Sandbox `
+  --broker C:\path\to\release\sandbox-broker.exe `
+  --runner C:\path\to\release\sandbox-runner.exe `
+  --workspace C:\work\my-project
+```
+
+See the [Windows backend guide](backends/windows/README.md) for upgrades,
+tool roots, diagnostics, and troubleshooting.
+
+#### Linux
+
+Linux 5.12 or newer with unprivileged user namespaces enabled (see
+[Requirements](backends/linux/README.md#requirements) for AppArmor and
+container guidance).
+
+```sh
+cargo build --release --locked -p linux-agent-sandbox \
+  --bin linux-sandbox-runner --bin linux-sandbox-bridge
+```
+
+Install the binaries in a trusted directory outside the workspace and all
+sandbox-writable roots, then verify readiness:
+
+```sh
+/path/to/release/linux-sandbox-bridge --probe --workspace /path/to/my-project
+```
+
+See the [Linux backend guide](backends/linux/README.md) for policy
+configuration, `proxy-only` egress, and readiness checks.
+
+## Workspace layout
 
 ```text
-src/                         agent-sandbox, the public crate
-  lib.rs                     Sandbox, SandboxConfig and Command; selects the backend
-  host_client_ffi.rs         C ABI around an open Sandbox
-core/src/                    agent-sandbox-core, the contract shared with the backends
-  lib.rs                     the portable backend contract (SandboxBackend) and policy types
-  host_client.rs             sessions, reuse, timeouts and events (SandboxHost)
-  command.rs                 a request's shell command line and git configuration
-  environment.rs             the environment a command starts with
-  runtime.rs                 administrator-owned runtime profiles and launchers
-backends/windows/
-  src/bin/sandbox-bridge.rs  the process Vanora talks to
-  src/bin/sandbox-broker.rs  the Windows service
-  src/bin/sandbox-runner.rs  starts commands as the sandbox account
-  src/bin/sandbox-provisioner.rs  install, upgrade, uninstall, tool roots
-  src/windows_backend/       accounts, tokens, permissions, firewall, desktop, processes
-  tests/                     Rust integration tests
-  scripts/                   administrator acceptance harnesses
-backends/linux/
-  src/bin/linux-sandbox-bridge.rs  the process Vanora talks to (same protocol)
-  src/bin/linux-sandbox-runner.rs  builds the namespaces and runs one command
-  src/policy.rs, plan.rs     policy file and mount planning
-  src/runner.rs, state.rs    namespaces and mounts; sessions, placeholders, recovery
-  tests/                     end-to-end tests with real namespaces
-  scripts/                   crash, isolation and protocol acceptance harnesses; benchmark
-backends/macos/              placeholder that refuses every operation
+src/
+  lib.rs                      Public `agent-sandbox` facade (`Sandbox`, `SandboxConfig`, `Command`, `programs`)
+  host_client_ffi.rs          Panic-safe C ABI (v1.1) around an open `Sandbox`
+  bin/agent-sandbox.rs        Contract discovery CLI (`--print-interface`)
+core/src/                     Internal `agent-sandbox-core` crate (portable contract & `SandboxHost`)
+  lib.rs                      `SandboxBackend`, `HostTransport`, policy, capability, and event types
+  host_client.rs              Session reuse, cancellation, timeouts, and at-most-once execution
+  command.rs                  Shell command-line construction and Git `safe.directory` configuration
+  environment.rs              Allowlisted environment composition and secret filtering
+  runtime.rs                  Hash-bound runtime profiles and launcher specifications
+backends/windows/src/         `windows-agent-sandbox` crate
+  entry/                      Broker, runner, and provisioner entry points
+  bin/                        Executable wrappers and `sandbox-bridge`
+  windows_backend/            Accounts, tokens, ACLs, WFP firewall, private desktop, Job objects, profile guardian
+backends/linux/src/           `linux-agent-sandbox` crate
+  backend.rs, policy.rs       In-process engine, readiness probe, and host policy validation
+  plan.rs, state.rs           Mount planning, `.git`/`.vanora` protection, placeholders, and quarantine
+  runner.rs, seccomp.rs       Unprivileged namespaces, capability drop, and seccomp BPF filters
+  managed_proxy.rs            Host-managed HTTP proxy and DNS/IP egress enforcement
+  bin/                        `linux-sandbox-bridge` and `linux-sandbox-runner`
+backends/macos/src/           `macos-agent-sandbox` fail-closed placeholder
 ```
 
 ## Documentation
 
-| Document | Read it to learn |
+| Document | Contents |
 | --- | --- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | How a command travels from Vanora into the sandbox and back on each platform, and what happens when something fails. |
-| [SECURITY.md](SECURITY.md) | What the sandbox protects against, what it enforces on each platform, and its known limits. |
-| [Windows backend guide](backends/windows/README.md) | Installing, upgrading, tool roots, diagnostics, troubleshooting and tests on Windows. |
-| [Windows internals](backends/windows/ARCHITECTURE.md) | The Windows mechanisms behind each guarantee, for people changing the code. |
-| [Network isolation](backends/windows/NETWORK_ISOLATION.md) | The Windows firewall filters and how they are verified. |
-| [Private desktop](backends/windows/DESKTOP_SCOPE.md) | Why each Windows session gets its own window station and desktop. |
-| [Service lifecycle](backends/windows/SCM_LIFECYCLE.md) | Windows service start, stop, crash recovery and the profile guardian. |
-| [Compatibility](backends/windows/COMPATIBILITY_MATRIX.md) | Which tools and workflows work in the Windows sandbox, and how that is tested. |
-| [Development history](backends/windows/ROADMAP.md) | Phase-by-phase measurements and decisions of the Windows backend (in Chinese). |
-| [Linux backend guide](backends/linux/README.md) | How the Linux sandbox works, requirements, the policy file, the bridge, crash recovery, limits, performance and tests. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | End-to-end command lifecycle, trust boundaries, crash recovery, wire protocols, and crate topology. |
+| [SECURITY.md](SECURITY.md) | Threat model, per-platform enforcement guarantees, posture inspection, and known limitations. |
+| [Linux backend guide](backends/linux/README.md) | System requirements, building, readiness verification, `linux-policy.json`, proxy-only egress, terminals, and bridge protocol. |
+| [Windows backend guide](backends/windows/README.md) | Installation, upgrades, policy and workspace rules, tool roots, supported workflows, diagnostics, and troubleshooting. |
+| [Windows internals](backends/windows/ARCHITECTURE.md) | Broker control plane, token isolation, ACL ledger, placeholders, quarantine, Job objects, and recovery internals. |
+| [Windows network isolation](backends/windows/NETWORK_ISOLATION.md) | WFP ALE filter architecture, network modes, verification, and scope boundaries. |
+| [Windows private desktop](backends/windows/DESKTOP_SCOPE.md) | Per-session non-interactive window station and desktop isolation. |
+| [Windows service lifecycle](backends/windows/SCM_LIFECYCLE.md) | Windows service registration, startup/shutdown sequence, failure recovery, and the profile guardian. |
 
 ## License
 
-GNU General Public License, version 3 or (at your option) any later version
-(GPL-3.0-or-later). The full text is in [LICENSE](LICENSE).
-
-This program is distributed in the hope that it will be useful, but WITHOUT
-ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
-FOR A PARTICULAR PURPOSE.
+Licensed under the GNU General Public License, version 3 or (at your option)
+any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full
+license text.
