@@ -237,13 +237,18 @@ fn reorder_pathext(value: &str) -> String {
 }
 
 /// The tool state a sandboxed command keeps to itself, under `root`: temp
-/// files, npm, pip and Python user state, cargo and rustup homes, the cargo
-/// target folder and the git global config. The host client passes the
-/// workspace root, so every command of a workspace shares one target folder
-/// and one set of caches, whichever subfolder it runs in.
+/// files, npm, pip and Python user state, cargo and rustup homes and the cargo
+/// target folder. The host client passes the workspace root, so every command
+/// of a workspace shares one target folder and one set of caches, whichever
+/// subfolder it runs in.
+///
+/// `GIT_CONFIG_GLOBAL` is pointed at the platform null device rather than
+/// `root` so an untrusted repository cannot supply trusted global git
+/// configuration via `<workspace>/.gitconfig`.
 pub fn private_session_paths(root: &Path) -> BTreeMap<String, String> {
     let at = |name: &str| root.join(name).to_string_lossy().into_owned();
     let temp = at(".sandbox-session-temp");
+    let git_config_global = if cfg!(windows) { "NUL" } else { "/dev/null" };
     BTreeMap::from([
         ("TEMP".into(), temp.clone()),
         ("TMP".into(), temp),
@@ -251,7 +256,7 @@ pub fn private_session_paths(root: &Path) -> BTreeMap<String, String> {
         ("NPM_CONFIG_USERCONFIG".into(), at(".npmrc")),
         ("NPM_CONFIG_GLOBALCONFIG".into(), at(".npm-global.npmrc")),
         ("NPM_CONFIG_PREFIX".into(), at(".npm-prefix")),
-        ("GIT_CONFIG_GLOBAL".into(), at(".gitconfig")),
+        ("GIT_CONFIG_GLOBAL".into(), git_config_global.into()),
         ("PIP_CACHE_DIR".into(), at(".pip-cache")),
         ("PYTHONUSERBASE".into(), at(".python-userbase")),
         ("CARGO_HOME".into(), at(".cargo-home")),
@@ -321,5 +326,18 @@ mod tests {
         );
         assert_eq!(values.values()["TEMP"], r"C:\private");
         assert_eq!(values.values()["PATHEXT"], ".CMD;.BAT;.COM;.EXE");
+    }
+
+    #[test]
+    fn private_session_paths_does_not_trust_workspace_gitconfig() {
+        let root = if cfg!(windows) {
+            Path::new(r"C:\workspace")
+        } else {
+            Path::new("/workspace")
+        };
+        let paths = private_session_paths(root);
+        let expected = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(paths["GIT_CONFIG_GLOBAL"], expected);
+        assert!(!paths["GIT_CONFIG_GLOBAL"].contains(".gitconfig"));
     }
 }
