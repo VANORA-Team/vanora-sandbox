@@ -501,19 +501,27 @@ fn is_same_or_child(path: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn abs(suffix: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{suffix}"))
+        } else {
+            PathBuf::from(format!("/{}", suffix.replace('\\', "/")))
+        }
+    }
+
     fn profile() -> RuntimeProfile {
         let mut value = RuntimeProfile {
             bundle_id: "node".into(),
             version: "20.1.0".into(),
-            shell: "cmd.exe".into(),
-            runtime_roots: vec![PathBuf::from(r"C:\runtimes\node")],
-            dependency_roots: vec![PathBuf::from(r"C:\runtimes\node\deps")],
-            path_entries: vec![PathBuf::from(r"C:\runtimes\node\bin")],
+            shell: if cfg!(windows) { "cmd.exe" } else { "sh" }.into(),
+            runtime_roots: vec![abs(r"runtimes\node")],
+            dependency_roots: vec![abs(r"runtimes\node\deps")],
+            path_entries: vec![abs(r"runtimes\node\bin")],
             environment_defaults: BTreeMap::from([("NPM_CONFIG_FUND".into(), "false".into())]),
             environment_allow: BTreeSet::from(["PATH".into(), "TEMP".into()]),
             launcher_rules: vec![LauncherRule {
                 command_name: "node".into(),
-                executable: PathBuf::from(r"C:\runtimes\node\node.exe"),
+                executable: abs(r"runtimes\node\node.exe"),
                 prefix_args: vec!["--version".into()],
                 runtime_profile_id: "node".into(),
                 kind: LauncherKind::Direct,
@@ -530,10 +538,7 @@ mod tests {
         let value = profile();
         value.validate().expect("valid manifest");
         let launch = value.resolve("NODE").expect("launcher");
-        assert_eq!(
-            launch.executable,
-            PathBuf::from(r"C:\runtimes\node\node.exe")
-        );
+        assert_eq!(launch.executable, abs(r"runtimes\node\node.exe"));
         assert_eq!(launch.prefix_args.len(), 1);
     }
 
@@ -542,26 +547,29 @@ mod tests {
         let mut value = profile();
         value.manifest_hash.replace_range(..1, "0");
         assert!(value.validate().is_err());
-        assert!(serde_json::from_str::<RuntimeProfile>(
-            r#"{"bundle_id":"x","version":"1","shell":"cmd","runtime_roots":["C:\\x"],"policy_compatible":true,"manifest_hash":"00","unknown":true} 
-            "#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<RuntimeProfile>(
+                r#"{"bundle_id":"x","version":"1","shell":"cmd","runtime_roots":["C:\\x"],"policy_compatible":true,"manifest_hash":"00","unknown":true}"#
+            )
+            .is_err()
+        );
+        let non_canonical = abs(r"x\..\y");
         assert_ne!(
-            canonical_path(Path::new(r"C:\x\..\y")).expect("absolute path"),
-            PathBuf::from(r"C:\x\..\y")
+            canonical_path(&non_canonical).expect("absolute path"),
+            non_canonical
         );
     }
 
     #[test]
     fn launcher_must_stay_inside_runtime_roots() {
         let mut value = profile();
-        value.launcher_rules[0].executable = PathBuf::from(r"C:\Windows\System32\not-shell.exe");
+        value.launcher_rules[0].executable = abs(r"Windows\System32\not-shell.exe");
         value.manifest_hash = value.compute_manifest_hash();
         assert!(value.validate().is_err());
     }
 
     #[test]
+    #[cfg(windows)]
     fn standard_profiles_cover_required_runtime_families_and_npm_launcher() {
         let profiles =
             standard_runtime_profiles(Path::new(r"C:\managed-runtimes")).expect("profiles");
@@ -590,16 +598,16 @@ mod tests {
         let manifest = RuntimeBundleManifest {
             schema_version: RUNTIME_MANIFEST_SCHEMA,
             profile: value,
-            dependency_files: vec![PathBuf::from(r"C:\runtimes\node\node.exe")],
+            dependency_files: vec![abs(r"runtimes\node\node.exe")],
             dll_search_roots: vec![],
-            launcher_files: vec![PathBuf::from(r"C:\runtimes\node\node.exe")],
+            launcher_files: vec![abs(r"runtimes\node\node.exe")],
             cache_roots: vec![],
             config_roots: vec![],
             prefix_roots: vec![],
         };
         manifest.validate().expect("manifest");
         let mut invalid = manifest.clone();
-        invalid.dependency_files = vec![PathBuf::from(r"C:\Windows\System32\evil.dll")];
+        invalid.dependency_files = vec![abs(r"Windows\System32\evil.dll")];
         assert!(invalid.validate().is_err());
         assert!(
             serde_json::from_str::<RuntimeBundleManifest>(

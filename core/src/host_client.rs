@@ -1432,6 +1432,18 @@ mod tests {
         }
     }
 
+    fn test_path(suffix: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{suffix}"))
+        } else {
+            PathBuf::from(format!("/{}", suffix.replace('\\', "/")))
+        }
+    }
+
+    fn test_workspace() -> PathBuf {
+        test_path("workspace")
+    }
+
     fn host(transport: MockTransport) -> SandboxHost {
         SandboxHost::connect_with_transport(
             SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
@@ -1444,13 +1456,13 @@ mod tests {
     fn rejects_invalid_command_and_relative_cwd() {
         let host = host(MockTransport::new());
         assert_eq!(
-            host.run(&[], RunOptions::new(r"C:\workspace"))
+            host.run(&[], RunOptions::new(test_workspace()))
                 .unwrap_err()
                 .stage,
             HostErrorStage::Configuration
         );
         assert_eq!(
-            host.run(&["tool\n".into()], RunOptions::new(r"C:\workspace"))
+            host.run(&["tool\n".into()], RunOptions::new(test_workspace()))
                 .unwrap_err()
                 .stage,
             HostErrorStage::Configuration
@@ -1464,7 +1476,7 @@ mod tests {
         assert_eq!(
             host.run(
                 &["tool".into(), "-c".into(), "a\0b".into()],
-                RunOptions::new(r"C:\workspace")
+                RunOptions::new(test_workspace())
             )
             .unwrap_err()
             .stage,
@@ -1492,7 +1504,7 @@ mod tests {
         assert!(
             host.run(
                 &["tool".into(), "-c".into(), script],
-                RunOptions::new(r"C:\workspace")
+                RunOptions::new(test_workspace())
             )
             .is_ok()
         );
@@ -1501,14 +1513,14 @@ mod tests {
     #[test]
     fn environment_is_allowlisted_and_tool_lookup_is_registered() {
         let host = host(MockTransport::new());
-        let mut options = RunOptions::new(r"C:\workspace");
+        let mut options = RunOptions::new(test_workspace());
         options.environment.insert("NOPE".into(), "x".into());
         assert_eq!(
             host.run(&["tool".into()], options).unwrap_err().stage,
             HostErrorStage::PolicyDenied
         );
         assert_eq!(
-            host.run(&["missing".into()], RunOptions::new(r"C:\workspace"))
+            host.run(&["missing".into()], RunOptions::new(test_workspace()))
                 .unwrap_err()
                 .stage,
             HostErrorStage::ToolNotFound
@@ -1535,38 +1547,32 @@ mod tests {
         }
     }
 
-    fn under(root: &str, name: &str) -> String {
-        std::path::Path::new(root)
-            .join(name)
-            .to_string_lossy()
-            .into_owned()
+    fn under(root: &std::path::Path, name: &str) -> String {
+        root.join(name).to_string_lossy().into_owned()
     }
 
     #[test]
     fn an_allowed_caller_value_replaces_the_private_default() {
         let profile = private_profile();
-        let mut options = RunOptions::new(r"C:\workspace");
+        let workspace = test_workspace();
+        let mut options = RunOptions::new(&workspace);
         let defaults = build_environment(&profile, &options, None).unwrap();
-        assert_eq!(
-            defaults["RUSTUP_HOME"],
-            under(r"C:\workspace", ".rustup-home")
-        );
-        assert_eq!(
-            defaults["CARGO_HOME"],
-            under(r"C:\workspace", ".cargo-home")
-        );
+        assert_eq!(defaults["RUSTUP_HOME"], under(&workspace, ".rustup-home"));
+        assert_eq!(defaults["CARGO_HOME"], under(&workspace, ".cargo-home"));
+        let rustup = test_path(r"Users\a\.rustup").to_string_lossy().into_owned();
+        let cargo = test_path(r"Users\a\.cargo").to_string_lossy().into_owned();
         options
             .environment
-            .insert("RUSTUP_HOME".into(), r"C:\Users\a\.rustup".into());
+            .insert("RUSTUP_HOME".into(), rustup.clone());
         options
             .environment
-            .insert("cargo_home".into(), r"C:\Users\a\.cargo".into());
+            .insert("cargo_home".into(), cargo.clone());
         options
             .environment
             .insert("GIT_TERMINAL_PROMPT".into(), "1".into());
         let overridden = build_environment(&profile, &options, None).unwrap();
-        assert_eq!(overridden["RUSTUP_HOME"], r"C:\Users\a\.rustup");
-        assert_eq!(overridden["CARGO_HOME"], r"C:\Users\a\.cargo");
+        assert_eq!(overridden["RUSTUP_HOME"], rustup);
+        assert_eq!(overridden["CARGO_HOME"], cargo);
         // Hardening values are not private paths and stay fixed.
         assert_eq!(overridden["GIT_TERMINAL_PROMPT"], "0");
     }
@@ -1574,27 +1580,16 @@ mod tests {
     #[test]
     fn private_paths_are_under_the_workspace_whatever_the_cwd() {
         let profile = private_profile();
-        let options = RunOptions::new(r"C:\workspace\crates\sub");
-        let anchored = build_environment(
-            &profile,
-            &options,
-            Some(std::path::Path::new(r"C:\workspace")),
-        )
-        .unwrap();
-        assert_eq!(
-            anchored["CARGO_TARGET_DIR"],
-            under(r"C:\workspace", "target")
-        );
-        assert_eq!(
-            anchored["GIT_CONFIG_GLOBAL"],
-            under(r"C:\workspace", ".gitconfig")
-        );
+        let workspace = test_workspace();
+        let sub = test_path(r"workspace\crates\sub");
+        let options = RunOptions::new(&sub);
+        let anchored = build_environment(&profile, &options, Some(&workspace)).unwrap();
+        assert_eq!(anchored["CARGO_TARGET_DIR"], under(&workspace, "target"));
+        let expected_git_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(anchored["GIT_CONFIG_GLOBAL"], expected_git_config);
         // A host that does not know its workspace keeps them under the cwd.
         let unanchored = build_environment(&profile, &options, None).unwrap();
-        assert_eq!(
-            unanchored["CARGO_TARGET_DIR"],
-            under(r"C:\workspace\crates\sub", "target")
-        );
+        assert_eq!(unanchored["CARGO_TARGET_DIR"], under(&sub, "target"));
     }
 
     #[test]
@@ -1625,15 +1620,15 @@ mod tests {
     fn session_reuse_rejects_duplicate_workload_and_preserves_cleanup() {
         let host = host(MockTransport::new());
         let mut first = host
-            .run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            .run(&["tool".into()], RunOptions::new(test_workspace()))
             .unwrap();
-        let duplicate = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
+        let duplicate = host.run(&["tool".into()], RunOptions::new(test_workspace()));
         assert_eq!(
             duplicate.unwrap_err().stage,
             HostErrorStage::WorkloadStartFailed
         );
         let _ = first.next_event().unwrap();
-        let second = host.run(&["tool".into()], RunOptions::new(r"C:\workspace"));
+        let second = host.run(&["tool".into()], RunOptions::new(test_workspace()));
         assert!(second.is_ok());
         host.close().unwrap();
     }
@@ -1734,10 +1729,10 @@ mod tests {
     #[test]
     fn reused_session_carries_each_workload_timeout_and_network_mode_splits_sessions() {
         let (host, transport) = shared_host();
-        let mut first = RunOptions::new(r"C:\workspace");
+        let mut first = RunOptions::new(test_workspace());
         first.timeout = Some(Duration::from_secs(5));
         let session = finish(&host, first);
-        let mut second = RunOptions::new(r"C:\workspace\sub");
+        let mut second = RunOptions::new(test_path(r"workspace\sub"));
         second.timeout = Some(Duration::from_secs(600));
         assert_eq!(finish(&host, second), session);
         assert_eq!(
@@ -1745,7 +1740,7 @@ mod tests {
             Some(Duration::from_secs(600))
         );
         assert_eq!(transport.lock().unwrap().sessions, 1);
-        let mut online = RunOptions::new(r"C:\workspace");
+        let mut online = RunOptions::new(test_workspace());
         online.network = Some(crate::NetworkMode::Unrestricted);
         assert_ne!(finish(&host, online), session);
         assert_eq!(transport.lock().unwrap().sessions, 2);
@@ -1756,13 +1751,13 @@ mod tests {
     #[test]
     fn refused_reuse_releases_the_session_and_starts_once_in_a_new_one() {
         let (host, transport) = shared_host();
-        let stale = finish(&host, RunOptions::new(r"C:\workspace"));
+        let stale = finish(&host, RunOptions::new(test_workspace()));
         transport
             .lock()
             .unwrap()
             .refuse_spawn_in
             .insert(stale, HostErrorStage::Authorization);
-        let fresh = finish(&host, RunOptions::new(r"C:\workspace"));
+        let fresh = finish(&host, RunOptions::new(test_workspace()));
         assert_ne!(fresh, stale);
         let transport_state = transport.lock().unwrap();
         assert_eq!(transport_state.sessions, 2);
@@ -1773,7 +1768,7 @@ mod tests {
         let (host, transport) = shared_host();
         transport.lock().unwrap().refuse_next_spawn = Some(HostErrorStage::Authorization);
         assert_eq!(
-            host.run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            host.run(&["tool".into()], RunOptions::new(test_workspace()))
                 .unwrap_err()
                 .stage,
             HostErrorStage::Authorization
@@ -1785,7 +1780,7 @@ mod tests {
     #[test]
     fn a_refused_request_keeps_its_session_and_is_not_retried() {
         let (host, transport) = shared_host();
-        let session = finish(&host, RunOptions::new(r"C:\workspace"));
+        let session = finish(&host, RunOptions::new(test_workspace()));
         // The policy refuses the request itself, as it does a cwd outside its
         // read roots: every session would.
         transport
@@ -1794,7 +1789,7 @@ mod tests {
             .refuse_spawn_in
             .insert(session, HostErrorStage::WorkloadStartFailed);
         assert_eq!(
-            host.run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            host.run(&["tool".into()], RunOptions::new(test_workspace()))
                 .unwrap_err()
                 .stage,
             HostErrorStage::WorkloadStartFailed
@@ -1804,9 +1799,9 @@ mod tests {
             assert_eq!((state.sessions, state.spawns, state.releases), (1, 2, 0));
         }
         // The warm session runs the next command.
-        assert_eq!(finish(&host, RunOptions::new(r"C:\workspace")), session);
+        assert_eq!(finish(&host, RunOptions::new(test_workspace())), session);
         // A new session refused so stays too, idle, for the next command.
-        let mut online = RunOptions::new(r"C:\workspace");
+        let mut online = RunOptions::new(test_workspace());
         online.network = Some(crate::NetworkMode::Unrestricted);
         transport.lock().unwrap().refuse_next_spawn = Some(HostErrorStage::PolicyDenied);
         assert_eq!(
@@ -1823,7 +1818,7 @@ mod tests {
     #[test]
     fn stdin_is_written_in_chunks_and_closed() {
         let (host, transport) = shared_host();
-        let mut options = RunOptions::new(r"C:\workspace");
+        let mut options = RunOptions::new(test_workspace());
         options.stdin = Some(vec![b'x'; STDIN_CHUNK * 2 + 1]);
         let mut workload = host.run(&["tool".into()], options).unwrap();
         assert_eq!(
@@ -1839,7 +1834,7 @@ mod tests {
         );
         while !matches!(workload.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
         // Empty input writes nothing and closes stdin.
-        let mut options = RunOptions::new(r"C:\workspace");
+        let mut options = RunOptions::new(test_workspace());
         options.stdin = Some(Vec::new());
         host.run(&["tool".into()], options).unwrap();
         assert_eq!(transport.lock().unwrap().stdin_writes.len(), 5);
@@ -1854,7 +1849,7 @@ mod tests {
             Box::new(Shared(Arc::clone(&transport))),
         )
         .unwrap();
-        run_command_on_host(host, &["tool".into()], RunOptions::new(r"C:\workspace")).unwrap();
+        run_command_on_host(host, &["tool".into()], RunOptions::new(test_workspace())).unwrap();
         let state = transport.lock().unwrap();
         assert!(state.stdin_writes.is_empty());
         assert_eq!(state.stdin_closed, 1);
@@ -1874,7 +1869,7 @@ mod tests {
         let mut transport = MockTransport::new();
         transport.events = VecDeque::from([failed("workload exceeded its timeout")]);
         let timed_out = host(transport);
-        let mut options = RunOptions::new(r"C:\workspace");
+        let mut options = RunOptions::new(test_workspace());
         options.timeout = Some(Duration::ZERO);
         let mut workload = timed_out.run(&["tool".into()], options).unwrap();
         // The host notices first and ends the workload; the backend's
@@ -1894,7 +1889,7 @@ mod tests {
         let mut transport = MockTransport::new();
         transport.events = VecDeque::from([failed("runner crashed")]);
         let crashed = host(transport);
-        let mut options = RunOptions::new(r"C:\workspace");
+        let mut options = RunOptions::new(test_workspace());
         options.timeout = Some(Duration::from_secs(600));
         let mut workload = crashed.run(&["tool".into()], options).unwrap();
         match workload.next_event().unwrap() {
@@ -1908,7 +1903,7 @@ mod tests {
         let (host, transport) = shared_host();
         let mut asked = 0;
         let error = host
-            .run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || {
+            .run_unless(&["tool".into()], RunOptions::new(test_workspace()), || {
                 asked += 1;
                 // Asked only once the session exists: that is the long wait.
                 assert_eq!(transport.lock().unwrap().sessions, 1);
@@ -1922,7 +1917,7 @@ mod tests {
         assert_eq!(transport.lock().unwrap().releases, 0);
 
         // The session is idle, so the next command runs in it.
-        finish(&host, RunOptions::new(r"C:\workspace"));
+        finish(&host, RunOptions::new(test_workspace()));
         assert_eq!(transport.lock().unwrap().sessions, 1);
         assert_eq!(transport.lock().unwrap().spawns, 1);
         host.close().unwrap();
@@ -1932,13 +1927,13 @@ mod tests {
     #[test]
     fn a_start_cancelled_in_a_reused_session_spawns_nothing_and_leaves_it_usable() {
         let (host, transport) = shared_host();
-        let session = finish(&host, RunOptions::new(r"C:\workspace"));
+        let session = finish(&host, RunOptions::new(test_workspace()));
         let error = host
-            .run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || true)
+            .run_unless(&["tool".into()], RunOptions::new(test_workspace()), || true)
             .unwrap_err();
         assert_eq!(error.stage, HostErrorStage::Terminated);
         assert_eq!(transport.lock().unwrap().spawns, 1);
-        assert_eq!(finish(&host, RunOptions::new(r"C:\workspace")), session);
+        assert_eq!(finish(&host, RunOptions::new(test_workspace())), session);
         assert_eq!(transport.lock().unwrap().sessions, 1);
         assert_eq!(transport.lock().unwrap().spawns, 2);
     }
@@ -1947,7 +1942,7 @@ mod tests {
     fn a_start_that_is_not_cancelled_asks_once_and_runs() {
         let (host, transport) = shared_host();
         let mut asked = 0;
-        host.run_unless(&["tool".into()], RunOptions::new(r"C:\workspace"), || {
+        host.run_unless(&["tool".into()], RunOptions::new(test_workspace()), || {
             asked += 1;
             false
         })
@@ -1964,7 +1959,7 @@ mod tests {
             "ACL cleanup failed",
         ));
         let host = host(transport);
-        let result = run_command_on_host(host, &["tool".into()], RunOptions::new(r"C:\workspace"))
+        let result = run_command_on_host(host, &["tool".into()], RunOptions::new(test_workspace()))
             .expect("workload result must remain available");
         assert!(
             result
@@ -1982,7 +1977,7 @@ mod tests {
     fn resize_and_cancel_validate_lifecycle() {
         let host = host(MockTransport::new());
         let mut workload = host
-            .run(&["tool".into()], RunOptions::new(r"C:\workspace"))
+            .run(&["tool".into()], RunOptions::new(test_workspace()))
             .unwrap();
         assert_eq!(
             workload.resize(0, 80).unwrap_err().stage,
@@ -1995,11 +1990,11 @@ mod tests {
 
     #[test]
     fn registered_registry_rejects_arbitrary_path_and_accepts_managed_root() {
-        let mut registry = RegisteredToolRegistry::new([PathBuf::from(r"C:\tools")]).unwrap();
+        let mut registry = RegisteredToolRegistry::new([test_path("tools")]).unwrap();
         let descriptor = ToolDescriptor {
             tool_id: "git".into(),
             command_name: "git".into(),
-            absolute_executable: PathBuf::from(r"C:\tools\git.exe"),
+            absolute_executable: test_path(r"tools\git.exe"),
             version: Some("2".into()),
             runtime_roots: vec![],
             policy_compatible: true,
@@ -2011,7 +2006,7 @@ mod tests {
         assert!(registry.resolve("git").is_ok());
         assert_eq!(
             registry
-                .resolve(r"C:\Windows\System32\cmd.exe")
+                .resolve(&test_path(r"Windows\System32\cmd.exe").to_string_lossy())
                 .unwrap_err()
                 .stage,
             HostErrorStage::ToolNotFound

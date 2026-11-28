@@ -202,21 +202,29 @@ fn config_error(message: impl Into<String>) -> SandboxError {
 mod tests {
     use super::*;
 
+    fn abs(suffix: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{suffix}"))
+        } else {
+            PathBuf::from(format!("/{}", suffix.replace('\\', "/")))
+        }
+    }
+
     fn config() -> ProvisioningConfig {
         ProvisioningConfig {
             schema_version: PROVISIONING_CONFIG_SCHEMA,
             runtime_version: "0.1.0".into(),
-            marker_path: r"C:\ProgramData\Sandbox\setup.json".into(),
-            runner_path: r"C:\ProgramData\Sandbox\runner.exe".into(),
-            protected_password_path: r"C:\ProgramData\Sandbox\password.dpapi".into(),
+            marker_path: abs(r"ProgramData\Sandbox\setup.json"),
+            runner_path: abs(r"ProgramData\Sandbox\runner.exe"),
+            protected_password_path: abs(r"ProgramData\Sandbox\password.dpapi"),
             account_name: "SandboxOffline".into(),
             account_domain: None,
-            temp_root: r"C:\SandboxTemp".into(),
-            recovery_registry: r"C:\ProgramData\Sandbox\recovery.json".into(),
-            capability_registry: r"C:\ProgramData\Sandbox\capabilities.json".into(),
-            service_state: r"C:\ProgramData\Sandbox\service-state.json".into(),
+            temp_root: abs("SandboxTemp"),
+            recovery_registry: abs(r"ProgramData\Sandbox\recovery.json"),
+            capability_registry: abs(r"ProgramData\Sandbox\capabilities.json"),
+            service_state: abs(r"ProgramData\Sandbox\service-state.json"),
             firewall_group: "WindowsAgentSandbox".into(),
-            policy_catalog_path: r"C:\ProgramData\Sandbox\policies.json".into(),
+            policy_catalog_path: abs(r"ProgramData\Sandbox\policies.json"),
             registered_tools: vec![],
             runtime_profiles: vec![],
             runtime_bundles: vec![],
@@ -269,7 +277,7 @@ mod tests {
 
         invalid
             .lpac_runtime_roots
-            .push(r"C:\ProgramData\Sandbox\lpac".into());
+            .push(abs(r"ProgramData\Sandbox\lpac"));
         invalid.validate().expect("absolute staged root is valid");
 
         invalid.lpac_runtime_roots[0] = "lpac".into();
@@ -284,9 +292,9 @@ mod tests {
             .push(crate::policy_catalog::RegisteredTool {
                 tool_id: "cargo".into(),
                 command_name: "cargo".into(),
-                absolute_executable: r"C:\tooling\cargo.exe".into(),
+                absolute_executable: abs(r"tooling\cargo.exe").to_string_lossy().into_owned(),
                 version: None,
-                runtime_roots: vec![r"C:\tooling".into()],
+                runtime_roots: vec![abs("tooling").to_string_lossy().into_owned()],
                 policy_compatible: true,
                 prefix_args: vec![],
                 runtime_profile_id: None,
