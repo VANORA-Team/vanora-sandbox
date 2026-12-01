@@ -70,10 +70,13 @@ impl EnvironmentSnapshot {
     }
 
     pub fn capture(policy: &EnvironmentPolicy) -> Self {
-        Self::from_values(std::env::vars().filter_map(|(name, value)| {
-            let name_upper = name.to_ascii_uppercase();
-            (policy.allows(&name_upper) && !policy.is_secret(&name_upper))
-                .then_some((name_upper, value))
+        Self::from_values(std::env::vars_os().filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            if policy.allows(name) && !policy.is_secret(name) {
+                Some((name.to_owned(), value.into_string().ok()?))
+            } else {
+                None
+            }
         }))
     }
 
@@ -301,6 +304,33 @@ mod tests {
             Some(&r"C:\tmp\bin".to_string())
         );
         assert!(!parsed.values().contains_key("MY_SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_skips_non_unicode_environment_entries() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        const LABEL: &str = "SANDBOX_TEST_NON_UNICODE_LABEL";
+        if std::env::var_os(LABEL).as_deref() == Some(OsStr::from_bytes(b"\xff")) {
+            let policy = EnvironmentPolicy::new([LABEL, "SANDBOX_TEST_TEXT"], [] as [&str; 0]);
+            let snapshot = EnvironmentSnapshot::capture(&policy);
+            assert!(!snapshot.values().contains_key(LABEL));
+            assert_eq!(snapshot.values()["SANDBOX_TEST_TEXT"], "valid");
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "environment::tests::capture_skips_non_unicode_environment_entries",
+            ])
+            .env(LABEL, OsStr::from_bytes(b"\xff"))
+            .env(OsStr::from_bytes(b"bad\xff"), "ignored")
+            .env("SANDBOX_TEST_TEXT", "valid")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
