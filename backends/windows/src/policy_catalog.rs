@@ -58,6 +58,9 @@ pub struct PolicyGrant {
     pub id: String,
     pub allowed_user_sids: Vec<String>,
     pub policy: Policy,
+    /// Supplies defaults for opening workspaces without authorizing its placeholder paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template_only: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +288,7 @@ impl ControlPlaneProtection {
 struct ResolvedGrant {
     snapshot: PolicySnapshot,
     allowed_user_sids: BTreeSet<String>,
+    template_only: bool,
     /// The published grant this one was derived from, for a workspace opened
     /// at run time; `None` for a grant the administrator published.
     template: Option<String>,
@@ -378,13 +382,16 @@ impl PolicyCatalog {
                     return Err(denied("allow roots must be concrete paths"));
                 }
             }
-            protection.verify(&snapshot)?;
+            if !grant.template_only {
+                protection.verify(&snapshot)?;
+            }
             if grants
                 .insert(
                     grant.id,
                     ResolvedGrant {
                         snapshot,
                         allowed_user_sids: callers,
+                        template_only: grant.template_only,
                         template: None,
                     },
                 )
@@ -400,10 +407,17 @@ impl PolicyCatalog {
     }
 }
 impl AuthorizedPolicyCatalog {
+    pub fn permits_profile(&self, user_sid: &str, profile: Option<&str>) -> bool {
+        self.grants.iter().any(|(id, grant)| {
+            profile.is_none_or(|profile| profile == id)
+                && grant.allowed_user_sids.contains(user_sid)
+        })
+    }
+
     pub fn list(&self, user_sid: &str) -> Vec<PolicyDescriptor> {
         self.grants
             .iter()
-            .filter(|(_, grant)| grant.allowed_user_sids.contains(user_sid))
+            .filter(|(_, grant)| !grant.template_only && grant.allowed_user_sids.contains(user_sid))
             .map(|(id, grant)| PolicyDescriptor {
                 id: id.clone(),
                 hash: grant.snapshot.policy_hash.clone(),
@@ -420,7 +434,7 @@ impl AuthorizedPolicyCatalog {
         let grant = self
             .grants
             .get(&reference.id)
-            .filter(|grant| grant.allowed_user_sids.contains(user_sid))
+            .filter(|grant| !grant.template_only && grant.allowed_user_sids.contains(user_sid))
             .ok_or_else(|| denied("policy is not authorized for this caller"))?;
         if !grant
             .snapshot
@@ -527,7 +541,10 @@ impl AuthorizedPolicyCatalog {
         policy.resolve()
     }
     pub fn snapshots(&self) -> impl Iterator<Item = &PolicySnapshot> {
-        self.grants.values().map(|grant| &grant.snapshot)
+        self.grants
+            .values()
+            .filter(|grant| !grant.template_only)
+            .map(|grant| &grant.snapshot)
     }
 
     /// Decides the workspace of a command that `user_sid` runs in `cwd` under
@@ -615,6 +632,7 @@ impl AuthorizedPolicyCatalog {
             ResolvedGrant {
                 snapshot: opened.snapshot,
                 allowed_user_sids: BTreeSet::from([opened.user_sid]),
+                template_only: false,
                 template: Some(opened.template),
             },
         );
@@ -644,7 +662,7 @@ impl AuthorizedPolicyCatalog {
             !self
                 .grants
                 .values()
-                .any(|grant| grant.snapshot.policy.workspace == *workspace)
+                .any(|grant| !grant.template_only && grant.snapshot.policy.workspace == *workspace)
         });
         forgotten.into_iter().collect()
     }
@@ -666,7 +684,8 @@ impl AuthorizedPolicyCatalog {
         self.grants
             .iter()
             .filter(|(id, grant)| {
-                grant.allowed_user_sids.contains(user_sid)
+                !grant.template_only
+                    && grant.allowed_user_sids.contains(user_sid)
                     && (id.as_str() == profile || grant.template.as_deref() == Some(profile))
                     && is_same_or_child(cwd, &grant.snapshot.policy.workspace)
             })
@@ -702,7 +721,7 @@ impl AuthorizedPolicyCatalog {
         let callers = self
             .grants
             .values()
-            .filter(|grant| grant.allowed_user_sids.contains(user_sid))
+            .filter(|grant| !grant.template_only && grant.allowed_user_sids.contains(user_sid))
             .map(|grant| &grant.snapshot.policy);
         // A folder inside a workspace runs its commands in that workspace
         // (see `workspace_containing`); it never becomes one of its own.
@@ -809,6 +828,7 @@ mod tests {
             schema_version: 1,
             policies: vec![PolicyGrant {
                 id: "repo".into(),
+                template_only: false,
                 allowed_user_sids: vec!["S-1-5-21-1-2-3-1001".into()],
                 policy: Policy {
                     workspace: r"C:\Repo".into(),
@@ -1099,6 +1119,47 @@ mod tests {
             rebase_path(r"C:\WINDOWS", r"C:\REPO", r"D:\W"),
             r"C:\WINDOWS"
         );
+    }
+
+    #[test]
+    fn a_workspace_template_only_grants_access_after_opening_a_real_workspace() {
+        let template = r"C:\Service\workspace-template";
+        let mut source = input();
+        let grant = &mut source.policies[0];
+        grant.template_only = true;
+        grant.policy.workspace = template.into();
+        grant.policy.read_roots = vec![template.into()];
+        grant.policy.write_roots = vec![template.into()];
+        grant.policy.deny_write = vec![format!(r"{template}\.env")];
+        let reference = PolicyReference {
+            id: grant.id.clone(),
+            hash: grant.policy.resolve().unwrap().policy_hash,
+        };
+        let protection = ControlPlaneProtection::new(vec![r"C:\Service".into()], vec![]).unwrap();
+        let mut catalog = source.resolve(&protection).unwrap();
+        assert!(catalog.permits_profile(SID, Some("repo")));
+        assert!(catalog.list(SID).is_empty());
+        assert!(catalog.snapshots().next().is_none());
+        assert!(
+            catalog
+                .authorize(&reference, SID, &SessionConstraints::default())
+                .is_err()
+        );
+        assert!(open(&catalog, template, &[candidate(template)]).is_err());
+
+        let workspace = r"D:\Vanora";
+        let WorkspaceChoice::New(opened) =
+            open(&catalog, workspace, &[candidate(workspace)]).unwrap()
+        else {
+            panic!("opening the first workspace must derive its own policy");
+        };
+        assert_eq!(opened.snapshot.policy.deny_write, [r"D:\VANORA\.ENV"]);
+        catalog.insert_workspace(*opened);
+        assert_eq!(catalog.list(SID).len(), 1);
+        assert!(matches!(
+            open(&catalog, workspace, &[]),
+            Ok(WorkspaceChoice::Existing(_))
+        ));
     }
 
     #[test]

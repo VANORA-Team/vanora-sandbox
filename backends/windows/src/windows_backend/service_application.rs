@@ -331,13 +331,7 @@ impl ProvisionedServiceApplication {
         peer: &ControlPeerIdentity,
         profile: &str,
     ) -> Result<bool, SandboxError> {
-        self.with_catalog(|catalog| {
-            Ok(!profile.trim().is_empty()
-                && catalog
-                    .list(&peer.user_sid)
-                    .iter()
-                    .any(|policy| policy.id == profile))
-        })
+        self.with_catalog(|catalog| Ok(catalog.permits_profile(&peer.user_sid, Some(profile))))
     }
 
     pub fn from_config(config: ProvisioningConfig) -> Result<Self, SandboxError> {
@@ -631,7 +625,9 @@ impl ProvisionedServiceApplication {
                     })
             }
             ControlMessage::GetRuntimeStatus { runtime_profile_id } => {
-                if self.with_catalog(|catalog| Ok(catalog.list(&peer.user_sid).is_empty()))? {
+                if !self
+                    .with_catalog(|catalog| Ok(catalog.permits_profile(&peer.user_sid, None)))?
+                {
                     return Err(SandboxError::new(
                         ErrorStage::PolicyAuthorize,
                         "RuntimeProfile",

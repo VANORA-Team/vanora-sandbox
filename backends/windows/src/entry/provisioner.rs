@@ -2104,6 +2104,7 @@ fn provisioned_workspace(state: &Path) -> Option<PathBuf> {
         .get("policies")?
         .as_array()?
         .iter()
+        .filter(|grant| grant.get("template_only").and_then(Value::as_bool) != Some(true))
         .find_map(|grant| grant.get("policy")?.get("workspace")?.as_str())
         .map(PathBuf::from)
 }
@@ -2695,24 +2696,31 @@ fn provision(args: &[String]) -> Result<(), String> {
     let install_root = checked_install_root(args)?;
     let broker = PathBuf::from(required_argument(args, "--broker")?);
     let runner_source = PathBuf::from(required_argument(args, "--runner")?);
-    let workspace = PathBuf::from(required_argument(args, "--workspace")?);
+    let workspace = args
+        .iter()
+        .any(|arg| arg == "--workspace")
+        .then(|| required_argument(args, "--workspace").map(PathBuf::from))
+        .transpose()?;
     let pipe = argument(args, "--pipe").unwrap_or_else(|| r"\\.\pipe\agent-sandbox-control".into());
     let service_name = argument(args, "--service-name").unwrap_or_else(|| SERVICE_NAME.into());
     if !install_root.is_absolute()
         || !broker.is_absolute()
         || !runner_source.is_absolute()
-        || !workspace.is_absolute()
+        || workspace.as_ref().is_some_and(|path| !path.is_absolute())
     {
         return Err("install-root, broker, runner and workspace must be absolute".into());
     }
-    if !broker.is_file() || !runner_source.is_file() || !workspace.is_dir() {
+    if !broker.is_file()
+        || !runner_source.is_file()
+        || workspace.as_ref().is_some_and(|path| !path.is_dir())
+    {
         return Err("broker, runner and workspace must exist".into());
     }
     // Everything that can refuse the install without changing anything runs
     // before the service is stopped.
     check_install_root_owners(&install_root)?;
     let state = install_root.join("state");
-    let workspaces = sandbox_workspaces(&state, Some(&workspace));
+    let workspaces = sandbox_workspaces(&state, workspace.as_deref());
     check_install_root_outside(&install_root, &workspaces)?;
     let provisioner = provisioner_executable()?;
     check_binary_sources(
@@ -2785,12 +2793,18 @@ fn provision(args: &[String]) -> Result<(), String> {
     let system_root =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
     let temp_root = install_root.join("temp");
-    let (policy, policy_note) =
-        installed_policy_catalog(&state, &workspace, &system_root, &caller_sid)?;
+    let template_root = install_root.join("workspace-template");
+    let (policy, policy_note) = installed_policy_catalog(
+        &state,
+        workspace.as_deref(),
+        &template_root,
+        &system_root,
+        &caller_sid,
+    )?;
     // Moving to another workspace: the old one must not keep the broker's
     // persistent grant and guard.
-    if let Some(previous) = provisioned_workspace(&state) {
-        if normalize_path(&previous)? != normalize_path(&workspace)? {
+    if let Some((workspace, previous)) = workspace.as_ref().zip(provisioned_workspace(&state)) {
+        if normalize_path(&previous)? != normalize_path(workspace)? {
             revoke_workspace_grants(&previous, Some(&runtime_sid))?;
         }
     }
@@ -2863,8 +2877,13 @@ fn provision(args: &[String]) -> Result<(), String> {
 
 /// The policy catalog a first install publishes for `workspace`.
 #[cfg(windows)]
-fn default_policy_catalog(workspace: &Path, system_root: &Path, caller_sid: &str) -> Value {
-    json!({
+fn default_policy_catalog(
+    workspace: &Path,
+    system_root: &Path,
+    caller_sid: &str,
+    template_only: bool,
+) -> Value {
+    let mut catalog = json!({
         "schema_version": 1,
         "policies": [{
             "id": "workspace",
@@ -2880,7 +2899,11 @@ fn default_policy_catalog(workspace: &Path, system_root: &Path, caller_sid: &str
                 "environment": {"allow": WORKLOAD_ENVIRONMENT}
             }
         }]
-    })
+    });
+    if template_only {
+        catalog["policies"][0]["template_only"] = json!(true);
+    }
+    catalog
 }
 
 /// The policy catalog an install writes, and a note for its output on what
@@ -2894,12 +2917,18 @@ fn default_policy_catalog(workspace: &Path, system_root: &Path, caller_sid: &str
 #[cfg(windows)]
 fn installed_policy_catalog(
     state: &Path,
-    workspace: &Path,
+    workspace: Option<&Path>,
+    template_root: &Path,
     system_root: &Path,
     caller_sid: &str,
 ) -> Result<(Value, Value), String> {
     let path = state.join("policies.json");
-    let fresh = default_policy_catalog(workspace, system_root, caller_sid);
+    let fresh = default_policy_catalog(
+        workspace.unwrap_or(template_root),
+        system_root,
+        caller_sid,
+        workspace.is_none(),
+    );
     if !path.exists() {
         return Ok((fresh, json!({"carried_over": false})));
     }
@@ -2917,7 +2946,8 @@ fn installed_policy_catalog(
             serde_json::from_slice::<Value>(bytes).map_err(|error| error.to_string())
         })
         .and_then(|previous| {
-            carry_over_policy(&previous, &workspace.to_string_lossy(), caller_sid)
+            let workspace = workspace.map(Path::to_string_lossy);
+            carry_over_policy(&previous, workspace.as_deref(), caller_sid)
         });
     Ok(match carried {
         Ok(catalog) => (
@@ -2935,14 +2965,18 @@ fn installed_policy_catalog(
     })
 }
 
-/// `previous` with its `workspace` policy moved to `workspace` and granted to
+/// `previous` with its `workspace` policy optionally moved and granted to
 /// `caller_sid`. Everything else an administrator set stays: deny lists,
 /// network, process limits, environment names, further roots, other
 /// policies. Paths below the previous workspace move with it. Fails when
 /// `previous` is not a catalog the service accepts, or the result would not
 /// be one.
 #[cfg(windows)]
-fn carry_over_policy(previous: &Value, workspace: &str, caller_sid: &str) -> Result<Value, String> {
+fn carry_over_policy(
+    previous: &Value,
+    workspace: Option<&str>,
+    caller_sid: &str,
+) -> Result<Value, String> {
     validate_policy_catalog(previous)?;
     let mut catalog = previous.clone();
     let entry = catalog
@@ -2954,28 +2988,34 @@ fn carry_over_policy(previous: &Value, workspace: &str, caller_sid: &str) -> Res
                 .find(|entry| entry.get("id").and_then(Value::as_str) == Some("workspace"))
         })
         .ok_or("it has no `workspace` policy")?;
-    let policy = entry
-        .get_mut("policy")
-        .and_then(Value::as_object_mut)
-        .ok_or("its `workspace` policy is not an object")?;
-    let old = policy
-        .get("workspace")
-        .and_then(Value::as_str)
-        .ok_or("its `workspace` policy names no workspace")?
-        .to_owned();
-    for field in ["readRoots", "writeRoots", "denyRead", "denyWrite"] {
-        for path in policy
-            .get_mut(field)
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(text) = path.as_str() {
-                *path = Value::String(rebase_policy_path(text, &old, workspace));
+    if let Some(workspace) = workspace {
+        entry
+            .as_object_mut()
+            .expect("validated policy grant")
+            .remove("template_only");
+        let policy = entry
+            .get_mut("policy")
+            .and_then(Value::as_object_mut)
+            .ok_or("its `workspace` policy is not an object")?;
+        let old = policy
+            .get("workspace")
+            .and_then(Value::as_str)
+            .ok_or("its `workspace` policy names no workspace")?
+            .to_owned();
+        for field in ["readRoots", "writeRoots", "denyRead", "denyWrite"] {
+            for path in policy
+                .get_mut(field)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(text) = path.as_str() {
+                    *path = Value::String(rebase_policy_path(text, &old, workspace));
+                }
             }
         }
+        policy.insert("workspace".into(), Value::String(workspace.into()));
     }
-    policy.insert("workspace".into(), Value::String(workspace.into()));
     entry["allowed_user_sids"] = json!([caller_sid]);
     extend_policy_environment(&mut catalog)?;
     validate_policy_catalog(&catalog)?;
@@ -3841,7 +3881,7 @@ mod tests {
     fn default_policy_catalog_protects_env_and_vanora() {
         let workspace = Path::new(r"C:\Work\Project");
         let system_root = Path::new(r"C:\Windows");
-        let catalog = default_policy_catalog(workspace, system_root, "S-1-5-21-1-2-3-1001");
+        let catalog = default_policy_catalog(workspace, system_root, "S-1-5-21-1-2-3-1001", false);
         validate_policy_catalog(&catalog).expect("default policy catalog is valid");
         let deny_write = catalog
             .pointer("/policies/0/policy/denyWrite")
@@ -3854,7 +3894,7 @@ mod tests {
     #[test]
     fn reinstall_carries_administrator_edits_over() {
         let caller = "S-1-5-21-1-2-3-1002";
-        let catalog = carry_over_policy(&edited_catalog(), r"C:\Work\New", caller).unwrap();
+        let catalog = carry_over_policy(&edited_catalog(), Some(r"C:\Work\New"), caller).unwrap();
         let policy = catalog.pointer("/policies/0/policy").unwrap();
         assert_eq!(policy["workspace"], r"C:\Work\New");
         assert_eq!(
@@ -3875,12 +3915,31 @@ mod tests {
             &json!([caller])
         );
         // The same workspace again changes nothing an administrator set.
-        let again = carry_over_policy(&edited_catalog(), r"C:\Work\Old", caller).unwrap();
+        let again = carry_over_policy(&edited_catalog(), None, caller).unwrap();
+        assert_eq!(
+            again.pointer("/policies/0/policy/workspace").unwrap(),
+            r"C:\Work\Old"
+        );
         assert_eq!(
             again.pointer("/policies/0/policy/denyWrite").unwrap(),
             edited_catalog()
                 .pointer("/policies/0/policy/denyWrite")
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_service_only_install_keeps_a_template_until_a_workspace_is_published() {
+        let caller = "S-1-5-21-1-2-3-1001";
+        let template = Path::new(r"C:\ProgramData\Vanora\Sandbox\workspace-template");
+        let catalog = default_policy_catalog(template, Path::new(r"C:\Windows"), caller, true);
+        let again = carry_over_policy(&catalog, None, caller).unwrap();
+        assert_eq!(again["policies"][0]["template_only"], true);
+        let published = carry_over_policy(&catalog, Some(r"D:\Project"), caller).unwrap();
+        assert!(published["policies"][0].get("template_only").is_none());
+        assert_eq!(
+            published["policies"][0]["policy"]["workspace"],
+            r"D:\Project"
         );
     }
 
@@ -3894,7 +3953,7 @@ mod tests {
         contradictory["policies"][0]["policy"]["denyWrite"] = json!([r"C:\Work\Old"]);
         for catalog in [json!({}), unknown, renamed, contradictory] {
             assert!(
-                carry_over_policy(&catalog, r"C:\Work\New", "S-1-5-21-1-2-3-1002").is_err(),
+                carry_over_policy(&catalog, Some(r"C:\Work\New"), "S-1-5-21-1-2-3-1002").is_err(),
                 "{catalog}"
             );
         }

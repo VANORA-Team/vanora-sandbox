@@ -92,8 +92,8 @@ Optional flags:
 Before staging binaries or elevating, `sandbox-provisioner.exe` verifies
 `--broker`, `--runner`, and its own executable:
 
-- None of the binaries may reside inside the workspace being provisioned, the
-  published workspace, or any runtime-opened workspace.
+- None of the binaries may reside inside a workspace explicitly selected for
+  provisioning, the published workspace, or any runtime-opened workspace.
 - Neither the binaries nor their parent directories may be owned by or grant
   write/delete/ACL-modification rights to `Everyone`, `Users`,
   `Authenticated Users`, `RESTRICTED`, `VanoraSandboxRuntime`, or any
@@ -111,7 +111,8 @@ the binaries to a trusted directory outside all workspaces first.
   discovered tools (`powershell`, `cmd`, Git for Windows `bash`, `node`, `git`),
   denies `VanoraSandboxRuntime` read access to Visual Studio's `VCTIP.EXE`
   telemetry helper (preventing build delays), installs `WindowsAgentSandboxBroker`,
-  and starts it.
+  and starts it. Without `--workspace`, the catalog supplies a template and the
+  broker derives the actual workspace policy on first use.
 - **Upgrade**: Refuses while `recovery.json` has active sessions. Stops the
   service, backs up existing binaries, verifies and stages the new broker and
   runner, updates `setup.json` hashes, adds newly required environment variable
@@ -123,9 +124,9 @@ the binaries to a trusted directory outside all workspaces first.
 - **Reinstall**: Stops the service, waits up to 30 seconds for runners to exit,
   refuses if `recovery.json` still has open sessions, saves a timestamped
   backup (`policies.json.<UTC>.bak`), carries over valid administrator policy
-  customizations rebased to the new workspace, revokes grants on the old
-  published workspace if changed, rotates the account password safely, and
-  restarts the service.
+  customizations, rebases them when an explicit workspace changes, revokes grants
+  on the old published workspace if changed, rotates the account password safely,
+  and restarts the service.
 - **Uninstall**: Stops and deletes the service, revokes workspace grants on the
   published workspace and all workspaces in `workspaces.json`, revokes verified
   tool-root grants from `--tool-roots-record`, deletes all broker-owned
