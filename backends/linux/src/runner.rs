@@ -1154,20 +1154,122 @@ fn set_attributes_fd(fd: &OwnedFd, recursive: bool, attributes: u64) -> Result<(
     Ok(())
 }
 
-/// Creates a missing mount point inside a hidden folder's tmpfs.
+/// Creates a missing mount point inside a hidden folder's tmpfs or private
+/// `/tmp` without following symlinks under `/newroot`.
 fn ensure_mount_point(target: &Path, is_dir: bool) -> Result<(), String> {
-    if std::fs::symlink_metadata(target).is_ok() {
-        return Ok(());
+    let relative = target
+        .strip_prefix(NEW_ROOT)
+        .map_err(|_| format!("mount point {} escapes {NEW_ROOT}", display(target)))?;
+    ensure_mount_point_at(Path::new(NEW_ROOT), relative, is_dir)
+        .map_err(|error| format!("cannot create mount point {}: {error}", display(target)))
+}
+
+fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Result<()> {
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(name) => components.push(name),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mount point path must be relative with normal components",
+                ));
+            }
+        }
     }
-    let parent = target.parent().ok_or("mount point has no parent")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create mount point {}: {error}", display(target)))?;
-    let result = if is_dir {
-        std::fs::create_dir(target)
-    } else {
-        std::fs::write(target, b"")
+    let Some((last, parents)) = components.split_last() else {
+        return Ok(());
     };
-    result.map_err(|error| format!("cannot create mount point {}: {error}", display(target)))
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let fd = cvt(unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })?;
+    // SAFETY: `open` returned a fresh descriptor owned exclusively by this frame.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    for name in parents {
+        let name_c = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let next = match cvt(unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) }) {
+            Ok(fd) => fd,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                if let Err(mkdir_error) =
+                    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), name_c.as_ptr(), 0o755) })
+                    && mkdir_error.raw_os_error() != Some(libc::EEXIST)
+                {
+                    return Err(mkdir_error);
+                }
+                cvt(unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) })?
+            }
+            Err(error) => return Err(error),
+        };
+        // SAFETY: `openat` returned a fresh directory descriptor.
+        dir = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+
+    let last_c = CString::new(last.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
+    if is_dir {
+        match cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), last_c.as_ptr(), 0o755) }) {
+            Ok(_) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                cvt(unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        last_c.as_ptr(),
+                        &mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                })?;
+                if (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "existing mount point is not a directory",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        match cvt(unsafe { libc::openat(dir.as_raw_fd(), last_c.as_ptr(), flags, 0o600) }) {
+            Ok(fd) => {
+                // SAFETY: `openat` created a fresh descriptor owned here.
+                let _file = unsafe { OwnedFd::from_raw_fd(fd) };
+                Ok(())
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                cvt(unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        last_c.as_ptr(),
+                        &mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                })?;
+                if (stat.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "existing mount point is not a regular file",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn pivot_root(new_root: &str, put_old: &str) -> Result<(), String> {
@@ -1359,5 +1461,42 @@ mod tests {
         if in_userns {
             assert_eq!(field("CapBnd:"), "0000000000000000");
         }
+    }
+
+    #[test]
+    fn ensure_mount_point_refuses_symlinks_without_touching_target() {
+        let base = std::env::temp_dir().join(format!(
+            "vanora-runner-mp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("newroot");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("tmp/shared")).unwrap();
+
+        assert!(ensure_mount_point_at(&root, Path::new("tmp/shared/ro"), true).is_err());
+        assert!(!outside.join("ro").exists());
+        assert!(ensure_mount_point_at(&root, Path::new("tmp/shared/file"), false).is_err());
+        assert!(!outside.join("file").exists());
+
+        // Symlink as the final mountpoint component must also be rejected.
+        std::os::unix::fs::symlink(&outside, root.join("tmp/leaf_link")).unwrap();
+        assert!(ensure_mount_point_at(&root, Path::new("tmp/leaf_link"), true).is_err());
+        assert!(ensure_mount_point_at(&root, Path::new("tmp/leaf_link"), false).is_err());
+
+        // Real nested directories and files succeed and are idempotent.
+        ensure_mount_point_at(&root, Path::new("tmp/real/sub"), true).unwrap();
+        ensure_mount_point_at(&root, Path::new("tmp/real/sub"), true).unwrap();
+        assert!(root.join("tmp/real/sub").is_dir());
+        ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
+        ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
+        assert!(root.join("tmp/real/file").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

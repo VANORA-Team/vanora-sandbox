@@ -746,7 +746,12 @@ const REBASED_WORKSPACE_ENV_VARS: &[&str] = &[
 ];
 
 fn rebase_workspace_environment(values: &mut BTreeMap<String, String>, roots: &Roots) {
-    if roots.workspace == roots.workspace_lexical {
+    if roots.workspace == roots.workspace_lexical
+        && roots
+            .write
+            .iter()
+            .all(|(lexical, canonical)| lexical == canonical)
+    {
         return;
     }
     for name in REBASED_WORKSPACE_ENV_VARS {
@@ -2128,5 +2133,56 @@ mod tests {
             link_workspace.to_string_lossy(),
             "unrelated environment variables must not be rewritten"
         );
+    }
+
+    #[test]
+    fn rebase_workspace_environment_rewrites_symlinked_extra_write_root_when_workspace_is_canonical()
+     {
+        let temp = Temp(
+            std::env::temp_dir().join(format!("vanora-rebase-extra-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&temp.0).unwrap();
+        let root = fs::canonicalize(&temp.0).unwrap();
+        let workspace = root.join("workspace");
+        let real_extra = root.join("real-extra");
+        let link_extra = root.join("link-extra");
+        let home = root.join("home");
+        let state = root.join("state");
+        for dir in [&workspace, &real_extra, &home, &state] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&real_extra, &link_extra).unwrap();
+
+        let host = HostContext {
+            home,
+            runtime_dir: None,
+            state_dir: state,
+            protected_files: vec![],
+        };
+        let config = LinuxPolicyConfig {
+            write_roots: vec![link_extra.to_string_lossy().into_owned()],
+            ..LinuxPolicyConfig::default()
+        };
+        let policy = ResolvedPolicy::resolve(&config, &workspace, &host).unwrap();
+        let roots = Roots::resolve(&policy, &host).unwrap();
+        assert_eq!(roots.workspace, roots.workspace_lexical);
+
+        let mut env = BTreeMap::from([
+            (
+                "CARGO_TARGET_DIR".to_owned(),
+                link_extra.join("target").to_string_lossy().into_owned(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".to_owned(),
+                link_extra.to_string_lossy().into_owned(),
+            ),
+        ]);
+        rebase_workspace_environment(&mut env, &roots);
+
+        assert_eq!(
+            env["CARGO_TARGET_DIR"],
+            real_extra.join("target").to_string_lossy()
+        );
+        assert_eq!(env["GIT_CONFIG_VALUE_0"], real_extra.to_string_lossy());
     }
 }
