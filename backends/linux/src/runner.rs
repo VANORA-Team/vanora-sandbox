@@ -1186,7 +1186,7 @@ fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Resu
     let fd = cvt(unsafe {
         libc::open(
             root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     })?;
     // SAFETY: `open` returned a fresh descriptor owned exclusively by this frame.
@@ -1195,7 +1195,7 @@ fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Resu
     for name in parents {
         let name_c = CString::new(name.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         let next = match cvt(unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) }) {
             Ok(fd) => fd,
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
@@ -1215,27 +1215,46 @@ fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Resu
 
     let last_c = CString::new(last.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
+    let check_existing = |dir_fd: RawFd| -> io::Result<()> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        cvt(unsafe {
+            libc::fstatat(
+                dir_fd,
+                last_c.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        let file_type = stat.st_mode & libc::S_IFMT;
+        if is_dir {
+            if file_type == libc::S_IFDIR {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "existing mount point is not a directory",
+                ))
+            }
+        } else if !matches!(file_type, libc::S_IFDIR | libc::S_IFLNK) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "existing mount point is not a non-directory target",
+            ))
+        }
+    };
+    match check_existing(dir.as_raw_fd()) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+        Err(error) => return Err(error),
+    }
+
     if is_dir {
         match cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), last_c.as_ptr(), 0o755) }) {
             Ok(_) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-                cvt(unsafe {
-                    libc::fstatat(
-                        dir.as_raw_fd(),
-                        last_c.as_ptr(),
-                        &mut stat,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                })?;
-                if (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "existing mount point is not a directory",
-                    ))
-                }
+                check_existing(dir.as_raw_fd())
             }
             Err(error) => Err(error),
         }
@@ -1249,23 +1268,7 @@ fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Resu
                 Ok(())
             }
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-                cvt(unsafe {
-                    libc::fstatat(
-                        dir.as_raw_fd(),
-                        last_c.as_ptr(),
-                        &mut stat,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                })?;
-                if (stat.st_mode & libc::S_IFMT) == libc::S_IFREG {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "existing mount point is not a regular file",
-                    ))
-                }
+                check_existing(dir.as_raw_fd())
             }
             Err(error) => Err(error),
         }
@@ -1496,6 +1499,22 @@ mod tests {
         ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
         ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
         assert!(root.join("tmp/real/file").is_file());
+
+        // Traverse-only (0711) ancestor directories succeed via O_PATH, and existing
+        // non-regular mount targets (such as FIFOs) are accepted for non-dir binds.
+        use std::os::unix::fs::PermissionsExt;
+        let exec_only = root.join("tmp/exec_only");
+        std::fs::create_dir_all(exec_only.join("inner")).unwrap();
+        let fifo = exec_only.join("inner/pipe");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let dir_res = ensure_mount_point_at(&root, Path::new("tmp/exec_only/inner/sub"), true);
+        let fifo_res = ensure_mount_point_at(&root, Path::new("tmp/exec_only/inner/pipe"), false);
+        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir_res.unwrap();
+        fifo_res.unwrap();
+        assert!(exec_only.join("inner/sub").is_dir());
 
         let _ = std::fs::remove_dir_all(&base);
     }

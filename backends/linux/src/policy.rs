@@ -725,7 +725,9 @@ impl ResolvedPolicy {
     /// `/tmp` is all a command can write.
     pub fn read_only(&self) -> Result<Self, String> {
         let mut policy = self.policy.clone();
-        policy.write_roots.clear();
+        policy.read_roots.append(&mut policy.write_roots);
+        policy.read_roots.sort();
+        policy.read_roots.dedup();
         Self::seal(
             policy,
             self.hidden_roots.clone(),
@@ -1219,5 +1221,24 @@ mod tests {
         assert!(glob_match("/w/?.key", "/w/a.key"));
         assert!(!glob_match("/w/?.key", "/w/ab.key"));
         assert!(glob_match("*", ""));
+    }
+
+    #[test]
+    fn read_only_demotes_extra_write_roots_to_read_roots() {
+        let config = LinuxPolicyConfig {
+            write_roots: vec!["/home/user/shared-cache".into(), "/srv/extra".into()],
+            ..LinuxPolicyConfig::default()
+        };
+        let policy = ResolvedPolicy::resolve(&config, Path::new("/srv/p"), &host()).unwrap();
+        let ro = policy.read_only().unwrap();
+        assert!(ro.policy.write_roots.is_empty());
+        assert!(
+            ro.policy
+                .read_roots
+                .iter()
+                .any(|root| root == "/home/user/shared-cache")
+        );
+        assert!(ro.policy.read_roots.iter().any(|root| root == "/srv/extra"));
+        assert_eq!(ro.read_only().unwrap().hash, ro.hash);
     }
 }
