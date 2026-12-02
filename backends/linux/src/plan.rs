@@ -21,7 +21,7 @@ pub struct Roots {
     pub write: Vec<(PathBuf, PathBuf)>,
     /// The canonical workspace. A write root, except in a read-only session.
     pub workspace: PathBuf,
-    workspace_lexical: PathBuf,
+    pub(crate) workspace_lexical: PathBuf,
     host: HostContext,
 }
 
@@ -69,7 +69,14 @@ impl Roots {
             .chain(std::iter::once(&workspace))
             .filter(|(lexical, _)| path.starts_with(lexical))
             .max_by_key(|(lexical, _)| lexical.components().count())
-            .map(|(lexical, canonical)| canonical.join(path.strip_prefix(lexical).expect("prefix")))
+            .map(|(lexical, canonical)| {
+                let tail = path.strip_prefix(lexical).expect("prefix");
+                if tail.as_os_str().is_empty() {
+                    canonical.clone()
+                } else {
+                    canonical.join(tail)
+                }
+            })
             .unwrap_or_else(|| path.to_path_buf())
     }
 
@@ -318,6 +325,23 @@ pub fn plan_mounts(
         }
     }
     let is_hidden = |path: &Path| outer_hidden.iter().any(|root| path.starts_with(root));
+    // `/tmp` and `/var/tmp` are replaced with the session's private temp folder
+    // before the plan runs, so explicit read roots below them need a read-only
+    // bind just like paths beneath hidden folders.
+    let mut masked_tmp_roots: Vec<PathBuf> = Vec::new();
+    for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        masked_tmp_roots.push(tmp.to_path_buf());
+        if let Some(canonical) = canonical_existing(tmp)? {
+            masked_tmp_roots.push(canonical);
+        }
+    }
+    masked_tmp_roots.sort();
+    masked_tmp_roots.dedup();
+    let is_masked_by_tmp = |path: &Path| {
+        masked_tmp_roots
+            .iter()
+            .any(|root| path != root && path.starts_with(root))
+    };
 
     // Resolve the host's boundaries again at plan time: a configuration or
     // credential path can change even when a canonical bind source has not.
@@ -337,7 +361,7 @@ pub fn plan_mounts(
         if let Some(path) = canonical_existing(root)? {
             boundaries.check_resolved(root, &path, kind)?;
             let covered = binds.iter().any(|(root, _)| path.starts_with(root));
-            if is_hidden(&path) && !covered {
+            if (is_hidden(&path) || is_masked_by_tmp(&path)) && !covered {
                 binds.push((path, false));
             }
         }
@@ -1221,6 +1245,27 @@ mod tests {
             roots
                 .working_directory(&policy, &temp.0.join("home/u"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn read_roots_below_tmp_are_bound_read_only_over_private_tmp() {
+        let external_tmp =
+            Temp(PathBuf::from("/tmp").join(format!("vanora-plan-ro-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&external_tmp.0).unwrap();
+        let canonical_ro = fs::canonicalize(&external_tmp.0).unwrap();
+
+        let mut config = LinuxPolicyConfig::default();
+        config.read_roots = vec![canonical_ro.to_string_lossy().into_owned()];
+        let (_temp, policy, roots) = setup(config);
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
+        assert!(
+            plan.contains(&MountOp::Bind {
+                path: canonical_ro,
+                writable: false,
+            }),
+            "read root below /tmp must receive an explicit read-only bind: {plan:?}"
         );
     }
 }

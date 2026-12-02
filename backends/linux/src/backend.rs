@@ -694,6 +694,7 @@ fn prepare(
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    rebase_workspace_environment(&mut values, &roots);
     // The session's private folders, like the Windows broker's TEMP and
     // USERPROFILE. These win over anything the caller sent.
     for (name, value) in [
@@ -730,6 +731,57 @@ fn prepare(
         max_processes: session.policy.policy.process.max_processes,
     };
     Ok((spec, deny, roots))
+}
+
+const REBASED_WORKSPACE_ENV_VARS: &[&str] = &[
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "NPM_CONFIG_PREFIX",
+    "PIP_CACHE_DIR",
+    "PYTHONUSERBASE",
+];
+
+fn rebase_workspace_environment(values: &mut BTreeMap<String, String>, roots: &Roots) {
+    if roots.workspace == roots.workspace_lexical {
+        return;
+    }
+    for name in REBASED_WORKSPACE_ENV_VARS {
+        if let Some(value) = values.get_mut(*name) {
+            let path = Path::new(value.as_str());
+            let rebased = roots.rebase(path);
+            if rebased != path
+                && let Some(text) = rebased.to_str()
+            {
+                *value = text.to_owned();
+            }
+        }
+    }
+    for (name, value) in values.iter_mut() {
+        if !name.starts_with("GIT_CONFIG_VALUE_") {
+            continue;
+        }
+        if let Some(prefix) = value.strip_suffix("/*") {
+            let path = Path::new(prefix);
+            let rebased = roots.rebase(path);
+            if rebased != path
+                && let Some(text) = rebased.to_str()
+            {
+                *value = format!("{text}/*");
+            }
+        } else {
+            let path = Path::new(value.as_str());
+            let rebased = roots.rebase(path);
+            if rebased != path
+                && let Some(text) = rebased.to_str()
+            {
+                *value = text.to_owned();
+            }
+        }
+    }
 }
 
 // --- One running workload ------------------------------------------------
@@ -2003,5 +2055,78 @@ mod tests {
         assert_eq!(error.stage, ErrorStage::Configuration);
         assert!(error.message.contains("sandbox-writable root"));
         assert!(trusted_runner_path(&runner_alias, &read_only, &sessions, Some(&package)).is_err());
+    }
+
+    #[test]
+    fn rebase_workspace_environment_rewrites_symlinked_toolchain_and_git_paths() {
+        let temp =
+            Temp(std::env::temp_dir().join(format!("vanora-rebase-env-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&temp.0).unwrap();
+        let root = fs::canonicalize(&temp.0).unwrap();
+        let real_workspace = root.join("real-project");
+        let link_workspace = root.join("link-project");
+        let home = root.join("home");
+        let state = root.join("state");
+        for dir in [&real_workspace, &home, &state] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&real_workspace, &link_workspace).unwrap();
+
+        let host = HostContext {
+            home,
+            runtime_dir: None,
+            state_dir: state,
+            protected_files: vec![],
+        };
+        let policy =
+            ResolvedPolicy::resolve(&LinuxPolicyConfig::default(), &link_workspace, &host).unwrap();
+        let roots = Roots::resolve(&policy, &host).unwrap();
+
+        let mut env = BTreeMap::from([
+            (
+                "CARGO_HOME".to_owned(),
+                link_workspace.join(".cargo").to_string_lossy().into_owned(),
+            ),
+            (
+                "NPM_CONFIG_CACHE".to_owned(),
+                link_workspace
+                    .join(".npm-cache")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".to_owned(),
+                link_workspace.to_string_lossy().into_owned(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_1".to_owned(),
+                format!("{}/*", link_workspace.display()),
+            ),
+            (
+                "UNRELATED".to_owned(),
+                link_workspace.to_string_lossy().into_owned(),
+            ),
+        ]);
+
+        rebase_workspace_environment(&mut env, &roots);
+
+        assert_eq!(
+            env["CARGO_HOME"],
+            real_workspace.join(".cargo").to_string_lossy()
+        );
+        assert_eq!(
+            env["NPM_CONFIG_CACHE"],
+            real_workspace.join(".npm-cache").to_string_lossy()
+        );
+        assert_eq!(env["GIT_CONFIG_VALUE_0"], real_workspace.to_string_lossy());
+        assert_eq!(
+            env["GIT_CONFIG_VALUE_1"],
+            format!("{}/*", real_workspace.display())
+        );
+        assert_eq!(
+            env["UNRELATED"],
+            link_workspace.to_string_lossy(),
+            "unrelated environment variables must not be rewritten"
+        );
     }
 }
