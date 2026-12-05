@@ -2,6 +2,8 @@
 //! readers use bounded queues and terminal events follow process/output cleanup.
 
 #[cfg(windows)]
+pub(crate) use windows::LocalWorkload;
+#[cfg(windows)]
 pub use windows::{WorkloadLauncher, run};
 
 #[cfg(windows)]
@@ -246,39 +248,7 @@ mod windows {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if let Some(workload) = &mut active {
-                if workload.exit.is_none() {
-                    if let Some(code) = workload.process.try_wait()? {
-                        workload.exit = Some(code as i32);
-                        // A root exiting does not authorize detached descendants to outlive it.
-                        // Wait for them: the end event lets the broker check for new denyWrite
-                        // matches and start the next workload of the session, and neither may
-                        // race a descendant that is still writing.
-                        workload.process.terminate_tree_and_wait(10_000)?;
-                        workload.close_console(tx.clone());
-                        if workload.console_closed {
-                            workload.stop_input();
-                        }
-                    } else if workload.started.elapsed() >= workload.timeout {
-                        // The API names the timeout, so a client tells it
-                        // from a failure without knowing the policy's limit.
-                        workload.fail(SandboxError::new(
-                            ErrorStage::Terminate,
-                            crate::host_client::WORKLOAD_TIMEOUT_API,
-                            "workload exceeded its timeout",
-                        ))?;
-                    }
-                }
-                if workload.exit.is_some()
-                    && workload.streams == 0
-                    && workload.console_closed
-                    && workload.input_closed
-                {
-                    let message = match workload.error.take() {
-                        Some(error) => IpcMessage::Error(error),
-                        None => IpcMessage::Exit {
-                            code: workload.exit,
-                        },
-                    };
+                if let Some(message) = workload.finish_if_ready(tx)? {
                     // No worker from this workload can enqueue a later event now.
                     active = None;
                     send(client, &mut sequence, session_id, message)?;
@@ -350,7 +320,7 @@ mod windows {
                     .timeout_ms
                     .map_or(session_timeout_ms, |value| value.min(session_timeout_ms)),
             );
-            let mut process = launcher.spawn(&ProcessSpec {
+            let process = launcher.spawn(&ProcessSpec {
                 application_path: request.argv[0].clone(),
                 argv: request.argv,
                 current_directory: request.cwd,
@@ -360,6 +330,15 @@ mod windows {
                 app_container: None,
                 job_limits: JobLimits::default(),
             })?;
+            Self::from_process(process, timeout, request.tty, tx)
+        }
+
+        fn from_process(
+            mut process: SpawnedProcess,
+            timeout: Duration,
+            tty: bool,
+            tx: mpsc::SyncSender<Event>,
+        ) -> Result<Self, SandboxError> {
             let input = process
                 .take_stdin()
                 .ok_or_else(|| runtime_error(ErrorStage::StdioCreate, "stdin missing"))?;
@@ -418,8 +397,39 @@ mod windows {
                 error: None,
                 exit: None,
                 input_closed: false,
-                console_closed: !request.tty,
+                console_closed: !tty,
             })
+        }
+
+        fn finish_if_ready(
+            &mut self,
+            tx: &mpsc::SyncSender<Event>,
+        ) -> Result<Option<IpcMessage>, SandboxError> {
+            if self.exit.is_none() {
+                if let Some(code) = self.process.try_wait()? {
+                    self.exit = Some(code as i32);
+                    // Wait for descendants before releasing the workspace grants or reusing the session.
+                    self.process.terminate_tree_and_wait(10_000)?;
+                    self.close_console(tx.clone());
+                    if self.console_closed {
+                        self.stop_input();
+                    }
+                } else if self.started.elapsed() >= self.timeout {
+                    self.fail(SandboxError::new(
+                        ErrorStage::Terminate,
+                        crate::host_client::WORKLOAD_TIMEOUT_API,
+                        "workload exceeded its timeout",
+                    ))?;
+                }
+            }
+            Ok((self.exit.is_some()
+                && self.streams == 0
+                && self.console_closed
+                && self.input_closed)
+                .then(|| match self.error.take() {
+                    Some(error) => IpcMessage::Error(error),
+                    None => IpcMessage::Exit { code: self.exit },
+                }))
         }
 
         fn control(&mut self, message: IpcMessage) -> Result<(), SandboxError> {
@@ -509,6 +519,107 @@ mod windows {
             if let Some(pty) = self.process.take_pseudoconsole() {
                 thread::spawn(move || drop(pty));
             }
+        }
+    }
+
+    /// The same workload I/O and job lifecycle without a broker or runner pipe.
+    pub(crate) struct LocalWorkload {
+        workload: Workload,
+        tx: mpsc::SyncSender<Event>,
+        rx: mpsc::Receiver<Event>,
+        started: bool,
+        id: Uuid,
+    }
+
+    impl LocalWorkload {
+        pub(crate) fn new(
+            process: SpawnedProcess,
+            tty: bool,
+            timeout: Duration,
+        ) -> Result<Self, SandboxError> {
+            let (tx, rx) = mpsc::sync_channel(16);
+            Ok(Self {
+                workload: Workload::from_process(process, timeout, tty, tx.clone())?,
+                tx,
+                rx,
+                started: false,
+                id: Uuid::new_v4(),
+            })
+        }
+
+        pub(crate) fn id(&self) -> Uuid {
+            self.id
+        }
+
+        pub(crate) fn control(&mut self, message: IpcMessage) -> Result<(), SandboxError> {
+            self.workload.control(message)
+        }
+
+        pub(crate) fn stop(&mut self) -> Result<(), SandboxError> {
+            self.workload.stop_input();
+            self.workload.process.terminate_tree_and_wait(10_000)
+        }
+
+        pub(crate) fn next_event(
+            &mut self,
+        ) -> Result<agent_sandbox_core::SandboxEvent, SandboxError> {
+            use agent_sandbox_core::{BackendKind, ErrorStage as HostStage, SandboxEvent};
+
+            let workload_id = self.id;
+            let workload = &mut self.workload;
+            if !self.started {
+                self.started = true;
+                return Ok(SandboxEvent::Started {
+                    workload_id,
+                    process_id: workload.process.process_id(),
+                });
+            }
+            match self.rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Event::Output { stdout, bytes }) if workload.error.is_none() => {
+                    const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+                    workload.output_bytes =
+                        workload.output_bytes.saturating_add(bytes.len() as u64);
+                    if workload.output_bytes <= MAX_OUTPUT {
+                        return Ok(if stdout {
+                            SandboxEvent::Stdout { workload_id, bytes }
+                        } else {
+                            SandboxEvent::Stderr { workload_id, bytes }
+                        });
+                    }
+                    workload.fail(runtime_error(
+                        ErrorStage::StdioCreate,
+                        "workload exceeded the output limit",
+                    ))?;
+                }
+                Ok(Event::StreamClosed) => workload.streams -= 1,
+                Ok(Event::InputClosed) => workload.input_closed = true,
+                Ok(Event::ConsoleClosed) => {
+                    workload.console_closed = true;
+                    workload.stop_input();
+                }
+                Ok(Event::IoError(error)) => workload.fail(error)?,
+                _ => {}
+            }
+            Ok(match workload.finish_if_ready(&self.tx)? {
+                Some(IpcMessage::Exit { code }) => SandboxEvent::Exited {
+                    workload_id,
+                    code: code.map(|code| code as u32),
+                },
+                Some(IpcMessage::Error(error)) => SandboxEvent::Failed {
+                    workload_id,
+                    error: agent_sandbox_core::SandboxError {
+                        stage: if error.api == crate::host_client::WORKLOAD_TIMEOUT_API {
+                            HostStage::Timeout
+                        } else {
+                            HostStage::Workload
+                        },
+                        message: error.to_string(),
+                        backend: Some(BackendKind::Windows),
+                        retryable: false,
+                    },
+                },
+                _ => SandboxEvent::NoEvent,
+            })
         }
     }
 

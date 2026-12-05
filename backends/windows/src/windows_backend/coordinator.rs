@@ -3273,7 +3273,7 @@ fn session_app_data(home: &Path) -> [PathBuf; 2] {
 /// Creates the folders [`session_home`] names. The broker runs as
 /// LocalSystem and `create_dir_all` follows junctions, so call it only while
 /// no workload of the session has run: the sandbox can write its temp.
-fn create_session_home(temp: &Path) -> Result<(), SandboxError> {
+pub(super) fn create_session_home(temp: &Path) -> Result<(), SandboxError> {
     for folder in session_app_data(&session_home_path(temp)) {
         std::fs::create_dir_all(&folder).map_err(|error| {
             backend_error(
@@ -3288,7 +3288,7 @@ fn create_session_home(temp: &Path) -> Result<(), SandboxError> {
 /// The profile variables of a session's workloads. A spawn only names the
 /// folders [`create_session_home`] made at session setup; a workload that
 /// removed them sees them missing.
-fn session_home(temp: &Path) -> [(&'static str, String); 4] {
+pub(super) fn session_home(temp: &Path) -> [(&'static str, String); 4] {
     let home = session_home_path(temp);
     let [roaming, local] = session_app_data(&home);
     let text = |path: &Path| path.to_string_lossy().into_owned();

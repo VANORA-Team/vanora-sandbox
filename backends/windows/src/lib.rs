@@ -59,3 +59,5 @@ pub use frontend_adapter::{
 };
 #[cfg(windows)]
 pub use host_client::WindowsHostTransport;
+#[cfg(windows)]
+pub use windows_backend::WindowsUserSandbox;

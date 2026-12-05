@@ -18,7 +18,7 @@
 //!
 //! | Target  | Backend                 | How a sandbox opens                                         |
 //! | ------- | ----------------------- | ----------------------------------------------------------- |
-//! | Windows | `windows-agent-sandbox` | connects to the installed broker service and opens the folder as a workspace |
+//! | Windows | `windows-agent-sandbox` | opens the workspace through a user AppContainer or an installed broker |
 //! | Linux   | `linux-agent-sandbox`   | starts the in-process engine for the folder (unprivileged namespaces) |
 //! | macOS   | `macos-agent-sandbox`   | fails: no backend yet                                       |
 //!
@@ -117,12 +117,16 @@ pub struct SandboxConfig {
     workspace: PathBuf,
     profile: String,
     read_only: bool,
-    broker: Broker,
+    windows_backend: WindowsBackend,
     runner: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Broker {
+enum WindowsBackend {
+    UserAppContainer {
+        tool_roots: Vec<PathBuf>,
+        bash: Option<PathBuf>,
+    },
     Service {
         pipe_name: String,
     },
@@ -140,7 +144,7 @@ impl SandboxConfig {
             workspace: workspace.into(),
             profile: "workspace".into(),
             read_only: false,
-            broker: Broker::Service {
+            windows_backend: WindowsBackend::Service {
                 pipe_name: DEFAULT_BROKER_PIPE.into(),
             },
             runner: None,
@@ -163,9 +167,20 @@ impl SandboxConfig {
     /// Windows: the pipe of the installed broker service, instead of the
     /// default installation's. Other platforms ignore it.
     pub fn broker_pipe(mut self, pipe_name: impl Into<String>) -> Self {
-        self.broker = Broker::Service {
+        self.windows_backend = WindowsBackend::Service {
             pipe_name: pipe_name.into(),
         };
+        self
+    }
+
+    /// Windows: use the current user's AppContainer runtime without a broker.
+    /// Tool roots and the Bash executable are selected by the host.
+    pub fn windows_user_app_container(
+        mut self,
+        tool_roots: Vec<PathBuf>,
+        bash: Option<PathBuf>,
+    ) -> Self {
+        self.windows_backend = WindowsBackend::UserAppContainer { tool_roots, bash };
         self
     }
 
@@ -177,7 +192,7 @@ impl SandboxConfig {
         broker: impl Into<PathBuf>,
         trusted_config: impl Into<PathBuf>,
     ) -> Self {
-        self.broker = Broker::Sidecar {
+        self.windows_backend = WindowsBackend::Sidecar {
             broker: broker.into(),
             trusted_config: trusted_config.into(),
         };
@@ -588,7 +603,19 @@ impl Sandbox {
 
 #[cfg(windows)]
 fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
-    let Broker::Service { pipe_name } = &config.broker else {
+    if let WindowsBackend::UserAppContainer { tool_roots, bash } = &config.windows_backend {
+        platform::WindowsUserSandbox::open(
+            &config.workspace,
+            tool_roots,
+            bash.as_deref(),
+            config.read_only,
+        )?
+        .probe()?;
+        return Ok(SandboxProbe {
+            read_only_supported: true,
+        });
+    }
+    let WindowsBackend::Service { pipe_name } = &config.windows_backend else {
         return Err(HostError::new(
             HostErrorStage::BrokerUnavailable,
             "cannot probe a sandbox broker sidecar without starting it",
@@ -604,9 +631,21 @@ fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
 fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
     use agent_sandbox_core::SandboxHostConfig;
     use platform::WindowsHostTransport;
-    let transport = match &config.broker {
-        Broker::Service { pipe_name } => WindowsHostTransport::connect_service(pipe_name)?,
-        Broker::Sidecar {
+    let transport = match &config.windows_backend {
+        WindowsBackend::UserAppContainer { tool_roots, bash } => {
+            let host_config =
+                SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
+            let transport = platform::WindowsUserSandbox::open(
+                &config.workspace,
+                tool_roots,
+                bash.as_deref(),
+                config.read_only,
+            )?;
+            let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
+            return Ok((host, config.workspace.clone()));
+        }
+        WindowsBackend::Service { pipe_name } => WindowsHostTransport::connect_service(pipe_name)?,
+        WindowsBackend::Sidecar {
             broker,
             trusted_config,
         } => WindowsHostTransport::connect_sidecar(broker, trusted_config, None)?,
@@ -619,9 +658,14 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
     // The broker returns the workspace that contains the folder, or opens the
     // folder as a new one, and names the policy to run under.
     let opened = transport.open_workspace(&config.profile, folder, folder)?;
-    let host_config = match &config.broker {
-        Broker::Service { pipe_name } => SandboxHostConfig::service(opened.id, pipe_name.clone()),
-        Broker::Sidecar {
+    let host_config = match &config.windows_backend {
+        WindowsBackend::UserAppContainer { .. } => {
+            unreachable!("in-process transport returned above")
+        }
+        WindowsBackend::Service { pipe_name } => {
+            SandboxHostConfig::service(opened.id, pipe_name.clone())
+        }
+        WindowsBackend::Sidecar {
             broker,
             trusted_config,
         } => SandboxHostConfig::sidecar(opened.id, broker, trusted_config),

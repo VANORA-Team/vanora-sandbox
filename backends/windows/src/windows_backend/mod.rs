@@ -28,6 +28,7 @@ mod service_application;
 mod token;
 mod trusted_file;
 mod ui_language;
+mod user_sandbox;
 mod wfp;
 mod workspace_access;
 
@@ -65,6 +66,7 @@ pub use secret::{SecretBytes, protect_machine, unprotect_machine};
 pub use service_application::ProvisionedServiceApplication;
 pub use token::{AppContainerToken, RestrictedToken, RestrictedTokenSpec};
 pub(crate) use trusted_file::{canonical_directory, open_trusted_file, read_trusted_file};
+pub use user_sandbox::WindowsUserSandbox;
 pub use wfp::{WfpBackend, WfpLayerFacts};
 pub(crate) use workspace_access::check_workspace_request;
 

@@ -10,14 +10,15 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
-    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE, SET_ACCESS,
-    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+    GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+    SET_ACCESS, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::GetSecurityDescriptorLength;
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAce, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+    DACL_SECURITY_INFORMATION, DeleteAce, EqualSid, GetAce, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
     InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
@@ -29,11 +30,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
-    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FILE_WRITE_EA, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES,
-    OPEN_EXISTING, OpenFileById, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, OpenFileById, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 
 use crate::error::{ErrorStage, ResourceDiagnostic, SandboxError};
@@ -792,6 +793,176 @@ struct BoundObject {
     attributes: u32,
     links: u32,
     pinned: bool,
+}
+
+/// Temporary ACEs for one AppContainer. Remove only that package's explicit
+/// entries on the pinned object, so another session's grants survive cleanup.
+pub(super) struct PackageGrant {
+    object: BoundObject,
+    package: String,
+    propagate: bool,
+}
+
+impl PackageGrant {
+    pub(super) fn read(path: &str, package: &str) -> Result<Self, SandboxError> {
+        Self::apply(
+            path,
+            package,
+            &[(READ_ROOT_PERMISSIONS, GRANT_ACCESS)],
+            false,
+        )
+    }
+
+    pub(super) fn read_only_workspace(path: &str, package: &str) -> Result<Self, SandboxError> {
+        Self::apply(
+            path,
+            package,
+            &[
+                (DENY_WRITE_PERMISSIONS, DENY_ACCESS),
+                (READ_ROOT_PERMISSIONS, GRANT_ACCESS),
+            ],
+            false,
+        )
+    }
+
+    pub(super) fn workspace(path: &str, package: &str) -> Result<Self, SandboxError> {
+        let [root, child] = workspace_grant_aces();
+        Self::apply_aces(
+            path,
+            package,
+            true,
+            false,
+            &[
+                (root.mask, root.flags, GRANT_ACCESS),
+                (child.mask, child.flags, GRANT_ACCESS),
+            ],
+        )
+    }
+
+    pub(super) fn deny_write(path: &str, package: &str) -> Result<Self, SandboxError> {
+        Self::apply(
+            path,
+            package,
+            &[(DENY_WRITE_PERMISSIONS, DENY_ACCESS)],
+            true,
+        )
+    }
+
+    fn apply(
+        path: &str,
+        package: &str,
+        entries: &[(u32, ACCESS_MODE)],
+        pin_file: bool,
+    ) -> Result<Self, SandboxError> {
+        let attributes = unsafe { GetFileAttributesW(wide(path).as_ptr()) };
+        if attributes == INVALID_FILE_ATTRIBUTES {
+            return Err(win32_error(ErrorStage::Acl, "GetFileAttributesW"));
+        }
+        let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let entries = entries
+            .iter()
+            .map(|&(mask, mode)| {
+                let flags = if folder {
+                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+                } else {
+                    0
+                };
+                (mask, flags, mode)
+            })
+            .collect::<Vec<_>>();
+        Self::apply_aces(path, package, folder, pin_file && !folder, &entries)
+    }
+
+    fn apply_aces(
+        path: &str,
+        package: &str,
+        propagate: bool,
+        pin_file: bool,
+        entries: &[(u32, u32, ACCESS_MODE)],
+    ) -> Result<Self, SandboxError> {
+        let path = normalize_windows_path(path)?;
+        if is_volume_or_share_root(&path) {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "PackageGrant",
+                "AppContainer grants require a folder below the volume root",
+            ));
+        }
+        validate_path_components(&path)?;
+        let access = READ_CONTROL | WRITE_DAC | if pin_file { FILE_READ_DATA } else { 0 };
+        let object = BoundObject::open(&path, access, propagate)?;
+        object.refuse_hard_links()?;
+        if object.is_directory() != propagate {
+            return Err(SandboxError::new(
+                ErrorStage::Acl,
+                "PackageGrant",
+                "ACL target changed type",
+            ));
+        }
+        let sid = parse_sid(package)?;
+        let entries = entries
+            .iter()
+            .map(|&(mask, flags, mode)| EXPLICIT_ACCESS_W {
+                grfAccessPermissions: mask,
+                grfAccessMode: mode,
+                grfInheritance: flags,
+                Trustee: trustee(sid.as_ptr()),
+            })
+            .collect::<Vec<_>>();
+        if propagate {
+            object.update_dacl(&[&entries])?;
+        } else {
+            object.add_entries_without_propagation(&entries)?;
+        }
+        Ok(Self {
+            object,
+            package: package.into(),
+            propagate,
+        })
+    }
+
+    pub(super) fn release(&self) -> Result<(), SandboxError> {
+        let sid = parse_sid(&self.package)?;
+        let before = self.object.security(DACL_SECURITY_INFORMATION)?;
+        if before.dacl.is_null() {
+            return Ok(());
+        }
+        // REVOKE_ACCESS only guarantees removal of allow ACEs. Remove both
+        // kinds explicitly, while preserving the current descriptor's order.
+        let size = usize::from(unsafe { (*before.dacl).AclSize });
+        let mut copy = vec![0u32; size.div_ceil(size_of::<u32>())];
+        let acl = copy.as_mut_ptr().cast::<ACL>();
+        unsafe { std::ptr::copy_nonoverlapping(before.dacl.cast::<u8>(), acl.cast(), size) };
+        let mut changed = false;
+        for index in (0..u32::from(unsafe { (*acl).AceCount })).rev() {
+            let mut raw = null_mut();
+            if unsafe { GetAce(acl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(win32_error(ErrorStage::Acl, "GetAce"));
+            }
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            if !matches!(header.AceType, ACCESS_ALLOWED | ACCESS_DENIED)
+                || u32::from(header.AceFlags) & INHERITED_ACE != 0
+            {
+                continue;
+            }
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let trustee = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
+            if unsafe { EqualSid(trustee, sid.as_ptr()) } != 0 {
+                if unsafe { DeleteAce(acl, index) } == 0 {
+                    return Err(win32_error(ErrorStage::Acl, "DeleteAce"));
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        if self.propagate {
+            set_dacl_propagating(self.object.handle.raw(), acl)
+        } else {
+            set_dacl_only(self.object.handle.raw(), acl, before.control()?)
+        }
+    }
 }
 
 impl BoundObject {
