@@ -18,6 +18,8 @@ mod backend;
 #[cfg(target_os = "linux")]
 mod managed_proxy;
 #[cfg(target_os = "linux")]
+mod namespaces;
+#[cfg(target_os = "linux")]
 mod proxy_transport;
 #[cfg(target_os = "linux")]
 pub mod runner;
@@ -29,8 +31,9 @@ pub mod state;
 #[cfg(target_os = "linux")]
 pub use backend::{
     LinuxBackend, LinuxHostTransport, LinuxSandbox, LinuxSandboxConfig, linux_capabilities,
-    namespaces_available,
 };
+#[cfg(target_os = "linux")]
+pub use namespaces::namespaces_available;
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported {

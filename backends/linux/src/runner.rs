@@ -23,6 +23,7 @@
 //!
 //! Everything here is single-threaded, so code after `fork` may allocate.
 
+use crate::namespaces::unshare_error;
 use crate::proxy_transport::{receive_packet, send_packet};
 use crate::spec::{
     MAX_SPEC_BYTES, MountOp, ProxyAck, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage,
@@ -240,16 +241,14 @@ fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWUTS
         | libc::CLONE_NEWCGROUP;
-    if spec.network != RunnerNetwork::Unrestricted {
+    let namespaces = if spec.network != RunnerNetwork::Unrestricted {
         flags |= libc::CLONE_NEWNET;
-    }
-    cvt(unsafe { libc::unshare(flags) }).map_err(|error| {
-        format!(
-            "cannot create namespaces: {error}. Unprivileged user namespaces must be enabled \
-             (kernel.unprivileged_userns_clone=1; on Ubuntu 24.04+ \
-             kernel.apparmor_restrict_unprivileged_userns=0 or an AppArmor profile for the runner)"
-        )
-    })?;
+        "user, mount, PID, IPC, UTS, cgroup, network"
+    } else {
+        "user, mount, PID, IPC, UTS, cgroup"
+    };
+    cvt(unsafe { libc::unshare(flags) })
+        .map_err(|error| unshare_error("sandbox runner", namespaces, error))?;
     write_file("/proc/self/setgroups", b"deny")?;
     write_file("/proc/self/uid_map", format!("{uid} {uid} 1\n").as_bytes())?;
     write_file("/proc/self/gid_map", format!("{gid} {gid} 1\n").as_bytes())?;

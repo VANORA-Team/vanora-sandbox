@@ -10,6 +10,7 @@
 //! mode and a private `/tmp` with `$HOME` inside it.
 
 use crate::managed_proxy::{ProxyPolicy, serve};
+use crate::namespaces::namespaces_available;
 use crate::plan::{DenyScan, Roots, plan_mounts};
 use crate::policy::{DEFAULT_PATH, HostContext, LinuxPolicyConfig, PROFILE, ResolvedPolicy};
 use crate::proxy_transport::{receive_packet, send_packet, take_listener};
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long one `poll_event` waits for something to happen.
@@ -1423,51 +1424,6 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
 }
 
 // --- Capabilities ----------------------------------------------------------
-
-/// Whether this process may create the namespaces a sandbox needs. Probed
-/// once, in a forked child that only calls `unshare`.
-pub fn namespaces_available() -> Result<(), String> {
-    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
-    PROBE
-        .get_or_init(|| {
-            let pid = unsafe { libc::fork() };
-            if pid < 0 {
-                return Err(format!("cannot fork: {}", std::io::Error::last_os_error()));
-            }
-            if pid == 0 {
-                let flags = libc::CLONE_NEWUSER
-                    | libc::CLONE_NEWNS
-                    | libc::CLONE_NEWPID
-                    | libc::CLONE_NEWNET;
-                let code = if unsafe { libc::unshare(flags) } == 0 {
-                    0
-                } else {
-                    1
-                };
-                unsafe { libc::_exit(code) };
-            }
-            let mut status = 0;
-            loop {
-                if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-                    break;
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(format!("cannot reap the namespace probe: {error}"));
-                }
-            }
-            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-                Ok(())
-            } else {
-                Err("unprivileged user namespaces are not available: enable \
-                     kernel.unprivileged_userns_clone, or on Ubuntu 24.04+ set \
-                     kernel.apparmor_restrict_unprivileged_userns=0 or add an AppArmor \
-                     profile that allows userns for linux-sandbox-runner"
-                    .into())
-            }
-        })
-        .clone()
-}
 
 pub fn linux_capabilities() -> BackendCapabilities {
     if let Err(reason) = namespaces_available() {
