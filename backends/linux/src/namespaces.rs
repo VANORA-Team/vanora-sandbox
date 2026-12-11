@@ -124,8 +124,3 @@ pub(crate) fn unshare_error(context: &str, namespaces: &str, error: io::Error) -
     };
     format!("{process}: unshare({namespaces}) failed with {name}: {error}. {hint}")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}
