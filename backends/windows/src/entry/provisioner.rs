@@ -4009,5 +4009,4 @@ mod tests {
         assert!(!root.join(r"temp\session\escape").exists());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
-
 }

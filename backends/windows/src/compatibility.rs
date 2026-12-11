@@ -245,5 +245,4 @@ fn matrix_error(message: impl Into<String>) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }

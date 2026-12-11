@@ -477,5 +477,4 @@ mod tests {
         policy.deny_write = vec![r"C:\Repo".into()];
         assert!(policy.resolve().is_err());
     }
-
 }

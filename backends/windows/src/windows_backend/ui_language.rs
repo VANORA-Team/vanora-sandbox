@@ -172,9 +172,13 @@ mod tests {
 
     #[test]
     fn language_lists_round_trip_and_only_tags_pass() {
-        let languages = vec!["en-US".to_owned(), "zh-Hans-CN".to_owned()];
-        assert_eq!(parse_multi_string(&multi_string(&languages)), languages);
-        assert!(valid_languages(&languages));
+        for languages in [
+            vec!["en-US".to_owned(), "zh-Hans-CN".to_owned()],
+            vec!["en".to_owned()],
+            vec!["zh-Hans-CN".to_owned(), "de-DE-1996".to_owned()],
+        ] {
+            assert!(valid_languages(&languages), "{languages:?}");
+        }
         for bad in [
             vec![],
             vec!["".to_owned()],
@@ -188,5 +192,4 @@ mod tests {
             assert!(!valid_languages(&bad), "{bad:?}");
         }
     }
-
 }

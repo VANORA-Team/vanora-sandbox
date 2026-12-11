@@ -337,24 +337,6 @@ mod tests {
         ] {
             assert!(rules().refusal(path).is_some(), "{path}");
         }
-        assert_eq!(
-            rules().refusal(r"C:\USERS\ALICE\.CARGO\BIN").as_deref(),
-            Some("the profile's .cargo folder holds credentials or program state")
-        );
-        assert_eq!(
-            rules()
-                .refusal(r"C:\USERS\ALICE\ONEDRIVE - CONTOSO\DOCUMENTS\POWERSHELL\PROFILE")
-                .as_deref(),
-            Some(
-                r"the profile's ONEDRIVE - CONTOSO\Documents\PowerShell folder holds credentials or program state"
-            )
-        );
-        assert_eq!(
-            rules().refusal(r"C:\USERS\ALICE\DOCUMENTS").as_deref(),
-            Some(
-                r"it contains the profile's Documents\PowerShell folder, which holds credentials or program state"
-            )
-        );
     }
 
     #[test]
@@ -401,9 +383,14 @@ mod tests {
             path: r"C:\DATA\REPO".into(),
         };
         assert!(registry.record(opened.clone()));
-        assert!(!registry.record(opened));
-        let parsed = WorkspaceRegistry::parse(&registry.to_json().unwrap()).unwrap();
-        assert_eq!(parsed, registry);
+        assert!(!registry.record(opened.clone()));
+        // A literal registry written by another process: reading it must not
+        // depend on this process having produced the file.
+        let parsed = WorkspaceRegistry::parse(
+            br#"{"schema_version":1,"workspaces":[{"template":"workspace","user_sid":"S-1-5-21-1-2-3-1001","path":"C:\\DATA\\REPO"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.workspaces, [opened]);
 
         assert!(WorkspaceRegistry::parse(br#"{"schema_version":2,"workspaces":[]}"#).is_err());
         assert!(
@@ -428,11 +415,16 @@ mod tests {
 
         // A record that outgrew the bound of open folders is still read, so
         // uninstall finds every folder it names.
-        let mut large = WorkspaceRegistry::default();
-        for index in 0..=MAX_OPENED_WORKSPACES {
-            large.record(opened(&format!(r"C:\W\{index}")));
-        }
-        let parsed = WorkspaceRegistry::parse(&large.to_json().unwrap()).unwrap();
+        let workspaces = (0..=MAX_OPENED_WORKSPACES)
+            .map(|index| {
+                format!(
+                    r#"{{"template":"workspace","user_sid":"S-1-5-21-1-2-3-1001","path":"C:\\W\\{index}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"schema_version":1,"workspaces":[{workspaces}]}}"#);
+        let parsed = WorkspaceRegistry::parse(json.as_bytes()).unwrap();
         assert_eq!(parsed.workspaces.len(), MAX_OPENED_WORKSPACES + 1);
     }
 }

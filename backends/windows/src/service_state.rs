@@ -253,5 +253,4 @@ fn state_io(api: &'static str, error: io::Error) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }

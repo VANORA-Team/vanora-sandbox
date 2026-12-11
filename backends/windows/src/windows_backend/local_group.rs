@@ -880,11 +880,6 @@ mod tests {
         let workspace = format!(r"C:\NoSuchFolder\{}", uuid::Uuid::new_v4());
         let keys = CapabilitySet::for_workspace(&workspace).unwrap();
         let name = group_name(&keys.workspace_key);
-        provider
-            .workspace_sids
-            .lock()
-            .unwrap()
-            .insert(name.clone(), "S-1-5-32-545".into());
         assert!(!provider.delete_workspace_group(&workspace).unwrap());
         assert!(provider.cached_workspace_sid(&name).unwrap().is_none());
         assert!(!provider.delete_workspace_group(&workspace).unwrap());

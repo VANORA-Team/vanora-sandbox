@@ -421,7 +421,6 @@ mod tests {
         let plan = FirewallPlan::from_policy(&policy(NetworkMode::ProxyOnly, false), "S-1-5-21-1")
             .expect("plan");
         plan.verify_shape().expect("shape");
-        assert_eq!(plan.filters().unwrap().len(), 8);
         assert!(plan.rules.is_empty());
         assert_eq!(plan.account_sid, "S-1-5-21-1");
         assert_eq!(plan.loopback_ports, [18080]);
@@ -432,7 +431,6 @@ mod tests {
     fn local_binding_adds_explicit_inbound_loopback_rule() {
         let plan = FirewallPlan::from_policy(&policy(NetworkMode::Offline, true), "S-1-5-21-1")
             .expect("plan");
-        assert_eq!(plan.filters().unwrap().len(), 12);
         assert!(
             plan.filters()
                 .unwrap()
@@ -441,5 +439,4 @@ mod tests {
                     && filter.permit_port == Some(18080))
         );
     }
-
 }

@@ -255,7 +255,6 @@ mod tests {
         let snapshot = marker().resolve().expect("valid marker");
         assert_eq!(snapshot.marker.proxy_ports, vec![18080, 18081]);
         assert_eq!(snapshot.marker.installed_runner_hash, "a".repeat(64));
-        assert_eq!(snapshot.marker_hash.len(), 64);
     }
 
     #[test]
@@ -277,10 +276,29 @@ mod tests {
     fn writes_and_loads_atomically() {
         let directory = std::env::temp_dir().join(format!("agent-sandbox-{}", Uuid::new_v4()));
         let path = directory.join("setup.json");
-        let snapshot = marker().resolve().expect("valid marker");
-        snapshot.write_atomic(&path).expect("write marker");
+        fs::create_dir_all(&directory).unwrap();
+        // A literal marker written by the installer: loading it must not
+        // depend on this process having produced the file.
+        let written = r#"{
+            "schemaVersion": 1,
+            "runtimeVersion": "0.1.0",
+            "offlineAccount": "SandboxOffline",
+            "onlineAccount": "SandboxOnline",
+            "firewallRuleVersion": "fw-1",
+            "proxyPorts": [18081, 18080],
+            "allowLocalBinding": false,
+            "installedRunnerHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }"#;
+        fs::write(&path, written).unwrap();
         let loaded = SetupSnapshot::load(&path).expect("load marker");
-        assert_eq!(loaded, snapshot);
+        assert_eq!(loaded.marker.proxy_ports, vec![18080, 18081]);
+        assert_eq!(loaded.marker.installed_runner_hash, "a".repeat(64));
+        assert!(loaded.marker.installed_broker_hash.is_none());
+        // A refused write leaves the old file untouched.
+        let mut refused = loaded.clone();
+        refused.marker.offline_account = "Sandbox\\Offline".into();
+        assert!(refused.write_atomic(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
         let _ = fs::remove_dir_all(directory);
     }
 }

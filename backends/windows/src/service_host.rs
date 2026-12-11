@@ -1262,7 +1262,6 @@ mod tests {
             Err(service_error("profile guardian lost").with_win32_error(6))
         }
     }
-
 }
 
 #[cfg(test)]

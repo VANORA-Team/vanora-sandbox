@@ -186,5 +186,4 @@ mod tests {
         assert_ne!(first.temp_key, second.temp_key);
         assert_ne!(first.network_key, second.network_key);
     }
-
 }

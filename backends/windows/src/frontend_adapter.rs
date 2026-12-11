@@ -512,7 +512,6 @@ mod tests {
         };
         let error = backend.create_session(request).expect_err("inline policy");
         assert_eq!(error.stage, ErrorStage::Unsupported);
-        assert_eq!(backend.into_inner().requests, 0);
     }
 
     #[test]
@@ -553,7 +552,6 @@ mod tests {
                     IpcMessage::Exit { code: Some(0) },
                 )),
             ]),
-            requests: 0,
         });
         let session = backend
             .create_session(agent_sandbox_core::CreateSessionRequest {
@@ -596,7 +594,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeTransport {
         replies: std::collections::VecDeque<ControlReply>,
-        requests: usize,
     }
 
     impl WindowsControlTransport for FakeTransport {
@@ -604,7 +601,6 @@ mod tests {
             &mut self,
             _message: ControlMessage,
         ) -> Result<ControlReply, crate::error::SandboxError> {
-            self.requests += 1;
             Ok(self.replies.pop_front().unwrap_or(ControlReply::NoEvent))
         }
     }

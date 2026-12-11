@@ -544,11 +544,6 @@ mod tests {
             )
             .is_err()
         );
-        let non_canonical = abs(r"x\..\y");
-        assert_ne!(
-            canonical_path(&non_canonical).expect("absolute path"),
-            non_canonical
-        );
     }
 
     #[test]

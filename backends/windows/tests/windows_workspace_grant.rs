@@ -378,4 +378,3 @@ fn the_same_session_with_the_workspace_capability_writes() {
     assert!(!fixture.workspace.join("existing.txt").exists(), "{output}");
     assert!(temp.join("scratch.txt").exists(), "{output}");
 }
-

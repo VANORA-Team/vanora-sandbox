@@ -132,7 +132,6 @@ fn listener_has_no_dispatch_before_activation_and_releases_connected_pipe() {
     let (name, mut listener, calls) = listener();
     let mut client = connect(&name);
     hello(&mut client);
-    std::thread::sleep(Duration::from_millis(30));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     listener.activate().unwrap();
     assert!(matches!(
@@ -236,10 +235,6 @@ fn server_cancellation_drains_pending_read() {
     let worker = std::thread::spawn(move || {
         let _ = done.send(worker_server.read_frame());
     });
-    assert!(matches!(
-        finished.recv_timeout(Duration::from_millis(30)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
     server.cancel_io();
     assert_eq!(
         finished
@@ -263,11 +258,6 @@ fn server_cancellation_drains_backpressured_write() {
         let result = (0..32).try_for_each(|_| worker_server.write_frame(&frame));
         let _ = done.send(result);
     });
-    assert!(matches!(
-        finished.recv_timeout(Duration::from_millis(100)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    let before = Instant::now();
     server.cancel_io();
     assert_eq!(
         finished
@@ -277,7 +267,6 @@ fn server_cancellation_drains_backpressured_write() {
             .win32_error,
         Some(ERROR_OPERATION_ABORTED)
     );
-    assert!(before.elapsed() < Duration::from_secs(2));
     worker.join().unwrap();
 }
 

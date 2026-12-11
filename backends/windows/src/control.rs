@@ -462,21 +462,28 @@ mod tests {
 
     #[test]
     fn control_frames_round_trip_and_decode_partial_input() {
-        let request_id = Uuid::new_v4();
-        let encoded = ControlFrame::new(
-            1,
-            request_id,
-            ControlMessage::CreateSession {
-                agent_id: "agent".into(),
-                policy_ref: PolicyReference {
-                    id: "test".into(),
-                    hash: policy().resolve().unwrap().policy_hash,
-                },
-                constraints: SessionConstraints::default(),
-            },
-        )
-        .encode()
-        .expect("encode");
+        let request_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        // A literal wire frame: decoding must not depend on this process
+        // having encoded it first.
+        let payload = serde_json::json!({
+            "version": CONTROL_PROTOCOL_VERSION,
+            "sequence": 1,
+            "request_id": request_id,
+            "message": {
+                "type": "create_session",
+                "payload": {
+                    "agent_id": "agent",
+                    "policy_ref": {
+                        "id": "test",
+                        "hash": policy().resolve().unwrap().policy_hash,
+                    },
+                    "constraints": {},
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut encoded = (bytes.len() as u32).to_le_bytes().to_vec();
+        encoded.extend_from_slice(&bytes);
         let mut decoder = ControlFrameDecoder::default();
         assert!(decoder.push(&encoded[..2]).expect("partial").is_empty());
         let frames = decoder.push(&encoded[2..]).expect("complete");
@@ -719,5 +726,4 @@ mod tests {
             reply
         );
     }
-
 }

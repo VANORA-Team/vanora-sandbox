@@ -951,7 +951,11 @@ mod tests {
         let (sandbox, seen) = sandbox([exited(0)]);
         sandbox.output(&Command::shell("echo hi")).unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.argv, shell_argv(DEFAULT_SHELL, "echo hi").unwrap());
+        assert_eq!(seen.argv[0], DEFAULT_SHELL);
+        // The default shell runs the script through its command flag.
+        let command_flag = if cfg!(windows) { "-Command" } else { "-c" };
+        assert!(seen.argv.iter().any(|arg| arg.as_str() == command_flag));
+        assert!(seen.argv.last().unwrap().ends_with("echo hi"));
         assert_eq!(seen.cwd, sandbox.workspace());
         assert_eq!(seen.network, Some(NetworkMode::Offline));
         // Inherited git configuration is always reset.
@@ -1111,5 +1115,4 @@ mod tests {
         drop(offline);
         assert_eq!(seen.lock().unwrap().terminated, 2);
     }
-
 }

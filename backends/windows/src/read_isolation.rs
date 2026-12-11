@@ -353,5 +353,4 @@ mod tests {
         );
         assert_eq!(ReadIsolationBackendKind::Mxc.as_str(), "mxc");
     }
-
 }

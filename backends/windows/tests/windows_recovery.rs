@@ -85,7 +85,6 @@ fn suspended_launch_has_no_user_side_effect_until_resumed() {
     };
     let mut child = SpawnedProcess::spawn_current_suspended(&spec).unwrap();
     assert!(child.creation_time_100ns().unwrap() > 0);
-    std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(!marker.exists());
     child.resume().unwrap();
     assert_eq!(child.wait().unwrap(), 0);

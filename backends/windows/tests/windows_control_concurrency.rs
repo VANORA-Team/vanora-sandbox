@@ -305,7 +305,6 @@ fn the_pipe_name_stays_owned_between_connections() {
             ControlReply::Accepted
         );
     }
-    std::thread::sleep(Duration::from_millis(50));
     assert!(
         ControlPipeServer::create(&name, own_sid(), 1).is_err(),
         "another server claimed the name while the listener was running"

@@ -603,5 +603,4 @@ mod tests {
         .resolve()
         .expect("policy")
     }
-
 }

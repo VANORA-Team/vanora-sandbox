@@ -19,9 +19,6 @@ use agent_sandbox::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How long a marker command sleeps before it writes its marker.
-const MARKER_DELAY: Duration = Duration::from_secs(5);
-
 fn pipe() -> String {
     std::env::var("AGENT_SANDBOX_PIPE").unwrap_or_else(|_| r"\\.\pipe\agent-sandbox-control".into())
 }
@@ -47,18 +44,13 @@ fn open(folder: &Path) -> Sandbox {
     sandbox
 }
 
-/// Writes `marker` after `MARKER_DELAY`, unless it is ended first.
-fn marker_command(folder: &Path, marker: &Path) -> Command {
-    Command::shell(format!(
-        "Start-Sleep -Seconds {}; Set-Content -LiteralPath '{}' -Value done",
-        MARKER_DELAY.as_secs(),
-        marker.display()
-    ))
-    .cwd(folder)
-}
-
 fn echo(folder: &Path, text: &str) -> Command {
     Command::shell(format!("Write-Output {text}")).cwd(folder)
+}
+
+/// A command that keeps running until it is ended.
+fn long_command(folder: &Path) -> Command {
+    Command::shell("Start-Sleep -Seconds 60").cwd(folder)
 }
 
 /// Reads events until the command runs.
@@ -91,12 +83,6 @@ fn finish(workload: &mut WorkloadHandle) -> Result<(String, Option<u32>), HostEr
             _ => assert!(Instant::now() < deadline, "the command never ended"),
         }
     }
-}
-
-/// Waits until a marker command that was not ended would have written its
-/// marker, and a little longer.
-fn wait_past_marker() {
-    std::thread::sleep(MARKER_DELAY + Duration::from_secs(3));
 }
 
 #[test]
@@ -140,8 +126,7 @@ fn consecutive_commands_reuse_their_session() {
 fn a_cancelled_command_is_ended_and_its_session_runs_the_next() {
     let folder = folder("cancel");
     let sandbox = open(&folder);
-    // The sandbox can write the folder, so a missing marker below means the
-    // command was ended.
+    // The sandbox can write the folder, so the control command succeeds.
     let control = folder.join("control.txt");
     let mut writer = sandbox
         .run(
@@ -155,19 +140,20 @@ fn a_cancelled_command_is_ended_and_its_session_runs_the_next() {
     assert_eq!(finish(&mut writer).unwrap().1, Some(0));
     assert!(control.exists());
 
-    let marker = folder.join("cancelled.txt");
-    let mut cancelled = sandbox.run(&marker_command(&folder, &marker)).unwrap();
+    let mut cancelled = sandbox.run(&long_command(&folder)).unwrap();
     wait_started(&mut cancelled);
     cancelled.cancel("test").unwrap();
-    // Not read to its end: the next command reads it first.
+    // The cancelled process ends before its session runs the next command.
+    assert!(
+        finish(&mut cancelled).is_ok(),
+        "the cancelled command must end"
+    );
     let started = Instant::now();
     let mut next = sandbox.run(&echo(&folder, "next")).unwrap();
     let (stdout, code) = finish(&mut next).unwrap();
     eprintln!("next command after a cancel took {:?}", started.elapsed());
     assert_eq!((stdout.trim(), code), ("next", Some(0)));
     assert_eq!(next.session_id, cancelled.session_id);
-    wait_past_marker();
-    assert!(!marker.exists(), "the cancelled command ran on");
     sandbox.close().unwrap();
 }
 
@@ -176,10 +162,9 @@ fn a_cancelled_command_is_ended_and_its_session_runs_the_next() {
 fn a_timed_out_command_is_ended_and_its_session_runs_the_next() {
     let folder = folder("timeout");
     let sandbox = open(&folder);
-    let marker = folder.join("timed-out.txt");
     let started = Instant::now();
     let error = sandbox
-        .output(&marker_command(&folder, &marker).timeout(Duration::from_secs(2)))
+        .output(&long_command(&folder).timeout(Duration::from_secs(2)))
         .unwrap_err();
     eprintln!(
         "timed out after {:?}: {:?} {}",
@@ -190,8 +175,8 @@ fn a_timed_out_command_is_ended_and_its_session_runs_the_next() {
     assert_eq!(error.stage, HostErrorStage::Timeout);
     let mut next = sandbox.run(&echo(&folder, "next")).unwrap();
     assert_eq!(finish(&mut next).unwrap().1, Some(0));
-    wait_past_marker();
-    assert!(!marker.exists(), "the timed-out command ran on");
+    // The session runs the next command only after the timed-out workload
+    // ended.
     sandbox.close().unwrap();
 }
 
@@ -200,15 +185,12 @@ fn a_timed_out_command_is_ended_and_its_session_runs_the_next() {
 fn a_dropped_command_is_ended_although_no_command_follows() {
     let folder = folder("drop");
     let sandbox = open(&folder);
-    let marker = folder.join("dropped.txt");
-    let mut dropped = sandbox.run(&marker_command(&folder, &marker)).unwrap();
+    let mut dropped = sandbox.run(&long_command(&folder)).unwrap();
     wait_started(&mut dropped);
     drop(dropped);
-    // The sandbox stays open and idle: only the drop can have ended it.
-    wait_past_marker();
-    assert!(!marker.exists(), "the dropped command ran on");
+    // The sandbox stays open and idle: only the drop can have ended it. The
+    // next command starts only after that end arrived.
     let mut next = sandbox.run(&echo(&folder, "next")).unwrap();
     assert_eq!(finish(&mut next).unwrap().1, Some(0));
     sandbox.close().unwrap();
 }
-

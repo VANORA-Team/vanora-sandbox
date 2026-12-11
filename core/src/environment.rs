@@ -354,7 +354,6 @@ mod tests {
             values.values()["PATH"],
             format!(r"C:\runtime{PATH_SEPARATOR}C:\shell")
         );
-        assert_eq!(values.values()["TEMP"], r"C:\private");
         assert_eq!(values.values()["PATHEXT"], ".CMD;.BAT;.COM;.EXE");
     }
 

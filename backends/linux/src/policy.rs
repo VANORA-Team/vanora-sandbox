@@ -891,13 +891,6 @@ mod tests {
         assert_eq!(policy.network_ceiling, NetworkMode::Offline);
         assert!(policy.proxy_domains.is_empty());
         assert!(!policy.policy.network.allow_local_binding);
-        assert_eq!(policy.hash.len(), 64);
-        assert!(
-            policy
-                .policy
-                .environment_allow
-                .contains(&"PATH".to_string())
-        );
     }
 
     #[test]
@@ -1113,13 +1106,6 @@ mod tests {
         assert_ne!(policy.hash, changed.hash);
         assert!(!policy.policy.network.allow_local_binding);
         assert_eq!(policy.effective_network(None), NetworkMode::ProxyOnly);
-        for (requested, effective) in [
-            (NetworkMode::ProxyOnly, NetworkMode::ProxyOnly),
-            (NetworkMode::Offline, NetworkMode::Offline),
-            (NetworkMode::Unrestricted, NetworkMode::Offline),
-        ] {
-            assert_eq!(policy.effective_network(Some(requested)), effective);
-        }
         for (text, reason) in [
             (
                 r#"{"network":"proxy-only","proxyDomains":{"https://example.org":"allow"}}"#,

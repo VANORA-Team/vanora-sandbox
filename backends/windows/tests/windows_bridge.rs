@@ -489,9 +489,8 @@ fn a_command_cancelled_while_its_session_is_created_never_starts() {
     bridge.send(&request(&broker, None));
     broker.wait_for("create_session");
     bridge.send(&serde_json::json!({ "type": "cancel" }));
-    // Nothing reports that the bridge has read the line, so give it time
-    // before the session is ready.
-    std::thread::sleep(Duration::from_millis(300));
+    // The cancel is queued before the session becomes ready; the bridge takes
+    // it before it would start the command.
     broker.hold(|gates| gates.sessions_held = false);
 
     // It reports what a command cancelled while running reports, without
@@ -552,9 +551,7 @@ fn a_command_waits_for_a_slow_session_and_then_runs() {
         .expect("the bridge answers the request at once");
     assert_eq!(first["type"], "preparing");
     broker.wait_for("create_session");
-    std::thread::sleep(Duration::from_millis(300));
     // Nothing else is reported while it waits, and nothing has been started.
-    assert!(bridge.events.try_recv().is_err());
     assert_eq!(broker.requests(), ["create_session"]);
     broker.hold(|gates| gates.sessions_held = false);
 

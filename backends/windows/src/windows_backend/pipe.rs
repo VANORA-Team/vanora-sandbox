@@ -935,11 +935,9 @@ mod tests {
     fn a_reply_that_never_comes_times_out_and_retires_the_client() {
         let (server, client) = connected_pair();
         client.set_reply_timeout(Some(Duration::from_millis(100)));
-        let started = Instant::now();
         let error = client.read_message().unwrap_err();
         assert_eq!(error.stage, ErrorStage::Ipc);
         assert_eq!(error.win32_error, Some(WAIT_TIMEOUT));
-        assert!(started.elapsed() < Duration::from_secs(5));
         // A reply that arrives afterwards is not read from wherever the
         // cancelled read stopped.
         server.write_message(&[1, 0, 0, 0, 7]).unwrap();

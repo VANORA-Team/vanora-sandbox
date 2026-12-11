@@ -707,11 +707,32 @@ mod probe {
 
         #[test]
         fn workspace_probe_checks_runner_placement_without_creating_a_session() {
+            if namespaces_available().is_err() {
+                eprintln!("skipping: user namespaces are unavailable");
+                return;
+            }
             struct TempDir(PathBuf);
             impl Drop for TempDir {
                 fn drop(&mut self) {
                     let _ = fs::remove_dir_all(&self.0);
                 }
+            }
+
+            // `probe::run` is reached through the bridge's JSON exit, so the
+            // test needs the bridge and the runner it launches. Cargo builds
+            // both in the target profile directory above the test.
+            let Some(bridge) = std::env::current_exe().ok().and_then(|test| {
+                test.ancestors()
+                    .map(|dir| dir.join("linux-sandbox-bridge"))
+                    .find(|path| path.exists())
+            }) else {
+                eprintln!("skipping: the bridge binary is not built above the test");
+                return;
+            };
+            let runner = bridge.with_file_name("linux-sandbox-runner");
+            if !runner.exists() {
+                eprintln!("skipping: the runner binary is not built next to the bridge");
+                return;
             }
 
             let temp = TempDir(
@@ -724,43 +745,49 @@ mod probe {
             let install = root.join("install");
             fs::create_dir(&workspace).unwrap();
             fs::create_dir(&install).unwrap();
-            let runner = install.join("runner");
-            // The test only checks paths and never launches this fixture.
-            symlink(std::env::current_exe().unwrap(), &runner).unwrap();
-            let config = LinuxSandboxConfig {
-                runner,
-                state_dir: root.join("state"),
-                policy_file: root.join("policy.json"),
-                vanora_settings: None,
+            symlink(&runner, install.join("runner")).unwrap();
+            let policy_file = root.join("config/vanora/sandbox/linux-policy.json");
+            fs::create_dir_all(policy_file.parent().unwrap()).unwrap();
+            fs::write(
+                &policy_file,
+                serde_json::json!({ "readRoots": [&install], "denyWrite": [".env"] }).to_string(),
+            )
+            .unwrap();
+
+            let probe = || {
+                let output = std::process::Command::new(&bridge)
+                    .args(["--probe", "--workspace"])
+                    .arg(&workspace)
+                    .env("HOME", &root)
+                    .env("XDG_STATE_HOME", root.join("state"))
+                    .env("XDG_CONFIG_HOME", root.join("config"))
+                    .env("VANORA_SANDBOX_RUNNER", install.join("runner"))
+                    .env("VANORA_AGENT_DIR", root.join("agent"))
+                    .output()
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                (output.status.success(), result)
             };
-            let mut policy = serde_json::json!({ "readRoots": [&install], "denyWrite": [".env"] });
-            fs::write(&config.policy_file, policy.to_string()).unwrap();
-            let engine = LinuxSandbox::open(config.clone()).unwrap();
-            assert_eq!(
-                check_workspace(&engine, &workspace).unwrap().workspace(),
-                workspace
-            );
 
-            policy["writeRoots"] = serde_json::json!([&install]);
-            fs::write(&config.policy_file, policy.to_string()).unwrap();
-            let error = check_workspace(&engine, &workspace).unwrap_err();
-            assert_eq!(error.stage, agent_sandbox_core::ErrorStage::Configuration);
-            assert!(error.message.contains("sandbox-writable root"));
-            assert!(error.message.contains(install.to_str().unwrap()));
+            let (success, result) = probe();
+            assert!(success, "probe failed: {result}");
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["workspace"], workspace.to_str().unwrap(), "{result}");
 
-            let read_only = engine
-                .resolve_policy(&workspace)
-                .unwrap()
-                .read_only()
-                .unwrap();
-            engine.validate_session_policy(&read_only).unwrap();
-            assert!(fs::read_dir(&workspace).unwrap().next().is_none());
-            assert!(
-                fs::read_dir(config.state_dir.join("sessions"))
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
+            fs::write(
+                &policy_file,
+                serde_json::json!({
+                    "readRoots": [&install],
+                    "writeRoots": [&install],
+                    "denyWrite": [".env"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let (success, result) = probe();
+            assert!(!success, "a writable runner must be refused: {result}");
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(result["stage"], "policy", "{result}");
         }
     }
 }
@@ -798,7 +825,7 @@ fn main() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::bridge::{Input, parent_pid, parse_input, prepare};
+    use super::bridge::{Input, parse_input, prepare};
 
     fn request(line: &str) -> super::bridge::Request {
         match parse_input(line) {

@@ -149,5 +149,4 @@ fn pty_hresult_error(api: &'static str, result: i32) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }

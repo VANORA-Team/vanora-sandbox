@@ -120,5 +120,4 @@ fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }

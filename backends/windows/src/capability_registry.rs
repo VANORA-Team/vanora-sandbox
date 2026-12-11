@@ -240,36 +240,63 @@ fn registry_io(api: &'static str, error: io::Error) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::{CapabilityBindings, CapabilitySet};
-
-    fn record(id: Uuid) -> CapabilityLeaseRecord {
-        CapabilityLeaseRecord {
-            session_id: id,
-            keys: CapabilitySet::for_workspace(r"C:\Repo").expect("keys"),
-            bindings: CapabilityBindings::new(
-                "S-1-5-21-1",
-                "S-1-5-21-2",
-                "S-1-5-21-3",
-                "S-1-5-21-4",
-            )
-            .expect("bindings"),
-            workspace_group: "AgentSandbox-workspace".into(),
-            temporary_groups: vec!["AgentSandbox-session".into()],
-            created_unix_ms: 0,
-        }
-    }
+    use std::fs;
 
     #[test]
     fn persists_and_lists_stale_sessions() {
         let dir = std::env::temp_dir().join(format!("cap-reg-{}", Uuid::new_v4()));
         let path = dir.join("capabilities.json");
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let mut registry = CapabilityRegistry::empty();
-        registry.upsert(record(first)).expect("first");
-        registry.upsert(record(second)).expect("second");
-        registry.write_atomic(&path).expect("write");
+        fs::create_dir_all(&dir).unwrap();
+        // A literal registry written by another process: loading it must not
+        // depend on this process having produced the file.
+        fs::write(
+            &path,
+            r#"{
+                "schema_version": 1,
+                "leases": [
+                    {
+                        "session_id": "00000000-0000-0000-0000-000000000001",
+                        "keys": {
+                            "workspace_key": "workspace-1",
+                            "session_key": "session-1",
+                            "temp_key": "temp-1",
+                            "network_key": "network-1"
+                        },
+                        "bindings": {
+                            "workspace_sid": "S-1-5-21-1",
+                            "session_sid": "S-1-5-21-2",
+                            "temp_sid": "S-1-5-21-3",
+                            "network_sid": "S-1-5-21-4"
+                        },
+                        "workspace_group": "AgentSandbox-workspace",
+                        "temporary_groups": ["AgentSandbox-session"],
+                        "created_unix_ms": 1
+                    },
+                    {
+                        "session_id": "00000000-0000-0000-0000-000000000002",
+                        "keys": {
+                            "workspace_key": "workspace-2",
+                            "session_key": "session-2",
+                            "temp_key": "temp-2",
+                            "network_key": "network-2"
+                        },
+                        "bindings": {
+                            "workspace_sid": "S-1-5-21-5",
+                            "session_sid": "S-1-5-21-6",
+                            "temp_sid": "S-1-5-21-7",
+                            "network_sid": "S-1-5-21-8"
+                        },
+                        "workspace_group": "AgentSandbox-workspace",
+                        "temporary_groups": ["AgentSandbox-session"],
+                        "created_unix_ms": 2
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
         let loaded = CapabilityRegistry::load(&path).expect("load");
+        let first = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let second = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let active = BTreeSet::from([first]);
         assert_eq!(loaded.stale(&active).len(), 1);
         assert_eq!(loaded.stale(&active)[0].session_id, second);
@@ -280,18 +307,36 @@ mod tests {
     fn a_lease_without_temporary_groups_is_valid() {
         let dir = std::env::temp_dir().join(format!("cap-reg-{}", Uuid::new_v4()));
         let path = dir.join("capabilities.json");
-        let mut registry = CapabilityRegistry::empty();
-        registry
-            .upsert(CapabilityLeaseRecord {
-                temporary_groups: Vec::new(),
-                ..record(Uuid::new_v4())
-            })
-            .expect("upsert");
-        registry.write_atomic(&path).expect("write");
-        assert_eq!(
-            CapabilityRegistry::load(&path).expect("load").leases.len(),
-            1
-        );
+        fs::create_dir_all(&dir).unwrap();
+        // An older lease has no temporary groups; it must still load.
+        fs::write(
+            &path,
+            r#"{
+                "schema_version": 1,
+                "leases": [{
+                    "session_id": "00000000-0000-0000-0000-000000000003",
+                    "keys": {
+                        "workspace_key": "workspace-3",
+                        "session_key": "session-3",
+                        "temp_key": "temp-3",
+                        "network_key": "network-3"
+                    },
+                    "bindings": {
+                        "workspace_sid": "S-1-5-21-9",
+                        "session_sid": "S-1-5-21-10",
+                        "temp_sid": "S-1-5-21-11",
+                        "network_sid": "S-1-5-21-12"
+                    },
+                    "workspace_group": "AgentSandbox-workspace",
+                    "temporary_groups": [],
+                    "created_unix_ms": 3
+                }]
+            }"#,
+        )
+        .unwrap();
+        let loaded = CapabilityRegistry::load(&path).expect("load");
+        assert_eq!(loaded.leases.len(), 1);
+        assert!(loaded.leases[0].temporary_groups.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

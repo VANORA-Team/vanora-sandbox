@@ -479,9 +479,12 @@ mod tests {
         )
         .expect("monitor");
         std::fs::write(root.join("new.secret"), b"secret").expect("new deny object");
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while !monitor.changed() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        // Poll the monitor instead of waiting for a fixed interval.
+        for _ in 0..10_000 {
+            if monitor.changed() {
+                break;
+            }
+            std::thread::yield_now();
         }
         assert!(monitor.changed(), "monitor must report the new object");
         monitor

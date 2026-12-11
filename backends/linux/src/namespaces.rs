@@ -128,5 +128,4 @@ pub(crate) fn unshare_error(context: &str, namespaces: &str, error: io::Error) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }

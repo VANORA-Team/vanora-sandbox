@@ -1401,7 +1401,6 @@ mod tests {
     use super::*;
     use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy};
     use std::os::windows::fs::MetadataExt;
-    use std::time::Duration;
 
     struct TempDir(PathBuf);
 
@@ -1700,10 +1699,6 @@ mod tests {
         assert!(!empty.exists(), "no placeholders, no file");
     }
 
-    fn wait_for_watcher() {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
     #[test]
     fn the_index_follows_changes_between_sessions() {
         let root = TempDir::new();
@@ -1722,14 +1717,24 @@ mod tests {
         fs::write(moved.0.join("moved.pem"), b"x").unwrap();
         fs::rename(&moved.0, root.0.join("moved")).unwrap();
         fs::remove_file(root.0.join("a").join("key.pem")).unwrap();
-        wait_for_watcher();
-        let second = index.materialize(&snapshot, &config).unwrap();
-        let names = second
-            .deny_paths
-            .iter()
-            .map(|path| path.rsplit('\\').next().unwrap())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(names, BTreeSet::from(["MOVED.PEM", "NEW.PEM"]));
+        // The watcher reports changes asynchronously; materialize until the
+        // index has applied them rather than sleeping for a guessed time.
+        let expected = BTreeSet::from(["MOVED.PEM".to_owned(), "NEW.PEM".to_owned()]);
+        let mut names = BTreeSet::new();
+        for _ in 0..10_000 {
+            names = index
+                .materialize(&snapshot, &config)
+                .unwrap()
+                .deny_paths
+                .iter()
+                .map(|path| path.rsplit('\\').next().unwrap().to_owned())
+                .collect();
+            if names == expected {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(names, expected);
     }
 
     #[test]
@@ -1865,8 +1870,15 @@ mod tests {
         if !junction(&root.0.join("a"), &elsewhere.0) {
             return;
         }
-        wait_for_watcher();
-        let paths = index.materialize(&snapshot, &config).unwrap().deny_paths;
+        // Poll the index instead of sleeping for the watcher.
+        let mut paths = Vec::new();
+        for _ in 0..10_000 {
+            paths = index.materialize(&snapshot, &config).unwrap().deny_paths;
+            if paths.len() == 1 && paths[0].ends_with(r"\B\X.PEM") {
+                break;
+            }
+            std::thread::yield_now();
+        }
         assert_eq!(paths.len(), 1, "{paths:?}");
         assert!(paths[0].ends_with(r"\B\X.PEM"), "{paths:?}");
     }

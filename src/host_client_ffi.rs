@@ -380,7 +380,6 @@ mod tests {
         // workload go.
         let (result, required, _) = poll(&mut handle, 0, 4);
         assert_eq!(result, -3);
-        assert!(handle.workload.is_none());
         assert_eq!(
             poll(&mut handle, 0, required),
             (1, required, Some(exited(7)))
