@@ -52,6 +52,7 @@ pub use coordinator::{
     CapabilityProvisioner, StartupReport, StaticCapabilityProvisioner, WindowsCoordinatorBackend,
     WindowsCoordinatorConfig, session_restricting_sids,
 };
+pub(crate) use deny_write::is_deny_write_placeholder;
 pub use desktop::PrivateDesktop;
 pub use firewall::{FirewallRuleInventory, NetFwBackend};
 pub use handles::{OwnedHandle, OwnedSid};

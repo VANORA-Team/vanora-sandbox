@@ -700,6 +700,25 @@ fn sentinel_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Acl, "DenyWriteSentinel", message)
 }
 
+/// Checks that the path still names an empty file with its placeholder marker.
+pub(crate) fn is_deny_write_placeholder(path: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let Ok(path) = normalize_windows_path(path) else {
+        return false;
+    };
+    let Some((parent, name)) = path.rsplit_once('\\') else {
+        return false;
+    };
+    let Ok(Walk::Pinned(folder)) = PinnedFolder::open(parent) else {
+        return false;
+    };
+    folder
+        .sentinel_identity(name)
+        .is_ok_and(|identity| identity.is_some())
+}
+
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_type().is_symlink()

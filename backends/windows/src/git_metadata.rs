@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::policy::{is_same_or_child, normalize_windows_path};
+use crate::windows_backend::is_deny_write_placeholder;
 
 /// A git metadata object to protect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +159,10 @@ fn repository_metadata(
         ));
     }
     let mut paths = vec![GitMetadata::File(dot_git.to_owned())];
+    // A verified deny-write placeholder needs the file guard but has no gitdir target.
+    if metadata.len() == 0 && is_deny_write_placeholder(dot_git) {
+        return Ok(paths);
+    }
     if let Some(git_dir) = resolve_gitdir_file(dot_git)? {
         let inside = normalize_windows_path(&git_dir.to_string_lossy())
             .and_then(|dir| {
