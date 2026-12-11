@@ -1,8 +1,8 @@
 //! End-to-end tests: real namespaces, real mounts, real processes.
 //!
-//! They need unprivileged user namespaces and normally skip (with a message)
-//! where the kernel refuses them, as in some containers. CI sets
-//! `VANORA_SANDBOX_REQUIRE_E2E=1` to make unavailable namespaces a test failure.
+//! Workload tests need both namespace creation and permission to set up the
+//! runner's identity mappings. Set `VANORA_SANDBOX_REQUIRE_E2E=1` to require
+//! this support from the test host.
 #![cfg(target_os = "linux")]
 
 use agent_sandbox_core::{
@@ -18,8 +18,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -52,6 +54,79 @@ fn probing_uses_the_startup_checks_without_opening_state() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn workspace_probe_checks_runner_placement_without_creating_a_session() {
+    let mut fixture = Fixture::without_namespace_probe();
+    let install = fixture.root.join("install");
+    fs::create_dir(&install).unwrap();
+    let runner = install.join("runner");
+    symlink(&fixture.config.runner, &runner).unwrap();
+    fixture.config.runner = runner;
+    fixture.policy(
+        &serde_json::json!({ "readRoots": [&install], "writeRoots": [&install] }).to_string(),
+    );
+
+    let rejected = fixture.bridge_probe(Some(&fixture.workspace));
+    if rejected["stage"] == "namespaces" {
+        report_unavailable(rejected["reason"].as_str().unwrap());
+        return;
+    }
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["stage"], "policy", "{rejected}");
+    assert!(
+        fs::read_dir(fixture.config.state_dir.join("sessions"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "refusing a writable runner must not allocate a session"
+    );
+
+    if !sandbox_workloads_available() {
+        return;
+    }
+    fixture.policy(&serde_json::json!({ "readRoots": [&install] }).to_string());
+    let ready = fixture.bridge_probe(Some(&fixture.workspace));
+    assert_eq!(ready["ok"], true, "{ready}");
+    assert_eq!(ready["workspace"], fixture.workspace.to_str().unwrap());
+}
+
+fn report_unavailable(reason: &str) {
+    assert!(
+        std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() != Ok("1"),
+        "Linux sandbox end-to-end prerequisites: {reason}"
+    );
+    eprintln!("skipping sandbox workloads: {reason}");
+}
+
+fn sandbox_workloads_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // A host can allow unshare while denying the runner's identity mapping.
+        // Check the real runner once so all workload fixtures use the same gate.
+        let probe = Fixture::without_namespace_probe().bridge_probe(None);
+        if probe["ok"] == true {
+            return true;
+        }
+        let reason = probe["reason"].as_str().unwrap();
+        let mapping_denied = probe["stage"] == "sandbox"
+            && reason
+                .strip_prefix("sandbox namespace failed: cannot write /proc/self/")
+                .and_then(|error| error.split_once(": "))
+                .is_some_and(|(file, error)| {
+                    matches!(file, "setgroups" | "uid_map" | "gid_map")
+                        && [libc::EACCES, libc::EPERM]
+                            .iter()
+                            .any(|errno| error.ends_with(&format!("(os error {errno})")))
+                });
+        assert!(
+            probe["stage"] == "namespaces" || mapping_denied,
+            "unexpected sandbox preflight failure: {probe}"
+        );
+        report_unavailable(reason);
+        false
+    })
+}
+
 struct Fixture {
     root: PathBuf,
     workspace: PathBuf,
@@ -62,16 +137,7 @@ impl Fixture {
     /// A workspace with a repository, outside the home folder (which every
     /// session hides), and private state.
     fn new() -> Option<Self> {
-        let fixture = Self::without_namespace_probe();
-        let required = std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() == Ok("1");
-        match LinuxHostTransport::probe(&fixture.config) {
-            Ok(()) => Some(fixture),
-            Err(error) if !required && error.stage == HostErrorStage::BrokerUnavailable => {
-                eprintln!("skipping: {error}");
-                None
-            }
-            Err(error) => panic!("Linux sandbox end-to-end prerequisites: {error}"),
-        }
+        sandbox_workloads_available().then(Self::without_namespace_probe)
     }
 
     fn without_namespace_probe() -> Self {
@@ -84,10 +150,11 @@ impl Fixture {
         let workspace = root.join("workspace");
         let config = LinuxSandboxConfig {
             runner: PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-runner")),
-            state_dir: root.join("state"),
-            policy_file: root.join("policy.json"),
+            state_dir: root.join("state/vanora/sandbox"),
+            policy_file: root.join("config/vanora/sandbox/linux-policy.json"),
             vanora_settings: None,
         };
+        fs::create_dir_all(config.policy_file.parent().unwrap()).unwrap();
         Self {
             root,
             workspace,
@@ -97,6 +164,30 @@ impl Fixture {
 
     fn policy(&self, text: &str) {
         fs::write(&self.config.policy_file, text).unwrap();
+    }
+
+    fn bridge_probe(&self, workspace: Option<&Path>) -> serde_json::Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_linux-sandbox-bridge"));
+        command
+            .arg("--probe")
+            .env("HOME", &self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("VANORA_SANDBOX_RUNNER", &self.config.runner)
+            .env("VANORA_AGENT_DIR", self.root.join("agent"));
+        if let Some(workspace) = workspace {
+            command.arg("--workspace").arg(workspace);
+        }
+        let output = command.output().unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("invalid probe output ({error}): {output:?}"));
+        let expected_code = if result["ok"].as_bool().unwrap() {
+            0
+        } else {
+            1
+        };
+        assert_eq!(output.status.code(), Some(expected_code), "{result}");
+        result
     }
 
     fn engine(&self) -> LinuxSandbox {
@@ -672,9 +763,11 @@ fn proxy_tunnel_is_closed(release: bool) {
 
 #[test]
 fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
-    let Some(fixture) = Fixture::new() else {
+    if let Err(reason) = namespaces_available() {
+        report_unavailable(&reason);
         return;
-    };
+    }
+    let fixture = Fixture::without_namespace_probe();
     let mut host =
         LinuxHostTransport::open_with(fixture.config.clone(), &fixture.workspace).unwrap();
     let profile = host.resolve_profile("workspace").unwrap();
@@ -942,9 +1035,7 @@ fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_sessio
 
 #[test]
 fn a_symlinked_protected_path_refuses_the_command() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
+    let fixture = Fixture::without_namespace_probe();
     std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env")).unwrap();
     let mut engine = fixture.engine();
     let session = session(&mut engine, &fixture, NetworkMode::Offline);
