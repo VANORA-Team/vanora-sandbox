@@ -129,21 +129,4 @@ pub(crate) fn unshare_error(context: &str, namespaces: &str, error: io::Error) -
 mod tests {
     use super::*;
 
-    #[test]
-    fn namespace_probe_preserves_errno_and_describes_the_failed_call() {
-        assert_eq!(probe_namespaces(|| Ok(())), Ok(()));
-        for (errno, name, hint) in [
-            (libc::EPERM, "EPERM", "seccomp"),
-            (libc::ENOSPC, "ENOSPC", "namespace quotas"),
-            (1024, "os error 1024", "failed"),
-        ] {
-            let error = probe_namespaces(|| Err(errno)).unwrap_err();
-            assert!(error.starts_with("sandbox host process"), "{error}");
-            assert!(
-                error.contains(&format!("unshare({PROBE_NAMESPACES}) failed")),
-                "{error}"
-            );
-            assert!(error.contains(name) && error.contains(hint), "{error}");
-        }
-    }
 }

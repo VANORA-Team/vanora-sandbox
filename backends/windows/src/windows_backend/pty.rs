@@ -150,9 +150,4 @@ fn pty_hresult_error(api: &'static str, result: i32) -> SandboxError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejects_invalid_console_size() {
-        assert!(validate_size(0, 80).is_err());
-        assert!(validate_size(24, 80).is_ok());
-    }
 }

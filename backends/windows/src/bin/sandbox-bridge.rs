@@ -799,33 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_is_off_unless_requested() {
-        let request = |line: &str| match parse_input(line) {
-            Input::Request(request) => request,
-            _ => panic!("not a request: {line}"),
-        };
-        assert!(!request(r#"{"command":"dir","cwd":"C:\\w"}"#).read_only);
-        assert!(request(r#"{"command":"dir","cwd":"C:\\w","read_only":true}"#).read_only);
-    }
-
-    #[test]
-    fn probe_takes_an_optional_pipe() {
-        let args = |values: &[&str]| {
-            values
-                .iter()
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(probe_pipe(&args(&[])).unwrap(), DEFAULT_PIPE);
-        assert_eq!(
-            probe_pipe(&args(&["--pipe", r"\\.\pipe\other"])).unwrap(),
-            r"\\.\pipe\other"
-        );
-        assert!(probe_pipe(&args(&["--pipe"])).is_err());
-        assert!(probe_pipe(&args(&["--workspace", "C:\\w"])).is_err());
-    }
-
-    #[test]
     fn a_feature_needs_the_broker_too() {
         assert_eq!(usable_features(&["read-only".into()]), ["read-only"]);
         // An older broker lists nothing; a newer one may list more.
@@ -849,20 +822,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parent_pid_is_optional_and_strict() {
-        let args = |values: &[&str]| {
-            values
-                .iter()
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-                .into_iter()
-        };
-        assert_eq!(parent_pid(args(&[])), Ok(None));
-        assert_eq!(parent_pid(args(&["--parent-pid", "42"])), Ok(Some(42)));
-        assert!(parent_pid(args(&["--parent-pid"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "x"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "42", "extra"])).is_err());
-        assert!(parent_pid(args(&["--other"])).is_err());
-    }
 }

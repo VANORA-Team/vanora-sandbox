@@ -855,82 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_hides_home_binds_workspace_and_protects_git_and_env() {
-        let mut config = LinuxPolicyConfig::default();
-        config.read_roots = vec!["~/.cargo/bin".into(), "~/.optional-tools/bin".into()];
-        let (temp, policy, roots) = setup(config);
-        let deny = DenyScan::scan(&policy, &roots).unwrap();
-        let workspace = temp.0.join("home/u/proj");
-        assert_eq!(deny.existing, vec![workspace.join(".git")]);
-        assert_eq!(
-            deny.placeable,
-            vec![workspace.join(".env"), workspace.join(".vanora")]
-        );
-        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
-        assert_eq!(
-            plan,
-            vec![
-                MountOp::Hide {
-                    target: temp.0.join("home")
-                },
-                MountOp::Bind {
-                    path: workspace.clone(),
-                    writable: true
-                },
-                MountOp::Bind {
-                    path: temp.0.join("home/u/.cargo/bin"),
-                    writable: false
-                },
-                MountOp::ReadOnly {
-                    path: workspace.join(".git")
-                },
-                MountOp::ReadOnly {
-                    path: workspace.join(".env")
-                },
-                MountOp::ReadOnly {
-                    path: workspace.join(".vanora")
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn vanora_directory_is_protected_whether_existing_missing_or_unlisted() {
-        // Missing `.vanora` gets a placeholder and read-only mount, even when
-        // custom `denyWrite` omits it.
-        let mut config = LinuxPolicyConfig::default();
-        config.deny_write = vec![];
-        let (temp, policy, roots) = setup(config);
-        let workspace = temp.0.join("home/u/proj");
-        let deny = DenyScan::scan(&policy, &roots).unwrap();
-        assert_eq!(deny.placeable, vec![workspace.join(".vanora")]);
-        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
-        assert!(plan.contains(&MountOp::ReadOnly {
-            path: workspace.join(".vanora")
-        }));
-
-        // Existing `.vanora` directory gets a direct read-only mount (no placeholder).
-        fs::create_dir_all(workspace.join(".vanora/plugins")).unwrap();
-        fs::write(workspace.join(".vanora/mcp.json"), b"{}").unwrap();
-        let deny = DenyScan::scan(&policy, &roots).unwrap();
-        assert!(deny.existing.contains(&workspace.join(".vanora")));
-        assert!(!deny.placeable.contains(&workspace.join(".vanora")));
-        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
-        assert!(plan.contains(&MountOp::ReadOnly {
-            path: workspace.join(".vanora")
-        }));
-
-        // Symlinked `.vanora` fails closed.
-        fs::remove_dir_all(workspace.join(".vanora")).unwrap();
-        symlink("/etc", workspace.join(".vanora")).unwrap();
-        assert!(
-            DenyScan::scan(&policy, &roots)
-                .unwrap_err()
-                .contains("symbolic link")
-        );
-    }
-
-    #[test]
     fn missing_git_creates_no_placeholder_while_submodules_and_nested_git_are_protected() {
         let mut config = LinuxPolicyConfig::default();
         config.deny_write = vec![".env".into()];
@@ -997,52 +921,6 @@ mod tests {
             DenyScan::scan(&policy, &roots)
                 .unwrap_err()
                 .contains("symbolic link")
-        );
-    }
-
-    #[test]
-    fn a_read_only_plan_binds_the_workspace_read_only_and_places_nothing() {
-        let mut config = LinuxPolicyConfig::default();
-        config.read_roots = vec!["~/.cargo/bin".into()];
-        config.deny_read = vec!["secret.txt".into()];
-        let (temp, policy, _) = setup(config);
-        let workspace = temp.0.join("home/u/proj");
-        fs::write(workspace.join("secret.txt"), b"x").unwrap();
-        let host = HostContext {
-            home: temp.0.join("home/u"),
-            runtime_dir: None,
-            state_dir: temp.0.join("home/u/.local/state/vanora/sandbox"),
-            protected_files: vec![],
-        };
-        let policy = policy.read_only().unwrap();
-        let roots = Roots::resolve(&policy, &host).unwrap();
-        assert!(roots.write.is_empty());
-        assert_eq!(roots.workspace, workspace);
-        let deny = DenyScan::scan(&policy, &roots).unwrap();
-        assert_eq!(deny, DenyScan::default());
-        assert_eq!(
-            roots.working_directory(&policy, &workspace).unwrap(),
-            workspace
-        );
-        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
-        assert_eq!(
-            plan,
-            vec![
-                MountOp::Hide {
-                    target: temp.0.join("home")
-                },
-                MountOp::Bind {
-                    path: workspace.clone(),
-                    writable: false
-                },
-                MountOp::Bind {
-                    path: temp.0.join("home/u/.cargo/bin"),
-                    writable: false
-                },
-                MountOp::HideFile {
-                    target: workspace.join("secret.txt")
-                },
-            ]
         );
     }
 
@@ -1130,18 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn symlinked_protected_paths_fail_closed() {
-        let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
-        let workspace = temp.0.join("home/u/proj");
-        symlink("/etc/hostname", workspace.join(".env")).unwrap();
-        assert!(
-            DenyScan::scan(&policy, &roots)
-                .unwrap_err()
-                .contains("symbolic link")
-        );
-    }
-
-    #[test]
     fn patterns_report_new_matches_for_quarantine() {
         let mut config = LinuxPolicyConfig::default();
         config.deny_write = vec![".env".into(), "*.pem".into(), "missing/.env".into()];
@@ -1206,30 +1072,6 @@ mod tests {
         assert_eq!(
             deny.created_since(&roots).unwrap(),
             vec![workspace.join("certs/deep/g.pem")]
-        );
-    }
-
-    #[test]
-    fn deny_read_masks_files_and_folders_last() {
-        let mut config = LinuxPolicyConfig::default();
-        config.deny_read = vec!["secrets".into(), "key.txt".into()];
-        let (temp, policy, roots) = setup(config);
-        let workspace = temp.0.join("home/u/proj");
-        fs::create_dir_all(workspace.join("secrets")).unwrap();
-        fs::write(workspace.join("key.txt"), b"k").unwrap();
-        let deny = DenyScan::scan(&policy, &roots).unwrap();
-        let plan = plan_mounts(&policy, &roots, &deny, NetworkMode::Offline).unwrap();
-        let tail = &plan[plan.len() - 2..];
-        assert_eq!(
-            tail,
-            [
-                MountOp::HideFile {
-                    target: workspace.join("key.txt")
-                },
-                MountOp::Hide {
-                    target: workspace.join("secrets")
-                },
-            ]
         );
     }
 

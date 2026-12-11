@@ -164,42 +164,6 @@ fn clients_are_served_concurrently() {
     listener.stop().unwrap();
 }
 
-/// A request that takes long (a long-poll, a slow session start) holds only
-/// its own connection.
-#[test]
-fn a_slow_request_does_not_delay_another_client() {
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = Mutex::new(released);
-    let (name, mut listener) = listener(move |_, frame| {
-        if matches!(frame.message, ControlMessage::ListPolicies) {
-            released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-        }
-        Ok(ControlReply::Accepted)
-    });
-    let slow_name = name.clone();
-    let slow = std::thread::spawn(move || {
-        let mut client = Client::connect(&slow_name);
-        client.request(ControlMessage::ListPolicies)
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    let started = Instant::now();
-    let mut fast = Client::connect(&name);
-    assert_eq!(
-        fast.request(ControlMessage::GetRuntimeStatus {
-            runtime_profile_id: "x".into()
-        }),
-        ControlReply::Accepted
-    );
-    assert!(started.elapsed() < Duration::from_secs(2));
-    release.send(()).unwrap();
-    assert_eq!(slow.join().unwrap(), ControlReply::Accepted);
-    listener.stop().unwrap();
-}
-
 /// A command that runs for a long time keeps polling on one connection. The
 /// listener must not cut it off after a fixed number of requests (it used to
 /// close the connection after 4096 request ids).

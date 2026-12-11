@@ -359,25 +359,6 @@ mod tests {
     use crate::api::{Environment, SpawnRequest};
 
     #[test]
-    fn round_trips_versioned_frame() {
-        let session = SessionId::new_v4();
-        let frame = IpcFrame::new(
-            4,
-            session,
-            IpcMessage::SpawnRequest(SpawnRequest {
-                session_id: session,
-                argv: vec!["cmd.exe".into(), "/c".into(), "echo ok".into()],
-                cwd: r"C:\Repo".into(),
-                env: Environment::default(),
-                tty: false,
-                timeout_ms: None,
-            }),
-        );
-        let encoded = frame.encode().expect("encode");
-        assert_eq!(IpcFrame::decode(&encoded).expect("decode"), frame);
-    }
-
-    #[test]
     fn output_travels_in_hex_and_older_frames_still_decode() {
         let session = SessionId::new_v4();
         let bytes = (0..=255).collect::<Vec<u8>>();

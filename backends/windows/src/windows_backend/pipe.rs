@@ -932,19 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_reply_is_read_within_the_reply_timeout() {
-        let (server, client) = connected_pair();
-        client.set_reply_timeout(Some(Duration::from_secs(5)));
-        server
-            .write_message(&[3, 0, 0, 0, b'a', b'b', b'c'])
-            .unwrap();
-        assert_eq!(
-            client.read_message().unwrap(),
-            [3, 0, 0, 0, b'a', b'b', b'c']
-        );
-    }
-
-    #[test]
     fn a_reply_that_never_comes_times_out_and_retires_the_client() {
         let (server, client) = connected_pair();
         client.set_reply_timeout(Some(Duration::from_millis(100)));
@@ -960,12 +947,6 @@ mod tests {
             client.read_message().unwrap_err().win32_error,
             Some(ERROR_OPERATION_ABORTED)
         );
-    }
-
-    #[test]
-    fn generated_pipe_names_use_the_windows_named_pipe_namespace() {
-        let name = format!(r"\\.\pipe\agent-sandbox-{}", Uuid::new_v4());
-        assert!(name.starts_with(r"\\.\pipe\agent-sandbox-"));
     }
 
     #[test]

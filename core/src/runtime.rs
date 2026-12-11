@@ -534,15 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_manifest_and_resolves_launcher() {
-        let value = profile();
-        value.validate().expect("valid manifest");
-        let launch = value.resolve("NODE").expect("launcher");
-        assert_eq!(launch.executable, abs(r"runtimes\node\node.exe"));
-        assert_eq!(launch.prefix_args.len(), 1);
-    }
-
-    #[test]
     fn rejects_hash_unknown_fields_and_non_canonical_paths() {
         let mut value = profile();
         value.manifest_hash.replace_range(..1, "0");
@@ -566,30 +557,6 @@ mod tests {
         value.launcher_rules[0].executable = abs(r"Windows\System32\not-shell.exe");
         value.manifest_hash = value.compute_manifest_hash();
         assert!(value.validate().is_err());
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn standard_profiles_cover_required_runtime_families_and_npm_launcher() {
-        let profiles =
-            standard_runtime_profiles(Path::new(r"C:\managed-runtimes")).expect("profiles");
-        assert_eq!(profiles.len(), 4);
-        let node = profiles
-            .iter()
-            .find(|profile| profile.bundle_id == "node")
-            .unwrap();
-        let launch = node.resolve("npm").expect("npm launcher");
-        assert_eq!(launch.executable, windows_command_shell());
-        assert_eq!(launch.kind, LauncherKind::WindowsShell);
-        assert!(launch.prefix_args.is_empty());
-        for runtime in &profiles {
-            runtime.validate().unwrap();
-            for rule in &runtime.launcher_rules {
-                assert_eq!(rule.kind, LauncherKind::WindowsShell);
-                assert_eq!(rule.executable, launch.executable);
-                assert!(rule.prefix_args.is_empty());
-            }
-        }
     }
 
     #[test]

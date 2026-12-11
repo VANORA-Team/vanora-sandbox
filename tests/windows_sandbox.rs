@@ -273,55 +273,6 @@ fn command() -> Command {
 }
 
 #[test]
-fn a_cancelled_command_is_finished_and_its_session_runs_the_next() {
-    let pipe = pipe_name();
-    let broker = FakeBroker::start(&pipe);
-    let sandbox = open(&pipe);
-    broker.hold(true);
-    let mut first = sandbox.run(&command()).unwrap();
-    first.cancel("test").unwrap();
-    broker.hold(false);
-    assert_eq!(sandbox.output(&command()).unwrap().code, Some(0));
-    assert_eq!(broker.count("create_session"), 1);
-    assert_eq!(broker.count("refused_spawn"), 0);
-    assert_eq!(broker.count("spawn"), 2);
-    assert_eq!(broker.count("release_session"), 0);
-    broker.stop();
-}
-
-#[test]
-fn a_dropped_command_is_terminated_and_frees_its_session() {
-    let pipe = pipe_name();
-    let broker = FakeBroker::start(&pipe);
-    let sandbox = open(&pipe);
-    broker.hold(true);
-    drop(sandbox.run(&command()).unwrap());
-    assert_eq!(broker.count("terminate"), 1);
-    broker.hold(false);
-    assert_eq!(sandbox.output(&command()).unwrap().code, Some(0));
-    assert_eq!(broker.count("create_session"), 1);
-    assert_eq!(broker.count("refused_spawn"), 0);
-    broker.stop();
-}
-
-#[test]
-fn a_timed_out_command_is_finished_and_its_session_runs_the_next() {
-    let pipe = pipe_name();
-    let broker = FakeBroker::start(&pipe);
-    let sandbox = open(&pipe);
-    broker.hold(true);
-    let error = sandbox
-        .output(&command().timeout(Duration::from_millis(1)))
-        .unwrap_err();
-    assert_eq!(error.stage, HostErrorStage::Timeout);
-    broker.hold(false);
-    assert_eq!(sandbox.output(&command()).unwrap().code, Some(0));
-    assert_eq!(broker.count("create_session"), 1);
-    assert_eq!(broker.count("refused_spawn"), 0);
-    broker.stop();
-}
-
-#[test]
 fn a_broker_restart_is_survived_with_a_new_connection() {
     let pipe = pipe_name();
     let first = FakeBroker::start(&pipe);

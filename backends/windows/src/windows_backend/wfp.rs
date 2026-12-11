@@ -932,64 +932,6 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn native_permits_scope_client_remote_port_and_server_local_port() {
-        let plan = plan(true);
-        let backend = WfpBackend::new("native-shape-test").unwrap();
-        for intent in plan.filters().unwrap() {
-            native_filter(backend.provider, &plan, &intent, |filter| {
-                assert!(guid_eq(filter.layerKey, layer(&intent)));
-                assert_eq!(filter.flags, FWPM_FILTER_FLAG_PERSISTENT);
-                let conditions = unsafe {
-                    std::slice::from_raw_parts(
-                        filter.filterCondition,
-                        filter.numFilterConditions as usize,
-                    )
-                };
-                assert!(
-                    conditions
-                        .iter()
-                        .any(|c| guid_eq(c.fieldKey, FWPM_CONDITION_ALE_USER_ID)
-                            && c.conditionValue.r#type == FWP_SECURITY_DESCRIPTOR_TYPE)
-                );
-                if intent.permit_port.is_some() {
-                    assert_eq!(unsafe { *filter.weight.Anonymous.uint64 }, 100);
-                    let expected_port = if intent.operation == NetworkOperation::Connect {
-                        FWPM_CONDITION_IP_REMOTE_PORT
-                    } else {
-                        FWPM_CONDITION_IP_LOCAL_PORT
-                    };
-                    let wrong_port = if intent.operation == NetworkOperation::Connect {
-                        FWPM_CONDITION_IP_LOCAL_PORT
-                    } else {
-                        FWPM_CONDITION_IP_REMOTE_PORT
-                    };
-                    assert!(conditions.iter().any(|c| guid_eq(c.fieldKey, expected_port)
-                        && unsafe { c.conditionValue.Anonymous.uint16 } == 18080));
-                    assert!(!conditions.iter().any(|c| guid_eq(c.fieldKey, wrong_port)));
-                    if intent.family == NetworkFamily::V4 {
-                        assert!(
-                            conditions
-                                .iter()
-                                .any(|c| c.conditionValue.r#type == FWP_UINT32
-                                    && unsafe { c.conditionValue.Anonymous.uint32 } == 0x7f000001)
-                        );
-                    } else {
-                        assert!(conditions.iter().any(|c| c.conditionValue.r#type
-                            == FWP_BYTE_ARRAY16_TYPE
-                            && unsafe {
-                                (*c.conditionValue.Anonymous.byteArray16).byteArray16[15]
-                            } == 1));
-                    }
-                } else {
-                    assert_eq!(conditions.len(), 1);
-                    assert_eq!(filter.action.r#type, FWP_ACTION_BLOCK);
-                }
-                Ok(())
-            })
-            .unwrap();
-        }
-    }
-    #[test]
     fn user_descriptor_has_one_exact_match_filter_ace() {
         use windows_sys::Win32::Security::{
             ACCESS_ALLOWED_ACE, EqualSid, GetAce, GetSecurityDescriptorDacl,

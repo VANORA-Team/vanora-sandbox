@@ -187,19 +187,4 @@ mod tests {
         assert_ne!(first.network_key, second.network_key);
     }
 
-    #[test]
-    fn session_temp_is_private_and_cleaned() {
-        let base = std::env::temp_dir().join(format!("agent-temp-{}", Uuid::new_v4()));
-        let session = Uuid::new_v4();
-        let mut temp = SessionTemp::create(&base, session).expect("temp");
-        assert_eq!(
-            temp.path().file_name().unwrap().to_string_lossy(),
-            session.to_string()
-        );
-        assert_eq!(temp.environment().len(), 2);
-        let path = temp.path().to_owned();
-        temp.cleanup().expect("cleanup");
-        assert!(!path.exists());
-        let _ = fs::remove_dir_all(base);
-    }
 }

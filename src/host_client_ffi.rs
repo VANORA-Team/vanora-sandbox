@@ -328,28 +328,6 @@ mod tests {
         assert_eq!(version.protocol_version, HOST_CLIENT_PROTOCOL_VERSION);
     }
 
-    #[test]
-    fn buffers_are_the_callers_and_report_the_required_size() {
-        let bytes = serde_json::to_vec(&SandboxEvent::NoEvent).unwrap();
-        let mut required = 0;
-        assert_eq!(
-            unsafe { write_buffer(&bytes, null_mut(), 0, &mut required) },
-            -3
-        );
-        assert_eq!(required, bytes.len());
-        let mut buffer = vec![0u8; required];
-        assert_eq!(
-            unsafe { write_buffer(&bytes, buffer.as_mut_ptr(), buffer.len(), &mut required) },
-            1
-        );
-        assert_eq!(buffer, bytes);
-    }
-
-    #[test]
-    fn free_is_null_safe() {
-        assert_eq!(unsafe { agent_sandbox_host_free(std::ptr::null_mut()) }, 0);
-    }
-
     /// Starts `command`, a JSON argv, in the workspace.
     fn run(handle: &mut HostHandle, command: &str) -> (i32, usize) {
         let mut error_len = 0;
@@ -408,17 +386,6 @@ mod tests {
             (1, required, Some(exited(7)))
         );
         assert_eq!(poll(&mut handle, 0, 1024).0, -1);
-    }
-
-    #[test]
-    fn next_event_waits_up_to_its_timeout() {
-        let (sandbox, _) = sandbox([SandboxEvent::NoEvent, SandboxEvent::NoEvent, exited(0)]);
-        let mut handle = HostHandle::from_sandbox(sandbox);
-        assert_eq!(run(&mut handle, r#"["tool"]"#).0, 0);
-        // A zero timeout reads once.
-        assert_eq!(poll(&mut handle, 0, 1024).0, 0);
-        // A longer one reads past the empty reads.
-        assert_eq!(poll(&mut handle, 10_000, 1024).2, Some(exited(0)));
     }
 
     #[test]

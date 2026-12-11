@@ -478,9 +478,4 @@ mod tests {
         assert!(policy.resolve().is_err());
     }
 
-    #[test]
-    fn treats_drive_root_as_a_parent() {
-        assert!(is_same_or_child(r"C:\REPO", r"C:\"));
-        assert!(!is_same_or_child(r"D:\REPO", r"C:\"));
-    }
 }

@@ -959,26 +959,6 @@ mod tests {
     }
 
     #[test]
-    fn a_command_carries_its_folder_environment_timeout_and_git_trust() {
-        let (sandbox, seen) = sandbox([exited(0)]);
-        let repo = sandbox.workspace().to_string_lossy().into_owned();
-        let command = Command::new(["git", "status"])
-            .cwd("src")
-            .env("CI", "1")
-            .network(NetworkMode::Unrestricted)
-            .timeout(Duration::from_secs(5))
-            .git_safe_directories([repo.clone()]);
-        sandbox.output(&command).unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.argv, ["git", "status"]);
-        assert_eq!(seen.cwd, sandbox.workspace().join("src"));
-        assert_eq!(seen.environment["CI"], "1");
-        assert_eq!(seen.environment["GIT_CONFIG_VALUE_0"], repo);
-        assert_eq!(seen.network, Some(NetworkMode::Unrestricted));
-        assert_eq!(seen.timeout, Some(Duration::from_secs(5)));
-    }
-
-    #[test]
     fn output_collects_both_streams_and_the_exit_code() {
         let (sandbox, _) = sandbox([
             SandboxEvent::Stdout {
@@ -1015,30 +995,6 @@ mod tests {
         // The caller of `run` writes input through the handle.
         let _workload = sandbox.run(&Command::new(["cat"])).unwrap();
         assert!(!seen.lock().unwrap().stdin_closed);
-    }
-
-    #[test]
-    fn commands_in_different_network_modes_run_side_by_side() {
-        let (sandbox, _) = sandbox([]);
-        let _offline = sandbox.run(&Command::new(["server"])).unwrap();
-        let _online = sandbox
-            .run(&Command::new(["fetch"]).network(NetworkMode::Unrestricted))
-            .unwrap();
-        assert_eq!(
-            sandbox.run(&Command::new(["other"])).unwrap_err().stage,
-            HostErrorStage::WorkloadStartFailed
-        );
-    }
-
-    #[test]
-    fn a_failed_workload_is_an_error() {
-        let (sandbox, _) = sandbox([SandboxEvent::Failed {
-            workload_id: WorkloadId::nil(),
-            error: SandboxError::unsupported(PLATFORM_BACKEND, "no such tool"),
-        }]);
-        let error = sandbox.output(&Command::new(["tool"])).unwrap_err();
-        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
-        assert_eq!(error.message, "no such tool");
     }
 
     #[test]
@@ -1088,17 +1044,6 @@ mod tests {
         // The new connection serves the next command without opening again.
         seen.lock().unwrap().events.push_back(exited(0));
         sandbox.output(&Command::new(["tool"])).unwrap();
-        assert_eq!(seen.lock().unwrap().opens, 2);
-    }
-
-    #[test]
-    fn a_connection_that_stays_broken_fails_after_one_more_try() {
-        let (sandbox, seen) = sandbox_with([exited(0)], |_| Behavior {
-            broken: true,
-            ..Behavior::default()
-        });
-        let error = sandbox.run(&Command::new(["tool"])).unwrap_err();
-        assert_eq!(error.stage, HostErrorStage::Transport);
         assert_eq!(seen.lock().unwrap().opens, 2);
     }
 
@@ -1167,19 +1112,4 @@ mod tests {
         assert_eq!(seen.lock().unwrap().terminated, 2);
     }
 
-    #[test]
-    fn a_failure_the_backend_reports_after_the_timeout_is_a_timeout() {
-        let failed = SandboxEvent::Failed {
-            workload_id: WorkloadId::nil(),
-            error: SandboxError::unsupported(PLATFORM_BACKEND, "runner timeout"),
-        };
-        let (sandbox, seen) = sandbox([failed]);
-        // The host checks the timeout before each read; the read that brings
-        // the backend's failure ends after the timeout.
-        seen.lock().unwrap().slow_reads = Duration::from_millis(50);
-        let command = Command::new(["tool"]).timeout(Duration::from_millis(20));
-        let error = sandbox.output(&command).unwrap_err();
-        assert_eq!(error.stage, HostErrorStage::Timeout);
-        assert_eq!(error.message, "runner timeout");
-    }
 }

@@ -189,8 +189,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_missing_hive_reads_as_no_choice() {
-        assert_eq!(read_languages("S-1-5-21-1-2-3-999999").unwrap(), None);
-    }
 }

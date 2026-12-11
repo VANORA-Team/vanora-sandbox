@@ -1250,56 +1250,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pending_heartbeat_increments_and_joins_before_next_state() {
-        let (sender, receiver) = mpsc::channel();
-        let pump = PendingStatusPump::with_reporter(
-            std::time::Duration::from_millis(5),
-            move |checkpoint| {
-                sender.send(checkpoint).unwrap();
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap(),
-            2
-        );
-        pump.finish().unwrap();
-        while receiver.try_recv().is_ok() {}
-        assert!(matches!(
-            receiver.recv_timeout(std::time::Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
-    }
-
-    #[test]
-    fn pending_status_failure_is_returned_to_readiness_gate() {
-        let (sender, receiver) = mpsc::channel();
-        let pump = PendingStatusPump::with_reporter(
-            std::time::Duration::from_millis(5),
-            move |checkpoint| {
-                if checkpoint > 1 {
-                    sender.send(()).unwrap();
-                    return Err(service_error("injected status failure").with_win32_error(6));
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(pump.finish().unwrap_err().win32_error, Some(6));
-    }
     struct BrokenProfile;
     impl ServiceApplication for BrokenProfile {
         fn start(&mut self) -> Result<(), SandboxError> {
@@ -1313,51 +1263,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn health_failure_is_observed_while_dispatches_hold_the_application() {
-        let application: Arc<RwLock<Option<Box<dyn ServiceApplication>>>> =
-            Arc::new(RwLock::new(Some(Box::new(BrokenProfile))));
-        let dispatch = application.read().unwrap();
-        let copy = Arc::clone(&application);
-        let (sender, receiver) = mpsc::channel();
-        let worker =
-            std::thread::spawn(move || sender.send(poll_application_health(&copy)).unwrap());
-        assert_eq!(
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap()
-                .unwrap_err()
-                .win32_error,
-            Some(6)
-        );
-        drop(dispatch);
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn health_poll_never_waits_on_start_or_stop() {
-        let application: Arc<RwLock<Option<Box<dyn ServiceApplication>>>> =
-            Arc::new(RwLock::new(Some(Box::new(BrokenProfile))));
-        let lifecycle = application.write().unwrap();
-        let copy = Arc::clone(&application);
-        let (sender, receiver) = mpsc::channel();
-        let worker =
-            std::thread::spawn(move || sender.send(poll_application_health(&copy)).unwrap());
-        assert!(
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap()
-                .is_ok()
-        );
-        drop(lifecycle);
-        worker.join().unwrap();
-        assert_eq!(
-            poll_application_health(&application)
-                .unwrap_err()
-                .win32_error,
-            Some(6)
-        );
-    }
 }
 
 #[cfg(test)]

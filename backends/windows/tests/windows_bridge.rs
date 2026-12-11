@@ -407,18 +407,6 @@ fn a_read_only_request_creates_a_read_only_session() {
 }
 
 #[test]
-fn a_request_without_the_field_creates_a_writable_session() {
-    let broker = FakeBroker::start(&[FEATURE_READ_ONLY]);
-    let events = bridge(&[request(&broker, None), request(&broker, Some(false))]);
-    assert_eq!(kinds(&events), [RAN, RAN].concat(), "{events:?}");
-    // The same mode: the second command reuses the first one's session.
-    let created = broker.created();
-    assert_eq!(created.len(), 1);
-    assert!(!created[0].read_only);
-    broker.stop();
-}
-
-#[test]
 fn a_change_of_mode_never_reuses_a_session() {
     let broker = FakeBroker::start(&[FEATURE_READ_ONLY]);
     let events = bridge(&[

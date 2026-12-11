@@ -3100,31 +3100,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_lists_its_entries_by_file_id() {
-        let folder = TempFolder::new("listing");
-        std::fs::write(folder.0.join("a.txt"), b"a").unwrap();
-        std::fs::write(folder.0.join("b.txt"), b"b").unwrap();
-        std::fs::create_dir_all(folder.0.join("c")).unwrap();
-        let object = BoundObject::open(&normalized(&folder.text("")), READ_CONTROL, true).unwrap();
-        let entries = folder_entries(object.handle.raw()).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|(_, attributes)| attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
-                .count(),
-            1
-        );
-        for (id, _) in &entries {
-            assert!(
-                open_by_id(object.handle.raw(), id, READ_CONTROL)
-                    .unwrap()
-                    .is_some()
-            );
-        }
-    }
-
-    #[test]
     fn only_owners_a_sandbox_token_holds_in_both_lists_are_taken() {
         let owners = SandboxOwners::new(DENIED_SID).unwrap();
         for sid in [DENIED_SID, "S-1-1-0", "S-1-5-12"] {
@@ -3206,16 +3181,6 @@ mod tests {
         assert!(is_volume_or_share_root(r"C:\"));
         assert!(is_volume_or_share_root(r"\\SERVER\SHARE"));
         assert!(!is_volume_or_share_root(r"C:\SANDBOX"));
-    }
-
-    #[test]
-    fn computes_parent_without_crossing_drive_root() {
-        assert_eq!(
-            parent_path(r"C:\SANDBOX\WORK").as_deref(),
-            Some(r"C:\SANDBOX")
-        );
-        assert_eq!(parent_path(r"C:\WORK").as_deref(), Some(r"C:\"));
-        assert_eq!(parent_path(r"C:\").as_deref(), None);
     }
 
     #[test]

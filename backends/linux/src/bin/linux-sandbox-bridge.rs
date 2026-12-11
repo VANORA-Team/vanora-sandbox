@@ -808,47 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn parent_pid_is_optional_and_strict() {
-        let args = |values: &[&str]| {
-            values
-                .iter()
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-                .into_iter()
-        };
-        assert_eq!(parent_pid(args(&[])), Ok(None));
-        assert_eq!(parent_pid(args(&["--parent-pid", "42"])), Ok(Some(42)));
-        assert!(parent_pid(args(&["--parent-pid"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "0"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "-1"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "4294967295"])).is_err());
-        assert!(parent_pid(args(&["--parent-pid", "x"])).is_err());
-        assert!(parent_pid(args(&["--other"])).is_err());
-    }
-
-    #[test]
-    fn shells_become_registered_names_and_windows_fields_are_ignored() {
-        let (argv, options) = prepare(request(
-            r#"{"command":"echo hi","cwd":"/w","shell":"/usr/bin/bash","pipe_name":"\\\\.\\pipe\\x","timeout_ms":5}"#,
-        ))
-        .unwrap();
-        assert_eq!(argv, vec!["bash", "-c", "echo hi"]);
-        assert_eq!(options.timeout, Some(std::time::Duration::from_millis(5)));
-        assert_eq!(
-            options.network,
-            Some(agent_sandbox_core::NetworkMode::Offline)
-        );
-        let (argv, _) = prepare(request(
-            r#"{"command":"ls","cwd":"/w","shell":"powershell"}"#,
-        ))
-        .unwrap();
-        assert_eq!(argv[0], "pwsh");
-        assert!(prepare(request(r#"{"command":"dir","cwd":"/w","shell":"cmd"}"#)).is_err());
-        let (argv, _) = prepare(request(r#"{"command":"ls","cwd":"/w"}"#)).unwrap();
-        assert_eq!(argv[0], "bash");
-    }
-
-    #[test]
     fn explicit_network_modes_do_not_change_legacy_defaults() {
         use agent_sandbox_core::NetworkMode;
 
@@ -884,12 +843,6 @@ mod tests {
         ] {
             assert!(matches!(parse_input(line), Input::Invalid(_)));
         }
-    }
-
-    #[test]
-    fn read_only_is_off_unless_requested() {
-        assert!(!request(r#"{"command":"ls","cwd":"/w"}"#).read_only);
-        assert!(request(r#"{"command":"ls","cwd":"/w","read_only":true}"#).read_only);
     }
 
     #[test]

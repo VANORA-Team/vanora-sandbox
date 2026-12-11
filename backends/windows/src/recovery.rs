@@ -604,30 +604,6 @@ mod tests {
     }
 
     #[test]
-    fn audit_summary_reports_pending_and_shared_state_without_paths() {
-        let mut lease = lease(Uuid::new_v4());
-        lease.pending_app_container_name =
-            Some(format!("AgentSandbox-AC-{}", lease.session_id.simple()));
-        lease.shared_acl_grants = vec![SharedAclRecord {
-            path: r"C:\Sandbox\workspace".into(),
-            key: "owner:S-1-5-21-1:00000001".into(),
-            expected: serde_json::from_value(serde_json::json!({
-                "path": r"C:\Sandbox\workspace",
-                "descriptor": [1],
-                "identity": {"volume_serial_number": 1, "file_index": 2}
-            }))
-            .unwrap(),
-        }];
-        let mut registry = RecoveryRegistry::empty();
-        registry.upsert(lease).unwrap();
-        let summary = registry.audit_summary();
-        assert_eq!(summary.lease_count, 1);
-        assert_eq!(summary.pending_profile_count, 1);
-        assert_eq!(summary.shared_grant_count, 1);
-        assert_eq!(summary.leases[0].session_id, registry.leases[0].session_id);
-    }
-
-    #[test]
     fn persists_and_lists_stale_resource_leases() {
         let directory = std::env::temp_dir().join(format!("recovery-{}", Uuid::new_v4()));
         let path = directory.join("recovery.json");

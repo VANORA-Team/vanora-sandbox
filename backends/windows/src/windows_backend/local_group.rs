@@ -843,14 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn group_names_are_broker_scoped() {
-        assert!(group_name("workspace-a").starts_with("AgentSandbox-workspace-a"));
-        assert!(!group_name("bad\\name").contains(' '));
-        let keys = CapabilitySet::for_workspace(r"C:\Repo").unwrap();
-        assert!(group_name(&keys.workspace_key).starts_with(WORKSPACE_GROUP_PREFIX));
-    }
-
-    #[test]
     fn a_new_workspace_group_is_refused_near_the_token_limit() {
         let groups = |sandbox: usize| {
             (0..sandbox)

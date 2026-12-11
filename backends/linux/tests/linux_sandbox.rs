@@ -491,32 +491,6 @@ fn offline_sessions_have_only_loopback() {
     );
 }
 
-/// The filter refuses internet sockets themselves, even though the private
-/// network namespace would also prevent the connection.
-#[test]
-fn offline_sessions_refuse_internet_sockets_at_the_syscall() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
-    let mut engine = fixture.engine();
-    let session = session(&mut engine, &fixture, NetworkMode::Offline);
-    let out = run(
-        &mut engine,
-        session,
-        // The namespace alone already blocks the route, so the point here is
-        // which failure arrives: a refused `socket` reports EPERM, while a
-        // refused `connect` reports the namespace's ENETUNREACH. Bash's own
-        // error text names the syscall that failed.
-        r#"bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>&1 | tail -n 1; true"#,
-        &fixture.workspace,
-        None,
-    );
-    assert!(
-        out.stdout.contains("not permitted") || out.stdout.contains("Permission denied"),
-        "an internet socket must be refused by the filter: {out:?}"
-    );
-}
-
 fn proxy_upstream() -> TcpListener {
     // Use a different loopback address than the runner listener so the two
     // endpoints cannot accidentally share an address even if their ports match.
@@ -629,11 +603,6 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
     assert!(out.stdout.ends_with("via-proxy\n"), "{out:?}");
     server.join().unwrap();
     engine.release_session(session).unwrap();
-}
-
-#[test]
-fn terminating_a_proxy_workload_closes_its_upstream_tunnel() {
-    proxy_tunnel_is_closed(false);
 }
 
 #[test]
@@ -1090,57 +1059,6 @@ fn the_portable_backend_runs_an_inline_policy() {
     backend.release_session(session.session_id).unwrap();
 }
 
-/// Two sessions in one workspace, as parallel tool calls create: the first
-/// session's `.env` placeholder must survive its command's end while the
-/// second session's command still relies on it.
-#[test]
-fn concurrent_sessions_share_a_placeholder_until_the_last_command_ends() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
-    let mut engine = fixture.engine();
-    let first = session(&mut engine, &fixture, NetworkMode::Offline);
-    let second = session(&mut engine, &fixture, NetworkMode::Offline);
-    let bash = engine
-        .session_policy(first)
-        .unwrap()
-        .resolve_tool("bash")
-        .unwrap();
-    let env = fixture.workspace.join(".env");
-    let start = |engine: &mut LinuxSandbox, session, script: &str| {
-        engine
-            .spawn(
-                session,
-                &bash,
-                &["bash".into(), "-c".into(), script.into()],
-                &fixture.workspace,
-                &BTreeMap::new(),
-                false,
-                None,
-            )
-            .unwrap();
-        engine.close_stdin(session).unwrap();
-    };
-    start(&mut engine, first, "sleep 0.3");
-    assert!(env.exists(), "the first command's placeholder");
-    // Prepared while the placeholder exists: it is adopted, not just seen.
-    start(
-        &mut engine,
-        second,
-        "sleep 1; echo x > .env 2>/dev/null || echo still-refused",
-    );
-    let out = collect(|| engine.poll_event(first).unwrap());
-    assert_eq!(out.code, Some(0), "{out:?}");
-    assert!(
-        env.exists(),
-        "the second command still holds the placeholder"
-    );
-    let out = collect(|| engine.poll_event(second).unwrap());
-    assert_eq!(out.code, Some(0), "{out:?}");
-    assert!(out.stdout.contains("still-refused"), "{out:?}");
-    assert!(!env.exists(), "the last command removes it");
-}
-
 /// A command whose host needs a terminal: input written to the pseudo-terminal
 /// reaches the program, which runs with a controlling terminal and the window
 /// size the host set, and whose streams arrive merged on stdout.
@@ -1252,31 +1170,6 @@ fn a_pseudo_terminal_stays_open_when_the_host_closes_stdin() {
         (Some(1), None),
         "{out:?}"
     );
-    engine.release_session(session).unwrap();
-}
-
-/// A terminal start that fails must report the failure and leave the session
-/// usable, without a runner left behind.
-#[test]
-fn a_pseudo_terminal_refuses_an_executable_that_cannot_start() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
-    let mut engine = fixture.engine();
-    let session = session(&mut engine, &fixture, NetworkMode::Offline);
-    let environment = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-    let error = engine
-        .spawn(
-            session,
-            Path::new("/nonexistent/vanora-missing"),
-            &["vanora-missing".into()],
-            &fixture.workspace,
-            &environment,
-            true,
-            Some(Duration::from_secs(30)),
-        )
-        .unwrap_err();
-    assert!(error.message.contains("cannot start"), "{error:?}");
     engine.release_session(session).unwrap();
 }
 

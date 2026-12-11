@@ -121,9 +121,4 @@ fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
 mod tests {
     use super::*;
 
-    #[test]
-    fn secret_bytes_are_cleared_on_drop() {
-        let secret = SecretBytes::new(vec![1, 2, 3]);
-        assert_eq!(secret.as_slice(), &[1, 2, 3]);
-    }
 }

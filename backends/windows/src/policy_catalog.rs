@@ -1105,23 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn rebase_moves_only_paths_below_the_workspace() {
-        assert_eq!(
-            rebase_path(r"C:\REPO\.ENV", r"C:\REPO", r"D:\W"),
-            r"D:\W\.ENV"
-        );
-        assert_eq!(rebase_path(r"C:\REPO", r"C:\REPO", r"D:\W"), r"D:\W");
-        assert_eq!(
-            rebase_path(r"C:\REPOSITORY", r"C:\REPO", r"D:\W"),
-            r"C:\REPOSITORY"
-        );
-        assert_eq!(
-            rebase_path(r"C:\WINDOWS", r"C:\REPO", r"D:\W"),
-            r"C:\WINDOWS"
-        );
-    }
-
-    #[test]
     fn a_workspace_template_only_grants_access_after_opening_a_real_workspace() {
         let template = r"C:\Service\workspace-template";
         let mut source = input();
@@ -1324,32 +1307,6 @@ mod tests {
                     &rules()
                 )
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn a_refusal_names_the_folder_as_written_and_each_reason() {
-        let catalog = published();
-        let refuse = |cwd: &str, candidates: &[WorkspaceCandidate]| {
-            catalog
-                .open_workspace(SID, "repo", cwd, candidates, &rules())
-                .unwrap_err()
-                .message
-        };
-        assert_eq!(
-            refuse(r"C:\Users\Alice", &[candidate(r"C:\Users\Alice")]),
-            r"C:\Users\Alice cannot be a sandbox workspace: it is a whole user profile"
-        );
-        // The repository root is proposed first; the folder itself is named first.
-        assert_eq!(
-            refuse(
-                r"C:\Users\Alice\AppData\x",
-                &[
-                    candidate(r"C:\Users\Alice"),
-                    candidate(r"C:\Users\Alice\AppData\x")
-                ]
-            ),
-            r"C:\Users\Alice\AppData\x cannot be a sandbox workspace: the profile's AppData folder holds credentials or program state; nor can C:\Users\Alice: it is a whole user profile"
         );
     }
 

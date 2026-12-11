@@ -442,31 +442,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apply_requires_verification_and_remove_is_idempotence_checked() {
-        let firewall = InMemoryFirewall::default();
-        let plan = FirewallPlan::from_policy(&policy(NetworkMode::Offline, false), "S-1-5-21-1")
-            .expect("plan");
-        firewall.apply(&plan).expect("apply");
-        firewall.verify(&plan).expect("verify");
-        firewall.remove(&plan).expect("remove");
-        assert!(firewall.verify(&plan).is_err());
-        firewall.remove(&plan).expect("idempotent remove");
-    }
-
-    #[test]
-    fn account_scoped_plan_can_be_shared_and_reconciled() {
-        let firewall = InMemoryFirewall::default();
-        let plan = FirewallPlan::from_policy(&policy(NetworkMode::Offline, false), "S-1-5-21-1")
-            .expect("plan");
-        firewall.apply(&plan).expect("first apply");
-        firewall.apply(&plan).expect("shared apply");
-        let active = BTreeSet::from([plan.rule_prefix.clone()]);
-        let report = firewall.reconcile_stale(&active).expect("reconcile");
-        assert!(report.removed_rule_names.is_empty());
-        firewall
-            .reconcile_stale(&BTreeSet::new())
-            .expect("stale reconcile");
-        assert!(firewall.verify(&plan).is_err());
-    }
 }

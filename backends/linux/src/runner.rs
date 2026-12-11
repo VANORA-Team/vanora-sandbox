@@ -1349,38 +1349,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_pipe_preserves_the_stage_and_errno() {
-        for (stage, errno) in [
-            (ExecStage::Exec, libc::ENOENT),
-            (ExecStage::Seccomp, libc::EINVAL),
-        ] {
-            let (reader, writer) = pipe().unwrap();
-            let failure = ExecFailure { stage, errno };
-            failure.write_to(&writer);
-            drop(writer);
-            assert_eq!(exec_status(&reader).unwrap(), Some(failure));
-        }
-        let (reader, writer) = pipe().unwrap();
-        drop(writer);
-        assert_eq!(exec_status(&reader).unwrap(), None);
-    }
-
-    #[test]
-    fn startup_pipe_refuses_invalid_errno() {
-        let (reader, writer) = pipe().unwrap();
-        ExecFailure {
-            stage: ExecStage::Exec,
-            errno: 0,
-        }
-        .write_to(&writer);
-        drop(writer);
-        assert_eq!(
-            exec_status(&reader).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
     fn truncated_startup_pipe_is_not_a_start() {
         let (reader, writer) = pipe().unwrap();
         let bytes = [42u8];

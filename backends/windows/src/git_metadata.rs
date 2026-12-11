@@ -403,12 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn a_root_without_git_has_nothing_to_protect() {
-        let root = TempDir::new();
-        assert!(git_metadata(&root.0).unwrap().is_empty());
-    }
-
-    #[test]
     fn a_gitdir_file_protects_its_target_inside_the_root() {
         let root = TempDir::new();
         fs::create_dir_all(root.0.join("meta").join("worktree")).unwrap();

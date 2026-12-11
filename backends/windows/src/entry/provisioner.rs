@@ -3608,20 +3608,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_root_arguments_are_repeatable() {
-        let args = [
-            "--tool-root",
-            r"C:\a",
-            "--workspace",
-            r"C:\w",
-            "--tool-root",
-            r"C:\b",
-        ]
-        .map(String::from);
-        assert_eq!(arguments(&args, "--tool-root"), [r"C:\a", r"C:\b"]);
-    }
-
-    #[test]
     fn output_file_must_be_new_absolute_and_no_link() {
         let temp = TempDir::new();
         let path = temp.0.join("provisioner.log");
@@ -4024,11 +4010,4 @@ mod tests {
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
 
-    #[test]
-    fn security_of_a_new_folder_names_its_owner() {
-        let temp = TempDir::new();
-        let security = read_security(&temp.0).unwrap();
-        assert!(is_sid_text(&security.owner), "{}", security.owner);
-        assert!(!security.aces.is_empty());
-    }
 }

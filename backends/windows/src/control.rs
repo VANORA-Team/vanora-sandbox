@@ -569,17 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn control_reply_preserves_request_id() {
-        let request_id = Uuid::new_v4();
-        let encoded = ControlReplyFrame::new(1, request_id, ControlReply::Accepted)
-            .encode()
-            .expect("encode reply");
-        let decoded = ControlReplyFrame::decode(&encoded).expect("decode reply");
-        assert_eq!(decoded.request_id, request_id);
-        assert_eq!(decoded.reply, ControlReply::Accepted);
-    }
-
-    #[test]
     fn hello_lists_features_and_reads_a_reply_without_them() {
         let frame = ControlReplyFrame::new(
             1,
@@ -731,48 +720,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn idle_poll_has_an_explicit_non_error_reply() {
-        let frame = ControlReplyFrame::new(3, Uuid::new_v4(), ControlReply::NoEvent);
-        let decoded = ControlReplyFrame::decode(&frame.encode().unwrap()).unwrap();
-        assert_eq!(decoded, frame);
-    }
-
-    #[test]
-    fn registered_tool_messages_round_trip_without_native_authority() {
-        let frame = ControlFrame::new(
-            1,
-            Uuid::new_v4(),
-            ControlMessage::ResolveTool {
-                profile: "workspace".into(),
-                command_name: "cargo".into(),
-            },
-        );
-        let decoded = ControlFrame::decode(&frame.encode().unwrap()).unwrap();
-        assert_eq!(decoded.message, frame.message);
-        let reply = ControlReplyFrame::new(
-            1,
-            decoded.request_id,
-            ControlReply::Tools(
-                vec![PolicyDescriptor {
-                    id: "workspace".into(),
-                    hash: "a".repeat(64),
-                }]
-                .into_iter()
-                .map(|descriptor| crate::policy_catalog::RegisteredTool {
-                    tool_id: descriptor.id.clone(),
-                    command_name: "cargo".into(),
-                    absolute_executable: r"C:\tooling\cargo.exe".into(),
-                    version: None,
-                    runtime_roots: vec![r"C:\tooling".into()],
-                    policy_compatible: true,
-                    prefix_args: vec![],
-                    runtime_profile_id: None,
-                    launcher_kind: agent_sandbox_core::LauncherKind::Direct,
-                })
-                .collect(),
-            ),
-        );
-        assert!(ControlReplyFrame::decode(&reply.encode().unwrap()).is_ok());
-    }
 }

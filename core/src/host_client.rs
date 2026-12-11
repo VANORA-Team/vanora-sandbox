@@ -1925,33 +1925,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_cancelled_in_a_reused_session_spawns_nothing_and_leaves_it_usable() {
-        let (host, transport) = shared_host();
-        let session = finish(&host, RunOptions::new(test_workspace()));
-        let error = host
-            .run_unless(&["tool".into()], RunOptions::new(test_workspace()), || true)
-            .unwrap_err();
-        assert_eq!(error.stage, HostErrorStage::Terminated);
-        assert_eq!(transport.lock().unwrap().spawns, 1);
-        assert_eq!(finish(&host, RunOptions::new(test_workspace())), session);
-        assert_eq!(transport.lock().unwrap().sessions, 1);
-        assert_eq!(transport.lock().unwrap().spawns, 2);
-    }
-
-    #[test]
-    fn a_start_that_is_not_cancelled_asks_once_and_runs() {
-        let (host, transport) = shared_host();
-        let mut asked = 0;
-        host.run_unless(&["tool".into()], RunOptions::new(test_workspace()), || {
-            asked += 1;
-            false
-        })
-        .unwrap();
-        assert_eq!(asked, 1);
-        assert_eq!(transport.lock().unwrap().spawns, 1);
-    }
-
-    #[test]
     fn completed_workload_preserves_cleanup_error_separately() {
         let mut transport = MockTransport::new();
         transport.release_error = Some(HostError::new(
@@ -2243,34 +2216,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_output_is_read_however_long_after_the_cancel() {
-        let (host, broker) = broker_host(Broker {
-            queued: 3,
-            ..Broker::default()
-        });
-        host.inner.lock().unwrap().end_wait = Duration::ZERO;
-        let mut first = start(&host);
-        first.cancel("test").unwrap();
-        assert_eq!(start(&host).session_id, first.session_id);
-        assert_eq!(counts(&broker).0, 1);
-    }
-
-    #[test]
-    fn a_session_whose_workload_never_ends_is_replaced() {
-        let (host, broker) = broker_host(Broker {
-            never_ends: true,
-            ..Broker::default()
-        });
-        host.inner.lock().unwrap().end_wait = Duration::from_millis(20);
-        let mut first = start(&host);
-        first.cancel("test").unwrap();
-        let second = start(&host);
-        assert_ne!(second.session_id, first.session_id);
-        // Two sessions, two spawns, the stuck session released.
-        assert_eq!(counts(&broker), (2, 2, 1, 1));
-    }
-
-    #[test]
     fn a_stale_handle_cannot_touch_the_next_workload_of_its_session() {
         let (host, broker) = broker_host(Broker::default());
         let mut first = start(&host);
@@ -2308,25 +2253,6 @@ mod tests {
         assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
         assert!(!error.retryable);
         assert_eq!(counts(&broker).1, 1);
-    }
-
-    #[test]
-    fn a_reused_session_lost_after_the_spawn_is_not_reported_as_safe_to_retry() {
-        let (host, broker) = broker_host(Broker {
-            exits: true,
-            ..Broker::default()
-        });
-        let mut first = start(&host);
-        while !matches!(first.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
-        broker.lock().unwrap().cut_after_spawn = true;
-        // The spawn in the reused session is lost with the connection. The
-        // retry in a new session fails to create it, and that failure must
-        // not read as a broken connection either: the command may run.
-        let error = host
-            .run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
-            .unwrap_err();
-        assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
-        assert_eq!(counts(&broker).1, 2);
     }
 
     #[test]

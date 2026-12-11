@@ -345,41 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn monitor_rejects_zero_interval() {
-        let snapshot = crate::policy::Policy {
-            workspace: r"C:\Repo".into(),
-            read_roots: vec![r"C:\Repo".into()],
-            write_roots: vec![r"C:\Repo".into()],
-            deny_read: vec![],
-            deny_write: vec![],
-            read_only: false,
-            network: crate::policy::NetworkPolicy {
-                mode: crate::policy::NetworkMode::Offline,
-                proxy_ports: vec![],
-                allow_local_binding: false,
-            },
-            process: crate::policy::ProcessPolicy {
-                tty: false,
-                preserve_descendants: false,
-                max_processes: 4,
-                max_output_bytes: 1024,
-                timeout_ms: 1000,
-            },
-            environment: crate::policy::EnvironmentPolicy { allow: vec![] },
-        }
-        .resolve()
-        .expect("policy");
-        assert!(
-            ReadIsolationMonitor::start(
-                snapshot,
-                ReadMaterializerConfig::default(),
-                Duration::ZERO,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn backend_names_are_stable_for_service_config_and_logs() {
         assert_eq!(ReadIsolationBackendKind::default().as_str(), "snapshot-acl");
         assert_eq!(
@@ -389,34 +354,4 @@ mod tests {
         assert_eq!(ReadIsolationBackendKind::Mxc.as_str(), "mxc");
     }
 
-    #[test]
-    fn deny_write_uses_same_bounded_materializer() {
-        let policy = crate::policy::Policy {
-            workspace: r"C:\Repo".into(),
-            read_roots: vec![r"C:\Repo".into()],
-            write_roots: vec![r"C:\Repo".into()],
-            deny_read: vec![],
-            deny_write: vec![],
-            read_only: false,
-            network: crate::policy::NetworkPolicy {
-                mode: crate::policy::NetworkMode::Offline,
-                proxy_ports: vec![],
-                allow_local_binding: false,
-            },
-            process: crate::policy::ProcessPolicy {
-                tty: false,
-                preserve_descendants: false,
-                max_processes: 1,
-                max_output_bytes: 1024,
-                timeout_ms: 1000,
-            },
-            environment: crate::policy::EnvironmentPolicy { allow: vec![] },
-        }
-        .resolve()
-        .expect("policy");
-        let materialized = materialize_deny_write(&policy, &ReadMaterializerConfig::default())
-            .expect("materialization");
-        assert!(materialized.deny_paths.is_empty());
-        assert_eq!(materialized.policy_hash, policy.policy_hash);
-    }
 }

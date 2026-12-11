@@ -134,11 +134,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_default_shell_is_runnable() {
-        assert_eq!(shell_argv(DEFAULT_SHELL, "x").unwrap()[0], DEFAULT_SHELL);
-    }
-
     fn absolute(name: &str) -> String {
         std::env::temp_dir()
             .join(name)

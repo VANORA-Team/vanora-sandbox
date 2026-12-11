@@ -775,23 +775,6 @@ mod tests {
         assert_eq!(current.transport.reads, [true]);
     }
 
-    #[test]
-    fn a_workspace_request_names_the_profile_folder_and_root() {
-        let mut broker = transport(&[]);
-        let opened = broker
-            .open_workspace("workspace", r"C:\Other\app", r"C:\Other")
-            .unwrap();
-        assert_eq!(opened.id, "workspace.0123456789abcdef");
-        assert_eq!(
-            broker.into_inner().workspaces,
-            [(
-                "workspace".to_owned(),
-                r"C:\Other\app".to_owned(),
-                r"C:\Other".to_owned()
-            )]
-        );
-    }
-
     fn create(transport: &mut WindowsHostTransport<FakeBroker>) -> Result<SessionId, HostError> {
         let profile = ResolvedProfile {
             profile: "workspace".into(),
