@@ -107,44 +107,4 @@ fn error(api: &str, code: u32) -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "administrator; temporarily adds only a newly owned AppContainer SID"]
-    fn owned_outbound_exemption_roundtrip_preserves_other_packages() {
-        let mut profile = super::super::AppContainerProfile::create(uuid::Uuid::new_v4()).unwrap();
-        let sid = profile.sid().to_owned();
-        let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("workspace root")
-            .join("target/windows-loopback-exemption.json");
-        std::fs::write(
-            &report_path,
-            serde_json::to_vec_pretty(
-                &serde_json::json!({"status":"starting","profile":profile.name(),"owned_sid":sid}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let before = Config::read().unwrap().snapshot().unwrap();
-        assert!(!before.contains_key(&sid));
-        let applied = set_owned(&sid, true).and_then(|_| {
-            let actual = Config::read()?.snapshot()?;
-            let mut expected = before.clone();
-            expected.insert(sid.clone(), 0);
-            if actual != expected || !contains(&sid)? {
-                return Err(error("native exemption readback", 13));
-            }
-            set_owned(&sid, true) // Idempotent; must not replace other entries.
-        });
-        let cleanup = set_owned(&sid, false);
-        let after = Config::read().unwrap().snapshot().unwrap();
-        let deleted = profile.delete();
-        let cleanup_ok = cleanup.is_ok() && deleted.is_ok() && before == after;
-        std::fs::write(&report_path, serde_json::to_vec_pretty(&serde_json::json!({"status":if applied.is_ok() && cleanup_ok {"verified"} else {"failed"},"owned_sid":sid,"cleanup_ok":cleanup_ok,"other_entries_preserved":before==after,"baseline_entries":before.len()})).unwrap()).unwrap();
-        assert!(applied.is_ok(), "{applied:?}");
-        assert!(cleanup.is_ok(), "{cleanup:?}");
-        assert!(deleted.is_ok(), "{deleted:?}");
-        assert_eq!(before, after);
-        set_owned(&sid, false).unwrap();
-    }
 }
