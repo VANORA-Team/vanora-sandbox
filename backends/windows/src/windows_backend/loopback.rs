@@ -103,8 +103,3 @@ fn error(api: &str, code: u32) -> SandboxError {
     )
     .with_win32_error(code)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}
