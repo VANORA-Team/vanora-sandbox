@@ -150,19 +150,19 @@ fn fixture() -> Fixture {
     let root = std::env::temp_dir().join(format!("sandbox-isolation-{}", uuid::Uuid::new_v4()));
     let workspace = root.join("workspace");
     let sibling = root.join("sibling");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    // Build the parent ACL before creating children. The test account is also
+    // a restricting SID, so a grant inherited from its TEMP would authorize writes.
     icacls(
         &root,
-        &[
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-11:(OI)(CI)M",
-        ],
+        &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-11:(OI)(CI)M"],
     );
+    // An elevated runner must not inherit Administrators' FILE_DELETE_CHILD
+    // throughout the tree. Only the parent gets it, to exercise the guard.
+    icacls(&root, &["/inheritance:r"]);
     icacls(&root, &["/grant", "*S-1-5-11:(DC)"]);
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
     std::fs::write(workspace.join("existing.txt"), b"existing").unwrap();
     std::fs::write(sibling.join("keep.txt"), b"keep").unwrap();
     // A denyWrite carve-out, as the broker applies it to the account SID.
