@@ -117,9 +117,37 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
 #[test]
 fn host_loopback_stays_closed_even_for_direct_egress() {
     let workspace = Fixture::new();
+    let config = crate::SandboxConfig::new(&workspace.0);
+    let direct = NetworkMode::Unrestricted;
     let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        // A Windows Server build must never advertise direct networking.
+        assert_eq!(
+            config
+                .network_limits(Some(direct), &[], direct)
+                .unwrap_err()
+                .stage,
+            HostErrorStage::BackendUnavailable
+        );
+        assert_eq!(
+            config
+                .network_limits(Some(direct), &[], NetworkMode::Offline)
+                .unwrap()
+                .ceiling,
+            NetworkMode::Offline
+        );
         return;
     };
+    assert_eq!(
+        config
+            .network_limits(Some(direct), &[], direct)
+            .unwrap()
+            .ceiling,
+        direct
+    );
+    let advertised = host.capabilities().unwrap().capabilities;
+    assert!(advertised.contains(&Capability::NetworkIsolation));
+    assert!(advertised.contains(&Capability::DirectNetwork));
+    assert!(!advertised.contains(&Capability::ProxyDomains));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let command = shell_argv(
@@ -127,6 +155,7 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
         format!(
             r#"
         $ErrorActionPreference='Stop'
+        $null = [Console]::ReadLine()
         $client = [Net.Sockets.TcpClient]::new()
         try {{ $client.Connect('127.0.0.1',{port});exit 1 }}
         catch [Net.Sockets.SocketException] {{exit 0}}
@@ -141,11 +170,18 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
         host.run(&command, proxy).err().unwrap().stage,
         HostErrorStage::PolicyDenied
     );
-    for mode in [None, Some(NetworkMode::Unrestricted)] {
+    for mode in [None, Some(direct)] {
         let mut options = RunOptions::new(&workspace.0);
         options.network = mode;
         options.timeout = Some(Duration::from_secs(60));
         let mut child = host.run(&command, options).unwrap();
+        // Loopback stays closed in both modes. Verify that the actual
+        // workload received internetClient only for the explicit request.
+        let SandboxEvent::Started { process_id, .. } = child.next_event().unwrap() else {
+            panic!("missing MXC workload PID");
+        };
+        super::network::verify(process_id, mode.unwrap_or(NetworkMode::Offline)).unwrap();
+        child.close_stdin().unwrap();
         let events = child.events().collect::<Result<Vec<_>, _>>().unwrap();
         assert!(
             matches!(

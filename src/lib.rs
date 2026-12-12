@@ -198,8 +198,8 @@ impl SandboxConfig {
     }
 
     /// Resolve the host's network limits without granting them to a command.
-    /// An explicit request must be enforceable. If optional proxy access is
-    /// unavailable an offline session may still start with no proxy grants.
+    /// An explicit request must be enforceable. If optional network access is
+    /// unavailable an offline session may still start without network grants.
     pub fn network_limits(
         &self,
         limit: Option<NetworkMode>,
@@ -688,7 +688,10 @@ fn platform_network_limits(
         NativeTransport::open(&config.workspace, config.read_only, &resources)?
             .probe_network(ceiling)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let probe = NativeTransport::open(&config.workspace, config.read_only, &config.resources)
+        .and_then(|transport| transport.probe_network(ceiling));
+    #[cfg(not(any(windows, target_os = "macos")))]
     let probe = {
         let _ = config;
         if ceiling == NetworkMode::Unrestricted {

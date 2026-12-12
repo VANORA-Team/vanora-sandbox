@@ -10,6 +10,7 @@ pub const LIMITATIONS: &[&str] = &[
 
 mod command;
 mod launcher;
+mod network;
 mod policy;
 mod process;
 
@@ -46,6 +47,7 @@ pub struct WindowsHostTransport {
     policy: Policy,
     sessions: BTreeMap<SessionId, Session>,
     verified: OnceLock<()>,
+    direct: OnceLock<Result<(), HostError>>,
 }
 struct Session {
     network: NetworkMode,
@@ -64,6 +66,7 @@ impl WindowsHostTransport {
             policy,
             sessions: BTreeMap::new(),
             verified: OnceLock::new(),
+            direct: OnceLock::new(),
         })
     }
 
@@ -100,7 +103,6 @@ impl WindowsHostTransport {
         // Windows can return a file's attributes without allowing its contents
         // to be read. Require E_ACCESSDENIED from an actual read of the canary.
         let script = r#"
-            $ErrorActionPreference='Stop'
             if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
             try { $null = [IO.File]::ReadAllText('blocked'); exit 3 }
             catch { if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw } }
@@ -111,39 +113,76 @@ impl WindowsHostTransport {
             [IO.File]::WriteAllText('result','ok')
             exit 0
         "#;
+        self.run_probe(&fixture, NetworkMode::Offline, script)?;
+        if fs::read(area.work.join("result")).as_deref().ok() != Some(&b"ok"[..]) {
+            return Err(unavailable(
+                "MXC protected-path probe did not write its result",
+            ));
+        }
+        let _ = self.verified.set(());
+        Ok(())
+    }
+
+    pub fn probe_network(&self, mode: NetworkMode) -> Result<(), HostError> {
+        match mode {
+            NetworkMode::Offline => self.probe(),
+            NetworkMode::ProxyOnly => Err(denied(
+                "MXC proxy-only requires unwanted private-network ingress",
+            )),
+            NetworkMode::Unrestricted => self
+                .direct
+                .get_or_init(|| {
+                    // The optional direct probe never receives the user's workspace,
+                    // configured tool roots, environment or input.
+                    let area = Area::new([])?;
+                    let fixture = Policy::new(&area.work, true, &ResourcePolicy::default())?;
+                    self.run_probe(&fixture, mode, "exit 0")
+                })
+                .clone(),
+        }
+    }
+
+    fn run_probe(
+        &self,
+        fixture: &Policy,
+        mode: NetworkMode,
+        script: &str,
+    ) -> Result<(), HostError> {
+        let shell = windows_command_shell_in(&self.host.system);
+        // Keep the piped child alive until the host has read its primary token.
+        let script =
+            format!("$ErrorActionPreference='Stop'\n$null=[Console]::ReadLine()\n{script}");
         let args = shell_argv("powershell", script).map_err(denied)?;
         let timeout = Some(Duration::from_secs(30));
         let request = fixture.request(
             &self.host,
             command_line(&shell.to_string_lossy(), &args),
-            &area.work,
+            &fixture.workspace,
             &BTreeMap::new(),
-            NetworkMode::Offline,
+            mode,
             timeout,
         )?;
         let mut check = Process::start(&self.host, request, false, timeout).map_err(unavailable)?;
+        let SandboxEvent::Started { process_id, .. } = check.next().map_err(unavailable)? else {
+            return Err(unavailable("MXC probe did not report its process ID"));
+        };
+        network::verify(process_id, mode)?;
         check.close_input();
         let mut diagnostics = Vec::new();
         loop {
             match check.next().map_err(unavailable)? {
                 SandboxEvent::Stderr { bytes, .. } => diagnostics.extend(bytes),
-                SandboxEvent::Exited { code: Some(0), .. }
-                    if fs::read(area.work.join("result")).as_deref().ok() == Some(&b"ok"[..]) =>
-                {
-                    break;
-                }
+                SandboxEvent::Exited { code: Some(0), .. } => return Ok(()),
                 SandboxEvent::Failed { error, .. } => return Err(unavailable(error)),
                 SandboxEvent::Exited { code, .. } => {
                     return Err(unavailable(format!(
-                        "Windows PowerShell or MXC failed the protected-path probe ({code:?}): {}",
+                        "Windows PowerShell or MXC failed the {mode:?} probe ({code:?}): {}",
                         String::from_utf8_lossy(&diagnostics)
                     )));
                 }
                 _ => {}
             }
         }
-        let _ = self.verified.set(());
-        Ok(())
     }
 
     fn active(&mut self, id: SessionId) -> Result<&mut Process, HostError> {
@@ -159,12 +198,14 @@ impl HostTransport for WindowsHostTransport {
         self.probe()?;
         let mut capabilities = vec![
             Capability::ReadRoots,
-            Capability::DirectNetwork,
             Capability::FilesystemWriteIsolation,
             Capability::ReadIsolation,
             Capability::NetworkIsolation,
             Capability::ProcessTreeIsolation,
         ];
+        if self.probe_network(NetworkMode::Unrestricted).is_ok() {
+            capabilities.push(Capability::DirectNetwork);
+        }
         if process::pty_available() {
             capabilities.push(Capability::Pseudoconsole);
         }
@@ -297,11 +338,7 @@ impl HostTransport for WindowsHostTransport {
         options: &RunOptions,
     ) -> Result<SessionId, HostError> {
         let network = options.network.unwrap_or(NetworkMode::Offline);
-        if network == NetworkMode::ProxyOnly {
-            return Err(denied(
-                "MXC proxy-only requires unwanted private-network ingress",
-            ));
-        }
+        self.probe_network(network)?;
         if self.resolve_profile(&profile.profile)?.policy_hash != profile.policy_hash {
             return Err(denied("MXC policy changed"));
         }
