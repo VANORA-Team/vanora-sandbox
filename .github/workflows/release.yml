@@ -90,24 +90,15 @@ jobs:
           - artifact: win32-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            package: agent-sandbox
-            binaries: agent-sandbox
-            exe: .exe
             archive: zip
           - artifact: win32-arm64
             runner: windows-latest
             target: aarch64-pc-windows-msvc
-            package: agent-sandbox
-            binaries: agent-sandbox
-            exe: .exe
             archive: zip
           # musl gives static binaries that do not depend on the host's glibc.
           - artifact: linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            package: linux-agent-sandbox
-            binaries: linux-sandbox-bridge
-            exe: ""
             archive: tar.gz
     defaults:
       run:
@@ -115,10 +106,6 @@ jobs:
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       TARGET: ${{ matrix.target }}
-      PACKAGE: ${{ matrix.package }}
-      BINARIES: ${{ matrix.binaries }}
-      EXE: ${{ matrix.exe }}
-      ARCHIVE: ${{ matrix.archive }}
       ARTIFACT: ${{ matrix.artifact }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,23 +144,8 @@ jobs:
           rustc --version --verbose
           cargo --version
 
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $bins = @()
-          foreach ($bin in ($env:BINARIES -split '\s+')) { $bins += @('--bin', $bin) }
-          & cargo build --release --locked --target $env:TARGET -p $env:PACKAGE @bins
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          bins=()
-          for bin in $BINARIES; do bins+=(--bin "$bin"); done
-          cargo build --release --locked --target "$TARGET" -p "$PACKAGE" "${bins[@]}"
+      - name: Build the SDK CLI
+        run: cargo build --release --locked --target "$TARGET" --bin agent-sandbox
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -183,9 +155,7 @@ jobs:
           $name = "agent-sandbox-$env:TAG-$env:ARTIFACT"
           $destination = Join-Path 'dist' $name
           New-Item -ItemType Directory -Force -Path $destination | Out-Null
-          foreach ($bin in ($env:BINARIES -split '\s+')) {
-            Copy-Item (Join-Path "target/$env:TARGET/release" "$bin$env:EXE") -Destination $destination
-          }
+          Copy-Item "target/$env:TARGET/release/agent-sandbox.exe" -Destination $destination
           Copy-Item LICENSE, README.md, backends/windows/MXC-LICENSE.md -Destination $destination
           Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
           Get-Item (Join-Path 'dist' "$name.zip")
@@ -196,35 +166,13 @@ jobs:
           set -euo pipefail
           name="agent-sandbox-$TAG-$ARTIFACT"
           mkdir -p "dist/$name"
-          for bin in $BINARIES; do
-            cp "target/$TARGET/release/$bin$EXE" "dist/$name/"
-          done
-          cp LICENSE README.md "dist/$name/"
+          cp "target/$TARGET/release/agent-sandbox" LICENSE README.md "dist/$name/"
           cd dist
-          if [ "$ARCHIVE" = zip ]; then
-            python - "$name" <<'PY'
-          import pathlib
-          import sys
-          import zipfile
-
-          root = pathlib.Path(sys.argv[1])
-          with zipfile.ZipFile(str(root) + '.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-              for path in sorted(root.rglob('*')):
-                  if path.is_file():
-                      archive.write(path, path.as_posix())
-          PY
-          else
-            tar -czf "$name.tar.gz" "$name"
+          if readelf -d "$name/agent-sandbox" | grep -q NEEDED; then
+            echo "::error::agent-sandbox is not statically linked"
+            exit 1
           fi
-          ls -l "$name" "$name.$ARCHIVE"
-          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
-            for bin in $BINARIES; do
-              if readelf -d "$name/$bin" | grep -q NEEDED; then
-                echo "::error::$bin is not statically linked"
-                exit 1
-              fi
-            done
-          fi
+          tar -czf "$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -10,10 +10,6 @@ license.workspace = true
 name = "linux_agent_sandbox"
 path = "src/lib.rs"
 
-[[bin]]
-name = "linux-sandbox-bridge"
-path = "src/bin/linux-sandbox-bridge.rs"
-
 [dependencies]
 agent-sandbox-core.workspace = true
 serde = { version = "1.0", features = ["derive"] }
@@ -22,7 +18,7 @@ sha2 = "0.10"
 uuid = { version = "1.18", features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
