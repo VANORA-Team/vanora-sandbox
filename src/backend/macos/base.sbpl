@@ -1,5 +1,6 @@
 (version 1)
 (deny default)
+(import "/System/Library/Sandbox/Profiles/dyld-support.sb")
 (allow process-fork)
 (deny file-link)
 (allow signal process-info* (target same-sandbox))
