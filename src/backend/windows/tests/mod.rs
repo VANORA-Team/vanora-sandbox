@@ -103,7 +103,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         $ErrorActionPreference='Stop'
         try {{ $null = [IO.File]::ReadAllText('{}\out'); exit 4 }}
         catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
-        [IO.File]::WriteAllText((Join-Path $env:TEMP 'private'),'ok')
+        [IO.File]::WriteAllText((Join-Path $env:TEMP 'private'),(Write-Output 'ok'))
         try {{ [IO.File]::Delete('result');exit 5 }} catch [UnauthorizedAccessException] {{}}
         exit 0
     "#,

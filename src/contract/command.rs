@@ -48,7 +48,15 @@ pub fn shell_argv(shell: &str, script: impl Into<String>) -> Result<Vec<String>,
         .unwrap_or(shell)
         .to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name).to_owned();
-    let script = script.into();
+    let mut script = script.into();
+    if cfg!(windows) && name == "powershell" {
+        // Windows PowerShell can miss built-in cmdlets in a ProcessContainer
+        // with a private profile. Load them directly from the system install.
+        script.insert_str(0, concat!(
+            r#"Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1","#,
+            r#""$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -ErrorAction Stop;"#,
+        ));
+    }
     let argv = match name.as_str() {
         "" => return Err("the shell name is empty".into()),
         "powershell" | "pwsh" => vec![
@@ -118,13 +126,8 @@ mod tests {
     fn powershell_and_cmd_follow_the_platform() {
         let powershell = shell_argv("powershell", "Get-Date").unwrap();
         assert_eq!(
-            powershell[1..],
-            [
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                format!("{POWERSHELL_UTF8_PREFIX}Get-Date"),
-            ]
+            powershell[1..4],
+            ["-NoProfile", "-NonInteractive", "-Command"]
         );
         let pwsh = shell_argv("pwsh", "x").unwrap();
         assert_eq!(pwsh[0], "pwsh");
@@ -139,6 +142,7 @@ mod tests {
             );
         } else {
             assert_eq!(powershell[0], "pwsh");
+            assert_eq!(powershell[4], format!("{POWERSHELL_UTF8_PREFIX}Get-Date"));
             assert!(shell_argv("cmd", "dir").is_err());
         }
     }
