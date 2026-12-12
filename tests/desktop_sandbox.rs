@@ -96,6 +96,31 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     );
     assert!(!workspace.join("local").exists());
     assert_eq!(fs::read(out.join("result"))?, b"input");
+
+    // A delegated task can see its nested workspace but must not be able to
+    // edit the parent checkout through a relative path.
+    let checkout = tree.0.join(".vanora/tasks/run/checkout");
+    let selected = checkout.join("deps/library");
+    fs::create_dir_all(&selected)?;
+    fs::write(checkout.join("input.txt"), "original")?;
+    fs::write(selected.join("result.txt"), "approved")?;
+    let task = Sandbox::open(SandboxConfig::new(&selected).resources(ResourcePolicy {
+        managed_checkout: Some(checkout.clone()),
+        ..Default::default()
+    }))?;
+    #[cfg(unix)]
+    let script =
+        "test -f result.txt && ! (printf escaped > ../../input.txt) && printf confined > task.txt";
+    #[cfg(windows)]
+    let script = r#"
+        if (![IO.File]::Exists('result.txt')) { exit 1 }
+        try { [IO.File]::WriteAllText('..\..\input.txt','escaped') } catch {}
+        [IO.File]::WriteAllText('task.txt','confined')
+        exit 0"#;
+    let result = run(&task, script)?;
+    assert_eq!(result.code, Some(0), "{result:?}");
+    assert_eq!(fs::read(selected.join("task.txt"))?, b"confined");
+    assert_eq!(fs::read(checkout.join("input.txt"))?, b"original");
     Ok(())
 }
 
