@@ -286,6 +286,23 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
 #[test]
 fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_dropped() {
     let fixture = Fixture::new();
+    let checkout = fixture.root.join("readonly-checkout");
+    fs::create_dir(&checkout).unwrap();
+    fixture.policy(&serde_json::json!({ "readRoots": [&checkout] }).to_string());
+    for name in ["worktree", "metadata", "common", "external-metadata"] {
+        fs::create_dir(fixture.workspace.join(name)).unwrap();
+    }
+    fs::write(
+        fixture.workspace.join("worktree/.git"),
+        "gitdir: ../metadata\n",
+    )
+    .unwrap();
+    fs::write(fixture.workspace.join("metadata/commondir"), "../common\n").unwrap();
+    fs::write(
+        checkout.join(".git"),
+        "gitdir: ../workspace/external-metadata\n",
+    )
+    .unwrap();
     fs::create_dir_all(fixture.workspace.join(".vanora/plugins")).unwrap();
     fs::write(fixture.workspace.join(".vanora/mcp.json"), b"{}\n").unwrap();
     fs::create_dir_all(fixture.workspace.join(".git/modules/sub")).unwrap();
@@ -311,6 +328,9 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         touch .vanora/lsp.json 2>/dev/null || echo vanora-create-refused
         echo 'gitdir: /tmp' > sub/.git 2>/dev/null || echo subgit-refused
         touch target/nested/a/b/c/d/.git/config 2>/dev/null || echo nested-refused
+        touch metadata/HEAD 2>/dev/null || echo worktree-refused
+        touch common/config 2>/dev/null || echo common-refused
+        touch external-metadata/config 2>/dev/null || echo external-refused
         grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status
         "#,
         &fixture.workspace,
@@ -322,6 +342,9 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         "vanora-create-refused",
         "subgit-refused",
         "nested-refused",
+        "worktree-refused",
+        "common-refused",
+        "external-refused",
         "NoNewPrivs:\t1",
         "CapInh:\t0000000000000000",
         "CapPrm:\t0000000000000000",
@@ -1088,7 +1111,7 @@ fn timeouts_termination_and_limits_end_the_workload() {
 #[test]
 fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
     let fixture = Fixture::new();
-    fixture.policy(r#"{"denyWrite": [".env", "*.pem"], "denyRead": ["private"]}"#);
+    fixture.policy(r#"{"denyWrite": [".env", "*.pem"], "denyRead": ["private", "absent"]}"#);
     fs::write(fixture.workspace.join("old.pem"), b"old").unwrap();
     fs::create_dir(fixture.workspace.join("private")).unwrap();
     fs::write(fixture.workspace.join("private/key"), b"k").unwrap();
@@ -1097,7 +1120,8 @@ fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
     let out = run(
         &mut engine,
         session,
-        "echo x >> old.pem 2>/dev/null || echo old-refused; echo new > new.pem; ls private | wc -l",
+        "if touch absent || cat absent; then exit 1; fi
+         echo x >> old.pem 2>/dev/null || echo old-refused; echo new > new.pem; ls private | wc -l",
         &fixture.workspace,
         None,
     );
@@ -1110,6 +1134,7 @@ fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
     assert!(out.stderr.contains("quarantine"), "{out:?}");
     assert_eq!(fs::read(fixture.workspace.join("old.pem")).unwrap(), b"old");
     assert!(!fixture.workspace.join("new.pem").exists());
+    assert!(!fixture.workspace.join("absent").exists());
     assert_eq!(
         fs::read(fixture.workspace.join("private/key")).unwrap(),
         b"k"

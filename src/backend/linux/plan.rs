@@ -9,7 +9,8 @@ use super::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize}
 use super::spec::MountOp;
 use crate::contract::NetworkMode;
 use std::collections::{BTreeSet, VecDeque};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Lexical write roots paired with their canonical form.
@@ -131,7 +132,7 @@ impl Roots {
     }
 }
 
-/// The `denyWrite` entries as they are on disk right now.
+/// The protected entries under writable roots as they are on disk right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DenyScan {
     /// Existing objects that get a read-only bind.
@@ -139,9 +140,6 @@ pub struct DenyScan {
     /// Missing exact paths whose parent folder exists: they get a
     /// placeholder while a command runs.
     pub placeable: Vec<PathBuf>,
-    /// Missing exact paths without a parent folder: quarantined if a
-    /// command creates them.
-    pub unplaceable: Vec<PathBuf>,
     /// Existing exact paths. One may be another session's
     /// placeholder, which that session removes when its command ends; the
     /// placeholder step adopts it so it stays while this command runs.
@@ -158,7 +156,7 @@ impl DenyScan {
         if roots.write.is_empty() {
             return Ok(scan);
         }
-        let git_existing = collect_git_paths(roots)?;
+        let git_existing = collect_git_paths(policy, roots)?;
         // An empty user deny list cannot turn off the mandatory protections.
         // Guard absent names at every writable root for the command lifetime.
         let mut exact: Vec<_> = roots
@@ -166,7 +164,12 @@ impl DenyScan {
             .iter()
             .flat_map(|(_, root)| [".git", ".env", ".vanora"].map(|name| root.join(name)))
             .collect();
-        for deny in ResolvedPolicy::paths(&policy.policy.deny_write) {
+        // A missing denyRead target also needs a stable mount point for
+        // the read mask. Otherwise the command could create it after launch.
+        for deny in ResolvedPolicy::paths(&policy.policy.deny_write)
+            .into_iter()
+            .chain(ResolvedPolicy::paths(&policy.policy.deny_read))
+        {
             if is_glob(&deny) {
                 scan.patterns
                     .push(roots.rebase(&deny).to_string_lossy().into_owned());
@@ -196,11 +199,13 @@ impl DenyScan {
                         .parent()
                         .and_then(|parent| std::fs::symlink_metadata(parent).ok())
                         .is_some_and(|metadata| metadata.is_dir());
-                    if parent_exists {
-                        scan.placeable.push(path);
-                    } else {
-                        scan.unplaceable.push(path);
+                    if !parent_exists {
+                        return Err(format!(
+                            "cannot enforce an exact denial without a parent directory: {}",
+                            path.display()
+                        ));
                     }
+                    scan.placeable.push(path);
                 }
                 Err(error) => {
                     return Err(format!("cannot inspect {}: {error}", path.display()));
@@ -294,8 +299,7 @@ impl DenyScan {
         Ok(found)
     }
 
-    /// Objects a command created that the policy denies: new pattern
-    /// matches, and exact paths that could get no placeholder.
+    /// New matches for denyWrite patterns are quarantined after execution.
     pub fn created_since(&self, roots: &Roots) -> Result<Vec<PathBuf>, String> {
         let before: BTreeSet<&PathBuf> = self.existing.iter().collect();
         let mut created: Vec<PathBuf> = self
@@ -303,11 +307,6 @@ impl DenyScan {
             .into_iter()
             .filter(|path| !before.contains(path))
             .collect();
-        for path in &self.unplaceable {
-            if std::fs::symlink_metadata(path).is_ok() {
-                created.push(path.clone());
-            }
-        }
         // A folder that is moved away takes its contents with it.
         created.sort();
         let mut outermost: Vec<PathBuf> = Vec::new();
@@ -495,7 +494,7 @@ const MAX_GITMODULES_ENTRIES: usize = 512;
 /// Every real directory below a writable root must be considered, including
 /// build caches and undeclared submodules. A time or depth cutoff would make
 /// the ability to modify metadata depend on unrelated files in the checkout.
-fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
+fn collect_git_paths(policy: &ResolvedPolicy, roots: &Roots) -> Result<Vec<PathBuf>, String> {
     let write_roots: Vec<PathBuf> = roots
         .write
         .iter()
@@ -505,6 +504,16 @@ fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
     for root in &write_roots {
         collect_gitmodules_entries(root, &write_roots, &mut found)?;
         collect_nested_git_entries(root, &write_roots, &mut found)?;
+    }
+    // A separately granted checkout can keep its Git metadata in a
+    // writable root even when the checkout itself is mounted read-only.
+    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
+        if let Some(path) = canonical_existing(&root)?
+            && path.is_dir()
+            && !write_roots.iter().any(|root| path.starts_with(root))
+        {
+            inspect_git_entry(&path.join(".git"), &write_roots, &mut found)?;
+        }
     }
     Ok(without_covered_git_paths(found))
 }
@@ -525,56 +534,73 @@ fn inspect_git_entry(
             dot_git.display()
         ));
     }
-    found.push(dot_git.to_path_buf());
-    if metadata.is_file() && metadata.len() <= MAX_GITDIR_POINTER_BYTES {
-        if let Some(target) = resolve_gitdir_target(dot_git, write_roots)? {
+    if write_roots.iter().any(|root| dot_git.starts_with(root)) {
+        found.push(dot_git.to_path_buf());
+    }
+    let directory = if metadata.is_dir() {
+        dot_git.to_path_buf()
+    } else if metadata.is_file() {
+        let Some(target) = git_pointer(dot_git, "gitdir: ")? else {
+            return Ok(());
+        };
+        target
+    } else {
+        return Err(format!("invalid Git entry {}", dot_git.display()));
+    };
+    // Resolve the common directory even when the per-worktree directory
+    // is outside the writable grants. The two can be on different mounts.
+    let common = git_pointer(&directory.join("commondir"), "")?;
+    for target in std::iter::once(directory).chain(common) {
+        if write_roots.iter().any(|root| root.starts_with(&target)) {
+            return Err(format!(
+                "write root overlaps Git metadata {}",
+                target.display()
+            ));
+        }
+        if target != dot_git && write_roots.iter().any(|root| target.starts_with(root)) {
             found.push(target);
         }
     }
     Ok(())
 }
 
-/// Resolves a `gitdir: <path>` gitfile target if it points to an existing
-/// location inside one of `write_roots`. Targets outside `write_roots` are
-/// already under the host's read-only bind.
-fn resolve_gitdir_target(
-    dot_git: &Path,
-    write_roots: &[PathBuf],
-) -> Result<Option<PathBuf>, String> {
-    let Ok(contents) = std::fs::read_to_string(dot_git) else {
-        return Ok(None);
+fn git_pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, String> {
+    let failed = |error| format!("cannot inspect Git pointer {}: {error}", file.display());
+    let handle = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(file)
+    {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound && prefix.is_empty() => return Ok(None),
+        Err(error) => return Err(failed(error)),
     };
-    let Some(target) = contents.trim().strip_prefix("gitdir:").map(str::trim) else {
-        return Ok(None);
-    };
-    if target.is_empty() || target.contains(['\0', '\r', '\n']) {
-        return Ok(None);
+    if !handle.metadata().map_err(failed)?.is_file() {
+        return Err(format!("invalid Git pointer {}", file.display()));
     }
-    let base = dot_git.parent().unwrap_or_else(|| Path::new("/"));
-    let Ok(normalized) = normalize(&base.join(target)) else {
+    let mut contents = String::new();
+    handle
+        .take(MAX_GITDIR_POINTER_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(failed)?;
+    if contents.len() as u64 > MAX_GITDIR_POINTER_BYTES {
+        return Err(format!("oversized Git pointer {}", file.display()));
+    }
+    // Spaces on either end of a Git path can name a different directory.
+    let Some(target) = contents.trim_end_matches(['\r', '\n']).strip_prefix(prefix) else {
         return Ok(None);
     };
-    let Some(containing_root) = write_roots
-        .iter()
-        .find(|root| normalized != **root && normalized.starts_with(root))
-    else {
-        return Ok(None);
-    };
-    if !has_no_symlinks_between(containing_root, &normalized) {
-        return Err(format!(
-            "protected path {} traverses a symbolic link",
-            normalized.display()
-        ));
+    if target.is_empty() {
+        return Err(format!("empty Git pointer {}", file.display()));
     }
-    match std::fs::symlink_metadata(&normalized) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "protected path {} is a symbolic link",
-            normalized.display()
-        )),
-        Ok(_) => Ok(Some(normalized)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot inspect {}: {error}", normalized.display())),
+    let path = file.parent().expect("Git pointer parent").join(target);
+    // Check the original traversal before folding '..' so a symlink cannot
+    // redirect it to a different directory than the one we protect.
+    let directory = super::namespaces::open_path(&path).map_err(failed)?;
+    if !directory.metadata().map_err(failed)?.is_dir() {
+        return Err(format!("invalid Git metadata directory {}", path.display()));
     }
+    Ok(Some(normalize(&path)?))
 }
 
 fn collect_gitmodules_entries(
@@ -797,32 +823,6 @@ fn reject_protected_aliases(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Whether every directory component strictly between `root` and `target` is a
-/// real directory rather than a symbolic link.
-fn has_no_symlinks_between(root: &Path, target: &Path) -> bool {
-    let Ok(relative) = target.strip_prefix(root) else {
-        return false;
-    };
-    let mut current = root.to_path_buf();
-    let components: Vec<_> = relative.components().collect();
-    if components.len() <= 1 {
-        return true;
-    }
-    for component in &components[..components.len() - 1] {
-        let Component::Normal(part) = component else {
-            return false;
-        };
-        current.push(part);
-        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
-            return false;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Sorts and deduplicates `found`, omitting entries already inside a protected
@@ -1123,19 +1123,17 @@ mod tests {
         let (temp, policy, roots) = setup(config);
         let workspace = temp.0.join("home/u/proj");
         fs::write(workspace.join("old.pem"), b"x").unwrap();
+        // An exact denial cannot wait until after the command has run.
+        assert!(DenyScan::scan(&policy, &roots).is_err());
+        fs::create_dir(workspace.join("missing")).unwrap();
         let deny = DenyScan::scan(&policy, &roots).unwrap();
         assert!(deny.existing.contains(&workspace.join("old.pem")));
-        assert_eq!(deny.unplaceable, vec![workspace.join("missing/.env")]);
+        assert!(deny.placeable.contains(&workspace.join("missing/.env")));
         fs::create_dir_all(workspace.join("sub")).unwrap();
         fs::write(workspace.join("sub/new.pem"), b"x").unwrap();
-        fs::create_dir_all(workspace.join("missing")).unwrap();
-        fs::write(workspace.join("missing/.env"), b"x").unwrap();
         assert_eq!(
             deny.created_since(&roots).unwrap(),
-            vec![
-                workspace.join("missing/.env"),
-                workspace.join("sub/new.pem")
-            ]
+            vec![workspace.join("sub/new.pem")]
         );
     }
 

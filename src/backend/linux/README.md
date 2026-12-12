@@ -13,7 +13,7 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
 | Action | Result |
 | --- | --- |
 | Create, edit, rename, or delete files inside the workspace | Allowed in workspace-write mode. Read-only mode mounts the workspace and policy `writeRoots` read-only. |
-| Write through `.git` (top-level, `.gitmodules` submodules, and nested repositories) | Refused: mounted read-only (see [Known limits](#known-limits)) |
+| Write through an existing `.git` entry or its linked Git metadata | Refused for protected repositories and worktrees (see [Known limits](#known-limits)) |
 | Write through `.env`, `.git` or `.vanora` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
@@ -52,9 +52,8 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
    installs the network-specific syscall filter before `execve`.
 4. PID 1 reaps all descendants, including detached jobs, before reporting the
    command's exit status. Cancellation and host death tear down the PID
-   namespace via Bubblewrap's `--die-with-parent`. The host drains output,
-   stops proxy workers and releases placeholders. The quarantine step covers
-   newly created pattern matches and unplaceable custom deny entries.
+   namespace. The host drains output, stops proxy workers, releases
+   placeholders and quarantines new matches for `denyWrite` glob patterns.
 
 ### Sessions
 
@@ -146,8 +145,12 @@ a new session is created.
   read-only. Tool and read grants cannot overlap writable directories.
   Additional grants apply to the entire `Sandbox` instance. Close a
   one-shot instance as soon as its command ends.
-- Exact `denyWrite` entries cost no directory scan. Glob patterns walk writable
-  roots before and after each command. Use a literal directory prefix
+- Exact `denyRead` and `denyWrite` paths under writable roots are protected
+  before launch. A missing entry gets a temporary placeholder for the read
+  mask or read-only mount. If its parent directory is missing, the backend
+  refuses the command. Create the parent before requesting that policy.
+- `denyWrite` glob patterns walk writable roots before and after each
+  command. Use a literal directory prefix
   such as `certs/*.pem` so the walk skips unrelated directories like
   `node_modules` and `target`.
 - Files quarantined after a command are stored in
@@ -252,7 +255,7 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 
 | Event | Outcome |
 | --- | --- |
-| Host killed (`SIGKILL` / crash) | Bubblewrap terminates PID 1 on parent death, destroying the PID namespace. The next startup cleans up the unlocked session directory and placeholders. |
+| Host killed (`SIGKILL` / crash) | The workload stops. The next startup cleans up the unlocked session directory and placeholders. |
 | Bubblewrap monitor or sandbox PID 1 killed | The kernel destroys the namespace. The host reports the failure and releases placeholders. |
 | Operating system crash | Next startup deletes unlocked session directories; orphaned placeholders are reclaimed via their xattr marker on next use. |
 
@@ -266,9 +269,14 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   tools and grants on filesystems where path identities are stable.
 - **Workspace scanning** visits real directories under each writable root for
   nested repositories and existing protected entries. Very large build caches
-  can increase startup cost. Missing reserved names get placeholders at the
-  writable root itself. A non-repository can temporarily contain an empty
-  `.git` file, which may affect Git's discovery of parent repositories.
+  can increase startup cost. For separate read-only grants the backend checks
+  only the root's own `.git` entry. It follows `gitdir` and `commondir` pointers
+  to protect metadata inside writable roots.
+- **Missing names** get automatic placeholders for `.git`, `.env` and
+  `.vanora` at each writable root. A non-repository can temporarily contain
+  an empty `.git` file, which may affect Git's discovery of parent repositories.
+  Commands can create these names in subdirectories where they were absent at
+  launch unless the policy lists those exact paths.
 - **Runtime visibility** includes system configuration under `/etc` and the
   installed runtime under `/usr`. Avoid keeping credentials in these locations.
 - **`unrestricted` networking exposes host Unix sockets**: When host policy
