@@ -2,10 +2,10 @@
 //! exercised with real write-restricted tokens and `cmd.exe` built-ins.
 //! Verdicts come from the filesystem afterwards, not from exit codes.
 //!
-//! The test token is derived from this process like the broker derives the
-//! sandbox token from its account: write-restricted, with the user SID and a
-//! workspace capability SID as restricting SIDs. The user SID stands in for
-//! the sandbox account SID.
+//! The broker runs as an account distinct from the workspace owner. Use
+//! the test process's logon SID for that role. It is enabled in the ordinary
+//! token and can also be a restricting SID, but it does not own the fixture
+//! or inherit grants made to the user who created it.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
 
@@ -20,10 +20,10 @@ use windows_agent_sandbox::windows_backend::{
     session_restricting_sids, workspace_grant_is_current,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-fn own_sid() -> String {
+fn sandbox_account_sid() -> String {
     let mut raw = std::ptr::null_mut();
     assert_ne!(
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) },
@@ -32,14 +32,20 @@ fn own_sid() -> String {
     let token = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(test)").unwrap() };
     let mut bytes = 0;
     unsafe {
-        GetTokenInformation(token.raw(), TokenUser, std::ptr::null_mut(), 0, &mut bytes);
+        GetTokenInformation(
+            token.raw(),
+            TokenLogonSid,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+        );
     }
     let mut storage = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
     assert_ne!(
         unsafe {
             GetTokenInformation(
                 token.raw(),
-                TokenUser,
+                TokenLogonSid,
                 storage.as_mut_ptr().cast(),
                 bytes,
                 &mut bytes,
@@ -47,10 +53,11 @@ fn own_sid() -> String {
         },
         0
     );
-    let info = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
+    let groups = unsafe { &*storage.as_ptr().cast::<TOKEN_GROUPS>() };
+    assert_eq!(groups.GroupCount, 1, "the test needs a logon SID");
     let mut sid = std::ptr::null_mut();
     assert_ne!(
-        unsafe { ConvertSidToStringSidW(info.User.Sid, &mut sid) },
+        unsafe { ConvertSidToStringSidW(groups.Groups[0].Sid, &mut sid) },
         0
     );
     let value = unsafe {
@@ -91,7 +98,7 @@ fn icacls(path: &Path, args: &[&str]) {
 
 /// Runs `cmd /d /s /c <command>` as a sandboxed workload of `capability`.
 fn run_sandboxed(cwd: &Path, capability: &str, command: &str) -> String {
-    run_restricted(cwd, vec![own_sid(), capability.into()], command)
+    run_restricted(cwd, vec![sandbox_account_sid(), capability.into()], command)
 }
 
 /// Runs `cmd /d /s /c <command>` with a write-restricted token whose
@@ -151,8 +158,8 @@ fn fixture() -> Fixture {
     let workspace = root.join("workspace");
     let sibling = root.join("sibling");
     std::fs::create_dir(&root).unwrap();
-    // Build the parent ACL before creating children. The test account is also
-    // a restricting SID, so a grant inherited from its TEMP would authorize writes.
+    // Build the parent ACL before creating children so they do not inherit
+    // additional grants from the runner's temporary directory.
     icacls(
         &root,
         &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-11:(OI)(CI)M"],
@@ -169,7 +176,7 @@ fn fixture() -> Fixture {
     std::fs::write(workspace.join("protected.env"), b"secret").unwrap();
     icacls(
         &workspace.join("protected.env"),
-        &["/deny", &format!("*{}:(W,D,DC)", own_sid())],
+        &["/deny", &format!("*{}:(W,D,DC)", sandbox_account_sid())],
     );
     Fixture {
         root,
@@ -183,12 +190,13 @@ fn provision(fixture: &Fixture, capability: &str, guard: bool) {
     assert!(ensure_persistent_workspace_grant(&workspace, capability).unwrap());
     assert!(workspace_grant_is_current(&workspace, capability).unwrap());
     if guard {
-        assert!(ensure_parent_delete_guard(&workspace, &own_sid()).unwrap());
+        assert!(ensure_parent_delete_guard(&workspace, &sandbox_account_sid()).unwrap());
         assert!(
-            parent_delete_guard_is_current(&fixture.root.to_string_lossy(), &own_sid()).unwrap()
+            parent_delete_guard_is_current(&fixture.root.to_string_lossy(), &sandbox_account_sid())
+                .unwrap()
         );
         // Already present: no second write.
-        assert!(!ensure_parent_delete_guard(&workspace, &own_sid()).unwrap());
+        assert!(!ensure_parent_delete_guard(&workspace, &sandbox_account_sid()).unwrap());
     }
 }
 
@@ -341,7 +349,7 @@ fn a_read_only_session_reads_the_workspace_and_writes_only_its_temp() {
     let (bindings, temp) = session(&fixture, &capability);
     let output = run_restricted(
         &fixture.root,
-        session_restricting_sids(&own_sid(), &bindings, true),
+        session_restricting_sids(&sandbox_account_sid(), &bindings, true),
         &workspace_attempts(&fixture, &temp),
     );
 
@@ -370,7 +378,7 @@ fn the_same_session_with_the_workspace_capability_writes() {
     let (bindings, temp) = session(&fixture, &capability);
     let output = run_restricted(
         &fixture.root,
-        session_restricting_sids(&own_sid(), &bindings, false),
+        session_restricting_sids(&sandbox_account_sid(), &bindings, false),
         &workspace_attempts(&fixture, &temp),
     );
     assert!(fixture.workspace.join("new.txt").exists(), "{output}");
