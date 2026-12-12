@@ -298,6 +298,13 @@ impl Policy {
             }
         }
         let area = Area::new(&[read.as_slice(), write.as_slice()].concat())?;
+        if blocked
+            .iter()
+            .chain(&r.deny_write)
+            .any(|path| within(&area.work, path))
+        {
+            return Err(denied("MXC private directory overlaps a denied root"));
+        }
         let env = self.environment(helper, &area, env)?;
         let request_path = area.root.join("request.json");
         blocked.insert(request_path);
@@ -315,13 +322,18 @@ impl Policy {
             .map(|t| u32::try_from(t.as_millis().max(1)).map_err(denied))
             .transpose()?
             .unwrap_or(0);
+        // Windows PowerShell loads Win32k during DLL initialization. Keep
+        // desktop objects isolated and deny clipboard, system changes and
+        // input injection independently of the Win32k switch.
         let config = json!({
             "version":"1.0.0","containment":"processcontainer",
             "lifecycle":{"destroyOnExit":true,"preservePolicy":false},
             "process":{"commandLine":line,"cwd":cwd,"env":env,"inheritDefaultEnv":false,"timeout":ms},
             "filesystem":{"readwritePaths":write,"readonlyPaths":read,"deniedPaths":blocked},
             "network":{"egress":{"default":egress},"ingress":{"default":"deny","hostLoopback":"deny"}},
-            "ui":{"disable":true,"clipboard":"none","injection":false}
+            "fallback":{"allowDaclMutation":false},
+            "ui":{"disable":false,"clipboard":"none","injection":false},
+            "processContainer":{"ui":{"isolation":"container","desktopSystemControl":false,"systemSettings":"none","ime":false}}
         });
         area.seal(config, guards)
     }
@@ -363,10 +375,19 @@ impl Policy {
                 .map(String::as_str)
                 != Some("safe.directory")
                 || root.contains('*')
-                || !within(&self.workspace, &canonical(Path::new(root))?)
+                || {
+                    let repo = canonical(Path::new(root))?;
+                    !(within(&self.workspace, &repo) || within(&repo, &self.workspace))
+                }
             {
                 return Err(denied("Git trust must name an exact approved repository"));
             }
+        }
+        // Shell capture can contain unrelated GIT_CONFIG_VALUE_* data even
+        // when the caller explicitly zeroed GIT_CONFIG_COUNT.
+        for i in count..agent_sandbox_core::command::MAX_GIT_SAFE_DIRECTORIES {
+            values.remove(&format!("GIT_CONFIG_KEY_{i}"));
+            values.remove(&format!("GIT_CONFIG_VALUE_{i}"));
         }
         values.insert("GIT_CONFIG_COUNT".into(), count.to_string());
         let system = helper.system.join("System32");
@@ -465,8 +486,11 @@ fn pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, HostError> {
     else {
         return Ok(None);
     };
-    let path = file.parent().expect("Git entry").join(target);
-    let resolved = local(&fs::canonicalize(&path).map_err(denied)?)?;
+    // A worktree pointer is untrusted. Reject device/UNC names before
+    // touching the target and never perform an ambient network lookup.
+    let path =
+        std::path::absolute(file.parent().expect("Git entry").join(target)).map_err(denied)?;
+    let resolved = canonical(&path)?;
     if !resolved.is_dir() {
         return Err(denied("invalid Git metadata directory"));
     }

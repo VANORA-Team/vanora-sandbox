@@ -8,13 +8,18 @@ use agent_sandbox_core::{
     SandboxHostConfig, SessionId, command::shell_argv,
 };
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use windows_agent_sandbox::WindowsHostTransport;
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("vanora mxc {}", SessionId::new_v4()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vanora mxc {}", SessionId::new_v4()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
@@ -36,6 +41,7 @@ impl Drop for Fixture {
 
 fn run(host: &SandboxHost, cwd: &Path, command: &str) -> (u32, String, String) {
     let mut options = RunOptions::new(cwd);
+    options.timeout = Some(Duration::from_secs(60));
     options.stdin = Some(b"line\n".to_vec());
     options.network = Some(NetworkMode::Offline);
     let mut child = host
@@ -136,11 +142,17 @@ fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
     let host = workspace.host(false, &ResourcePolicy::default());
     let mut options = RunOptions::new(&workspace.0);
     options.tty = true;
+    options.timeout = Some(Duration::from_secs(60));
     let mut child = host.run(&shell_argv("powershell", r#"
         [Console]::WriteLine("ready")
         $line = [Console]::ReadLine()
+        $ErrorActionPreference='Stop'
+        $child = [Diagnostics.ProcessStartInfo]::new()
+        $child.FileName = "$PSHOME\powershell.exe"
+        $child.UseShellExecute = $false
+        $child.Arguments = '-NoProfile -Command "$file=[IO.File]::Open(''held'', ''CreateNew'', ''ReadWrite'', ''None'');[Console]::WriteLine(''locked'');[Threading.ManualResetEvent]::new($false).WaitOne()"'
         [Console]::WriteLine("size=" + [Console]::WindowWidth + "," + [Console]::WindowHeight + "," + $line)
-        [Console]::ReadLine()
+        [Diagnostics.Process]::Start($child).WaitForExit()
     "#).unwrap(),options).unwrap();
     let mut output = String::new();
     let mut sent = false;
@@ -153,7 +165,7 @@ fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
                     child.write_stdin(b"input\r").unwrap();
                     sent = true;
                 }
-                if output.contains("size=108,31,input") {
+                if output.contains("size=108,31,input") && output.contains("locked") {
                     break;
                 }
             }
@@ -161,7 +173,65 @@ fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
             _ => {}
         }
     }
+    let held = workspace.0.join("held");
+    assert_eq!(fs::File::open(&held).unwrap_err().raw_os_error(), Some(32));
     child.cancel("test").unwrap();
     child.release().unwrap();
+    fs::remove_file(held).unwrap();
     assert_eq!(run(&host, &workspace.0, "exit 0").0, 0);
+}
+
+#[test]
+#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
+fn host_loopback_stays_closed_even_for_direct_egress() {
+    let workspace = Fixture::new();
+    let host = workspace.host(false, &ResourcePolicy::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let command = shell_argv(
+        "powershell",
+        format!(
+            r#"
+        $ErrorActionPreference='Stop'
+        $client = [Net.Sockets.TcpClient]::new()
+        try {{ $client.Connect('127.0.0.1',{port});exit 1 }}
+        catch [Net.Sockets.SocketException] {{exit 0}}
+    "#
+        ),
+    )
+    .unwrap();
+    for mode in [NetworkMode::Offline, NetworkMode::Unrestricted] {
+        let mut options = RunOptions::new(&workspace.0);
+        options.network = Some(mode);
+        options.timeout = Some(Duration::from_secs(60));
+        let mut child = host.run(&command, options).unwrap();
+        let events = child.events().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(
+            matches!(
+                events.last(),
+                Some(SandboxEvent::Exited { code: Some(0), .. })
+            ),
+            "{mode:?}: {events:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
+fn a_new_hard_link_cannot_reuse_a_previously_valid_workspace() {
+    let workspace = Fixture::new();
+    let host = workspace.host(false, &ResourcePolicy::default());
+    let external = Fixture::new();
+    let original = external.0.join("private");
+    fs::write(&original, b"kept").unwrap();
+    fs::hard_link(&original, workspace.0.join("alias")).unwrap();
+    let command = shell_argv("powershell", "[IO.File]::WriteAllText('alias','changed')").unwrap();
+    assert_eq!(
+        host.run(&command, RunOptions::new(&workspace.0))
+            .err()
+            .unwrap()
+            .stage,
+        HostErrorStage::PolicyDenied
+    );
+    assert_eq!(fs::read(original).unwrap(), b"kept");
 }

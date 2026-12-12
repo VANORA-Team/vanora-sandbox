@@ -16,13 +16,19 @@ use std::{
 
 use agent_sandbox_core::{HostError, HostErrorStage, SandboxEvent, WorkloadId};
 use windows_sys::Win32::{
-    Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    },
     System::{
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+        IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
         JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Pipes::CreatePipe,
         Threading::{
@@ -66,14 +72,31 @@ fn pipe() -> io::Result<(File, File)> {
     }
 }
 
-struct Job(OwnedHandle);
+struct Job(OwnedHandle, OwnedHandle);
 impl Job {
     fn new() -> io::Result<Self> {
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(job) });
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+        if port.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(job, unsafe { OwnedHandle::from_raw_handle(port) });
+        let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: null_mut(),
+            CompletionPort: job.1.as_raw_handle(),
+        };
+        unsafe {
+            checked(SetInformationJobObject(
+                job.0.as_raw_handle(),
+                JobObjectAssociateCompletionPortInformation,
+                (&association as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+                size_of_val(&association) as u32,
+            ))?;
+        }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         unsafe {
@@ -85,6 +108,52 @@ impl Job {
             ))?;
         }
         Ok(job)
+    }
+
+    // A process handle only tells us the helper exited. Job notifications wake
+    // the monitor for child exits too. Accounting remains authoritative even
+    // if Windows coalesces or drops one of the notifications.
+    fn reap(&self) -> io::Result<()> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let mut notification = 0;
+        let mut key = 0;
+        let mut overlapped = null_mut();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            checked(unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of_val(&accounting) as u32,
+                    null_mut(),
+                )
+            })?;
+            if accounting.ActiveProcesses == 0 {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "MXC job is still active",
+                ));
+            }
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    self.1.as_raw_handle(),
+                    &mut notification,
+                    &mut key,
+                    &mut overlapped,
+                    250,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(WAIT_TIMEOUT as i32) {
+                    return Err(error);
+                }
+            }
+        }
     }
 
     fn stop(&self) -> io::Result<()> {
@@ -394,8 +463,7 @@ impl Process {
                         )),
                         _ => Err(start(io::Error::last_os_error())),
                     };
-                    let stopped = tree.stop();
-                    let _ = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
+                    let stopped = tree.stop().and_then(|()| tree.reap());
                     // The reader must be alive while ConPTY flushes its final bytes.
                     let terminal = pty.lock().unwrap_or_else(|e| e.into_inner()).take();
                     drop(terminal);

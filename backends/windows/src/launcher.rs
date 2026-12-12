@@ -102,7 +102,7 @@ impl Helper {
             return Err(unavailable("Windows system directory unavailable"));
         }
         let system = canonical(Path::new(&OsString::from_wide(&buffer[..size])))?;
-        let binary = std::env::current_exe().map_err(unavailable)?;
+        let binary = canonical(&std::env::current_exe().map_err(unavailable)?)?;
         let directory = binary
             .parent()
             .ok_or_else(|| unavailable("unknown installation directory"))?
@@ -199,7 +199,8 @@ pub struct Area {
 
 impl Area {
     pub fn new(roots: &[PathBuf]) -> Result<Self, HostError> {
-        let parent = canonical(&std::env::temp_dir())?;
+        // Windows may abbreviate a user name in TEMP to its 8.3 alias.
+        let parent = canonical(&std::env::temp_dir().canonicalize().map_err(unavailable)?)?;
         if roots.iter().any(|p| within(&parent, p)) {
             return Err(denied(
                 "the MXC control directory would be inside a granted root",
@@ -217,7 +218,8 @@ impl Area {
         Ok(area)
     }
 
-    pub fn seal(self, config: Value, guards: Vec<File>) -> Result<Request, HostError> {
+    pub fn seal(self, config: Value, mut guards: Vec<File>) -> Result<Request, HostError> {
+        guards.push(lock_directory(&self.root)?);
         let path = self.root.join("request.json");
         let bytes = serde_json::to_vec(&config).map_err(unavailable)?;
         File::create_new(&path)
