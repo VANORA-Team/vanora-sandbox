@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long one `poll_event` waits for something to happen.
@@ -329,14 +329,16 @@ impl LinuxSandbox {
                         &session.pins,
                         proxy,
                         workload,
-                        session.policy.policy.process.max_output_bytes,
+                        WorkloadLimits {
+                            timeout: limit,
+                            output_bytes: session.policy.policy.process.max_output_bytes,
+                        },
                         tty,
                     )
                     .map_err(|message| sandbox_error(ErrorStage::Workload, message))
                 });
         match started {
             Ok(mut active) => {
-                active.deadline = Some(Instant::now() + limit);
                 active.deny = Some((deny, roots));
                 let pid = active.process_id;
                 session.workload = Some(active);
@@ -361,20 +363,7 @@ impl LinuxSandbox {
         if workload.finished {
             return Ok(SandboxEvent::NoEvent);
         }
-        let mut wait = POLL_WAIT;
-        if let Some(deadline) = workload.deadline {
-            let now = Instant::now();
-            if now >= deadline && workload.ended_by.is_none() {
-                workload.ended_by = Some(EndReason::Timeout);
-                workload.killer.kill();
-            }
-            wait = wait.min(
-                deadline
-                    .saturating_duration_since(now)
-                    .max(Duration::from_millis(10)),
-            );
-        }
-        match workload.events.recv_timeout(wait) {
+        match workload.events.recv_timeout(POLL_WAIT) {
             Ok(Internal::Event(event)) => Ok(event),
             Ok(Internal::Finished(outcome)) => {
                 let events = finish(session, outcome);
@@ -467,8 +456,9 @@ impl LinuxSandbox {
             .filter(|workload| !workload.finished)
         {
             workload
+                .killer
                 .ended_by
-                .get_or_insert_with(|| EndReason::Terminated(reason.to_owned()));
+                .get_or_init(|| EndReason::Terminated(reason.to_owned()));
             workload.killer.kill();
         }
         Ok(())
@@ -789,7 +779,7 @@ struct Killer {
     control: OwnedFd,
     pid: libc::pid_t,
     reaped: Mutex<bool>,
-    output_limit: AtomicBool,
+    ended_by: OnceLock<EndReason>,
 }
 
 impl Killer {
@@ -815,9 +805,6 @@ struct ActiveWorkload {
     stdin: Option<Sender<Vec<u8>>>,
     pty: Option<File>,
     killer: Arc<Killer>,
-    /// The caller's timeout or the policy's, whichever ends first.
-    deadline: Option<Instant>,
-    ended_by: Option<EndReason>,
     deny: Option<(DenyScan, Roots)>,
     finished: bool,
 }
@@ -921,13 +908,18 @@ impl Drop for ProxyService {
     }
 }
 
+struct WorkloadLimits {
+    timeout: Duration,
+    output_bytes: u64,
+}
+
 fn start_runner(
     runner: &Path,
     spec: &RunnerSpec,
     pins: &RootPins,
     mut proxy_policy: Option<ProxyPolicy>,
     workload: WorkloadId,
-    max_output_bytes: u64,
+    limits: WorkloadLimits,
     tty: bool,
 ) -> Result<ActiveWorkload, String> {
     if (spec.network == RunnerNetwork::ProxyOnly) != proxy_policy.is_some() {
@@ -1013,7 +1005,7 @@ fn start_runner(
         control: host_end,
         pid: child.id() as libc::pid_t,
         reaped: Mutex::new(false),
-        output_limit: AtomicBool::new(false),
+        ended_by: OnceLock::new(),
     });
     let fail = |child: &mut Child, mut message: String| {
         // A started proxy may also try to kill the monitor. Serialize kill
@@ -1093,10 +1085,19 @@ fn start_runner(
                     "the sandbox runner ended before starting the command".into(),
                 );
             }
-            Err(message) => return fail(&mut child, message),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return fail(
+                    &mut child,
+                    "the sandbox runner did not start the command in time".into(),
+                );
+            }
+            Err(error) => return fail(&mut child, error.to_string()),
         }
     }
 
+    // A host can leave the event stream idle. The control socket waiter
+    // enforces the shorter of the policy and command limits independently.
+    let mut deadline = Some(Instant::now() + limits.timeout);
     let (sender, events) = mpsc::channel();
     let _ = sender.send(Internal::Event(SandboxEvent::Started {
         workload_id: workload,
@@ -1140,8 +1141,8 @@ fn start_runner(
                     Err(_) => break,
                 };
                 let total = output_bytes.fetch_add(read as u64, Ordering::SeqCst) + read as u64;
-                if total > max_output_bytes {
-                    killer.output_limit.store(true, Ordering::SeqCst);
+                if total > limits.output_bytes {
+                    let _ = killer.ended_by.set(EndReason::OutputLimit);
                     killer.kill();
                     // Keep draining so the sandbox is not blocked on a full pipe.
                     continue;
@@ -1211,7 +1212,16 @@ fn start_runner(
             error: None,
         };
         loop {
-            let message = match receive(&waiter_killer.control, None) {
+            let message = match receive(&waiter_killer.control, deadline) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    let _ = waiter_killer.ended_by.set(EndReason::Timeout);
+                    waiter_killer.kill();
+                    if let Some(proxy) = &proxy {
+                        proxy.stop();
+                    }
+                    deadline = None;
+                    continue;
+                }
                 Ok(Some((
                     message @ (RunnerMessage::Exited { .. } | RunnerMessage::Error { .. }),
                     None,
@@ -1219,12 +1229,13 @@ fn start_runner(
                     if let Some(proxy) = &proxy {
                         proxy.stop();
                     }
+                    deadline = None;
                     outcome.message = Some(message);
                     continue;
                 }
                 Ok(Some(_)) => "unexpected runner message after start".into(),
                 Ok(None) => break,
-                Err(message) => message,
+                Err(error) => error.to_string(),
             };
             outcome.message = None;
             outcome.error = Some(("runner".into(), message));
@@ -1280,8 +1291,6 @@ fn start_runner(
         stdin: Some(stdin_sender),
         pty: pty_master,
         killer,
-        deadline: None,
-        ended_by: None,
         deny: None,
         finished: false,
     })
@@ -1291,7 +1300,7 @@ fn start_runner(
 fn receive(
     socket: &OwnedFd,
     deadline: Option<Instant>,
-) -> Result<Option<(RunnerMessage, Option<OwnedFd>)>, String> {
+) -> io::Result<Option<(RunnerMessage, Option<OwnedFd>)>> {
     if let Some(deadline) = deadline {
         let mut poll = libc::pollfd {
             fd: socket.as_raw_fd(),
@@ -1300,7 +1309,7 @@ fn receive(
         };
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err("the sandbox runner did not start the command in time".into());
+                return Err(io::ErrorKind::TimedOut.into());
             };
             let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
             let ready = unsafe { libc::poll(&mut poll, 1, millis) };
@@ -1310,18 +1319,19 @@ fn receive(
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(format!("cannot poll the runner: {error}"));
+                    return Err(io::Error::other(format!("cannot poll the runner: {error}")));
                 }
             }
         }
     }
     let Some((bytes, fd)) = receive_packet(socket, 64 * 1024)
-        .map_err(|error| format!("cannot read from the runner: {error}"))?
+        .map_err(|error| io::Error::other(format!("cannot read from the runner: {error}")))?
     else {
         return Ok(None);
     };
-    let message = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("the runner sent an invalid message: {error}"))?;
+    let message = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::other(format!("the runner sent an invalid message: {error}"))
+    })?;
     Ok(Some((message, fd)))
 }
 
@@ -1360,11 +1370,7 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
             Err(message) => cleanup_errors.push(message),
         }
     }
-    let ended_by = if workload.killer.output_limit.load(Ordering::SeqCst) {
-        Some(EndReason::OutputLimit)
-    } else {
-        workload.ended_by.clone()
-    };
+    let ended_by = workload.killer.ended_by.get();
     let failed = |stage: ErrorStage, message: String| SandboxEvent::Failed {
         workload_id: id,
         error: sandbox_error(stage, message),

@@ -712,69 +712,76 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
 }
 
 #[test]
-fn releasing_a_proxy_session_closes_its_upstream_tunnel() {
-    proxy_tunnel_is_closed(true);
-}
-
-fn proxy_tunnel_is_closed(release: bool) {
-    let fixture = Fixture::new();
-    fixture.policy(
-        r#"{"network":"proxy-only","proxyDomains":{"127.0.0.2":"allow"},"allowLocalBinding":true}"#,
-    );
-    let mut engine = fixture.engine();
-    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
-    let bash = PathBuf::from("/bin/bash");
-    let listener = proxy_upstream();
-    let upstream = listener.local_addr().unwrap();
-    let script = format!(
-        r#"
+fn ending_a_proxy_workload_closes_its_upstream_tunnel() {
+    for action in ["exit", "cancel", "release", "timeout"] {
+        let fixture = Fixture::new();
+        let mut policy = serde_json::json!({
+            "network":"proxy-only",
+            "proxyDomains":{"127.0.0.2":"allow"},
+            "allowLocalBinding":true,
+        });
+        if action == "timeout" {
+            policy["timeoutMs"] = 1000.into();
+        }
+        fixture.policy(&policy.to_string());
+        let mut engine = fixture.engine();
+        let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
+        let bash = PathBuf::from("/bin/bash");
+        let listener = proxy_upstream();
+        let upstream = listener.local_addr().unwrap();
+        let script = format!(
+            r#"
         set -eu
         exec 8<>/dev/tcp/127.0.0.1/${{http_proxy##*:}}
         printf 'CONNECT {upstream} HTTP/1.1\r\nHost: {upstream}\r\n\r\n' >&8
-        IFS= read -r -t 5 status <&8
+        IFS= read -r status <&8
         [[ "$status" = 'HTTP/1.1 200 '* ]]
-        echo ready
-        sleep 60
+        printf R >&8
+        read -r done
     "#
-    );
-    engine
-        .spawn(
-            session,
-            &bash,
-            &["bash".into(), "-c".into(), script],
-            &fixture.workspace,
-            &BTreeMap::new(),
-            false,
-            Some(Duration::from_secs(20)),
-        )
-        .unwrap();
-    let mut tunnel = accept_upstream(&listener);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut output = Vec::new();
-    while !output.ends_with(b"ready\n") {
-        assert!(Instant::now() < deadline, "CONNECT did not become ready");
-        match engine.poll_event(session).unwrap() {
-            SandboxEvent::Stdout { bytes, .. } => output.extend(bytes),
-            event @ (SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }) => {
-                panic!("workload ended before CONNECT was ready: {event:?}");
-            }
-            _ => {}
+        );
+        engine
+            .spawn(
+                session,
+                &bash,
+                &["bash".into(), "-c".into(), script],
+                &fixture.workspace,
+                &BTreeMap::new(),
+                false,
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+        let mut tunnel = accept_upstream(&listener);
+
+        let mut ready = [0; 1];
+        tunnel.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"R");
+        match action {
+            "exit" => engine.write_stdin(session, b"done\n").unwrap(),
+            "cancel" => engine.terminate(session, "test").unwrap(),
+            "release" => engine.release_session(session).unwrap(),
+            "timeout" => {}
+            _ => unreachable!(),
         }
-    }
-    if release {
-        engine.release_session(session).unwrap();
-    } else {
-        engine.terminate(session, "test").unwrap();
-        let out = collect(|| engine.poll_event(session).unwrap());
-        assert_eq!(out.code, Some(1), "{out:?}");
-    }
-    assert_eq!(
-        tunnel.read(&mut [0]).unwrap(),
-        0,
-        "the upstream should see EOF"
-    );
-    if !release {
-        engine.release_session(session).unwrap();
+        // Keep the event stream idle until the upstream observes revocation.
+        assert_eq!(
+            tunnel.read(&mut ready).unwrap(),
+            0,
+            "{action} left the tunnel open"
+        );
+        if action != "release" {
+            let out = collect(|| engine.poll_event(session).unwrap());
+            match action {
+                "timeout" => assert_eq!(
+                    out.failure.as_deref(),
+                    Some("workload timed out"),
+                    "{out:?}"
+                ),
+                "cancel" => assert_eq!(out.code, Some(1), "{out:?}"),
+                _ => assert_eq!(out.code, Some(0), "{out:?}"),
+            }
+            engine.release_session(session).unwrap();
+        }
     }
 }
 
