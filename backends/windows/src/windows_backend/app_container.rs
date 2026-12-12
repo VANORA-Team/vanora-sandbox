@@ -146,27 +146,59 @@ pub struct AppContainerIdentity {
     pub less_privileged: bool,
 }
 
+// The caller keeps the process handle alive while its token is opened.
+unsafe fn process_token(process: HANDLE) -> Result<OwnedHandle, SandboxError> {
+    let mut token = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            process,
+            TOKEN_QUERY | windows_sys::Win32::Security::TOKEN_DUPLICATE,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(win32_error(
+            ErrorStage::TokenCreate,
+            "OpenProcessToken(AppContainer)",
+        ));
+    }
+    unsafe { OwnedHandle::from_raw(token, "OpenProcessToken(AppContainer)") }
+}
+
+fn identification_token(token: &OwnedHandle) -> Result<OwnedHandle, SandboxError> {
+    let mut impersonation = null_mut();
+    if unsafe {
+        windows_sys::Win32::Security::DuplicateTokenEx(
+            token.raw(),
+            windows_sys::Win32::Security::TOKEN_QUERY
+                | windows_sys::Win32::Security::TOKEN_IMPERSONATE,
+            null_mut(),
+            windows_sys::Win32::Security::SecurityIdentification,
+            windows_sys::Win32::Security::TokenImpersonation,
+            &mut impersonation,
+        )
+    } == 0
+    {
+        return Err(win32_error(
+            ErrorStage::TokenCreate,
+            "DuplicateTokenEx(AppContainer)",
+        ));
+    }
+    unsafe { OwnedHandle::from_raw(impersonation, "DuplicateTokenEx(AppContainer)") }
+}
+
+pub(super) fn access_check_token(process: &OwnedHandle) -> Result<OwnedHandle, SandboxError> {
+    let token = unsafe { process_token(process.raw())? };
+    identification_token(&token)
+}
+
 impl AppContainerIdentity {
     /// Inspect an owned live process handle with PROCESS_QUERY_LIMITED_INFORMATION.
     ///
     /// # Safety
     /// `process` must remain a valid process handle for the duration of this call.
     pub unsafe fn for_process(process: HANDLE) -> Result<Self, SandboxError> {
-        let mut token = null_mut();
-        if unsafe {
-            OpenProcessToken(
-                process,
-                TOKEN_QUERY | windows_sys::Win32::Security::TOKEN_DUPLICATE,
-                &mut token,
-            )
-        } == 0
-        {
-            return Err(win32_error(
-                ErrorStage::TokenCreate,
-                "OpenProcessToken(AppContainer)",
-            ));
-        }
-        let token = unsafe { OwnedHandle::from_raw(token, "OpenProcessToken(AppContainer)")? };
+        let token = unsafe { process_token(process)? };
         let query_bool = |class| -> Result<bool, SandboxError> {
             let mut value = 0u32;
             let mut returned = 0;
@@ -196,26 +228,7 @@ impl AppContainerIdentity {
         // Check effective package membership rather than TokenGroups: package
         // membership is synthesized by the access-check path. The reserved
         // TokenIsLessPrivilegedAppContainer class is rejected by GetTokenInformation.
-        let mut impersonation = null_mut();
-        if unsafe {
-            windows_sys::Win32::Security::DuplicateTokenEx(
-                token.raw(),
-                windows_sys::Win32::Security::TOKEN_QUERY
-                    | windows_sys::Win32::Security::TOKEN_IMPERSONATE,
-                null_mut(),
-                windows_sys::Win32::Security::SecurityIdentification,
-                windows_sys::Win32::Security::TokenImpersonation,
-                &mut impersonation,
-            )
-        } == 0
-        {
-            return Err(win32_error(
-                ErrorStage::TokenCreate,
-                "DuplicateTokenEx(AppContainer)",
-            ));
-        }
-        let impersonation =
-            unsafe { OwnedHandle::from_raw(impersonation, "DuplicateTokenEx(AppContainer)")? };
+        let impersonation = identification_token(&token)?;
         let mut descriptor = null_mut();
         if unsafe {
             windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(

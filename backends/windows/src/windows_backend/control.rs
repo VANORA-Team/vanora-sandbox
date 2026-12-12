@@ -290,7 +290,7 @@ fn control_pool_poisoned() -> SandboxError {
     )
 }
 
-fn current_process_sid() -> Result<String, SandboxError> {
+pub(super) fn current_process_sid() -> Result<String, SandboxError> {
     let mut raw = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
         return Err(win32_error(

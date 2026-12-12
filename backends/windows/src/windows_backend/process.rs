@@ -447,7 +447,7 @@ impl SpawnedProcess {
             if let Err(error) = super::token::verify_child_token(
                 source,
                 process.raw(),
-                spec.app_container.is_none(),
+                spec.app_container.is_some(),
             ) {
                 let _ = job.terminate(1);
                 return Err(error);
@@ -479,6 +479,10 @@ impl SpawnedProcess {
 
     pub fn app_container_identity(&self) -> Result<AppContainerIdentity, SandboxError> {
         unsafe { AppContainerIdentity::for_process(self.process.raw()) }
+    }
+
+    pub(super) fn access_check_token(&self) -> Result<OwnedHandle, SandboxError> {
+        super::app_container::access_check_token(&self.process)
     }
 
     pub fn creation_time_100ns(&self) -> Result<u64, SandboxError> {

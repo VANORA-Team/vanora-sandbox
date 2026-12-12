@@ -3106,8 +3106,8 @@ impl WindowsCoordinatorBackend {
 }
 
 /// NT AUTHORITY\RESTRICTED, the SID Windows grants to restricted code.
-const RESTRICTED_CODE_SID: &str = "S-1-5-12";
-const EVERYONE_SID: &str = "S-1-1-0";
+pub(super) const RESTRICTED_CODE_SID: &str = "S-1-5-12";
+pub(super) const EVERYONE_SID: &str = "S-1-1-0";
 
 /// The restricting SIDs of a session's write-restricted token.
 ///

@@ -16,11 +16,12 @@ use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 use super::acl::PackageGrant;
-use super::coordinator::{create_session_home, session_home};
+use super::coordinator::{EVERYONE_SID, RESTRICTED_CODE_SID, create_session_home, session_home};
 use super::deny_write::{DenySentinels, write_git_ignore};
+use super::local_group::session_capability_sid;
 use super::{
-    AppContainerProfile, JobLimits, OwnedHandle, ProcessSpec, SpawnedProcess, canonical_directory,
-    wide, win32_error,
+    AppContainerProfile, JobLimits, OwnedHandle, ProcessSpec, RestrictedToken, RestrictedTokenSpec,
+    SpawnedProcess, canonical_directory, wide, win32_error,
 };
 use crate::capability::SessionTemp;
 use crate::error::{ErrorStage, SandboxError};
@@ -95,18 +96,22 @@ impl WindowsUserSandbox {
     /// Checks profile creation and a suspended launch without touching the workspace.
     pub fn probe(&self) -> Result<(), HostError> {
         let profile = AppContainerProfile::create(Uuid::new_v4()).map_err(unavailable)?;
+        let writes = WriteIdentity::new().map_err(unavailable)?;
         let executable = self.system_root.join(r"System32\cmd.exe");
         let path = normalized(&executable)?;
-        let process = SpawnedProcess::spawn_current_suspended(&ProcessSpec {
-            application_path: path.clone(),
-            argv: vec![path],
-            current_directory: normalized(&self.system_root)?,
-            environment: vec![("SystemRoot".into(), self.system_root.display().to_string())],
-            tty: false,
-            desktop: None,
-            job_limits: JobLimits::default(),
-            app_container: Some(package_spec(&profile)),
-        })
+        let process = SpawnedProcess::spawn_suspended(
+            &writes.token,
+            &ProcessSpec {
+                application_path: path.clone(),
+                argv: vec![path],
+                current_directory: normalized(&self.system_root)?,
+                environment: vec![("SystemRoot".into(), self.system_root.display().to_string())],
+                tty: false,
+                desktop: None,
+                job_limits: JobLimits::default(),
+                app_container: Some(package_spec(&profile)),
+            },
+        )
         .map_err(unavailable)?;
         process.terminate_tree_and_wait(10_000).map_err(unavailable)
     }
@@ -190,7 +195,7 @@ impl HostTransport for WindowsUserSandbox {
                     (
                         SecurityDomain::FilesystemWrite,
                         SecurityAssurance::Partial,
-                        "package-scoped filesystem ACLs",
+                        "AppContainer ACLs and a write-restricted token",
                     ),
                     (
                         SecurityDomain::FilesystemRead,
@@ -313,6 +318,7 @@ impl HostTransport for WindowsUserSandbox {
         }
         let id = Uuid::new_v4();
         let profile = AppContainerProfile::create(id).map_err(unavailable)?;
+        let writes = WriteIdentity::new().map_err(unavailable)?;
         let temp_root = checked_directory(&std::env::temp_dir())?;
         if is_same_or_child(&temp_root, &self.workspace) {
             return Err(denied(
@@ -337,12 +343,15 @@ impl HostTransport for WindowsUserSandbox {
         }
         let temp_path = normalized(temp.path())?;
         let _lock = lock_package_acls().map_err(configuration)?;
-        super::apply_app_container_write_root(&temp_path, profile.sid()).map_err(configuration)?;
+        for sid in [profile.sid(), &writes.allow] {
+            super::apply_app_container_write_root(&temp_path, sid).map_err(configuration)?;
+        }
         self.sessions.insert(
             id,
             UserSession {
                 active: None,
                 profile,
+                writes,
                 temp,
             },
         );
@@ -397,7 +406,7 @@ impl HostTransport for WindowsUserSandbox {
                 "the AppContainer session already has a running command",
             ));
         }
-        let access = WorkspaceAccess::acquire(&policy, session.profile.sid(), &self.tool_roots)?;
+        let access = WorkspaceAccess::acquire(&policy, session, &self.tool_roots)?;
         if cancelled() {
             return Ok(None);
         }
@@ -438,17 +447,32 @@ impl HostTransport for WindowsUserSandbox {
             }
             _ => {}
         }
-        let process = SpawnedProcess::spawn_current_suspended(&ProcessSpec {
-            application_path,
-            argv: args,
-            current_directory: cwd,
-            environment: environment.into_iter().collect(),
-            tty,
-            desktop: None,
-            job_limits: JobLimits::default(),
-            app_container: Some(package_spec(&session.profile)),
-        })
+        let process = SpawnedProcess::spawn_suspended(
+            &session.writes.token,
+            &ProcessSpec {
+                application_path,
+                argv: args,
+                current_directory: cwd,
+                environment: environment.into_iter().collect(),
+                tty,
+                desktop: None,
+                job_limits: JobLimits::default(),
+                app_container: Some(package_spec(&session.profile)),
+            },
+        )
         .map_err(start_failed)?;
+        let child = process.access_check_token().map_err(start_failed)?;
+        for grant in &access.protected {
+            grant.verify_write_denied(&child).map_err(configuration)?;
+        }
+        if self.read_only {
+            access
+                .workspace
+                .as_ref()
+                .ok_or_else(|| denied("missing read-only workspace grant"))?
+                .verify_write_denied(&child)
+                .map_err(configuration)?;
+        }
         if cancelled() {
             process
                 .terminate_tree_and_wait(10_000)
@@ -541,7 +565,50 @@ impl HostTransport for WindowsUserSandbox {
 struct UserSession {
     active: Option<ActiveWorkload>,
     profile: AppContainerProfile,
+    writes: WriteIdentity,
     temp: SessionTemp,
+}
+
+/// The package controls AppContainer access. A separate write-restricted
+/// token checks ordinary SIDs so an inherited package grant alone cannot
+/// authorize writes to protected files. Neither SID names the host user.
+struct WriteIdentity {
+    token: RestrictedToken,
+    allow: String,
+    deny: String,
+}
+
+impl WriteIdentity {
+    fn new() -> Result<Self, SandboxError> {
+        // An existing AppContainer cannot switch to our fresh package identity.
+        let current = unsafe {
+            super::AppContainerIdentity::for_process(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            )?
+        };
+        if current.sid.is_some() {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "AppContainer",
+                "child cannot change AppContainer identity",
+            ));
+        }
+        let user = super::control::current_process_sid()?;
+        let allow = session_capability_sid(&user);
+        let deny = session_capability_sid(&user);
+        let token = RestrictedToken::from_current_process(&RestrictedTokenSpec {
+            // As in the broker, keep access to Windows runtime devices and
+            // restricted-code endpoints. Never grant them the workspace.
+            restricting_sids: vec![
+                allow.clone(),
+                deny.clone(),
+                RESTRICTED_CODE_SID.into(),
+                EVERYONE_SID.into(),
+            ],
+            object_access_sids: vec![user, allow.clone()],
+        })?;
+        Ok(Self { token, allow, deny })
+    }
 }
 
 struct ActiveWorkload {
@@ -566,12 +633,13 @@ struct WorkspaceAccess {
 impl WorkspaceAccess {
     fn acquire(
         policy: &crate::PolicySnapshot,
-        package: &str,
+        session: &UserSession,
         roots: &[String],
     ) -> Result<Self, HostError> {
         let _lock = lock_package_acls().map_err(configuration)?;
         let mut access = Self::default();
         let workspace = &policy.policy.workspace;
+        let package = session.profile.sid();
         if !policy.policy.read_only {
             access.placeholders = sentinels().acquire(policy).map_err(configuration)?;
             let mut protected: BTreeSet<String> =
@@ -587,9 +655,10 @@ impl WorkspaceAccess {
                 protected.insert(normalized(&path)?);
             }
             for path in protected {
-                access
-                    .protected
-                    .push(PackageGrant::deny_write(&path, package).map_err(configuration)?);
+                access.protected.push(
+                    PackageGrant::deny_write(&path, &[package, &session.writes.deny])
+                        .map_err(configuration)?,
+                );
             }
         }
         for root in roots {
@@ -601,9 +670,9 @@ impl WorkspaceAccess {
         }
         access.workspace = Some(
             if policy.policy.read_only {
-                PackageGrant::read_only_workspace(workspace, package)
+                PackageGrant::read_only_workspace(workspace, &[package, &session.writes.deny])
             } else {
-                PackageGrant::workspace(workspace, package)
+                PackageGrant::workspace(workspace, &[package, &session.writes.allow])
             }
             .map_err(configuration)?,
         );

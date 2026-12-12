@@ -133,6 +133,19 @@ impl RestrictedToken {
             ));
         }
         let handle = unsafe { OwnedHandle::from_raw(raw, "CreateRestrictedToken")? };
+        // Windows intersects the requested list with a restricted base token.
+        // A missing deny SID would silently remove a filesystem restriction.
+        let expected = sids
+            .iter()
+            .map(|sid| super::control::sid_to_string(sid.as_ptr()))
+            .collect::<Result<_, _>>()?;
+        if restricting_sid_set(handle.raw())? != expected {
+            return Err(SandboxError::new(
+                ErrorStage::TokenCreate,
+                "CreateRestrictedToken",
+                "the token did not retain the requested restricting SIDs",
+            ));
+        }
         if spec.object_access_sids.is_empty() {
             set_default_dacl(handle.raw(), &sids, false)?;
         } else {
@@ -402,7 +415,7 @@ fn set_owner_limited_object_dacl(
 pub(crate) fn verify_child_token(
     source: windows_sys::Win32::Foundation::HANDLE,
     process: windows_sys::Win32::Foundation::HANDLE,
-    legacy_sids: bool,
+    app_container: bool,
 ) -> Result<(), SandboxError> {
     let mut raw = empty_handle();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
@@ -412,8 +425,12 @@ pub(crate) fn verify_child_token(
         ));
     }
     let target = unsafe { OwnedHandle::from_raw(raw, "OpenProcessToken(child verification)")? };
+    // A broker AppContainer can start without legacy restrictions. When a
+    // source does carry them, check them before the child is resumed too.
+    let expected = restricting_sid_set(source)?;
     if super::control::token_user_sid(source)? != super::control::token_user_sid(target.raw())?
-        || (legacy_sids && restricting_sid_set(source)? != restricting_sid_set(target.raw())?)
+        || ((!app_container || !expected.is_empty())
+            && expected != restricting_sid_set(target.raw())?)
     {
         return Err(SandboxError::new(
             ErrorStage::TokenCreate,

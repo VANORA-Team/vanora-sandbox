@@ -165,10 +165,19 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
             "the folder changed while it was checked, or a folder on its path is a junction or link",
         ));
     }
+    file_access(token, &folder, WRITE_DAC)
+}
+
+/// Check one specific right against a pinned file or directory.
+pub(super) fn file_access(
+    token: HANDLE,
+    object: &OwnedHandle,
+    right: u32,
+) -> Result<bool, SandboxError> {
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     let code = unsafe {
         GetSecurityInfo(
-            folder.raw(),
+            object.raw(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION
                 | GROUP_SECURITY_INFORMATION
@@ -184,8 +193,8 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
     if code != 0 {
         return Err(SandboxError::new(
             ErrorStage::PolicyAuthorize,
-            "GetSecurityInfo(workspace candidate)",
-            "cannot read the folder's security descriptor",
+            "GetSecurityInfo(file access)",
+            "cannot read the object's security descriptor",
         )
         .with_win32_error(code));
     }
@@ -195,7 +204,7 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
         GenericExecute: FILE_GENERIC_EXECUTE,
         GenericAll: FILE_ALL_ACCESS,
     };
-    // Room for any privilege set AccessCheck reports; WRITE_DAC needs none.
+    // Room for any privilege set AccessCheck reports; these file rights need none.
     let mut privileges = [0u64; 32];
     let mut privileges_length = std::mem::size_of_val(&privileges) as u32;
     let mut granted = 0u32;
@@ -204,7 +213,7 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
         AccessCheck(
             descriptor,
             token,
-            WRITE_DAC,
+            right,
             &mapping,
             privileges.as_mut_ptr().cast(),
             &mut privileges_length,
@@ -215,10 +224,10 @@ pub(crate) fn may_change_permissions(token: HANDLE, path: &str) -> Result<bool, 
     let result = if checked == 0 {
         Err(win32_error(
             ErrorStage::PolicyAuthorize,
-            "AccessCheck(workspace candidate)",
+            "AccessCheck(file access)",
         ))
     } else {
-        Ok(allowed != 0 && granted & WRITE_DAC != 0)
+        Ok(allowed != 0 && granted & right != 0)
     };
     unsafe {
         LocalFree(descriptor as HLOCAL);

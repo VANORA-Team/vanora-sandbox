@@ -453,7 +453,7 @@ fn ensure_group(name: &str) -> Result<(String, bool), SandboxError> {
 /// A random SID for one session's session, temp or network capability, in
 /// the domain form Codex uses for its capability SIDs. Its domain part never
 /// equals the account's, so it cannot name a local account or group.
-fn session_capability_sid(account_sid: &str) -> String {
+pub(super) fn session_capability_sid(account_sid: &str) -> String {
     loop {
         let bytes = uuid::Uuid::new_v4().into_bytes();
         let part = |index: usize| {

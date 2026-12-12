@@ -795,11 +795,11 @@ struct BoundObject {
     pinned: bool,
 }
 
-/// Temporary ACEs for one AppContainer. Remove only that package's explicit
+/// Temporary ACEs for one AppContainer. Remove only the session's explicit
 /// entries on the pinned object, so another session's grants survive cleanup.
 pub(super) struct PackageGrant {
     object: BoundObject,
-    package: String,
+    trustees: Vec<String>,
     propagate: bool,
 }
 
@@ -807,16 +807,16 @@ impl PackageGrant {
     pub(super) fn read(path: &str, package: &str) -> Result<Self, SandboxError> {
         Self::apply(
             path,
-            package,
+            &[package],
             &[(READ_ROOT_PERMISSIONS, GRANT_ACCESS)],
             false,
         )
     }
 
-    pub(super) fn read_only_workspace(path: &str, package: &str) -> Result<Self, SandboxError> {
+    pub(super) fn read_only_workspace(path: &str, trustees: &[&str]) -> Result<Self, SandboxError> {
         Self::apply(
             path,
-            package,
+            trustees,
             &[
                 (DENY_WRITE_PERMISSIONS, DENY_ACCESS),
                 (READ_ROOT_PERMISSIONS, GRANT_ACCESS),
@@ -825,11 +825,11 @@ impl PackageGrant {
         )
     }
 
-    pub(super) fn workspace(path: &str, package: &str) -> Result<Self, SandboxError> {
+    pub(super) fn workspace(path: &str, trustees: &[&str]) -> Result<Self, SandboxError> {
         let [root, child] = workspace_grant_aces();
         Self::apply_aces(
             path,
-            package,
+            trustees,
             true,
             false,
             &[
@@ -839,10 +839,10 @@ impl PackageGrant {
         )
     }
 
-    pub(super) fn deny_write(path: &str, package: &str) -> Result<Self, SandboxError> {
+    pub(super) fn deny_write(path: &str, trustees: &[&str]) -> Result<Self, SandboxError> {
         Self::apply(
             path,
-            package,
+            trustees,
             &[(DENY_WRITE_PERMISSIONS, DENY_ACCESS)],
             true,
         )
@@ -850,7 +850,7 @@ impl PackageGrant {
 
     fn apply(
         path: &str,
-        package: &str,
+        trustees: &[&str],
         entries: &[(u32, ACCESS_MODE)],
         pin_file: bool,
     ) -> Result<Self, SandboxError> {
@@ -870,12 +870,12 @@ impl PackageGrant {
                 (mask, flags, mode)
             })
             .collect::<Vec<_>>();
-        Self::apply_aces(path, package, folder, pin_file && !folder, &entries)
+        Self::apply_aces(path, trustees, folder, pin_file && !folder, &entries)
     }
 
     fn apply_aces(
         path: &str,
-        package: &str,
+        trustees: &[&str],
         propagate: bool,
         pin_file: bool,
         entries: &[(u32, u32, ACCESS_MODE)],
@@ -899,30 +899,59 @@ impl PackageGrant {
                 "ACL target changed type",
             ));
         }
-        let sid = parse_sid(package)?;
-        let entries = entries
+        // Install the package and write-restriction entries in a single
+        // propagation pass over the tree, through the same pinned object.
+        let sids = trustees
             .iter()
-            .map(|&(mask, flags, mode)| EXPLICIT_ACCESS_W {
-                grfAccessPermissions: mask,
-                grfAccessMode: mode,
-                grfInheritance: flags,
-                Trustee: trustee(sid.as_ptr()),
-            })
-            .collect::<Vec<_>>();
+            .map(|sid| parse_sid(sid))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut changes = Vec::with_capacity(sids.len() * entries.len());
+        for sid in &sids {
+            for &(mask, flags, mode) in entries {
+                changes.push(EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: mask,
+                    grfAccessMode: mode,
+                    grfInheritance: flags,
+                    Trustee: trustee(sid.as_ptr()),
+                });
+            }
+        }
         if propagate {
-            object.update_dacl(&[&entries])?;
+            object.update_dacl(&[&changes])?;
         } else {
-            object.add_entries_without_propagation(&entries)?;
+            object.add_entries_without_propagation(&changes)?;
         }
         Ok(Self {
             object,
-            package: package.into(),
+            trustees: trustees.iter().map(|sid| (*sid).to_owned()).collect(),
             propagate,
         })
     }
 
+    /// Check the actual suspended child's token after the workspace grant has
+    /// propagated. Both bits also cover creating files and subdirectories.
+    pub(super) fn verify_write_denied(&self, token: &OwnedHandle) -> Result<(), SandboxError> {
+        for right in [FILE_WRITE_DATA, FILE_APPEND_DATA] {
+            if super::workspace_access::file_access(token.raw(), &self.object.handle, right)? {
+                return Err(SandboxError::new(
+                    ErrorStage::PolicyAuthorize,
+                    "AccessCheck(AppContainer)",
+                    format!(
+                        "protected path is writable by the child: {}",
+                        self.object.path
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn release(&self) -> Result<(), SandboxError> {
-        let sid = parse_sid(&self.package)?;
+        let sids = self
+            .trustees
+            .iter()
+            .map(|sid| parse_sid(sid))
+            .collect::<Result<Vec<_>, _>>()?;
         let before = self.object.security(DACL_SECURITY_INFORMATION)?;
         if before.dacl.is_null() {
             return Ok(());
@@ -947,7 +976,10 @@ impl PackageGrant {
             }
             let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
             let trustee = unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast();
-            if unsafe { EqualSid(trustee, sid.as_ptr()) } != 0 {
+            if sids
+                .iter()
+                .any(|sid| unsafe { EqualSid(trustee, sid.as_ptr()) != 0 })
+            {
                 if unsafe { DeleteAce(acl, index) } == 0 {
                     return Err(win32_error(ErrorStage::Acl, "DeleteAce"));
                 }
