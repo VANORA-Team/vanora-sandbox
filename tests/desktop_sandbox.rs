@@ -109,8 +109,14 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
         ..Default::default()
     }))?;
     #[cfg(unix)]
-    let script =
-        "test -f result.txt && ! (printf escaped > ../../input.txt) && printf confined > task.txt";
+    let script = r#"
+        test -f result.txt || exit 1
+        if cat ../../input.txt >/dev/null 2>&1; then exit 2; fi
+        # A private /tmp can have a writable directory at the same path.
+        # The host checks its own input file after the command exits.
+        (printf escaped > ../../input.txt) 2>/dev/null || :
+        printf confined > task.txt
+    "#;
     #[cfg(windows)]
     let script = r#"
         if (![IO.File]::Exists('result.txt')) { exit 1 }
