@@ -30,22 +30,16 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     let config = SandboxConfig::new(&workspace);
     #[cfg(target_os = "linux")]
     let config = {
-        let exe = std::env::current_exe()?;
-        let runner = exe
-            .ancestors()
-            .find(|dir| {
-                matches!(
-                    dir.file_name().and_then(|s| s.to_str()),
-                    Some("debug" | "release")
-                )
-            })
-            .expect("Cargo profile directory")
-            .join("linux-sandbox-runner");
-        if !runner.is_file() && std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() != Ok("1") {
-            eprintln!("build linux-sandbox-runner before running the SDK facade test");
+        if let Err(reason) = agent_sandbox::platform::namespaces_available() {
+            assert_ne!(
+                std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref(),
+                Ok("1"),
+                "{reason}"
+            );
+            eprintln!("Linux sandbox unavailable: {reason}");
             return Ok(());
         }
-        config.runner(runner)
+        config.runner(env!("CARGO_BIN_EXE_agent-sandbox"))
     };
     let granted = config.clone().resources(ResourcePolicy {
         read_roots: vec![sdk.clone()],
