@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use windows_agent_sandbox::capability::CapabilityBindings;
 use windows_agent_sandbox::windows_backend::{
     JobLimits, OwnedHandle, ProcessSpec, RestrictedToken, RestrictedTokenSpec, SpawnedProcess,
-    ensure_parent_delete_guard, ensure_persistent_workspace_grant, parent_delete_guard_is_current,
-    session_restricting_sids, workspace_grant_is_current,
+    ensure_delete_child_guard, ensure_parent_delete_guard, ensure_persistent_workspace_grant,
+    parent_delete_guard_is_current, session_restricting_sids, workspace_grant_is_current,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid};
@@ -150,24 +150,26 @@ impl Drop for Fixture {
 }
 
 /// A parent like `C:\Data\codes\js` holding the workspace and a sibling
-/// project. Authenticated Users get Modify on the tree, which includes DELETE
-/// but not FILE_DELETE_CHILD, as on a default `C:\` subtree. On the parent
-/// itself they also get FILE_DELETE_CHILD, so the guard has something to stop.
+/// project. Authenticated Users get Modify on the tree. Only the parent
+/// grants Users FILE_DELETE_CHILD, so the guard has something to stop.
 fn fixture() -> Fixture {
     let root = std::env::temp_dir().join(format!("sandbox-isolation-{}", uuid::Uuid::new_v4()));
     let workspace = root.join("workspace");
     let sibling = root.join("sibling");
     std::fs::create_dir(&root).unwrap();
-    // Build the parent ACL before creating children so they do not inherit
-    // additional grants from the runner's temporary directory.
+    // Use separate trustees for the inheritable Modify grant and the parent's
+    // delete-child right so icacls cannot combine them into one inherited grant.
     icacls(
         &root,
-        &["/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-11:(OI)(CI)M"],
+        &[
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-11:(OI)(CI)M",
+            "*S-1-5-32-545:(DC)",
+        ],
     );
-    // An elevated runner must not inherit Administrators' FILE_DELETE_CHILD
-    // throughout the tree. Only the parent gets it, to exercise the guard.
+    // Remove grants from the runner's temporary directory before creating children.
     icacls(&root, &["/inheritance:r"]);
-    icacls(&root, &["/grant", "*S-1-5-11:(DC)"]);
     std::fs::create_dir(&workspace).unwrap();
     std::fs::create_dir(&sibling).unwrap();
     std::fs::write(workspace.join("existing.txt"), b"existing").unwrap();
@@ -185,19 +187,20 @@ fn fixture() -> Fixture {
     }
 }
 
-fn provision(fixture: &Fixture, capability: &str, guard: bool) {
+fn provision(fixture: &Fixture, capability: &str, guard_parent: bool) {
     let workspace = fixture.workspace.to_string_lossy().into_owned();
+    let account = sandbox_account_sid();
     assert!(ensure_persistent_workspace_grant(&workspace, capability).unwrap());
     assert!(workspace_grant_is_current(&workspace, capability).unwrap());
-    if guard {
-        assert!(ensure_parent_delete_guard(&workspace, &sandbox_account_sid()).unwrap());
-        assert!(
-            parent_delete_guard_is_current(&fixture.root.to_string_lossy(), &sandbox_account_sid())
-                .unwrap()
-        );
+    if guard_parent {
+        assert!(ensure_parent_delete_guard(&workspace, &account).unwrap());
+        assert!(parent_delete_guard_is_current(&fixture.root.to_string_lossy(), &account).unwrap());
         // Already present: no second write.
-        assert!(!ensure_parent_delete_guard(&workspace, &sandbox_account_sid()).unwrap());
+        assert!(!ensure_parent_delete_guard(&workspace, &account).unwrap());
     }
+    // The broker guards the folder of each exact denyWrite entry independently
+    // of the parent guard that protects the workspace root.
+    ensure_delete_child_guard(&workspace, &account).unwrap();
 }
 
 #[test]
