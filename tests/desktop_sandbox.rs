@@ -67,21 +67,14 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert!(Sandbox::probe(&granted)?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;
     #[cfg(unix)]
-    let script = format!(
-        "echo changed > .env; echo changed > '{0}/header'; cat '{0}/header' > '{1}/result'",
-        sdk.display(),
-        out.display()
-    );
+    let script =
+        "echo changed > .env; echo changed > ../sdk/header; cat ../sdk/header > ../output/result";
     #[cfg(windows)]
-    let script = format!(
-        r#"try {{ [IO.File]::WriteAllText('.env','changed') }} catch {{}}
-        try {{ [IO.File]::WriteAllText('{0}\header','changed') }} catch {{}}
-        [IO.File]::Copy('{0}\header','{1}\result')
-        exit 0"#,
-        sdk.display(),
-        out.display()
-    );
-    let run = |sandbox: &Sandbox, script: String| {
+    let script = r#"try { [IO.File]::WriteAllText('.env','changed') } catch {}
+        try { [IO.File]::WriteAllText('..\sdk\header','changed') } catch {}
+        [IO.File]::Copy('..\sdk\header','..\output\result')
+        exit 0"#;
+    let run = |sandbox: &Sandbox, script: &str| {
         sandbox.output(
             &Command::shell(script)
                 .stdin(Vec::new())
@@ -95,17 +88,11 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(fs::read(out.join("result"))?, b"input");
     let other = Sandbox::open(config.read_only(true))?;
     #[cfg(unix)]
-    let script = format!(
-        "echo changed > '{}/result'; echo changed > local; echo ok",
-        out.display()
-    );
+    let script = "echo changed > ../output/result; echo changed > local; echo ok";
     #[cfg(windows)]
-    let script = format!(
-        r#"foreach ($file in @('{}\result','local')) {{try {{ [IO.File]::WriteAllText($file,'changed') }} catch {{}} }}
+    let script = r#"foreach ($file in @('..\output\result','local')) {try { [IO.File]::WriteAllText($file,'changed') } catch {} }
         [Console]::Write('ok')
-        exit 0"#,
-        out.display()
-    );
+        exit 0"#;
     let result = run(&other, script)?;
     assert_eq!(
         String::from_utf8_lossy(&result.stdout).trim(),

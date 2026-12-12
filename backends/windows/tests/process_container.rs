@@ -69,8 +69,8 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         [Console]::Error.Write('error')
         exit 17
     "#,
-        sdk = sdk.0.display(),
-        build = build.0.display()
+        sdk = sdk.0.to_string_lossy().replace('\'', "''"),
+        build = build.0.to_string_lossy().replace('\'', "''")
     );
     let result = run(&host, &workspace.0, &script);
     assert_eq!(result, (17, "line".into(), "error".into()));
@@ -89,7 +89,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         try {{ [IO.File]::Delete('result');exit 5 }} catch [UnauthorizedAccessException] {{}}
         exit 0
     "#,
-            build.0.display()
+            build.0.to_string_lossy().replace('\'', "''")
         ),
     );
     assert_eq!(result.0, 0, "{result:?}");
