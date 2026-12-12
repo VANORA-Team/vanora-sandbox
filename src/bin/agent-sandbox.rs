@@ -13,12 +13,9 @@ fn main() {
             "capability_protocol_version": BackendCapabilities::PROTOCOL_VERSION,
             "host_client": {
                 "protocol_version": agent_sandbox::contract::host_client::HOST_CLIENT_PROTOCOL_VERSION,
-                "transports": [
-                    "authenticated-windows-service-pipe",
-                    "authenticated-sidecar-pipe",
-                    "linux-in-process-user-namespaces"
-                ],
-                "authority": "broker-or-windows-service-or-linux-user-policy"
+                "transports": ["mxc-process-container", "bubblewrap-seccomp", "seatbelt"],
+                "authority": "trusted-host-policy",
+                "resources": ["toolRoots", "readRoots", "writeRoots", "denyRead", "denyWrite", "domains"]
             },
             "default": BackendCapabilities::unavailable(
                 BackendKind::Other,

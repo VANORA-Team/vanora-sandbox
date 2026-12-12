@@ -25,9 +25,9 @@ pub mod runtime;
 
 pub use environment::{EnvironmentPolicy, EnvironmentSnapshot};
 pub use host_client::{
-    BrokerLaunchOptions, HostError, HostErrorStage, HostTransport, RegisteredToolRegistry,
-    ResolvedProfile, RunOptions, RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor,
-    TransportMode, WorkloadEvents, WorkloadHandle, run_command_with_transport,
+    HostError, HostErrorStage, HostTransport, RegisteredToolRegistry, ResolvedProfile, RunOptions,
+    RunResult, SandboxHost, SandboxHostConfig, ToolDescriptor, WorkloadEvents, WorkloadHandle,
+    run_command_with_transport,
 };
 pub use runtime::{
     LauncherKind, LauncherRule, ResolvedLaunch, RuntimeBundleManifest, RuntimeProfile,

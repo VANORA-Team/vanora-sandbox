@@ -1,480 +1,474 @@
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+//! Translate the immutable host policy into an MXC 1.0.0 one-shot request.
 
-use crate::error::{ErrorStage, SandboxError};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf, Prefix},
+    time::Duration,
+};
 
-/// The network boundary requested by a policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NetworkMode {
-    Offline,
-    ProxyOnly,
+use agent_sandbox_core::{
+    HostError, NetworkMode, ResourcePolicy, environment::private_session_paths,
+};
+use serde_json::json;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle,
+};
+
+use super::{
+    denied,
+    launcher::{Area, Helper, Request},
+};
+
+fn local(path: &Path) -> Result<PathBuf, HostError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| denied("MXC paths must be Unicode"))?;
+    let path = Path::new(text.strip_prefix(r"\\?\").unwrap_or(text));
+    if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        || !path.is_absolute()
+        || path.parent().is_none()
+        || path.components().skip(2).any(|part| {
+            !matches!(part, Component::Normal(_))
+                || part.as_os_str().to_str().is_none_or(|name| {
+                    name.contains([':', '*', '?', '\0']) || name.ends_with([' ', '.'])
+                })
+        })
+    {
+        return Err(denied(
+            "MXC requires an absolute local non-root path without aliases, alternate streams or globs",
+        ));
+    }
+    Ok(path.to_owned())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NetworkPolicy {
-    pub mode: NetworkMode,
-    #[serde(default)]
-    pub proxy_ports: Vec<u16>,
-    #[serde(default)]
-    pub allow_local_binding: bool,
+pub fn canonical(path: &Path) -> Result<PathBuf, HostError> {
+    let path = local(path)?;
+    let resolved = local(&fs::canonicalize(&path).map_err(denied)?)?;
+    if !within(&path, &resolved) || !within(&resolved, &path) {
+        return Err(denied(format!(
+            "MXC path resolves through a junction or alias: {}",
+            path.display()
+        )));
+    }
+    Ok(resolved)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProcessPolicy {
-    #[serde(default = "default_true")]
-    pub tty: bool,
-    #[serde(default)]
-    pub preserve_descendants: bool,
-    #[serde(default = "default_max_processes")]
-    pub max_processes: u32,
-    #[serde(default = "default_max_output_bytes")]
-    pub max_output_bytes: u64,
-    #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u64,
+pub fn within(path: &Path, root: &Path) -> bool {
+    let key = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', r"\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let a = key(path);
+    let b = key(root);
+    a == b || a.starts_with(&format!(r"{b}\"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnvironmentPolicy {
-    #[serde(default)]
-    pub allow: Vec<String>,
+fn inspect(path: &Path, hold: bool) -> Result<File, HostError> {
+    let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | if hold { 0 } else { FILE_SHARE_DELETE };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|err| denied(format!("cannot bind {}: {err}", path.display())))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(denied(io::Error::last_os_error()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks > 1 {
+        return Err(denied(format!(
+            "MXC cannot isolate a reparse point or hard-link alias: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+pub fn lock_directory(path: &Path) -> Result<File, HostError> {
+    let file = inspect(&canonical(path)?, true)?;
+    if !file.metadata().map_err(denied)?.is_dir() {
+        return Err(denied("expected a directory"));
+    }
+    Ok(file)
+}
+
 pub struct Policy {
-    pub workspace: String,
-    #[serde(rename = "readRoots")]
-    pub read_roots: Vec<String>,
-    #[serde(rename = "writeRoots")]
-    pub write_roots: Vec<String>,
-    #[serde(rename = "denyRead", default)]
-    pub deny_read: Vec<String>,
-    #[serde(rename = "denyWrite", default)]
-    pub deny_write: Vec<String>,
-    /// A session of this policy can read the write roots but not change them:
-    /// its token lacks the workspace capability. Only the session's temp
-    /// folder is writable. The roots still say where the capability's
-    /// persistent grant goes, which the session needs to read the workspace.
-    ///
-    /// Left out of the canonical JSON when false, so the hash of a policy
-    /// written before this field existed does not change.
-    #[serde(
-        rename = "readOnly",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    pub workspace: PathBuf,
+    pub resources: ResourcePolicy,
     pub read_only: bool,
-    pub network: NetworkPolicy,
-    pub process: ProcessPolicy,
-    pub environment: EnvironmentPolicy,
-}
-
-/// A resolved, immutable policy.  The hash is calculated from canonical JSON
-/// after path and list normalization, so semantically equivalent input has the
-/// same identity and can be safely referenced by a session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolicySnapshot {
-    pub policy: Policy,
-    pub policy_hash: String,
-    pub limitations: Vec<String>,
+    _guards: Vec<File>,
 }
 
 impl Policy {
-    pub fn resolve(&self) -> Result<PolicySnapshot, SandboxError> {
-        let mut policy = self.clone();
-        policy.workspace = normalize_windows_path(&policy.workspace)?;
-        policy.read_roots = normalize_and_sort(&policy.read_roots)?;
-        policy.write_roots = normalize_and_sort(&policy.write_roots)?;
-        policy.deny_read = normalize_and_sort(&policy.deny_read)?;
-        policy.deny_write = normalize_and_sort(&policy.deny_write)?;
-        policy.network.proxy_ports.sort_unstable();
-        policy.environment.allow = normalize_environment(&policy.environment.allow)?;
-
-        if policy.read_roots.is_empty() {
-            return Err(policy_error(
-                "readRoots must contain at least one absolute path",
+    pub fn new(
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+    ) -> Result<Self, HostError> {
+        if !resources.domains.is_empty() {
+            return Err(denied(
+                "MXC proxy-only would permit private-network ingress",
             ));
         }
-        if policy.write_roots.is_empty() {
-            return Err(policy_error(
-                "writeRoots must contain at least one absolute path",
-            ));
+        if read_only && !resources.write_roots.is_empty() {
+            return Err(denied("extra writes in a read-only session"));
         }
-        if !policy
+        let workspace = canonical(workspace)?;
+        let mut resources = resources.clone();
+        let mut guards = Vec::new();
+        for path in resources
             .read_roots
-            .iter()
-            .any(|root| is_same_or_child(&policy.workspace, root))
+            .iter_mut()
+            .chain(&mut resources.write_roots)
+            .chain(&mut resources.tool_roots)
         {
-            return Err(policy_error("workspace is not covered by readRoots"));
+            *path = canonical(path)?;
         }
-        if !policy
+        for path in resources
+            .deny_read
+            .iter_mut()
+            .chain(&mut resources.deny_write)
+        {
+            *path = local(path)?;
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .ok_or_else(|| denied("Windows profile unavailable"))?;
+        for path in std::iter::once(&workspace)
+            .chain(&resources.read_roots)
+            .chain(&resources.tool_roots)
+            .chain(&resources.write_roots)
+        {
+            if within(&home, path)
+                || resources
+                    .deny_read
+                    .iter()
+                    .any(|blocked| within(path, blocked))
+            {
+                return Err(denied(
+                    "MXC grant conflicts with a blocked path or covers the whole user profile",
+                ));
+            }
+            guards.push(lock_directory(path)?);
+        }
+        for path in resources
             .write_roots
             .iter()
-            .any(|root| is_same_or_child(&policy.workspace, root))
+            .chain((!read_only).then_some(&workspace))
         {
-            return Err(policy_error("workspace is not covered by writeRoots"));
-        }
-
-        // A deny path may be nested below an allow root, but denying an entire
-        // root makes the corresponding access declaration contradictory.
-        for deny in &policy.deny_write {
-            if policy
-                .write_roots
+            if resources
+                .deny_write
                 .iter()
-                .any(|root| root == deny || is_same_or_child(root, deny))
-                || is_same_or_child(&policy.workspace, deny)
+                .chain(&resources.read_roots)
+                .chain(&resources.tool_roots)
+                .any(|blocked| within(path, blocked))
+                || path.components().any(|part| {
+                    PROTECTED
+                        .iter()
+                        .any(|entry| part.as_os_str().eq_ignore_ascii_case(entry))
+                })
             {
-                return Err(policy_error(format!(
-                    "denyWrite removes the workspace or a write root: {deny}"
-                )));
+                return Err(denied("write grant inside a protected path"));
             }
         }
-        for deny in &policy.deny_read {
-            if policy
-                .read_roots
-                .iter()
-                .any(|root| root == deny || is_same_or_child(root, deny))
-                || is_same_or_child(&policy.workspace, deny)
-            {
-                return Err(policy_error(format!(
-                    "denyRead removes the workspace or a read root: {deny}"
-                )));
-            }
-        }
-
-        validate_ports(&policy.network)?;
-        validate_environment(&policy.environment.allow)?;
-        if policy.process.max_processes == 0 {
-            return Err(policy_error(
-                "process.maxProcesses must be greater than zero",
-            ));
-        }
-        if policy.process.timeout_ms == 0 || policy.process.max_output_bytes == 0 {
-            return Err(policy_error(
-                "timeoutMs and maxOutputBytes must be non-zero",
-            ));
-        }
-        if policy.process.preserve_descendants {
-            // Preserve descendants is a supported request, but it must remain
-            // visible to callers because the default Job policy is kill-on-close.
-        }
-
-        let canonical = serde_json::to_vec(&policy).map_err(|error| {
-            policy_error(format!("failed to serialize policy snapshot: {error}"))
-        })?;
-        let policy_hash = hex_digest(&canonical);
-
-        Ok(PolicySnapshot {
-            policy,
-            policy_hash,
-            limitations: vec![
-                "deny-glob-is-snapshot".to_owned(),
-                "hard-link-is-path-based".to_owned(),
-                "reparse-point-check-requires-windows-backend".to_owned(),
-            ],
+        Ok(Self {
+            workspace,
+            resources,
+            read_only,
+            _guards: guards,
         })
     }
-}
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_max_processes() -> u32 {
-    128
-}
-
-fn default_max_output_bytes() -> u64 {
-    64 * 1024 * 1024
-}
-
-fn default_timeout_ms() -> u64 {
-    30 * 60 * 1000
-}
-
-fn policy_error(message: impl Into<String>) -> SandboxError {
-    SandboxError::new(ErrorStage::PolicyResolve, "Policy::resolve", message)
-}
-
-fn normalize_and_sort(paths: &[String]) -> Result<Vec<String>, SandboxError> {
-    let mut normalized = paths
-        .iter()
-        .map(|path| normalize_windows_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    normalized.sort_unstable();
-    normalized.dedup();
-    Ok(normalized)
-}
-
-/// Normalize the subset of Windows paths accepted by the policy API.
-///
-/// This is intentionally lexical.  The Windows backend must still inspect
-/// the filesystem and reject unsafe reparse points before applying ACLs.
-pub fn normalize_windows_path(input: &str) -> Result<String, SandboxError> {
-    if input.is_empty() || input.contains('\0') {
-        return Err(policy_error("path is empty or contains NUL"));
-    }
-    let path = input.replace('/', "\\");
-    if path.starts_with("\\\\.\\") || path.starts_with("\\\\?\\") {
-        return Err(policy_error("device and GLOBALROOT paths are not allowed"));
-    }
-
-    let (prefix, remainder, minimum_components) = if path.len() >= 3
-        && path.as_bytes()[0].is_ascii_alphabetic()
-        && path.as_bytes()[1] == b':'
-        && path.as_bytes()[2] == b'\\'
-    {
-        (path[..2].to_ascii_uppercase(), &path[3..], 0)
-    } else if path.starts_with("\\\\") {
-        (String::new(), path.trim_start_matches('\\'), 2)
-    } else {
-        return Err(policy_error(format!("path is not absolute: {input}")));
-    };
-
-    let mut components = Vec::new();
-    for component in remainder.split('\\') {
-        if component.is_empty() || component == "." {
-            continue;
+    pub fn cwd(&self, path: &Path) -> Result<PathBuf, HostError> {
+        let cwd = canonical(path)?;
+        if !cwd.is_dir()
+            || !within(&cwd, &self.workspace)
+            || self
+                .resources
+                .deny_read
+                .iter()
+                .any(|path| within(&cwd, path))
+        {
+            return Err(denied(
+                "working directory is outside the permitted workspace",
+            ));
         }
-        if component == ".." {
-            if components.len() <= minimum_components {
-                return Err(policy_error(format!("path escapes its root: {input}")));
+        Ok(cwd)
+    }
+
+    pub fn paths(&self, helper: &Helper) -> Vec<PathBuf> {
+        let system = helper.system.join("System32");
+        let mut paths = vec![system.clone(), system.join(r"WindowsPowerShell\v1.0")];
+        for tool in &self.resources.tool_roots {
+            paths.extend(
+                [tool.clone(), tool.join("bin"), tool.join("cmd")]
+                    .into_iter()
+                    .filter(|p| p.is_dir()),
+            );
+        }
+        // Only retain host PATH entries already covered by a granted tool root
+        // or a system program installation. Never turn PATH into a new grant.
+        let mut allowed = self.resources.tool_roots.clone();
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(path) = std::env::var_os(key) {
+                allowed.push(path.into());
             }
-            components.pop();
-            continue;
         }
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let device = matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-        if component.ends_with(['.', ' ']) || component.contains(':') || device {
-            return Err(policy_error(
-                "ambiguous DOS path components and streams are not allowed",
-            ));
-        }
-        components.push(component.to_owned());
-    }
-
-    if prefix.is_empty() && components.len() < 2 {
-        return Err(policy_error("UNC path must include server and share"));
-    }
-    let mut output = if prefix.is_empty() {
-        String::from("\\\\")
-    } else {
-        format!("{prefix}\\")
-    };
-    output.push_str(&components.join("\\"));
-    if output.ends_with('\\') && output.len() > 3 {
-        output.pop();
-    }
-    Ok(output
-        .chars()
-        .map(|character| character.to_ascii_uppercase())
-        .collect())
-}
-
-pub fn is_same_or_child(path: &str, root: &str) -> bool {
-    if path == root {
-        return true;
-    }
-    if root.ends_with('\\') {
-        return path
-            .strip_prefix(root)
-            .is_some_and(|suffix| !suffix.is_empty());
-    }
-    path.strip_prefix(root)
-        .is_some_and(|suffix| suffix.starts_with('\\'))
-}
-
-fn validate_ports(network: &NetworkPolicy) -> Result<(), SandboxError> {
-    let mut seen = HashSet::new();
-    for port in &network.proxy_ports {
-        if *port == 0 || !seen.insert(port) {
-            return Err(policy_error(
-                "proxyPorts must contain unique non-zero ports",
-            ));
-        }
-    }
-    if matches!(network.mode, NetworkMode::ProxyOnly) && network.proxy_ports.is_empty() {
-        return Err(policy_error(
-            "proxy-only mode requires at least one proxy port",
-        ));
-    }
-    // Every listed port becomes an outbound loopback permit, so an offline
-    // policy that lists ports without local binding would quietly behave as
-    // proxy-only.
-    if matches!(network.mode, NetworkMode::Offline)
-        && !network.allow_local_binding
-        && !network.proxy_ports.is_empty()
-    {
-        return Err(policy_error(
-            "offline mode lists proxyPorts only together with allowLocalBinding",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_environment(allow: &[String]) -> Result<(), SandboxError> {
-    let mut seen = HashSet::new();
-    for name in allow {
-        let valid = !name.is_empty()
-            && name.bytes().enumerate().all(|(index, byte)| {
-                if index == 0 {
-                    byte.is_ascii_alphabetic() || byte == b'_'
-                } else {
-                    byte.is_ascii_alphanumeric() || byte == b'_'
+        for path in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if path.is_absolute()
+                && allowed.iter().any(|root| within(&path, root))
+                && !paths.contains(&path)
+            {
+                if let Ok(resolved) = canonical(&path) {
+                    paths.push(resolved);
                 }
-            });
-        if !valid || !seen.insert(name.to_ascii_uppercase()) {
-            return Err(policy_error(format!(
-                "invalid or duplicate environment name: {name}"
-            )));
+            }
+        }
+        paths
+    }
+
+    pub fn request(
+        &self,
+        helper: &Helper,
+        line: String,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        network: NetworkMode,
+        timeout: Option<Duration>,
+    ) -> Result<Request, HostError> {
+        let cwd = self.cwd(cwd)?;
+        let r = &self.resources;
+        let mut write = r.write_roots.clone();
+        let mut read = r.read_roots.clone();
+        read.extend(r.tool_roots.iter().cloned());
+        if self.read_only {
+            read.push(self.workspace.clone());
+        } else {
+            write.push(self.workspace.clone());
+        }
+        if write.iter().any(|root| {
+            within(&helper.executable, root)
+                || within(root, &helper.system)
+                || within(&helper.system, root)
+        }) {
+            return Err(denied(
+                "MXC installation and system directories must be outside writable roots",
+            ));
+        }
+        let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
+        let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
+        let mut guards = vec![lock_directory(&cwd)?];
+        for root in &write {
+            scan(root, &mut protected, &mut guards)?;
+        }
+        for path in protected {
+            if write.iter().any(|root| within(root, &path)) {
+                return Err(denied("a nested grant overrides a protected entry"));
+            }
+            if !write.iter().any(|root| within(&path, root))
+                || blocked.iter().any(|root| within(&path, root))
+            {
+                continue;
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let path = canonical(&path)?;
+                    guards.push(inspect(&path, true)?);
+                    read.push(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    blocked.insert(path);
+                }
+                Err(error) => return Err(denied(error)),
+            }
+        }
+        for path in &blocked {
+            if path.try_exists().map_err(denied)? {
+                guards.push(inspect(&canonical(path)?, true)?);
+            }
+        }
+        let area = Area::new(&[read.as_slice(), write.as_slice()].concat())?;
+        let env = self.environment(helper, &area, env)?;
+        let request_path = area.root.join("request.json");
+        blocked.insert(request_path);
+        write.push(area.work.clone());
+        let egress = match network {
+            NetworkMode::Offline => "deny",
+            NetworkMode::Unrestricted => "allow",
+            NetworkMode::ProxyOnly => {
+                return Err(denied(
+                    "MXC cannot restrict ingress while allowing a host proxy",
+                ));
+            }
+        };
+        let ms = timeout
+            .map(|t| u32::try_from(t.as_millis().max(1)).map_err(denied))
+            .transpose()?
+            .unwrap_or(0);
+        let config = json!({
+            "version":"1.0.0","containment":"processcontainer",
+            "lifecycle":{"destroyOnExit":true,"preservePolicy":false},
+            "process":{"commandLine":line,"cwd":cwd,"env":env,"inheritDefaultEnv":false,"timeout":ms},
+            "filesystem":{"readwritePaths":write,"readonlyPaths":read,"deniedPaths":blocked},
+            "network":{"egress":{"default":egress},"ingress":{"default":"deny","hostLoopback":"deny"}},
+            "ui":{"disable":true,"clipboard":"none","injection":false}
+        });
+        area.seal(config, guards)
+    }
+
+    fn environment(
+        &self,
+        helper: &Helper,
+        area: &Area,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, HostError> {
+        let mut values = env.clone();
+        values.extend(private_session_paths(&area.work));
+        if let Some(home) = env.get("RUSTUP_HOME") {
+            if self
+                .resources
+                .tool_roots
+                .iter()
+                .any(|p| within(Path::new(home), p))
+            {
+                values.insert(
+                    "RUSTUP_HOME".into(),
+                    canonical(Path::new(home))?.display().to_string(),
+                );
+            }
+        }
+        let count = values
+            .get("GIT_CONFIG_COUNT")
+            .map_or(Ok(0), |n| n.parse::<usize>())
+            .map_err(denied)?;
+        if count > agent_sandbox_core::command::MAX_GIT_SAFE_DIRECTORIES {
+            return Err(denied("too many Git trust entries"));
+        }
+        for i in 0..count {
+            let root = values
+                .get(&format!("GIT_CONFIG_VALUE_{i}"))
+                .ok_or_else(|| denied("missing Git root"))?;
+            if values
+                .get(&format!("GIT_CONFIG_KEY_{i}"))
+                .map(String::as_str)
+                != Some("safe.directory")
+                || root.contains('*')
+                || !within(&self.workspace, &canonical(Path::new(root))?)
+            {
+                return Err(denied("Git trust must name an exact approved repository"));
+            }
+        }
+        values.insert("GIT_CONFIG_COUNT".into(), count.to_string());
+        let system = helper.system.join("System32");
+        let home = area.work.join("home");
+        for (key, path) in [
+            ("TEMP", area.work.join("tmp")),
+            ("TMP", area.work.join("tmp")),
+            ("HOME", home.clone()),
+            ("USERPROFILE", home.clone()),
+            ("LOCALAPPDATA", home.join(r"AppData\Local")),
+            ("APPDATA", home.join(r"AppData\Roaming")),
+            ("SYSTEMROOT", helper.system.clone()),
+            ("WINDIR", helper.system.clone()),
+            ("COMSPEC", system.join("cmd.exe")),
+            (
+                "PSMODULEPATH",
+                system.join(r"WindowsPowerShell\v1.0\Modules"),
+            ),
+        ] {
+            values.insert(key.into(), path.display().to_string());
+        }
+        values.insert(
+            "PATH".into(),
+            std::env::join_paths(self.paths(helper))
+                .map_err(denied)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+        Ok(values
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect())
+    }
+}
+
+const PROTECTED: [&str; 3] = [".git", ".env", ".vanora"];
+
+/// Walk all existing subdirectories. A depth or time cutoff here would
+/// silently make nested repositories writable. Do not follow reparse points.
+fn scan(
+    root: &Path,
+    protected: &mut BTreeSet<PathBuf>,
+    guards: &mut Vec<File>,
+) -> Result<(), HostError> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        protected.extend(PROTECTED.map(|name| dir.join(name)));
+        for entry in fs::read_dir(&dir).map_err(denied)? {
+            let entry = entry.map_err(denied)?;
+            let path = entry.path();
+            let metadata = entry.metadata().map_err(denied)?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(denied(format!(
+                    "cannot secure a reparse point: {}",
+                    path.display()
+                )));
+            }
+            if PROTECTED
+                .iter()
+                .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+            {
+                guards.push(lock_directory(&dir)?);
+                if entry.file_name().eq_ignore_ascii_case(".git") && metadata.is_file() {
+                    guards.push(inspect(&path, true)?);
+                    if let Some(target) = pointer(&path, "gitdir:")? {
+                        if let Some(common) = pointer(&target.join("commondir"), "")? {
+                            protected.insert(common);
+                        }
+                        protected.insert(target);
+                    }
+                }
+            } else if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                inspect(&path, false)?;
+            }
         }
     }
     Ok(())
 }
 
-fn normalize_environment(allow: &[String]) -> Result<Vec<String>, SandboxError> {
-    validate_environment(allow)?;
-    let mut names = allow
-        .iter()
-        .map(|name| name.to_ascii_uppercase())
-        .collect::<Vec<_>>();
-    names.sort_unstable();
-    names.dedup();
-    Ok(names)
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn policy() -> Policy {
-        Policy {
-            workspace: r"C:\Repo".into(),
-            read_roots: vec![r"C:\Repo".into(), r"C:\Windows".into()],
-            write_roots: vec![r"C:\Repo".into(), r"C:\SandboxTemp\session".into()],
-            deny_read: vec![r"C:\Users\Alice\.ssh".into()],
-            deny_write: vec![r"C:\Repo\.git".into()],
-            read_only: false,
-            network: NetworkPolicy {
-                mode: NetworkMode::Offline,
-                proxy_ports: vec![],
-                allow_local_binding: false,
-            },
-            process: ProcessPolicy {
-                tty: true,
-                preserve_descendants: false,
-                max_processes: 128,
-                max_output_bytes: 64 * 1024 * 1024,
-                timeout_ms: 30 * 60 * 1000,
-            },
-            environment: EnvironmentPolicy {
-                allow: vec!["PATH".into(), "TEMP".into()],
-            },
-        }
+fn pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, HostError> {
+    if !file.try_exists().map_err(denied)? {
+        return Ok(None);
     }
-
-    #[test]
-    fn resolves_and_hashes_deterministically() {
-        let first = policy().resolve().expect("valid policy");
-        let mut reordered = policy();
-        reordered.read_roots.reverse();
-        reordered.deny_write.reverse();
-        let second = reordered.resolve().expect("valid policy");
-        assert_eq!(first.policy_hash, second.policy_hash);
-        assert_eq!(first.policy.workspace, r"C:\REPO");
+    let guard = inspect(file, true)?;
+    if guard.metadata().map_err(denied)?.len() > 65536 {
+        return Err(denied("oversized Git pointer"));
     }
-
-    #[test]
-    fn read_only_changes_the_hash_and_is_absent_when_off() {
-        let writable = policy().resolve().expect("valid policy");
-        let json = serde_json::to_value(&writable.policy).unwrap();
-        assert!(json.get("readOnly").is_none());
-        // A catalog written before the field existed still parses.
-        let parsed: Policy = serde_json::from_value(json).unwrap();
-        assert!(!parsed.read_only);
-
-        let mut read_only = policy();
-        read_only.read_only = true;
-        let read_only = read_only.resolve().expect("valid policy");
-        assert_ne!(read_only.policy_hash, writable.policy_hash);
-        // The roots stay: they place the persistent grant the session reads through.
-        assert_eq!(read_only.policy.write_roots, writable.policy.write_roots);
-        let json = serde_json::to_value(&read_only.policy).unwrap();
-        assert_eq!(json["readOnly"], true);
+    let text = fs::read_to_string(file).map_err(denied)?;
+    let Some(target) = text
+        .trim()
+        .strip_prefix(prefix)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = file.parent().expect("Git entry").join(target);
+    let resolved = local(&fs::canonicalize(&path).map_err(denied)?)?;
+    if !resolved.is_dir() {
+        return Err(denied("invalid Git metadata directory"));
     }
-
-    #[test]
-    fn rejects_relative_and_device_paths() {
-        assert!(normalize_windows_path("repo").is_err());
-        assert!(normalize_windows_path(r"\\.\PIPE\agent").is_err());
-        assert!(normalize_windows_path(r"\\?\C:\repo").is_err());
-        assert!(normalize_windows_path(r"C:\..\secret").is_err());
-        assert!(normalize_windows_path(r"\\server\share\..\secret").is_err());
-    }
-
-    #[test]
-    fn allows_nested_deny_path() {
-        let snapshot = policy().resolve().expect("valid policy");
-        assert!(
-            snapshot
-                .policy
-                .deny_write
-                .contains(&r"C:\REPO\.GIT".to_owned())
-        );
-    }
-
-    #[test]
-    fn normalizes_case_insensitive_environment_and_ports() {
-        let mut first = policy();
-        first.network.mode = NetworkMode::ProxyOnly;
-        first.network.proxy_ports = vec![18081, 18080];
-        first.environment.allow = vec!["temp".into(), "Path".into()];
-        let mut second = policy();
-        second.network.mode = NetworkMode::ProxyOnly;
-        second.network.proxy_ports = vec![18080, 18081];
-        second.environment.allow = vec!["PATH".into(), "TEMP".into()];
-        let first = first.resolve().expect("valid policy");
-        let second = second.resolve().expect("valid policy");
-        assert_eq!(first.policy_hash, second.policy_hash);
-        assert_eq!(first.policy.environment.allow, vec!["PATH", "TEMP"]);
-    }
-
-    #[test]
-    fn offline_lists_ports_only_with_local_binding() {
-        let mut ports_only = policy();
-        ports_only.network.proxy_ports = vec![18080];
-        assert!(ports_only.resolve().is_err());
-
-        let mut binding = policy();
-        binding.network.proxy_ports = vec![18080];
-        binding.network.allow_local_binding = true;
-        assert!(binding.resolve().is_ok());
-    }
-
-    #[test]
-    fn rejects_deny_ancestor_of_an_allowed_root() {
-        let mut policy = policy();
-        policy.write_roots = vec![r"C:\Repo\out".into()];
-        policy.deny_write = vec![r"C:\Repo".into()];
-        assert!(policy.resolve().is_err());
-    }
+    Ok(Some(resolved))
 }

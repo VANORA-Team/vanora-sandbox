@@ -1,63 +1,400 @@
-//! Core, platform-neutral pieces of the Windows Agent sandbox.
-//!
-//! This crate intentionally does not perform privileged Windows operations.  It
-//! provides the immutable policy snapshot, broker API types, authenticated
-//! runner protocol, and structured failures that the Windows service will use.
-#![allow(clippy::result_large_err)]
+//! Windows restricted execution through the signed Microsoft MXC ProcessContainer helper.
+#![cfg(windows)]
 
-//! A caller must not fall back to the ambient user when a broker operation
-//! fails.
+mod command;
+mod launcher;
+mod policy;
+mod process;
 
-pub mod api;
-pub mod capability;
-pub mod capability_registry;
-pub mod compatibility;
-pub mod control;
-pub mod coordinator;
-pub mod entry;
-pub mod error;
-pub mod firewall;
-#[cfg(windows)]
-pub mod git_metadata;
-pub mod ipc;
-pub mod phase_timing;
-pub mod policy;
-pub mod policy_catalog;
-pub mod provisioning;
-pub mod read_isolation;
-#[cfg(windows)]
-pub mod recovery;
-pub mod runner;
-pub mod runner_runtime;
-pub mod service_config;
-pub mod service_diagnostics;
-#[cfg(windows)]
-pub mod service_host;
-pub mod service_state;
-pub mod setup;
+use std::{collections::BTreeMap, fmt::Display, fs, path::Path, sync::OnceLock, time::Duration};
 
-#[cfg(windows)]
-pub mod windows_backend;
-pub mod workspace;
-
-#[cfg(windows)]
-pub mod frontend_adapter;
-#[cfg(windows)]
-pub mod host_client;
-
-pub use api::{Broker, BrokerConfig, InMemoryBroker, Session, SessionId};
-pub use control::{
-    ControlFrame, ControlFrameDecoder, ControlMessage, ControlPeerIdentity, ControlReply,
-    ControlReplyFrame,
+use agent_sandbox_core::{
+    BackendCapabilities, BackendKind, Capability, Enforcement, HostError, HostErrorStage,
+    HostTransport, LauncherKind, NetworkMode, ResolvedProfile, ResourcePolicy, RunOptions,
+    SandboxEvent, SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, SessionId,
+    ToolDescriptor, WorkloadId,
 };
-pub use error::{ErrorStage, SandboxError};
-pub use policy::{Policy, PolicySnapshot};
+use command::command_line;
+use launcher::{Area, Helper};
+use policy::Policy;
+use process::Process;
+use sha2::{Digest, Sha256};
 
-#[cfg(windows)]
-pub use frontend_adapter::{
-    WindowsControlPipeTransport, WindowsControlTransport, WindowsFrontendBackend,
-};
-#[cfg(windows)]
-pub use host_client::WindowsHostTransport;
-#[cfg(windows)]
-pub use windows_backend::WindowsUserSandbox;
+fn denied(reason: impl Display) -> HostError {
+    HostError::new(HostErrorStage::PolicyDenied, reason.to_string())
+}
+fn unavailable(reason: impl Display) -> HostError {
+    HostError::new(HostErrorStage::BackendUnavailable, reason.to_string())
+}
+
+/// Each command gets a new PSEC instance and private home, including commands
+/// that share a host transport or a network-mode session.
+pub struct WindowsHostTransport {
+    helper: Helper,
+    policy: Policy,
+    sessions: BTreeMap<SessionId, Session>,
+    verified: OnceLock<()>,
+}
+struct Session {
+    network: NetworkMode,
+    process: Option<Process>,
+}
+
+impl WindowsHostTransport {
+    pub fn open(
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+    ) -> Result<Self, HostError> {
+        let policy = Policy::new(workspace, read_only, resources)?;
+        Ok(Self {
+            helper: Helper::open()?,
+            policy,
+            sessions: BTreeMap::new(),
+            verified: OnceLock::new(),
+        })
+    }
+
+    /// Validate the real request and exercise overlapping PSEC permissions in a
+    /// disposable tree. Never use the user's files for destructive canaries.
+    pub fn probe(&self) -> Result<(), HostError> {
+        if self.verified.get().is_some() {
+            return Ok(());
+        }
+        let shell = self
+            .helper
+            .system
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let argv =
+            agent_sandbox_core::command::shell_argv("powershell", "exit 0").map_err(denied)?;
+        let baseline = self.policy.request(
+            &self.helper,
+            command_line(&shell.to_string_lossy(), &argv),
+            &self.policy.workspace,
+            &BTreeMap::new(),
+            NetworkMode::Offline,
+            None,
+        )?;
+        self.helper.probe(&baseline)?;
+        let area = Area::new(&[])?;
+        fs::create_dir(area.work.join(".git")).map_err(unavailable)?;
+        fs::write(area.work.join(r".git\config"), "ok").map_err(unavailable)?;
+        fs::write(area.work.join("blocked"), "secret").map_err(unavailable)?;
+        let fixture = Policy::new(
+            &area.work,
+            false,
+            &ResourcePolicy {
+                deny_read: vec![area.work.join("blocked")],
+                ..Default::default()
+            },
+        )?;
+        let script = r#"
+            $ErrorActionPreference='Stop'
+            if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
+            if ([IO.File]::Exists('blocked')) { exit 3 }
+            foreach ($path in @('.git\config','.git\new','.env','.vanora')) {
+                try { [IO.File]::WriteAllText($path,'unsafe'); exit 4 }
+                catch [UnauthorizedAccessException] {}
+            }
+            [IO.File]::WriteAllText('result','ok')
+            exit 0
+        "#;
+        let args = agent_sandbox_core::command::shell_argv("powershell", script).map_err(denied)?;
+        let timeout = Some(Duration::from_secs(30));
+        let request = fixture.request(
+            &self.helper,
+            command_line(&shell.to_string_lossy(), &args),
+            &area.work,
+            &BTreeMap::new(),
+            NetworkMode::Offline,
+            timeout,
+        )?;
+        self.helper.probe(&request)?;
+        let mut check = Process::start(&self.helper, request, false, timeout)?;
+        check.close_input();
+        let mut diagnostics = Vec::new();
+        loop {
+            match check.next()? {
+                SandboxEvent::Stderr { bytes, .. } => diagnostics.extend(bytes),
+                SandboxEvent::Exited { code: Some(0), .. }
+                    if fs::read(area.work.join("result")).as_deref().ok() == Some(&b"ok"[..]) =>
+                {
+                    break;
+                }
+                SandboxEvent::Failed { .. } | SandboxEvent::Exited { .. } => {
+                    return Err(unavailable(format!(
+                        "Windows PowerShell or MXC failed the protected-path probe: {}",
+                        String::from_utf8_lossy(&diagnostics)
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let _ = self.verified.set(());
+        Ok(())
+    }
+
+    fn active(&mut self, id: SessionId) -> Result<&mut Process, HostError> {
+        self.sessions
+            .get_mut(&id)
+            .and_then(|s| s.process.as_mut())
+            .ok_or_else(|| denied("no active MXC process"))
+    }
+}
+
+impl HostTransport for WindowsHostTransport {
+    fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
+        self.probe()?;
+        let mut capabilities = vec![
+            Capability::ReadRoots,
+            Capability::DirectNetwork,
+            Capability::FilesystemWriteIsolation,
+            Capability::ReadIsolation,
+            Capability::NetworkIsolation,
+            Capability::ProcessTreeIsolation,
+            Capability::Pseudoconsole,
+        ];
+        if !self.policy.read_only {
+            capabilities.push(Capability::WriteRoots);
+        }
+        Ok(BackendCapabilities {
+            backend: BackendKind::Windows,
+            enforcement: Enforcement::Partial,
+            capabilities,
+            protocol_version: BackendCapabilities::PROTOCOL_VERSION,
+            limitations: vec![
+                "Windows ALL_APPLICATION_PACKAGES may grant additional system access".into(),
+                "MXC cannot enforce a host proxy without private-network ingress".into(),
+                "Microsoft MXC may collect required diagnostic data outside the workload".into(),
+            ],
+            security: SecurityModel {
+                model_version: SecurityModel::MODEL_VERSION,
+                guarantees: [
+                    (
+                        SecurityDomain::Identity,
+                        SecurityAssurance::Strong,
+                        "Windows Process Security Environment",
+                    ),
+                    (
+                        SecurityDomain::FilesystemRead,
+                        SecurityAssurance::Partial,
+                        "PSEC grants, denies and Windows package ACLs",
+                    ),
+                    (
+                        SecurityDomain::FilesystemWrite,
+                        SecurityAssurance::Partial,
+                        "PSEC protected paths and read-only trees",
+                    ),
+                    (
+                        SecurityDomain::Network,
+                        SecurityAssurance::Strong,
+                        "WFP, deny ingress and host loopback",
+                    ),
+                    (
+                        SecurityDomain::ProcessTree,
+                        SecurityAssurance::Strong,
+                        "kill-on-close job object",
+                    ),
+                ]
+                .into_iter()
+                .map(|(domain, assurance, mechanism)| SecurityGuarantee {
+                    domain,
+                    assurance,
+                    mechanism: mechanism.into(),
+                    limitations: Vec::new(),
+                })
+                .collect(),
+                fail_closed_boundaries: vec![
+                    "signed pinned MXC v1.2.0, native ProcessContainer only".into(),
+                ],
+            },
+        })
+    }
+
+    fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError> {
+        if profile != "workspace" {
+            return Err(denied("unknown MXC workspace profile"));
+        }
+        let binding = serde_json::to_vec(&(
+            &self.policy.workspace,
+            self.policy.read_only,
+            &self.policy.resources,
+        ))
+        .map_err(denied)?;
+        Ok(ResolvedProfile {
+            profile: profile.into(),
+            policy_id: "mxc-v1.2.0".into(),
+            policy_hash: format!("{:x}", Sha256::digest(binding)),
+            allowed_environment: [
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_CONFIG_KEY_1",
+                "GIT_CONFIG_VALUE_1",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_TERMINAL_PROMPT",
+                "GIT_PAGER",
+                "PAGER",
+                "PATHEXT",
+                "CI",
+                "LANG",
+                "LC_ALL",
+                "RUSTUP_HOME",
+                "CARGO_NET_OFFLINE",
+                "NPM_CONFIG_OFFLINE",
+                "PYTHONNOUSERSITE",
+                "PYTHONUNBUFFERED",
+                "TERM",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            environment_defaults: BTreeMap::new(),
+            runtime_path: self.policy.paths(&self.helper),
+        })
+    }
+
+    fn resolve_tool(&mut self, profile: &str, name: &str) -> Result<ToolDescriptor, HostError> {
+        if profile != "workspace" || name.is_empty() || name.contains(['/', '\\', ':', '\0']) {
+            return Err(denied("expected a registered tool name"));
+        }
+        let lower = name.to_ascii_lowercase();
+        let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+        let executable = self
+            .policy
+            .paths(&self.helper)
+            .into_iter()
+            .map(|root| root.join(format!("{base}.exe")))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                HostError::new(
+                    HostErrorStage::ToolNotFound,
+                    format!("missing Windows tool: {name}"),
+                )
+            })?;
+        Ok(ToolDescriptor {
+            tool_id: base.into(),
+            command_name: name.into(),
+            absolute_executable: policy::canonical(&executable)?,
+            version: None,
+            runtime_roots: vec![],
+            policy_compatible: true,
+            prefix_args: vec![],
+            runtime_profile_id: None,
+            launcher_kind: LauncherKind::Direct,
+        })
+    }
+
+    fn create_session(
+        &mut self,
+        profile: &ResolvedProfile,
+        options: &RunOptions,
+    ) -> Result<SessionId, HostError> {
+        let network = options.network.unwrap_or(NetworkMode::Offline);
+        if network == NetworkMode::ProxyOnly {
+            return Err(denied(
+                "MXC proxy-only requires unwanted private-network ingress",
+            ));
+        }
+        if self.resolve_profile(&profile.profile)?.policy_hash != profile.policy_hash {
+            return Err(denied("MXC policy changed"));
+        }
+        self.policy.cwd(&options.cwd)?;
+        let id = SessionId::new_v4();
+        self.sessions.insert(
+            id,
+            Session {
+                network,
+                process: None,
+            },
+        );
+        Ok(id)
+    }
+    fn spawn(
+        &mut self,
+        id: SessionId,
+        tool: &ToolDescriptor,
+        argv: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        tty: bool,
+        timeout: Option<Duration>,
+    ) -> Result<WorkloadId, HostError> {
+        self.spawn_unless(id, tool, argv, cwd, env, tty, timeout, &mut || false)?
+            .ok_or_else(|| denied("cancelled before launch"))
+    }
+    fn spawn_unless(
+        &mut self,
+        id: SessionId,
+        tool: &ToolDescriptor,
+        argv: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        tty: bool,
+        timeout: Option<Duration>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<WorkloadId>, HostError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        self.probe()?;
+        if self.resolve_tool("workspace", &tool.command_name)? != *tool {
+            return Err(denied("MXC tool changed"));
+        }
+        let session = self
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| denied("unknown MXC session"))?;
+        if session.process.is_some() {
+            return Err(denied("MXC workload still active"));
+        }
+        let line = command_line(&tool.absolute_executable.to_string_lossy(), argv);
+        let request =
+            self.policy
+                .request(&self.helper, line, cwd, env, session.network, timeout)?;
+        self.helper.probe(&request)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let process = Process::start(&self.helper, request, tty, timeout)?;
+        let id = process.id;
+        session.process = Some(process);
+        Ok(Some(id))
+    }
+    fn read_event(&mut self, id: SessionId) -> Result<SandboxEvent, HostError> {
+        let event = self.active(id)?.next()?;
+        if matches!(
+            event,
+            SandboxEvent::Exited { .. } | SandboxEvent::Failed { .. }
+        ) {
+            self.sessions
+                .get_mut(&id)
+                .expect("active session")
+                .process
+                .take();
+        }
+        Ok(event)
+    }
+    fn write_stdin(&mut self, id: SessionId, data: &[u8]) -> Result<(), HostError> {
+        self.active(id)?.write(data)
+    }
+    fn close_stdin(&mut self, id: SessionId) -> Result<(), HostError> {
+        self.active(id)?.close_input();
+        Ok(())
+    }
+    fn resize(&mut self, id: SessionId, rows: u16, cols: u16) -> Result<(), HostError> {
+        self.active(id)?.resize(rows, cols)
+    }
+    fn terminate(&mut self, id: SessionId, _reason: &str) -> Result<(), HostError> {
+        self.active(id)?.cancel()
+    }
+    fn release_session(&mut self, id: SessionId) -> Result<(), HostError> {
+        self.sessions.remove(&id);
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), HostError> {
+        self.sessions.clear();
+        Ok(())
+    }
+}

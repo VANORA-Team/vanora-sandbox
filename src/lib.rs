@@ -18,9 +18,9 @@
 //!
 //! | Target  | Backend                 | How a sandbox opens                                         |
 //! | ------- | ----------------------- | ----------------------------------------------------------- |
-//! | Windows | `windows-agent-sandbox` | opens the workspace through a user AppContainer or an installed broker |
-//! | Linux   | `linux-agent-sandbox`   | starts the in-process engine for the folder (unprivileged namespaces) |
-//! | macOS   | `macos-agent-sandbox`   | fails: no backend yet                                       |
+//! | Windows | `windows-agent-sandbox` | Microsoft MXC ProcessContainer |
+//! | Linux   | `linux-agent-sandbox`   | Bubblewrap + seccomp |
+//! | macOS   | `macos-agent-sandbox`   | Seatbelt via sandbox-exec                                       |
 //!
 //! Opening is fail-closed: a platform that cannot sandbox returns an error, and
 //! nothing ever falls back to running a command unsandboxed. What a platform
@@ -44,8 +44,9 @@ use std::time::Duration;
 pub use agent_sandbox_core::command::DEFAULT_SHELL;
 pub use agent_sandbox_core::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, HostError,
-    HostErrorStage, NetworkMode, SandboxError, SandboxEvent, SecurityAssurance, SecurityDomain,
-    SecurityGuarantee, SecurityModel, SessionId, WorkloadEvents, WorkloadHandle, WorkloadId,
+    HostErrorStage, NetworkMode, NetworkTarget, ResourcePolicy, SandboxError, SandboxEvent,
+    SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, SessionId, WorkloadEvents,
+    WorkloadHandle, WorkloadId,
 };
 
 pub mod host_client_ffi;
@@ -67,29 +68,9 @@ pub use linux_agent_sandbox as platform;
 #[cfg(target_os = "macos")]
 pub use macos_agent_sandbox as platform;
 
-/// The entry points of the sandbox's own executables, for a host that ships
-/// them next to its own, built from this crate so their protocols match the
-/// client it links. Each `main` is a whole program:
-///
-/// - Windows, feature `windows-programs`: [`broker`](programs::broker) (the
-///   service), [`runner`](programs::runner) (one per workload, as the sandbox
-///   account) and [`provisioner`](programs::provisioner) (install, upgrade,
-///   removal and tool-root grants).
-/// - Linux, feature `linux-programs`: [`runner`](programs::runner), the
-///   `linux-sandbox-runner` that builds each command's namespaces.
-///
-/// A host enables each feature only for its platform, from a
-/// `[target.'cfg(...)'.dependencies]` entry, and marks the binary that calls
-/// it with `required-features`, so no platform builds another's programs.
-#[cfg(any(
-    all(windows, feature = "windows-programs"),
-    all(target_os = "linux", feature = "linux-programs")
-))]
+/// The host binary dispatches the trusted Linux launcher before starting threads.
+#[cfg(all(target_os = "linux", feature = "linux-programs"))]
 pub mod programs {
-    #[cfg(all(windows, feature = "windows-programs"))]
-    pub use windows_agent_sandbox::entry::{broker, provisioner, runner};
-
-    #[cfg(all(target_os = "linux", feature = "linux-programs"))]
     pub use linux_agent_sandbox::runner;
 }
 
@@ -104,36 +85,14 @@ pub const PLATFORM_BACKEND: BackendKind = if cfg!(windows) {
     BackendKind::Other
 };
 
-/// The control pipe of a default Windows installation.
-const DEFAULT_BROKER_PIPE: &str = r"\\.\pipe\agent-sandbox-control";
-
-/// What a [`Sandbox`] serves and how it reaches its backend.
-///
-/// Only the workspace is required. The settings named after a platform are
-/// optional overrides with working defaults; other platforms ignore them, so
-/// portable code may set them unconditionally.
+/// The workspace and resources for a single execution policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
     workspace: PathBuf,
     profile: String,
     read_only: bool,
-    windows_backend: WindowsBackend,
+    resources: ResourcePolicy,
     runner: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WindowsBackend {
-    UserAppContainer {
-        tool_roots: Vec<PathBuf>,
-        bash: Option<PathBuf>,
-    },
-    Service {
-        pipe_name: String,
-    },
-    Sidecar {
-        broker: PathBuf,
-        trusted_config: PathBuf,
-    },
 }
 
 impl SandboxConfig {
@@ -144,9 +103,7 @@ impl SandboxConfig {
             workspace: workspace.into(),
             profile: "workspace".into(),
             read_only: false,
-            windows_backend: WindowsBackend::Service {
-                pipe_name: DEFAULT_BROKER_PIPE.into(),
-            },
+            resources: ResourcePolicy::default(),
             runner: None,
         }
     }
@@ -164,50 +121,45 @@ impl SandboxConfig {
         self
     }
 
-    /// Windows: the pipe of the installed broker service, instead of the
-    /// default installation's. Other platforms ignore it.
-    pub fn broker_pipe(mut self, pipe_name: impl Into<String>) -> Self {
-        self.windows_backend = WindowsBackend::Service {
-            pipe_name: pipe_name.into(),
-        };
+    /// Bind the resolved host policy to every workload of this instance.
+    pub fn resources(mut self, resources: ResourcePolicy) -> Self {
+        self.resources = resources;
         self
     }
 
-    /// Windows: use the current user's AppContainer runtime without a broker.
-    /// Tool roots and the Bash executable are selected by the host.
-    pub fn windows_user_app_container(
-        mut self,
-        tool_roots: Vec<PathBuf>,
-        bash: Option<PathBuf>,
-    ) -> Self {
-        self.windows_backend = WindowsBackend::UserAppContainer { tool_roots, bash };
-        self
-    }
-
-    /// Windows: start `broker` for this sandbox, with the administrator's
-    /// `trusted_config`, instead of using the installed service. Other
-    /// platforms ignore it.
-    pub fn sidecar_broker(
-        mut self,
-        broker: impl Into<PathBuf>,
-        trusted_config: impl Into<PathBuf>,
-    ) -> Self {
-        self.windows_backend = WindowsBackend::Sidecar {
-            broker: broker.into(),
-            trusted_config: trusted_config.into(),
-        };
-        self
-    }
-
-    /// Linux: the `linux-sandbox-runner` to use, instead of the one next to
-    /// the current executable or in `$VANORA_SANDBOX_RUNNER`. Other platforms
-    /// ignore it.
+    /// Location of the trusted in-binary launcher selected by the embedding host.
     pub fn runner(mut self, runner: impl Into<PathBuf>) -> Self {
         self.runner = Some(runner.into());
         self
     }
 
     fn validate_workspace(&self) -> Result<(), HostError> {
+        if self.read_only && !self.resources.write_roots.is_empty() {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "read-only sandbox cannot grant write roots",
+            ));
+        }
+        for path in self
+            .resources
+            .tool_roots
+            .iter()
+            .chain(&self.resources.read_roots)
+            .chain(&self.resources.write_roots)
+            .chain(&self.resources.deny_read)
+            .chain(&self.resources.deny_write)
+        {
+            if !path.is_absolute()
+                || path.parent().is_none()
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(HostError::configuration(
+                    "sandbox roots must be absolute, normalized, non-root paths",
+                ));
+            }
+        }
         if !self.workspace.is_absolute() {
             return Err(HostError::configuration("workspace must be absolute"));
         }
@@ -386,7 +338,7 @@ struct Connection {
 /// A sandbox keeps its sessions between commands. A cancelled, timed-out or
 /// abandoned command is finished before its session runs the next one, and
 /// a connection that broke while the sandbox was idle, as when the Windows
-/// broker restarts, is opened again once.
+/// backend restarts, is opened again once.
 #[derive(Clone)]
 pub struct Sandbox {
     connection: Arc<Mutex<Connection>>,
@@ -403,12 +355,7 @@ impl fmt::Debug for Sandbox {
 }
 
 impl Sandbox {
-    /// Checks the runtime without opening a workspace or starting a workload.
-    ///
-    /// On Linux this checks the runner and namespace support without opening
-    /// the state directory. On Windows it only handshakes with the configured
-    /// service. Probing a sidecar would require starting it, so that returns
-    /// an error. The probe does not validate workspace policy.
+    /// Checks the selected runtime before accepting commands.
     pub fn probe(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
         config.validate_workspace()?;
         probe_platform(config)
@@ -416,8 +363,6 @@ impl Sandbox {
 
     /// Opens a sandbox through the build target's backend.
     ///
-    /// The first sandbox of a workspace can take long: on Windows the broker
-    /// grants the sandbox account access to every file of a new workspace.
     pub fn open(config: SandboxConfig) -> Result<Self, HostError> {
         config.validate_workspace()?;
         Self::with_opener(Arc::new(move || open_platform(&config)))
@@ -457,7 +402,7 @@ impl Sandbox {
             Err(error) => return Some(Err(error)),
         };
         // The old connection is not closed here: the failure may not have
-        // been the connection's (a broker refusal can read as one), and a
+        // been the connection's (a backend refusal can read as one), and a
         // workload of another clone may still run on it. It closes when its
         // last workload handle is dropped.
         connection.host = host.clone();
@@ -508,7 +453,7 @@ impl Sandbox {
         };
         match host.run_unless(argv, options.clone(), &mut cancelled) {
             // The connection broke while the sandbox was idle, as when the
-            // Windows broker restarts, and its sessions are gone. Open the
+            // backend restarts, and its sessions are gone. Open the
             // workspace again and try once more, as the bridges do.
             Err(error)
                 if matches!(
@@ -601,80 +546,26 @@ impl Sandbox {
     }
 }
 
+#[cfg(target_os = "macos")]
+use platform::MacosHostTransport as NativeTransport;
 #[cfg(windows)]
+use platform::WindowsHostTransport as NativeTransport;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
-    if let WindowsBackend::UserAppContainer { tool_roots, bash } = &config.windows_backend {
-        platform::WindowsUserSandbox::open(
-            &config.workspace,
-            tool_roots,
-            bash.as_deref(),
-            config.read_only,
-        )?
-        .probe()?;
-        return Ok(SandboxProbe {
-            read_only_supported: true,
-        });
-    }
-    let WindowsBackend::Service { pipe_name } = &config.windows_backend else {
-        return Err(HostError::new(
-            HostErrorStage::BackendUnavailable,
-            "cannot probe a sandbox broker sidecar without starting it",
-        ));
-    };
-    let transport = platform::WindowsHostTransport::connect_service(pipe_name)?;
+    NativeTransport::open(&config.workspace, config.read_only, &config.resources)?.probe()?;
     Ok(SandboxProbe {
-        read_only_supported: transport.supports_read_only(),
+        read_only_supported: true,
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
-    use agent_sandbox_core::SandboxHostConfig;
-    use platform::WindowsHostTransport;
-    let transport = match &config.windows_backend {
-        WindowsBackend::UserAppContainer { tool_roots, bash } => {
-            let host_config =
-                SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
-            let transport = platform::WindowsUserSandbox::open(
-                &config.workspace,
-                tool_roots,
-                bash.as_deref(),
-                config.read_only,
-            )?;
-            let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
-            return Ok((host, config.workspace.clone()));
-        }
-        WindowsBackend::Service { pipe_name } => WindowsHostTransport::connect_service(pipe_name)?,
-        WindowsBackend::Sidecar {
-            broker,
-            trusted_config,
-        } => WindowsHostTransport::connect_sidecar(broker, trusted_config, None)?,
-    };
-    let mut transport = transport.read_only(config.read_only);
-    let folder = config
-        .workspace
-        .to_str()
-        .ok_or_else(|| HostError::configuration("workspace is not valid Unicode"))?;
-    // The broker returns the workspace that contains the folder, or opens the
-    // folder as a new one, and names the policy to run under.
-    let opened = transport.open_workspace(&config.profile, folder, folder)?;
-    let host_config = match &config.windows_backend {
-        WindowsBackend::UserAppContainer { .. } => {
-            unreachable!("in-process transport returned above")
-        }
-        WindowsBackend::Service { pipe_name } => {
-            SandboxHostConfig::service(opened.id, pipe_name.clone())
-        }
-        WindowsBackend::Sidecar {
-            broker,
-            trusted_config,
-        } => SandboxHostConfig::sidecar(opened.id, broker, trusted_config),
-    }?
-    // Commands keep their tool state under the workspace root, whichever
-    // folder they run in.
-    .with_workspace(&opened.workspace)?;
+    let transport = NativeTransport::open(&config.workspace, config.read_only, &config.resources)?;
+    let host_config =
+        contract::SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
     let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
-    Ok((host, PathBuf::from(opened.workspace)))
+    Ok((host, config.workspace.clone()))
 }
 
 #[cfg(target_os = "linux")]
@@ -689,7 +580,14 @@ fn linux_locations(config: &SandboxConfig) -> Result<platform::LinuxSandboxConfi
 
 #[cfg(target_os = "linux")]
 fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
-    platform::LinuxHostTransport::probe(&linux_locations(config)?)?;
+    let locations = linux_locations(config)?;
+    platform::LinuxHostTransport::probe(&locations)?;
+    platform::LinuxHostTransport::validate_resources(
+        &locations,
+        &config.workspace,
+        config.read_only,
+        &config.resources,
+    )?;
     Ok(SandboxProbe {
         read_only_supported: true,
     })
@@ -702,13 +600,14 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
         linux_locations(config)?,
         config.workspace.clone(),
     )?
-    .read_only(config.read_only);
+    .read_only(config.read_only)
+    .with_resources(&config.resources)?;
     let host_config = SandboxHostConfig::in_process(config.profile.clone(), &config.workspace)?;
     let host = SandboxHost::connect_with_transport(host_config, Box::new(transport))?;
     Ok((host, config.workspace.clone()))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn unavailable_backend() -> HostError {
     HostError::new(
         HostErrorStage::BackendUnavailable,
@@ -716,12 +615,12 @@ fn unavailable_backend() -> HostError {
     )
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn probe_platform(_config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
     Err(unavailable_backend())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn open_platform(_config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
     Err(unavailable_backend())
 }
@@ -757,12 +656,12 @@ mod tests {
     }
 
     /// A backend whose connection is `broken` fails every request as a
-    /// restarted broker does.
+    /// restarted backend does.
     #[derive(Default, Clone, Copy)]
     struct Behavior {
-        /// Fails every request, as a connection to a restarted broker does.
+        /// Fails every request, as a connection to a restarted backend does.
         broken: bool,
-        /// Breaks right after the broker received a spawn, before its reply.
+        /// Breaks right after the backend received a spawn, before its reply.
         cut_after_spawn: bool,
         /// Refuses networked sessions with an error that reads like a broken
         /// connection although the connection is fine.
@@ -779,7 +678,7 @@ mod tests {
             if self.behavior.broken {
                 return Err(HostError::new(
                     HostErrorStage::Transport,
-                    "the broker closed the connection",
+                    "the backend closed the connection",
                 ));
             }
             Ok(())
@@ -833,7 +732,7 @@ mod tests {
             if self.behavior.refuse_online && options.network == Some(NetworkMode::Unrestricted) {
                 return Err(HostError::new(
                     HostErrorStage::BackendUnavailable,
-                    "the broker refused the session",
+                    "the backend refused the session",
                 ));
             }
             self.seen.lock().unwrap().network = options.network;
@@ -1024,14 +923,12 @@ mod tests {
         let error = Sandbox::open(SandboxConfig::new("relative")).unwrap_err();
         assert_eq!(error.stage, HostErrorStage::Configuration);
         assert_eq!(Sandbox::probe(&SandboxConfig::new("relative")), Err(error));
-        // No broker answers on this pipe, and the Linux runner is missing:
-        // opening fails on every platform instead of running unsandboxed.
         let config = SandboxConfig::new(std::env::temp_dir())
-            .broker_pipe(format!(
-                r"\\.\pipe\agent-sandbox-absent-{}",
-                std::process::id()
-            ))
-            .runner(std::env::temp_dir().join("absent-linux-sandbox-runner"));
+            .read_only(true)
+            .resources(ResourcePolicy {
+                write_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            });
         assert!(Sandbox::probe(&config).is_err());
         assert!(Sandbox::open(config).is_err());
     }
@@ -1081,7 +978,7 @@ mod tests {
         });
         let error = sandbox.run(&Command::new(["tool"])).unwrap_err();
         assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
-        // The broker may have started it, so it is not sent on a new
+        // The backend may have started it, so it is not sent on a new
         // connection.
         assert_eq!(seen.lock().unwrap().spawns, 1);
         assert_eq!(seen.lock().unwrap().opens, 1);

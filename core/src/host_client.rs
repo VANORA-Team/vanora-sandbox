@@ -1,16 +1,7 @@
 //! High-level host client for authenticated local sandbox execution.
 //!
-//! The client deliberately contains no platform authority. It owns the
-//! agent-facing lifecycle and delegates all sandboxing to a transport supplied
-//! by the platform backend: the Windows broker adapter, or the Linux backend's
-//! in-process engine. This keeps platform details (SIDs, ACLs, tokens and WFP
-//! filters on Windows; namespaces and mounts on Linux), runner pipes and
-//! recovery outside the stable API.
-//!
-//! This crate cannot pick a transport, because backends depend on it and not
-//! the other way round. `agent_sandbox::Sandbox` picks the one for the build
-//! target; a backend's own binaries call
-//! [`SandboxHost::connect_with_transport`] directly.
+//! The host owns the command lifecycle and passes the effective policy to
+//! one in-process transport selected by the facade for the build target.
 
 use crate::{
     BackendCapabilities, EnvironmentPolicy, EnvironmentSnapshot, ErrorStage, LauncherKind,
@@ -25,76 +16,12 @@ use std::time::{Duration, Instant};
 pub const HOST_CLIENT_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TransportMode {
-    /// Windows: an installed broker service on a named pipe.
-    Service { pipe_name: String },
-    /// Windows: a broker started for this host on a private pipe.
-    Sidecar {
-        broker_path: PathBuf,
-        trusted_config: PathBuf,
-    },
-    /// Linux: no broker; the engine runs in this process, bound to one
-    /// workspace.
-    InProcess { workspace: PathBuf },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BrokerLaunchOptions {
-    pub parent_pid: Option<u32>,
-    pub extra_args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxHostConfig {
     pub profile: String,
-    pub transport: TransportMode,
-    pub broker: BrokerLaunchOptions,
-    /// The workspace root the host serves. Commands keep their private state
-    /// (`CARGO_TARGET_DIR`, `CARGO_HOME`, npm and Python caches, the git
-    /// global config) under it, whatever folder they run in, so a build run
-    /// from a subfolder reuses the same target folder. Without it that state
-    /// goes under each command's cwd.
-    pub workspace: Option<PathBuf>,
+    pub workspace: PathBuf,
 }
 
 impl SandboxHostConfig {
-    pub fn service(
-        profile: impl Into<String>,
-        pipe_name: impl Into<String>,
-    ) -> Result<Self, HostError> {
-        let pipe_name = pipe_name.into();
-        validate_pipe_name(&pipe_name)?;
-        Ok(Self {
-            profile: validate_profile(profile.into())?,
-            transport: TransportMode::Service { pipe_name },
-            broker: BrokerLaunchOptions::default(),
-            workspace: None,
-        })
-    }
-
-    pub fn sidecar(
-        profile: impl Into<String>,
-        broker_path: impl Into<PathBuf>,
-        trusted_config: impl Into<PathBuf>,
-    ) -> Result<Self, HostError> {
-        let broker_path = broker_path.into();
-        let trusted_config = trusted_config.into();
-        if !broker_path.is_absolute() || !trusted_config.is_absolute() {
-            return Err(HostError::configuration(
-                "sidecar broker and trusted config paths must be absolute",
-            ));
-        }
-        Ok(Self {
-            profile: validate_profile(profile.into())?,
-            transport: TransportMode::Sidecar {
-                broker_path,
-                trusted_config,
-            },
-            broker: BrokerLaunchOptions::default(),
-            workspace: None,
-        })
-    }
-
     pub fn in_process(
         profile: impl Into<String>,
         workspace: impl Into<PathBuf>,
@@ -106,25 +33,8 @@ impl SandboxHostConfig {
         validate_text(&workspace.to_string_lossy())?;
         Ok(Self {
             profile: validate_profile(profile.into())?,
-            transport: TransportMode::InProcess {
-                workspace: workspace.clone(),
-            },
-            broker: BrokerLaunchOptions::default(),
-            workspace: Some(workspace),
+            workspace,
         })
-    }
-
-    /// Sets the workspace root the host serves; see
-    /// [`workspace`](Self::workspace). A broker transport learns it when it
-    /// opens the workspace, after the config was made.
-    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Result<Self, HostError> {
-        let workspace = workspace.into();
-        if !workspace.is_absolute() {
-            return Err(HostError::configuration("workspace must be absolute"));
-        }
-        validate_text(&workspace.to_string_lossy())?;
-        self.workspace = Some(workspace);
-        Ok(self)
     }
 }
 
@@ -303,8 +213,7 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// Broker-facing operations required by [`SandboxHost`].  Implementations
-/// must authenticate the local peer before exposing this trait to an Agent.
+/// Local operations required by [`SandboxHost`].
 pub trait HostTransport: Send {
     fn capabilities(&mut self) -> Result<BackendCapabilities, HostError>;
     fn resolve_profile(&mut self, profile: &str) -> Result<ResolvedProfile, HostError>;
@@ -366,18 +275,10 @@ pub trait HostTransport: Send {
     fn close(&mut self) -> Result<(), HostError>;
 }
 
-/// How long a terminated workload may take to report its end before its
-/// session is given up. The Windows runner waits up to 10 s for the process
-/// tree itself; the bridges wait as long.
+/// Bound the wait for a terminated process to release its resources.
 const END_WAIT: Duration = Duration::from_secs(20);
 
-/// The most stdin bytes one transport write carries.
-///
-/// The Windows control protocol sends stdin as a JSON array of numbers, up to
-/// four characters a byte, in frames of at most 1 MiB, so a single write of
-/// a few hundred KiB failed. The Windows runner holds at most four writes the
-/// workload has not read yet, so the chunks are as large as a frame allows
-/// rather than small: 192 KiB takes at most 768 KiB of one.
+/// Maximum amount of input buffered by one transport write.
 pub const STDIN_CHUNK: usize = 192 * 1024;
 
 struct HostInner {
@@ -408,7 +309,7 @@ struct WorkloadState {
     ended: bool,
     /// When the host asked the backend to end it: on a cancel, a timeout, or
     /// when its last handle was dropped. Its end may still be unread, and a
-    /// backend keeps the session busy until it is: the Windows broker refuses
+    /// backend keeps the session busy until it is: the backend refuses
     /// the next spawn, and the end would otherwise be read as the next
     /// workload's.
     ending: Option<Instant>,
@@ -422,7 +323,7 @@ impl WorkloadState {
 
 impl Drop for HostInner {
     /// A host nobody can reach any more is closed, so its sessions and a
-    /// sidecar broker do not outlive it. Every workload handle holds the
+    /// sidecar backend do not outlive it. Every workload handle holds the
     /// host, so this runs only after the last of them was dropped.
     fn drop(&mut self) {
         let _ = self.close();
@@ -521,7 +422,7 @@ impl SandboxHost {
         if capabilities.protocol_version != HOST_CLIENT_PROTOCOL_VERSION {
             return Err(HostError::new(
                 HostErrorStage::Protocol,
-                "host and broker protocol versions do not match",
+                "host and backend protocol versions do not match",
             ));
         }
         Ok(Self {
@@ -582,13 +483,10 @@ impl SandboxHost {
                 "tool is not compatible with the selected profile",
             ));
         }
-        let environment = build_environment(
-            &resolved_profile,
-            &options,
-            inner.config.workspace.as_deref(),
-        )?;
+        let environment =
+            build_environment(&resolved_profile, &options, Some(&inner.config.workspace))?;
         // A session is reused only with the same policy and network mode: the
-        // broker fixes both when it creates the session. Everything else
+        // backend fixes both when it creates the session. Everything else
         // (cwd, environment, timeout) travels with each spawn.
         let candidate = inner
             .sessions
@@ -683,7 +581,7 @@ impl SandboxHost {
                     }
                     return Err(error);
                 }
-                // The broker re-checks a reused session before each spawn and
+                // The backend re-checks a reused session before each spawn and
                 // refuses it when something the session relied on changed
                 // while it was idle: a denied file was replaced, a denyWrite
                 // match appeared, the runner died. Nothing ran, so a new
@@ -1051,12 +949,12 @@ pub struct RunResult {
 /// An error that arrived after the workload was sent to the backend.
 ///
 /// A broken connection then leaves open whether the workload started: the
-/// broker may have received the spawn and started it before the reply was
+/// backend may have received the spawn and started it before the reply was
 /// lost. Callers reconnect and try again on [`HostErrorStage::Transport`] and
 /// [`HostErrorStage::BackendUnavailable`] (the bridges and `agent_sandbox`
 /// do), which could run the command twice, so such an error is reported as
 /// [`HostErrorStage::WorkloadStartFailed`] instead. Whatever started was
-/// ended: the broker releases a connection's sessions when it closes.
+/// ended: the backend releases a connection's sessions when it closes.
 fn sent_error(mut error: HostError) -> HostError {
     if matches!(
         error.stage,
@@ -1105,10 +1003,10 @@ fn keep_idle_session(
 /// The policy's refusals of the request itself fail the same way in every
 /// session: a timeout above its maximum, a cwd outside its read roots, an
 /// environment variable it does not allow. Both backends report them as a
-/// workload that could not start (on Windows, the broker's process-creation
+/// workload that could not start (on Windows, the backend's process-creation
 /// checks), and a host-side check as a policy denial.
 ///
-/// The Windows broker reports a session it re-checked and found changed as
+/// The backend reports a session it re-checked and found changed as
 /// `Authorization` ("recreate the session"), a dead runner as `Transport`, a
 /// session that is no longer ready as `Configuration` (its session stage),
 /// and stages it has no other name for as `BackendUnavailable`. Those may be
@@ -1212,15 +1110,6 @@ fn validate_profile(profile: String) -> Result<String, HostError> {
     Ok(profile)
 }
 
-fn validate_pipe_name(pipe: &str) -> Result<(), HostError> {
-    if !pipe.starts_with(r"\\.\pipe\") || pipe.len() > 240 {
-        return Err(HostError::configuration(
-            "pipe name must be a trusted local named-pipe path",
-        ));
-    }
-    validate_text(pipe)
-}
-
 fn validate_command(command: &[String]) -> Result<(), HostError> {
     let Some((tool, arguments)) = command.split_first() else {
         return Err(HostError::configuration("command must not be empty"));
@@ -1280,7 +1169,7 @@ mod tests {
         release_error: Option<HostError>,
         last_environment: BTreeMap<String, String>,
         last_timeout: Option<Duration>,
-        /// Sessions whose next spawn the broker refuses, and the stage it
+        /// Sessions whose next spawn the backend refuses, and the stage it
         /// refuses with: `Authorization` for a stale session.
         refuse_spawn_in: BTreeMap<SessionId, HostErrorStage>,
         /// The next spawn, in any session, is refused with this stage.
@@ -1390,7 +1279,7 @@ mod tests {
                 .remove(&session_id)
                 .or_else(|| self.refuse_next_spawn.take())
             {
-                return Err(HostError::new(stage, "the broker refused the spawn"));
+                return Err(HostError::new(stage, "the backend refused the spawn"));
             }
             self.spawned_in.push(session_id);
             Ok(WorkloadId::new_v4())
@@ -1446,7 +1335,7 @@ mod tests {
 
     fn host(transport: MockTransport) -> SandboxHost {
         SandboxHost::connect_with_transport(
-            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            SandboxHostConfig::in_process("workspace", test_workspace()).unwrap(),
             Box::new(transport),
         )
         .unwrap()
@@ -1494,7 +1383,7 @@ mod tests {
         );
         let workspace = std::env::temp_dir();
         let config = SandboxHostConfig::in_process("workspace", workspace.clone()).unwrap();
-        assert_eq!(config.transport, TransportMode::InProcess { workspace });
+        assert_eq!(config.workspace, workspace);
     }
 
     #[test]
@@ -1596,10 +1485,7 @@ mod tests {
     fn the_host_anchors_private_paths_at_its_configured_workspace() {
         let transport = Arc::new(Mutex::new(MockTransport::new()));
         let workspace = std::env::temp_dir().join("agent-sandbox-workspace");
-        let config = SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control")
-            .unwrap()
-            .with_workspace(&workspace)
-            .unwrap();
+        let config = SandboxHostConfig::in_process("workspace", &workspace).unwrap();
         let host =
             SandboxHost::connect_with_transport(config, Box::new(Shared(Arc::clone(&transport))))
                 .unwrap();
@@ -1608,12 +1494,7 @@ mod tests {
             transport.lock().unwrap().last_environment["CARGO_TARGET_DIR"],
             workspace.join("target").to_string_lossy()
         );
-        assert!(
-            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control")
-                .unwrap()
-                .with_workspace("relative")
-                .is_err()
-        );
+        assert!(SandboxHostConfig::in_process("workspace", "relative").is_err());
     }
 
     #[test]
@@ -1710,7 +1591,7 @@ mod tests {
     fn shared_host() -> (SandboxHost, Arc<Mutex<MockTransport>>) {
         let transport = Arc::new(Mutex::new(MockTransport::new()));
         let host = SandboxHost::connect_with_transport(
-            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            SandboxHostConfig::in_process("workspace", test_workspace()).unwrap(),
             Box::new(Shared(Arc::clone(&transport))),
         )
         .unwrap();
@@ -1821,7 +1702,7 @@ mod tests {
     fn a_command_run_to_completion_gets_closed_stdin() {
         let transport = Arc::new(Mutex::new(MockTransport::new()));
         let host = SandboxHost::connect_with_transport(
-            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
+            SandboxHostConfig::in_process("workspace", test_workspace()).unwrap(),
             Box::new(Shared(Arc::clone(&transport))),
         )
         .unwrap();
@@ -1968,11 +1849,11 @@ mod tests {
         );
     }
 
-    /// Behaves like the Windows broker: a workload runs until it is
+    /// Behaves like the backend: a workload runs until it is
     /// terminated (or at once, with `exits`), and its session stays busy,
     /// refusing another spawn, until the workload's end was read.
     #[derive(Default)]
-    struct Broker {
+    struct TestBackend {
         sessions: usize,
         spawns: usize,
         releases: usize,
@@ -1986,13 +1867,13 @@ mod tests {
         never_ends: bool,
         /// Output a terminated workload still reports before its end.
         queued: usize,
-        /// The connection breaks right after the broker received a spawn,
+        /// The connection breaks right after the backend received a spawn,
         /// before its reply: the workload may run, the reply is lost.
         cut_after_spawn: bool,
         cut: bool,
     }
 
-    impl Broker {
+    impl TestBackend {
         fn connected(&self) -> Result<(), HostError> {
             if self.cut {
                 return Err(HostError::new(
@@ -2004,9 +1885,9 @@ mod tests {
         }
     }
 
-    struct SharedBroker(Arc<Mutex<Broker>>);
+    struct SharedTestBackend(Arc<Mutex<TestBackend>>);
 
-    impl HostTransport for SharedBroker {
+    impl HostTransport for SharedTestBackend {
         fn capabilities(&mut self) -> Result<BackendCapabilities, HostError> {
             MockTransport::new().capabilities()
         }
@@ -2021,9 +1902,9 @@ mod tests {
             _profile: &ResolvedProfile,
             _options: &RunOptions,
         ) -> Result<SessionId, HostError> {
-            let mut broker = self.0.lock().unwrap();
-            broker.connected()?;
-            broker.sessions += 1;
+            let mut backend = self.0.lock().unwrap();
+            backend.connected()?;
+            backend.sessions += 1;
             Ok(SessionId::new_v4())
         }
         fn spawn(
@@ -2036,18 +1917,18 @@ mod tests {
             _tty: bool,
             _timeout: Option<Duration>,
         ) -> Result<WorkloadId, HostError> {
-            let mut broker = self.0.lock().unwrap();
-            broker.connected()?;
-            if broker.busy.contains_key(&session_id) {
+            let mut backend = self.0.lock().unwrap();
+            backend.connected()?;
+            if backend.busy.contains_key(&session_id) {
                 return Err(HostError::new(
                     HostErrorStage::Transport,
                     "a workload is already active",
                 ));
             }
-            broker.busy.insert(session_id, false);
-            broker.spawns += 1;
-            if broker.cut_after_spawn {
-                broker.cut = true;
+            backend.busy.insert(session_id, false);
+            backend.spawns += 1;
+            if backend.cut_after_spawn {
+                backend.cut = true;
                 return Err(HostError::new(
                     HostErrorStage::Transport,
                     "the pipe is broken",
@@ -2056,21 +1937,21 @@ mod tests {
             Ok(WorkloadId::new_v4())
         }
         fn read_event(&mut self, session_id: SessionId) -> Result<SandboxEvent, HostError> {
-            let mut broker = self.0.lock().unwrap();
-            let exits = broker.exits;
-            let never_ends = broker.never_ends;
-            let Some(&terminated) = broker.busy.get(&session_id) else {
+            let mut backend = self.0.lock().unwrap();
+            let exits = backend.exits;
+            let never_ends = backend.never_ends;
+            let Some(&terminated) = backend.busy.get(&session_id) else {
                 return Ok(SandboxEvent::NoEvent);
             };
-            if terminated && broker.queued > 0 {
-                broker.queued -= 1;
+            if terminated && backend.queued > 0 {
+                backend.queued -= 1;
                 return Ok(SandboxEvent::Stdout {
                     workload_id: WorkloadId::nil(),
                     bytes: b"late".to_vec(),
                 });
             }
             if (terminated && !never_ends) || (!terminated && exits) {
-                broker.busy.remove(&session_id);
+                backend.busy.remove(&session_id);
                 return Ok(SandboxEvent::Exited {
                     workload_id: WorkloadId::nil(),
                     code: Some(u32::from(terminated)),
@@ -2093,17 +1974,17 @@ mod tests {
             Ok(())
         }
         fn terminate(&mut self, session_id: SessionId, _reason: &str) -> Result<(), HostError> {
-            let mut broker = self.0.lock().unwrap();
-            broker.terminated += 1;
-            if let Some(terminated) = broker.busy.get_mut(&session_id) {
+            let mut backend = self.0.lock().unwrap();
+            backend.terminated += 1;
+            if let Some(terminated) = backend.busy.get_mut(&session_id) {
                 *terminated = true;
             }
             Ok(())
         }
         fn release_session(&mut self, session_id: SessionId) -> Result<(), HostError> {
-            let mut broker = self.0.lock().unwrap();
-            broker.releases += 1;
-            broker.busy.remove(&session_id);
+            let mut backend = self.0.lock().unwrap();
+            backend.releases += 1;
+            backend.busy.remove(&session_id);
             Ok(())
         }
         fn close(&mut self) -> Result<(), HostError> {
@@ -2111,14 +1992,14 @@ mod tests {
         }
     }
 
-    fn broker_host(broker: Broker) -> (SandboxHost, Arc<Mutex<Broker>>) {
-        let broker = Arc::new(Mutex::new(broker));
+    fn backend_host(backend: TestBackend) -> (SandboxHost, Arc<Mutex<TestBackend>>) {
+        let backend = Arc::new(Mutex::new(backend));
         let host = SandboxHost::connect_with_transport(
-            SandboxHostConfig::service("workspace", r"\\.\pipe\agent-sandbox-control").unwrap(),
-            Box::new(SharedBroker(Arc::clone(&broker))),
+            SandboxHostConfig::in_process("workspace", test_workspace()).unwrap(),
+            Box::new(SharedTestBackend(Arc::clone(&backend))),
         )
         .unwrap();
-        (host, broker)
+        (host, backend)
     }
 
     fn start(host: &SandboxHost) -> WorkloadHandle {
@@ -2127,58 +2008,58 @@ mod tests {
     }
 
     /// Sessions created, spawns, releases and terminations so far.
-    fn counts(broker: &Arc<Mutex<Broker>>) -> (usize, usize, usize, usize) {
-        let broker = broker.lock().unwrap();
+    fn counts(backend: &Arc<Mutex<TestBackend>>) -> (usize, usize, usize, usize) {
+        let backend = backend.lock().unwrap();
         (
-            broker.sessions,
-            broker.spawns,
-            broker.releases,
-            broker.terminated,
+            backend.sessions,
+            backend.spawns,
+            backend.releases,
+            backend.terminated,
         )
     }
 
     #[test]
     fn a_cancelled_workload_is_finished_before_its_session_runs_the_next() {
-        let (host, broker) = broker_host(Broker::default());
+        let (host, backend) = backend_host(TestBackend::default());
         let mut first = start(&host);
         first.cancel("test").unwrap();
-        // The broker still counts the cancelled workload as running: without
+        // The backend still counts the cancelled workload as running: without
         // reading its end, this spawn would be refused and cost a session.
         let second = start(&host);
         assert_eq!(second.session_id, first.session_id);
-        assert_eq!(counts(&broker), (1, 2, 0, 1));
+        assert_eq!(counts(&backend), (1, 2, 0, 1));
     }
 
     #[test]
     fn dropping_the_last_handle_terminates_a_running_workload() {
-        let (host, broker) = broker_host(Broker::default());
+        let (host, backend) = backend_host(TestBackend::default());
         let first = start(&host);
         let session = first.session_id;
         let clone = first.clone();
         drop(first);
-        assert_eq!(counts(&broker).3, 0, "a clone still holds the workload");
+        assert_eq!(counts(&backend).3, 0, "a clone still holds the workload");
         drop(clone);
-        assert_eq!(counts(&broker).3, 1);
+        assert_eq!(counts(&backend).3, 1);
         // The abandoned workload no longer blocks its session.
         assert_eq!(start(&host).session_id, session);
-        assert_eq!(counts(&broker).0, 1);
+        assert_eq!(counts(&backend).0, 1);
     }
 
     #[test]
     fn dropping_a_handle_after_the_end_terminates_nothing() {
-        let (host, broker) = broker_host(Broker {
+        let (host, backend) = backend_host(TestBackend {
             exits: true,
-            ..Broker::default()
+            ..TestBackend::default()
         });
         let mut workload = start(&host);
         while !matches!(workload.next_event().unwrap(), SandboxEvent::Exited { .. }) {}
         drop(workload);
-        assert_eq!(counts(&broker).3, 0);
+        assert_eq!(counts(&backend).3, 0);
     }
 
     #[test]
     fn a_timed_out_workload_is_finished_before_its_session_runs_the_next() {
-        let (host, broker) = broker_host(Broker::default());
+        let (host, backend) = backend_host(TestBackend::default());
         let mut options = RunOptions::new(std::env::temp_dir());
         options.timeout = Some(Duration::ZERO);
         let mut first = host.run(&["tool".into()], options).unwrap();
@@ -2188,12 +2069,12 @@ mod tests {
         );
         let second = start(&host);
         assert_eq!(second.session_id, first.session_id);
-        assert_eq!(counts(&broker), (1, 2, 0, 1));
+        assert_eq!(counts(&backend), (1, 2, 0, 1));
     }
 
     #[test]
     fn a_stale_handle_cannot_touch_the_next_workload_of_its_session() {
-        let (host, _) = broker_host(Broker::default());
+        let (host, _) = backend_host(TestBackend::default());
         let mut first = start(&host);
         first.cancel("test").unwrap();
         let mut second = start(&host);
@@ -2206,7 +2087,7 @@ mod tests {
 
     #[test]
     fn a_running_workload_still_blocks_a_second_one() {
-        let (host, _) = broker_host(Broker::default());
+        let (host, _) = backend_host(TestBackend::default());
         let _first = start(&host);
         assert_eq!(
             host.run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
@@ -2218,27 +2099,27 @@ mod tests {
 
     #[test]
     fn a_connection_lost_after_the_spawn_is_not_reported_as_safe_to_retry() {
-        let (host, broker) = broker_host(Broker {
+        let (host, backend) = backend_host(TestBackend {
             cut_after_spawn: true,
-            ..Broker::default()
+            ..TestBackend::default()
         });
         let error = host
             .run(&["tool".into()], RunOptions::new(std::env::temp_dir()))
             .unwrap_err();
         assert_eq!(error.stage, HostErrorStage::WorkloadStartFailed);
         assert!(!error.retryable);
-        assert_eq!(counts(&broker).1, 1);
+        assert_eq!(counts(&backend).1, 1);
     }
 
     #[test]
     fn dropping_the_last_reference_closes_the_host() {
-        let (host, broker) = broker_host(Broker::default());
+        let (host, backend) = backend_host(TestBackend::default());
         let workload = start(&host);
         drop(host);
-        assert_eq!(counts(&broker).2, 0, "the handle keeps the host open");
+        assert_eq!(counts(&backend).2, 0, "the handle keeps the host open");
         drop(workload);
         // The handle terminated its workload, then the host released its
         // session.
-        assert_eq!(counts(&broker), (1, 1, 1, 1));
+        assert_eq!(counts(&backend), (1, 1, 1, 1));
     }
 }
