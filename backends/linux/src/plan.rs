@@ -25,7 +25,8 @@ pub struct Roots {
 
 impl Roots {
     pub fn resolve(policy: &ResolvedPolicy, host: &HostContext) -> Result<Self, String> {
-        let boundaries = host.canonical_bind_boundaries()?;
+        let managed_workspace = policy.managed_workspace();
+        let boundaries = host.canonical_bind_boundaries(managed_workspace)?;
         let canonical_root = |root: &Path, kind: &str| -> Result<PathBuf, String> {
             let canonical = std::fs::canonicalize(root)
                 .map_err(|error| format!("{kind} {} is not usable: {error}", root.display()))?;
@@ -34,6 +35,7 @@ impl Roots {
             }
             boundaries.check_resolved(root, &canonical, kind)?;
             if kind == "write root"
+                && managed_workspace.is_none_or(|managed| managed.root != root)
                 && canonical
                     .iter()
                     .any(|name| name == ".git" || name == ".vanora" || name == ".env")
@@ -350,7 +352,9 @@ pub fn plan_mounts(
     }
     // Resolve the host's boundaries again at plan time: a configuration or
     // credential path can change even when a canonical bind source has not.
-    let boundaries = roots.host.canonical_bind_boundaries()?;
+    let boundaries = roots
+        .host
+        .canonical_bind_boundaries(policy.managed_workspace())?;
     let mut binds = Vec::new();
     for (lexical, path) in &roots.write {
         boundaries.check_resolved(lexical, path, "write root")?;
@@ -1050,6 +1054,72 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    // Only a host-created checkout can cross the data directory boundary.
+    // Exercise the final mount plan, including the workspace's read bind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_checkout_exposes_only_the_selected_workspace() {
+        use agent_sandbox_core::ResourcePolicy;
+
+        let (_temp, _, roots) = setup(LinuxPolicyConfig::default());
+        let host = &roots.host;
+        let data = host.home.join(".vanora");
+        let checkout = data.join("tasks/run/checkout");
+        let workspace = checkout.join("src");
+        fs::create_dir_all(workspace.join(".vanora")).unwrap();
+        let resources = ResourcePolicy {
+            managed_checkout: Some(checkout.clone()),
+            ..Default::default()
+        };
+        let plan = |root: &Path, read_only, resources: &ResourcePolicy| {
+            let policy = ResolvedPolicy::for_host(
+                LinuxPolicyConfig::default(),
+                root,
+                host,
+                read_only,
+                resources,
+            )?;
+            let roots = Roots::resolve(&policy, host)?;
+            let deny = DenyScan::scan(&policy, &roots)?;
+            plan_mounts(&policy, &roots, &deny, NetworkMode::Offline)
+        };
+        for read_only in [false, true] {
+            let mounts = plan(&workspace, read_only, &resources).unwrap();
+            let visible: Vec<_> = mounts
+                .iter()
+                .filter_map(|op| match op {
+                    MountOp::Bind { path, writable } => Some((path, *writable)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(visible, [(&workspace, !read_only)]);
+            if !read_only {
+                assert!(mounts.contains(&MountOp::ReadOnly {
+                    path: workspace.join(".vanora"),
+                }));
+            }
+        }
+        let alias = checkout.join("link");
+        symlink(&workspace, &alias).unwrap();
+        for root in [data, workspace.join(".vanora"), alias] {
+            assert!(
+                plan(&root, false, &resources).is_err(),
+                "{}",
+                root.display()
+            );
+        }
+        let mut extra = resources.clone();
+        extra.read_roots.push(checkout.clone());
+        assert!(plan(&workspace, false, &extra).is_err());
+        let untrusted = serde_json::json!({ "managedCheckout": checkout });
+        let decoded = serde_json::from_value::<ResourcePolicy>(untrusted).unwrap_or_default();
+        assert!(plan(&workspace, true, &decoded).is_err());
+
+        // A credential alias introduced after approval still takes priority.
+        symlink(&workspace, host.home.join(".ssh")).unwrap();
+        assert!(plan(&workspace, false, &resources).is_err());
     }
 
     #[test]

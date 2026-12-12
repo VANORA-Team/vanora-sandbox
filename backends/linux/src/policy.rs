@@ -263,7 +263,10 @@ impl HostContext {
         })
     }
 
-    fn bind_boundaries(&self) -> BindBoundaries {
+    fn bind_boundaries<'a>(
+        &self,
+        managed_workspace: Option<&'a ManagedWorkspace>,
+    ) -> BindBoundaries<'a> {
         use Boundary::*;
         let mut paths = vec![(self.home.clone(), Home), (self.state_dir.clone(), State)];
         paths.extend(
@@ -272,18 +275,34 @@ impl HostContext {
                 .cloned()
                 .map(|path| (path, Config)),
         );
-        paths.extend(
-            SENSITIVE_HOME_PATHS
-                .iter()
-                .map(|path| (self.home.join(path), Credentials)),
-        );
-        BindBoundaries(paths)
+        for &path in SENSITIVE_HOME_PATHS {
+            let kind = if path == ".vanora" {
+                ApplicationData
+            } else {
+                Credentials
+            };
+            paths.push((self.home.join(path), kind));
+        }
+        // A host can also store a checkout inside project-local data. Protect
+        // that directory against grants for its siblings and parents.
+        if let Some(managed) = managed_workspace
+            && managed.data_dir != self.home.join(".vanora")
+        {
+            paths.push((managed.data_dir.clone(), ApplicationData));
+        }
+        BindBoundaries {
+            paths,
+            managed_workspace,
+        }
     }
 
-    pub(crate) fn canonical_bind_boundaries(&self) -> Result<BindBoundaries, String> {
-        let mut boundaries = self.bind_boundaries();
+    pub(crate) fn canonical_bind_boundaries<'a>(
+        &self,
+        managed_workspace: Option<&'a ManagedWorkspace>,
+    ) -> Result<BindBoundaries<'a>, String> {
+        let mut boundaries = self.bind_boundaries(managed_workspace);
         let mut canonical = Vec::new();
-        for (path, kind) in &boundaries.0 {
+        for (path, kind) in &boundaries.paths {
             let target = canonical_boundary(path)?;
             if target == *path {
                 continue;
@@ -298,7 +317,7 @@ impl HostContext {
             }
             canonical.push((target, *kind));
         }
-        boundaries.0.extend(canonical);
+        boundaries.paths.extend(canonical);
         Ok(boundaries)
     }
 }
@@ -309,11 +328,15 @@ enum Boundary {
     State,
     Config,
     Credentials,
+    ApplicationData,
 }
 
-pub(crate) struct BindBoundaries(Vec<(PathBuf, Boundary)>);
+pub(crate) struct BindBoundaries<'a> {
+    paths: Vec<(PathBuf, Boundary)>,
+    managed_workspace: Option<&'a ManagedWorkspace>,
+}
 
-impl BindBoundaries {
+impl BindBoundaries<'_> {
     pub(crate) fn check(&self, root: &Path, kind: &str) -> Result<(), String> {
         if root == Path::new("/") {
             return Err(format!("the {kind} must not be the root folder"));
@@ -330,8 +353,17 @@ impl BindBoundaries {
                 root.display()
             ));
         }
-        for (path, boundary) in &self.0 {
+        for (path, boundary) in &self.paths {
             let contains = is_same_or_child(path, root);
+            // Only the selected workspace may be bound back below the
+            // application's data directory. All other boundaries still apply.
+            if matches!(boundary, Boundary::ApplicationData)
+                && self
+                    .managed_workspace
+                    .is_some_and(|managed| managed.root == root && managed.data_dir == *path)
+            {
+                continue;
+            }
             // Narrow roots inside the home are allowed, but nothing can
             // contain or sit inside state, authority files or credentials.
             if contains || (!matches!(boundary, Boundary::Home) && is_same_or_child(root, path)) {
@@ -339,7 +371,7 @@ impl BindBoundaries {
                     Boundary::Home => "home folder",
                     Boundary::State => "sandbox state folder",
                     Boundary::Config => "sandbox configuration",
-                    Boundary::Credentials => "home credential path",
+                    Boundary::Credentials | Boundary::ApplicationData => "home credential path",
                 };
                 return Err(format!(
                     "{kind} {} overlaps the {label} {}",
@@ -359,6 +391,12 @@ impl BindBoundaries {
     ) -> Result<(), String> {
         self.check(lexical, kind)?;
         if canonical != lexical {
+            if self
+                .managed_workspace
+                .is_some_and(|managed| managed.root == lexical || managed.root == canonical)
+            {
+                return Err("managed workspace must not use an alias".into());
+            }
             self.check(canonical, kind).map_err(|error| {
                 format!(
                     "{} resolves to a forbidden path: {error}",
@@ -400,12 +438,23 @@ fn canonical_boundary(path: &Path) -> Result<PathBuf, String> {
     Err(format!("cannot resolve host boundary {}", path.display()))
 }
 
+/// The single mount the host selected inside a protected data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ManagedWorkspace {
+    pub(crate) root: PathBuf,
+    data_dir: PathBuf,
+}
+
 /// An immutable policy for one workspace. Paths are absolute and lexically
 /// normalized; symbolic links are resolved later, when a session's mounts are
 /// planned, because their targets can change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedPolicy {
     pub policy: Policy,
+    // Only the trusted in-process host can grant this exception. It is
+    // bound to the selected workspace, never to the whole checkout.
+    #[serde(skip)]
+    managed_workspace: Option<ManagedWorkspace>,
     pub hidden_roots: Vec<PathBuf>,
     pub tools: BTreeMap<String, PathBuf>,
     /// The network mode the trusted policy permits a request to use.
@@ -423,9 +472,32 @@ impl ResolvedPolicy {
         workspace: &Path,
         host: &HostContext,
     ) -> Result<Self, String> {
+        Self::resolve_with_checkout(config, workspace, host, None)
+    }
+
+    fn resolve_with_checkout(
+        config: &LinuxPolicyConfig,
+        workspace: &Path,
+        host: &HostContext,
+        checkout: Option<&Path>,
+    ) -> Result<Self, String> {
+        let requested = workspace;
         let workspace = match &config.workspace {
             Some(fixed) => expand(fixed, None, &host.home)?,
             None => normalize(workspace)?,
+        };
+        let managed_workspace = if let Some(checkout) = checkout {
+            if requested != workspace {
+                return Err("managed workspace must name the requested canonical path".into());
+            }
+            agent_sandbox_core::validate_managed_workspace(checkout, &workspace)?.map(|data_dir| {
+                ManagedWorkspace {
+                    root: workspace.clone(),
+                    data_dir: data_dir.to_owned(),
+                }
+            })
+        } else {
+            None
         };
         let resolve_list = |values: &[String]| -> Result<Vec<PathBuf>, String> {
             let mut paths = values
@@ -455,7 +527,7 @@ impl ResolvedPolicy {
         if workspace == Path::new("/") {
             return Err("the workspace must not be the root folder".into());
         }
-        let boundaries = host.bind_boundaries();
+        let boundaries = host.bind_boundaries(managed_workspace.as_ref());
         for root in &write_roots {
             boundaries.check(root, "write root")?;
         }
@@ -586,6 +658,7 @@ impl ResolvedPolicy {
             network_ceiling,
             proxy_domains,
             Vec::new(),
+            managed_workspace,
         )
     }
 
@@ -635,7 +708,16 @@ impl ResolvedPolicy {
         for path in &resources.deny_write {
             config.deny_write.push(exact(path)?);
         }
-        let mut resolved = Self::resolve(&config, workspace, host)?;
+        if let Some(checkout) = &resources.managed_checkout {
+            directory(checkout)?;
+            directory(workspace)?;
+        }
+        let mut resolved = Self::resolve_with_checkout(
+            &config,
+            workspace,
+            host,
+            resources.managed_checkout.as_deref(),
+        )?;
         if read_only {
             resolved = resolved.read_only()?;
         }
@@ -662,6 +744,7 @@ impl ResolvedPolicy {
             resolved.network_ceiling,
             resolved.proxy_domains,
             targets,
+            resolved.managed_workspace,
         )
     }
 
@@ -701,6 +784,7 @@ impl ResolvedPolicy {
         network_ceiling: NetworkMode,
         proxy_domains: BTreeMap<String, String>,
         proxy_targets: Vec<NetworkTarget>,
+        managed_workspace: Option<ManagedWorkspace>,
     ) -> Result<Self, String> {
         #[derive(Serialize)]
         struct Projection<'a> {
@@ -711,6 +795,8 @@ impl ResolvedPolicy {
             network_ceiling: NetworkMode,
             proxy_domains: &'a BTreeMap<String, String>,
             proxy_targets: &'a [NetworkTarget],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            managed_workspace: Option<&'a ManagedWorkspace>,
         }
         let bytes = serde_json::to_vec(&Projection {
             schema: 3,
@@ -720,6 +806,7 @@ impl ResolvedPolicy {
             network_ceiling,
             proxy_domains: &proxy_domains,
             proxy_targets: &proxy_targets,
+            managed_workspace: managed_workspace.as_ref(),
         })
         .map_err(|error| format!("cannot serialize policy: {error}"))?;
         let hash = Sha256::digest(bytes)
@@ -733,12 +820,19 @@ impl ResolvedPolicy {
             network_ceiling,
             proxy_domains,
             proxy_targets,
+            managed_workspace,
             hash,
         })
     }
 
     pub fn workspace(&self) -> PathBuf {
         PathBuf::from(&self.policy.workspace)
+    }
+
+    pub(crate) fn managed_workspace(&self) -> Option<&ManagedWorkspace> {
+        self.managed_workspace
+            .as_ref()
+            .filter(|managed| managed.root == Path::new(&self.policy.workspace))
     }
 
     pub fn paths(values: &[String]) -> Vec<PathBuf> {
@@ -822,6 +916,7 @@ impl ResolvedPolicy {
             ceiling,
             self.proxy_domains.clone(),
             self.proxy_targets.clone(),
+            self.managed_workspace.clone(),
         )
     }
 
@@ -840,6 +935,7 @@ impl ResolvedPolicy {
             self.network_ceiling,
             self.proxy_domains.clone(),
             self.proxy_targets.clone(),
+            self.managed_workspace.clone(),
         )
     }
 

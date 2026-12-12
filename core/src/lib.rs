@@ -183,12 +183,45 @@ pub struct NetworkTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ResourcePolicy {
+    /// The trusted host may place a checkout below its own protected data
+    /// directory. Only the selected workspace inside that checkout may be
+    /// exposed to commands. This field never grants the checkout itself.
+    #[serde(skip)]
+    pub managed_checkout: Option<std::path::PathBuf>,
     pub tool_roots: Vec<std::path::PathBuf>,
     pub read_roots: Vec<std::path::PathBuf>,
     pub write_roots: Vec<std::path::PathBuf>,
     pub deny_read: Vec<std::path::PathBuf>,
     pub deny_write: Vec<std::path::PathBuf>,
     pub domains: Vec<NetworkTarget>,
+}
+
+/// Validate canonical checkout and workspace paths and return the protected
+/// host data directory above them, if present. Git metadata, environment files
+/// and nested project settings stay protected inside a managed workspace.
+pub fn validate_managed_workspace<'a>(
+    checkout: &std::path::Path,
+    workspace: &'a std::path::Path,
+) -> Result<Option<&'a std::path::Path>, String> {
+    if !checkout.is_absolute() || checkout.parent().is_none() || !workspace.starts_with(checkout) {
+        return Err("workspace must be inside the host-managed checkout".into());
+    }
+    let mut data_dir = None;
+    for path in workspace.ancestors() {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".env") {
+            return Err("managed workspace overlaps protected project metadata".into());
+        }
+        if name.eq_ignore_ascii_case(".vanora") {
+            if data_dir.is_some() || path.starts_with(checkout) {
+                return Err("managed workspace overlaps protected project settings".into());
+            }
+            data_dir = Some(path);
+        }
+    }
+    Ok(data_dir)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
