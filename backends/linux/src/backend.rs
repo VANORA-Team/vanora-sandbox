@@ -134,6 +134,21 @@ impl LinuxSandboxConfig {
                 )));
             }
         }
+        // A dynamic write grant cannot turn an existing Linux read root
+        // into a writable directory by selecting it or one of its ancestors.
+        for read in ResolvedPolicy::paths(&policy.policy.read_roots) {
+            if let Ok(read) = std::fs::canonicalize(&read)
+                && resources
+                    .write_roots
+                    .iter()
+                    .any(|write| read.starts_with(write) || write.starts_with(&read))
+            {
+                return Err(denied(format!(
+                    "write grant overlaps Linux read root {}",
+                    read.display()
+                )));
+            }
+        }
         plan_mounts(
             &policy,
             &roots,

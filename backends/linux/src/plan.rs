@@ -11,7 +11,6 @@ use agent_sandbox_core::NetworkMode;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
 
 /// Lexical write roots paired with their canonical form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +33,16 @@ impl Roots {
                 return Err(format!("{kind} {} is not a folder", root.display()));
             }
             boundaries.check_resolved(root, &canonical, kind)?;
+            if kind == "write root"
+                && canonical
+                    .iter()
+                    .any(|name| name == ".git" || name == ".vanora" || name == ".env")
+            {
+                return Err(format!(
+                    "write root {} is inside a protected path",
+                    canonical.display()
+                ));
+            }
             if kind == "write root"
                 && [
                     "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
@@ -176,11 +185,7 @@ impl DenyScan {
                         path.display()
                     ));
                 }
-                Ok(metadata) => {
-                    #[cfg(target_os = "linux")]
-                    if metadata.is_file() && std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
-                        return Err(format!("protected path {} has hard links", path.display()));
-                    }
+                Ok(_) => {
                     scan.existing_exact.push(path.clone());
                     scan.existing.push(path);
                 }
@@ -208,6 +213,10 @@ impl DenyScan {
             scan.existing.extend(matches);
             scan.existing.sort();
             scan.existing.dedup();
+        }
+        #[cfg(target_os = "linux")]
+        for path in &scan.existing {
+            reject_protected_aliases(path)?;
         }
         Ok(scan)
     }
@@ -384,6 +393,8 @@ pub fn plan_mounts(
             .then_with(|| a.0.cmp(&b.0))
     });
     binds.dedup_by(|a, b| a.0 == b.0);
+    #[cfg(target_os = "linux")]
+    reject_mount_aliases(&binds)?;
 
     let mut plan: Vec<MountOp> = outer_hidden
         .iter()
@@ -411,13 +422,14 @@ pub fn plan_mounts(
                     path.display()
                 ));
             }
-            Ok(metadata) if metadata.is_dir() => plan.push(MountOp::Hide { target: path }),
             Ok(metadata) => {
                 #[cfg(target_os = "linux")]
-                if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
-                    return Err(format!("denyRead path {} has hard links", path.display()));
-                }
-                plan.push(MountOp::HideFile { target: path });
+                reject_protected_aliases(&path)?;
+                plan.push(if metadata.is_dir() {
+                    MountOp::Hide { target: path }
+                } else {
+                    MountOp::HideFile { target: path }
+                });
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
@@ -426,41 +438,63 @@ pub fn plan_mounts(
     Ok(plan)
 }
 
+/// Bubblewrap binds recursively. An existing mount at or below an
+/// authorized directory could otherwise expose an unrelated filesystem
+/// (including a second view of a protected subtree) under that grant.
+#[cfg(target_os = "linux")]
+fn reject_mount_aliases(binds: &[(PathBuf, bool)]) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let roots: Vec<_> = binds
+        .iter()
+        .map(|(root, _)| root)
+        .filter(|root| root.is_dir())
+        .collect();
+    let table = std::fs::read("/proc/self/mountinfo")
+        .map_err(|error| format!("cannot inspect sandbox mount aliases: {error}"))?;
+    for line in table
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let name = line
+            .split(|byte| *byte == b' ')
+            .nth(4)
+            .ok_or("invalid Linux mountinfo entry")?;
+        // mountinfo encodes whitespace and backslashes as octal escapes.
+        let mut bytes = Vec::with_capacity(name.len());
+        let mut chars = name.iter().copied();
+        while let Some(byte) = chars.next() {
+            if byte == b'\\' {
+                let mut value = 0u8;
+                for _ in 0..3 {
+                    let digit = chars
+                        .next()
+                        .filter(|byte| (b'0'..=b'7').contains(byte))
+                        .ok_or("invalid Linux mountinfo escape")?;
+                    value = (value << 3) | (digit - b'0');
+                }
+                bytes.push(value);
+            } else {
+                bytes.push(byte);
+            }
+        }
+        let mounted = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+        if roots.iter().any(|root| mounted.starts_with(root)) {
+            return Err(format!(
+                "sandbox grant contains a mount at {}",
+                mounted.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
 const MAX_GITMODULES_DEPTH: usize = 4;
 const MAX_GITMODULES_ENTRIES: usize = 512;
-const NESTED_GIT_MAX_DEPTH: usize = 4;
-const NESTED_GIT_MAX_ENTRIES: usize = 10_000;
-const NESTED_GIT_BUDGET: Duration = Duration::from_millis(50);
-
-/// Directories skipped during the bounded nested `.git` scan so per-command
-/// planning stays fast on large workspaces. Declared submodules are still
-/// discovered directly via `.gitmodules`.
-const SKIPPED_GIT_SCAN_DIRS: &[&str] = &[
-    ".git",
-    ".vanora",
-    "node_modules",
-    "bower_components",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".tox",
-    ".nox",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".gradle",
-    ".next",
-    ".turbo",
-    ".cache",
-];
-
-/// Collects existing `.git` directories, gitfiles, and in-workspace `gitdir:`
-/// targets across the write roots: top-level `.git`, submodules declared in
-/// `.gitmodules` (including nested `.gitmodules`), and shallow nested `.git`
-/// entries found within a bounded walk.
+/// Every real directory below a writable root must be considered, including
+/// build caches and undeclared submodules. A time or depth cutoff would make
+/// the ability to modify metadata depend on unrelated files in the checkout.
 fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
     let write_roots: Vec<PathBuf> = roots
         .write
@@ -469,9 +503,8 @@ fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
         .collect();
     let mut found = Vec::new();
     for root in &write_roots {
-        inspect_git_entry(&root.join(".git"), &write_roots, true, &mut found)?;
         collect_gitmodules_entries(root, &write_roots, &mut found)?;
-        collect_nested_git_entries(root, &write_roots, &mut found);
+        collect_nested_git_entries(root, &write_roots, &mut found)?;
     }
     Ok(without_covered_git_paths(found))
 }
@@ -479,27 +512,22 @@ fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
 fn inspect_git_entry(
     dot_git: &Path,
     write_roots: &[PathBuf],
-    strict: bool,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(dot_git) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(_) if !strict => return Ok(()),
         Err(error) => return Err(format!("cannot inspect {}: {error}", dot_git.display())),
     };
     if metadata.file_type().is_symlink() {
-        if strict {
-            return Err(format!(
-                "protected path {} is a symbolic link; replace it with a file or folder",
-                dot_git.display()
-            ));
-        }
-        return Ok(());
+        return Err(format!(
+            "protected path {} is a symbolic link",
+            dot_git.display()
+        ));
     }
     found.push(dot_git.to_path_buf());
     if metadata.is_file() && metadata.len() <= MAX_GITDIR_POINTER_BYTES {
-        if let Some(target) = resolve_gitdir_target(dot_git, write_roots, strict)? {
+        if let Some(target) = resolve_gitdir_target(dot_git, write_roots)? {
             found.push(target);
         }
     }
@@ -512,7 +540,6 @@ fn inspect_git_entry(
 fn resolve_gitdir_target(
     dot_git: &Path,
     write_roots: &[PathBuf],
-    strict: bool,
 ) -> Result<Option<PathBuf>, String> {
     let Ok(contents) = std::fs::read_to_string(dot_git) else {
         return Ok(None);
@@ -534,27 +561,18 @@ fn resolve_gitdir_target(
         return Ok(None);
     };
     if !has_no_symlinks_between(containing_root, &normalized) {
-        if strict {
-            return Err(format!(
-                "protected path {} traverses a symbolic link; replace it with a file or folder",
-                normalized.display()
-            ));
-        }
-        return Ok(None);
+        return Err(format!(
+            "protected path {} traverses a symbolic link",
+            normalized.display()
+        ));
     }
     match std::fs::symlink_metadata(&normalized) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            if strict {
-                return Err(format!(
-                    "protected path {} is a symbolic link; replace it with a file or folder",
-                    normalized.display()
-                ));
-            }
-            Ok(None)
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "protected path {} is a symbolic link",
+            normalized.display()
+        )),
         Ok(_) => Ok(Some(normalized)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) if !strict => Ok(None),
         Err(error) => Err(format!("cannot inspect {}: {error}", normalized.display())),
     }
 }
@@ -589,7 +607,7 @@ fn collect_gitmodules_entries(
             let Some(sub_dir) = resolve_submodule_dir(&dir, &relative, write_roots) else {
                 continue;
             };
-            inspect_git_entry(&sub_dir.join(".git"), write_roots, true, found)?;
+            inspect_git_entry(&sub_dir.join(".git"), write_roots, found)?;
             if depth < MAX_GITMODULES_DEPTH && visited.insert(sub_dir.clone()) {
                 queue.push_back((sub_dir, depth + 1));
             }
@@ -722,47 +740,64 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
     (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
-/// Bounded breadth-first scan for nested `.git` directories or gitfiles not
-/// declared in `.gitmodules` (such as vendored or nested repositories).
-fn collect_nested_git_entries(root: &Path, write_roots: &[PathBuf], found: &mut Vec<PathBuf>) {
-    let started = Instant::now();
-    let mut entries = 0usize;
-    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
-    while let Some((dir, depth)) = queue.pop_front() {
-        let Ok(listing) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in listing {
-            entries += 1;
-            if entries > NESTED_GIT_MAX_ENTRIES || started.elapsed() > NESTED_GIT_BUDGET {
-                return;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
+fn collect_nested_git_entries(
+    root: &Path,
+    write_roots: &[PathBuf],
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let failed = |error| format!("cannot inspect writable folder {}: {error}", dir.display());
+        for entry in std::fs::read_dir(&dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
             let name = entry.file_name();
             if name == ".git" {
-                if depth > 0 {
-                    let _ = inspect_git_entry(&entry.path(), write_roots, false, found);
-                }
-                continue;
-            }
-            if file_type.is_dir()
-                && depth < NESTED_GIT_MAX_DEPTH
-                && !name
-                    .to_str()
-                    .is_some_and(|text| SKIPPED_GIT_SCAN_DIRS.contains(&text))
-            {
-                queue.push_back((entry.path(), depth + 1));
+                inspect_git_entry(&entry.path(), write_roots, found)?;
+            } else if name == ".env" || name == ".vanora" {
+                found.push(entry.path());
+            } else if entry.file_type().map_err(failed)?.is_dir() {
+                pending.push(entry.path());
             }
         }
     }
+    Ok(())
+}
+
+/// A read-only bind or read mask protects only that path. Refuse to
+/// expose another name for a protected inode through an unguarded root.
+#[cfg(target_os = "linux")]
+fn reject_protected_aliases(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    crate::namespaces::open_path(path)
+        .map_err(|error| format!("cannot pin protected path {}: {error}", path.display()))?;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let failed = |error| {
+            format!(
+                "cannot inspect protected path {}: {error}",
+                current.display()
+            )
+        };
+        let metadata = std::fs::symlink_metadata(&current).map_err(failed)?;
+        if current == path && metadata.file_type().is_symlink() {
+            return Err(format!(
+                "protected path {} is a symbolic link",
+                path.display()
+            ));
+        }
+        if metadata.is_file() && metadata.nlink() > 1 {
+            return Err(format!(
+                "protected file {} has hard links",
+                current.display()
+            ));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&current).map_err(failed)? {
+                pending.push(entry.map_err(failed)?.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether every directory component strictly between `root` and `target` is a

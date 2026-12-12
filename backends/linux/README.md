@@ -13,7 +13,7 @@ hosts may use the optional `linux-sandbox-bridge` JSON-lines interface.
 | Action | Result |
 | --- | --- |
 | Create, edit, rename, or delete files inside the workspace | Allowed (`read-only` mode mounts the workspace read-only and drops `writeRoots`) |
-| Write through `.git` (top-level, `.gitmodules` submodules, and bounded nested repositories) | Refused: mounted read-only (see [Known limits](#known-limits)) |
+| Write through `.git` (top-level, `.gitmodules` submodules, and nested repositories) | Refused: mounted read-only (see [Known limits](#known-limits)) |
 | Write through `.env`, `.git` or `.vanora` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
@@ -279,13 +279,12 @@ CLI flags:
   `kill(pid, 0)` fallback only if `pidfd_open` is unsupported) and cancels any
   running command, releases the session, and exits if the parent disappears.
 
-Request JSON fields (one JSON object per line; unknown Windows fields such as
-`pipe_name` are ignored):
+Each JSON line accepts the following request fields.
 
 | Field | Meaning |
 | --- | --- |
 | `command`, `cwd` | Required command string and working directory. |
-| `workspace` | Optional project root (overridden if `linux-policy.json` pins `workspace`; defaults to `cwd`). |
+| `workspace` | Optional project root, defaulting to `cwd`. Must match a pinned `workspace` in `linux-policy.json`. |
 | `shell` | `bash` (default), `sh`, `zsh`, `dash`, or `powershell`/`pwsh` (mapped to registered `pwsh`). Path inputs use basename only; `cmd` is refused. |
 | `network` | Optional `"offline"` or `"proxy-only"`. Overrides `network_access`. |
 | `network_access` | Legacy boolean; `true` requests `unrestricted` (granted only when host policy sets `"network": "unrestricted"`). Keep omitted or `false` when using `network`. |
@@ -329,16 +328,17 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 
 - **Shared host UID**: Isolation relies on namespaces, mounts, capability
   drops, and seccomp rather than a distinct OS account.
-- **Path-based write protection vs. aliases**: Read-only bind mounts protect
-  the mounted path. Multiply linked exact protected files are rejected.
-  Other pre-existing aliases can matter for directory contents. Use `read-only` mode or a disposable copy
-  when running untrusted workloads.
+- **Protected aliases** cause startup refusal when protected files, including
+  children of protected directories, have multiple hard links. A mount at or
+  below a directory grant also causes a refusal. Keep trusted
+  tools and grants on filesystems where path identities are stable.
+- **Workspace scanning** visits real directories under each writable root for
+  nested repositories and existing protected entries. Very large build caches
+  can increase startup cost. Missing reserved names get placeholders at the
+  writable root itself. A non-repository can temporarily contain an empty
+  `.git` file, which may affect Git's discovery of parent repositories.
 - **Runtime visibility** includes system configuration under `/etc` and the
   installed runtime under `/usr`. Avoid keeping credentials in these locations.
-- **Bounded nested `.git` scan**: Undeclared nested repositories deeper than
-  depth 4, past 10,000 entries / 50 ms, or inside skipped build/cache folders
-  (`node_modules`, `target`, `.venv`, `.cache`, etc.) are not auto-protected,
-  although each write root protects its own three reserved names.
 - **`unrestricted` networking exposes host Unix sockets**: When host policy
   explicitly enables `unrestricted` networking, commands share the host network
   namespace and may connect to abstract or non-hidden filesystem Unix sockets.

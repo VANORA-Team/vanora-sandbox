@@ -20,7 +20,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -321,6 +321,7 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
     fs::write(fixture.workspace.join(".vanora/mcp.json"), b"{}\n").unwrap();
     fs::create_dir_all(fixture.workspace.join(".git/modules/sub")).unwrap();
     fs::create_dir_all(fixture.workspace.join("sub")).unwrap();
+    fs::create_dir_all(fixture.workspace.join("target/nested/a/b/c/d/.git")).unwrap();
     fs::write(
         fixture.workspace.join("sub/.git"),
         b"gitdir: ../.git/modules/sub\n",
@@ -340,6 +341,7 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         echo '{}' > .vanora/mcp.json 2>/dev/null || echo vanora-edit-refused
         touch .vanora/lsp.json 2>/dev/null || echo vanora-create-refused
         echo 'gitdir: /tmp' > sub/.git 2>/dev/null || echo subgit-refused
+        touch target/nested/a/b/c/d/.git/config 2>/dev/null || echo nested-refused
         grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status
         "#,
         &fixture.workspace,
@@ -350,6 +352,7 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         "vanora-edit-refused",
         "vanora-create-refused",
         "subgit-refused",
+        "nested-refused",
         "NoNewPrivs:\t1",
         "CapInh:\t0000000000000000",
         "CapPrm:\t0000000000000000",
@@ -533,6 +536,41 @@ fn nothing_outlives_the_command_and_processes_are_private() {
         "background processes survived: {:?}",
         String::from_utf8_lossy(&leftover.stdout)
     );
+}
+
+// Killing the embedding process bypasses all ordinary cleanup callbacks.
+// A direct TCP channel lets the host witness the detached child's death.
+#[test]
+fn a_crashed_bridge_ends_detached_children() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"network":"unrestricted"}"#);
+    let listener = proxy_upstream();
+    let addr = listener.local_addr().unwrap();
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_linux-sandbox-bridge"))
+        .env("XDG_STATE_HOME", fixture.root.join("state"))
+        .env("XDG_CONFIG_HOME", fixture.root.join("config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let script = format!(
+        "setsid bash -c 'exec 8<>/dev/tcp/{}/{}; echo ready >&8; exec sleep 30' & wait",
+        addr.ip(),
+        addr.port()
+    );
+    let request = serde_json::json!({
+        "command": script, "cwd": fixture.workspace, "network_access": true
+    });
+    writeln!(bridge.stdin.as_mut().unwrap(), "{request}").unwrap();
+    let mut child = accept_upstream(&listener);
+    let mut ready = [0; 6];
+    child.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready\n");
+    bridge.kill().unwrap();
+    bridge.wait().unwrap();
+    assert_eq!(child.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
@@ -1152,28 +1190,38 @@ fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_sessio
 }
 
 #[test]
-fn a_symlinked_protected_path_refuses_the_command() {
-    let fixture = Fixture::without_namespace_probe();
-    std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env")).unwrap();
-    let mut engine = fixture.engine();
-    let session = session(&mut engine, &fixture, NetworkMode::Offline);
-    let bash = engine
-        .session_policy(session)
-        .unwrap()
-        .resolve_tool("bash")
-        .unwrap();
-    let error = engine
-        .spawn(
+fn aliases_of_protected_files_refuse_the_command() {
+    for symlink in [true, false] {
+        let fixture = Fixture::without_namespace_probe();
+        if symlink {
+            std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env")).unwrap();
+        } else {
+            fs::hard_link(
+                fixture.workspace.join(".git/HEAD"),
+                fixture.workspace.join("alias"),
+            )
+            .unwrap();
+        }
+        let mut engine = fixture.engine();
+        let session = session(&mut engine, &fixture, NetworkMode::Offline);
+        let result = engine.spawn(
             session,
-            &bash,
-            &["bash".into(), "-c".into(), "true".into()],
+            Path::new("/bin/sh"),
+            &["sh".into(), "-c".into(), "touch ran".into()],
             &fixture.workspace,
             &BTreeMap::new(),
             false,
             None,
-        )
-        .unwrap_err();
-    assert!(error.message.contains("symbolic link"), "{error:?}");
+        );
+        if result.is_ok() {
+            collect(|| engine.poll_event(session).unwrap());
+        }
+        assert!(
+            result.is_err() && !fixture.workspace.join("ran").exists(),
+            "{result:?}"
+        );
+        engine.release_session(session).unwrap();
+    }
 }
 
 // A reused session must not follow a replacement directory, even when

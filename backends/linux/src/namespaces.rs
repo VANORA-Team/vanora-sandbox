@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Seek, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -45,11 +46,56 @@ fn probe(network: RunnerNetwork) -> Result<(), String> {
         RunnerNetwork::Unrestricted => FilterMode::Unrestricted,
     };
     sandbox.data("--seccomp", &probe_filter(filter))?;
-    let output = sandbox.finish()
-        .args(["/bin/sh", "-c", "test \"$$\" = 1 && test -r /proc/self/status && test -c /dev/tty && test ! -w / && : >/tmp/ok"])
+    let mut command = sandbox.finish();
+    // A live control listener distinguishes blocked host access from an
+    // ordinary connection refusal. Only the explicitly direct mode may reach it.
+    let checks = r#"test "$$" = 1 && test -r /proc/self/status && test -c /dev/tty && test ! -w / && : >/tmp/ok"#;
+    let mut listener = None;
+    if network == RunnerNetwork::Offline {
+        command.args(["/bin/sh", "-c", checks]);
+    } else {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("cannot bind network probe: {error}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let port = socket
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let mode = if network == RunnerNetwork::Unrestricted {
+            "direct"
+        } else {
+            "proxy"
+        };
+        let script = format!(
+            r#"{checks} || exit 1
+            if ( : > /dev/tcp/127.0.0.1/"$1" ) 2>/dev/null; then
+                test "$2" = direct
+            else
+                test "$2" = proxy
+            fi"#
+        );
+        command.args(["/bin/bash", "-c", &script, "probe", &port.to_string(), mode]);
+        listener = Some(socket);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("cannot execute system Bubblewrap ({BWRAP}): {error}"))?;
     if output.status.success() {
+        if let Some(listener) = listener {
+            match listener.accept() {
+                Ok(_) if network == RunnerNetwork::Unrestricted => {}
+                Err(error)
+                    if network == RunnerNetwork::ProxyOnly
+                        && error.kind() == io::ErrorKind::WouldBlock => {}
+                _ => {
+                    return Err(format!(
+                        "Bubblewrap {network:?} failed host socket isolation probe"
+                    ));
+                }
+            }
+        }
         return Ok(());
     }
     Err(format!(
@@ -117,6 +163,11 @@ pub(crate) fn launcher(
     }
     let mut readonly = Vec::new();
     for mount in &spec.mounts {
+        let target = match mount {
+            MountOp::Hide { target } | MountOp::HideFile { target } => target,
+            MountOp::Bind { path, .. } | MountOp::ReadOnly { path } => path,
+        };
+        check_temp_destination(&spec.session_tmp, target)?;
         match mount {
             MountOp::Hide { target } => {
                 // Child mounts may need new parents in an otherwise empty
@@ -153,6 +204,34 @@ pub(crate) fn launcher(
     let mut command = sandbox.finish();
     command.arg(LAUNCHER);
     Ok(command)
+}
+
+/// Private temporary storage persists between commands. A previous command
+/// can plant a link in a future mount destination even though the bind source
+/// is pinned. Reject such a link before Bubblewrap or the dynamic loader runs.
+fn check_temp_destination(storage: &Path, target: &Path) -> Result<(), String> {
+    for prefix in ["/tmp", "/var/tmp"] {
+        if let Ok(relative) = target.strip_prefix(prefix) {
+            let mut path = storage.to_path_buf();
+            for component in relative {
+                path.push(component);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(format!(
+                            "sandbox mount {} traverses a temporary symbolic link",
+                            target.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => {
+                        return Err(format!("cannot verify mount {}: {error}", target.display()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Bubblewrap {

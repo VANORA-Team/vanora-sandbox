@@ -1,7 +1,6 @@
 //! JSON-lines bridge used by JavaScript hosts on Linux.
 //!
-//! Speaks the same protocol as the Windows `sandbox-bridge.exe`, so a host
-//! drives both the same way. One bridge serves one host process and runs one
+//! One bridge serves one host process and runs one
 //! command at a time. It keeps its session between commands, so the session's
 //! `/tmp` and `$HOME` persist. Input lines are requests or `{"type":"cancel"}`,
 //! which ends the running command, or keeps a command from starting when it
@@ -13,10 +12,8 @@
 //! `--parent-pid <pid>`, the bridge cancels the running command and exits
 //! when that process exits.
 //!
-//! The Windows-only request fields `pipe_name`, `broker_path` and
-//! `trusted_config` are accepted and ignored: there is no broker on Linux.
-//! An optional `workspace` field names the project folder; without it the
-//! policy file's `workspace`, then `cwd`, is used. An explicit `network` of
+//! The optional `workspace` field defaults to `cwd`. It must match any
+//! workspace pinned in the trusted Linux policy. An explicit `network` of
 //! `"offline"` or `"proxy-only"` overrides `network_access`. A host using this
 //! field must omit `network_access` or set it to `false`, so an older bridge
 //! stays offline.
