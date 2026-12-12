@@ -105,13 +105,20 @@ impl RestrictedToken {
                 Attributes: 0,
             })
             .collect::<Vec<_>>();
+        // Removing privileges does not remove group grants. A workload started
+        // from an elevated process must only match Administrators for denies.
+        let administrators = parse_broker_sid("S-1-5-32-544")?;
+        let disabled = SID_AND_ATTRIBUTES {
+            Sid: administrators.as_ptr(),
+            Attributes: 0,
+        };
         let mut raw = empty_handle();
         let ok = unsafe {
             CreateRestrictedToken(
                 base,
                 DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
-                0,
-                null(),
+                1,
+                &disabled,
                 0,
                 null(),
                 attributes.len() as u32,
