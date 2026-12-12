@@ -1,14 +1,12 @@
 # Linux backend guide
 
-The Linux backend confines each command in fresh, unprivileged Linux
-namespaces with dropped capabilities and seccomp BPF syscall filtering. It
-requires no root privileges, no setuid helper, no background daemon, and no
-host installation step.
+The Linux backend starts each workload with system Bubblewrap and a native
+seccomp BPF program. It requires an unprivileged, non-setuid installation at
+`/usr/bin/bwrap`. No service or privileged provisioning is involved.
 
-Rust hosts (including Vanora) run the backend in-process via `agent-sandbox`
-and ship `linux-sandbox-runner` alongside their executable. Non-Rust hosts can
-drive the same engine through `linux-sandbox-bridge`, which implements the
-shared JSON-lines protocol ([ARCHITECTURE.md](../../ARCHITECTURE.md#protocols)).
+Vanora dispatches its own trusted launcher inside the sandbox. Other Rust
+hosts can install `linux-sandbox-runner` alongside their executable. Non-Rust
+hosts may use the optional `linux-sandbox-bridge` JSON-lines interface.
 
 ## What a sandboxed command can and cannot do
 
@@ -16,12 +14,12 @@ shared JSON-lines protocol ([ARCHITECTURE.md](../../ARCHITECTURE.md#protocols)).
 | --- | --- |
 | Create, edit, rename, or delete files inside the workspace | Allowed (`read-only` mode mounts the workspace read-only and drops `writeRoots`) |
 | Write through `.git` (top-level, `.gitmodules` submodules, and bounded nested repositories) | Refused: mounted read-only (see [Known limits](#known-limits)) |
-| Write through `<workspace>/.env` or `<workspace>/.vanora` | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
+| Write through `.env`, `.git` or `.vanora` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
 | Read your home directory (`~/.ssh`, `~/.aws`, browser profiles, credentials) | Refused: hidden behind an empty read-only `tmpfs` mount |
 | Read `/root`, `/run` (D-Bus, Docker, Wayland sockets), `/mnt`, `/media`, `$XDG_RUNTIME_DIR` | Refused: hidden behind empty read-only `tmpfs` mounts (on WSL2 this also hides Windows drives under `/mnt`) |
-| Read system directories (`/usr`, `/etc`, `/opt`) | Allowed, read-only |
+| Read system directories | `/usr`, `/etc`, `/bin`, `/sbin`, and standard library directories are available read-only. Grant additional tool locations explicitly |
 | Connect to the network or resolve hostnames | Refused by default (`offline`: private network namespace + seccomp). `proxy-only` routes allowed destinations through a host-managed HTTP proxy. |
 | Listen on `127.0.0.1` | Refused in `offline` mode; in `proxy-only` mode any workload listener remains confined to the sandbox's private network namespace |
 | Leave background or detached processes running (`&`, `nohup`, `setsid`) | Killed by sandbox PID 1 when the main process exits |
@@ -31,58 +29,29 @@ shared JSON-lines protocol ([ARCHITECTURE.md](../../ARCHITECTURE.md#protocols)).
 
 ## How a command runs
 
-```text
-Host (`agent-sandbox` in-process, or `linux-sandbox-bridge`)
-   |  policy resolution, mount planning, placeholders, optional HTTP proxy
-   |  SOCK_SEQPACKET control socket (fd 3, Runner Protocol v2) + stdio / PTY
-   v
-linux-sandbox-runner (monitor, unprivileged)
-   |  unshare: user, mount, PID, IPC, UTS, cgroup [, net]
-   |  (proxy-only: binds sandbox loopback listener & hands fd via SCM_RIGHTS)
-   v
-init (PID 1 inside sandbox, PR_SET_PDEATHSIG=SIGKILL)
-   |  builds read-only mount tree via openat2(RESOLVE_NO_SYMLINKS) + mount_setattr + pivot_root
-   |  sets RLIMIT_NPROC, RLIMIT_CORE=0, fresh session keyring, no_new_privs
-   |  drops all userns capabilities, installs seccomp BPF filter
-   v
-Confined command (e.g. bash -c <command>)
-```
-
-1. **The host computes the entire plan.** It resolves `linux-policy.json` (plus
-   configured tool roots), canonicalizes roots, scans `.git` (top-level,
-   `.gitmodules` submodules, and bounded nested repositories), `<workspace>/.vanora`,
-   and `denyWrite`/`denyRead` paths, creates or adopts missing-file placeholders,
-   and emits a literal list of `MountOp` instructions. `linux-sandbox-runner`
-   validates canonical paths and makes no policy decisions.
-2. **The runner creates unprivileged namespaces.** Started with a cleared
-   environment, the monitor process calls `unshare` for `user`, `mount`, `PID`,
-   `IPC`, `UTS`, and `cgroup` namespaces (plus `net` for `offline` and
-   `proxy-only`), maps only the calling UID and GID (`setgroups = deny`), and —
-   in `proxy-only` mode — binds a loopback listener inside the new network
-   namespace and hands its file descriptor to the host over `SCM_RIGHTS` before
-   forking init.
-3. **PID 1 builds the filesystem view and hardens the process.** Init binds the
-   host root read-only (`MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV`),
-   mounts the session's private `/tmp` and `/var/tmp`, hides `hiddenRoots`
-   behind empty read-only `tmpfs` mounts, binds write roots read-write (or
-   workspace read-only in a read-only session), binds read roots read-only,
-   applies read-only bind mounts to `.git`, `.vanora`, `denyWrite` matches, and
-   placeholders, masks `denyRead` paths, mounts fresh `/proc` and minimal
-   read-only `/dev`, and detaches the old root with `pivot_root`. Every source
-   and target is opened via `openat2` (`O_PATH | O_NOFOLLOW`,
-   `RESOLVE_NO_SYMLINKS`) and applied via `/proc/self/fd` and `mount_setattr`.
-   Before `execve`, the child drops all ambient, bounding, effective, permitted,
-   and inheritable capabilities, locks `SECBIT_NOROOT`, enables `no_new_privs`,
-   sets `RLIMIT_NPROC` and `RLIMIT_CORE=0`, joins an empty session keyring, and
-   installs the mode-specific seccomp BPF filter.
-4. **Init reaps the entire process tree.** When the main command exits, init
-   kills every remaining process in the PID namespace (`kill(-1, SIGKILL)`),
-   reaps them, and reports the exit status. If the host control socket closes,
-   the monitor kills init; if the monitor dies, `PR_SET_PDEATHSIG=SIGKILL`
-   kills init and the kernel tears down all namespaces.
-5. **The host finalizes cleanup.** It drains output, stops any `proxy-only`
-   proxy workers, quarantines newly appeared `denyWrite` pattern matches and
-   unplaceable exact paths, and releases idle placeholders.
+1. The host resolves the workspace and Linux policy together with the
+   application's approved roots and proxy destinations. It captures root
+   handles, verifies identities before each launch and rejects unexpected
+   substitutions. Exact protected names are reserved before execution.
+2. The host executes `/usr/bin/bwrap` with a cleared environment. Bubblewrap
+   creates user, PID, mount, IPC, UTS and cgroup namespaces. Only direct
+   networking shares the host network namespace. The filesystem starts
+   empty. Bubblewrap mounts system runtime directories, fresh `/proc` and
+   `/dev`, private temporary directories, then the approved roots and masks.
+   The host opens bind sources with `openat2(RESOLVE_NO_SYMLINKS)` and
+   passes descriptors using `--bind-fd` and `--ro-bind-fd`.
+3. Bubblewrap executes the trusted launcher at `/linux-sandbox-runner` as
+   PID 1. It verifies the mount paths, exchanges messages with the host
+   through a private socket on fd 3 and hands over any proxy listener.
+   It sets resource limits, joins a fresh session keyring and forks once.
+   The command child acquires a controlling terminal when requested, closes
+   the control socket, enables `no_new_privs`, clears capabilities and
+   installs the network-specific syscall filter before `execve`.
+4. PID 1 reaps all descendants, including detached jobs, before reporting the
+   command's exit status. Cancellation and host death tear down the PID
+   namespace via Bubblewrap's `--die-with-parent`. The host drains output,
+   stops proxy workers and releases placeholders. The quarantine step covers
+   newly created pattern matches and unplaceable custom deny entries.
 
 ### Sessions
 
@@ -95,22 +64,18 @@ other sessions.
 
 ## Requirements
 
-- **Kernel**: Linux **5.12** or newer (`openat2` and `mount_setattr`; per-user-namespace
-  `RLIMIT_NPROC` accounting requires Linux 5.14+).
-- **Architectures**: `x86_64`, `aarch64`, `loongarch64`, and `riscv64` (native
-  ABI seccomp BPF filters; `x32` ABI is blocked on `x86_64`).
-- **Unprivileged user namespaces**: Host policy (such as Ubuntu 24.04+ AppArmor
-  user-namespace restrictions or container runtime settings) must permit
-  unprivileged user namespace creation in **both** startup contexts:
-  1. the calling host process (e.g., `vanora`, an application embedding
-     `agent-sandbox`, or `linux-sandbox-bridge`), which performs a forked
-     namespace readiness check without executing the runner; and
-  2. `linux-sandbox-runner`, which creates namespaces for each command.
-
-  An AppArmor profile that grants user-namespace creation only to
-  `linux-sandbox-runner` does not authorize the host readiness probe. If
-  namespace creation is denied, the backend fails closed and refuses to run
-  commands rather than falling back to unsandboxed execution.
+- System Bubblewrap 0.10 or later at `/usr/bin/bwrap`, installed by the
+  distribution. The executable and its parent directories must be root-owned
+  and protected against group and other writes. The backend never searches
+  the workspace or command PATH.
+- Linux with `openat2`, `close_range(CLOSE_RANGE_CLOEXEC)`, unprivileged
+  user namespaces, seccomp and the other namespaces listed above. Use
+  Linux 5.14+ for per-user-namespace process accounting.
+- A supported native ABI (`x86_64`, `aarch64`, `loongarch64`, `riscv64`).
+  On x86-64 the seccomp filter refuses the x32 ABI.
+- Host policy, including any AppArmor profile and enclosing container
+  restrictions, must permit the system Bubblewrap launch and syscall filter.
+  Check the actual user's readiness result before enabling command execution.
 
 ## Building
 
@@ -127,9 +92,9 @@ a repository checkout that is also a writable workspace: writable sessions
 refuse to start if the runner's configured path or resolved target lies inside
 any write root or session directory.
 
-By default, the host locates `linux-sandbox-runner` next to its own executable.
-Set `VANORA_SANDBOX_RUNNER` (or `SandboxConfig::runner`) to an absolute trusted
-path to override this location.
+The default launcher is `linux-sandbox-runner` next to the host executable.
+Only trusted Rust code can select a verified multicall executable via
+`SandboxConfig::runner`. Environment and settings overrides are unsupported.
 
 ## Checking readiness
 
@@ -144,22 +109,20 @@ The command prints one JSON line without modifying the project and exits `0`
 when ready (`1` on failure, `2` on invalid arguments). It runs five stages in
 order:
 
-1. `namespaces` — forks from the calling process to test user/mount/PID/network
-   namespace creation under the active host policy.
-2. `configuration` — loads environment paths (`HOME`, `XDG_CONFIG_HOME`,
-   `XDG_STATE_HOME`, `VANORA_SANDBOX_RUNNER`, `VANORA_AGENT_DIR`).
-3. `runner` — confirms `linux-sandbox-runner` is an executable regular file and
-   opens the state directory (running stale-session recovery).
-4. `policy` — (when `--workspace` is provided) resolves and validates the
-   workspace policy and checks that the runner is outside all write roots.
-5. `sandbox` — executes `sh -c 'exit 0'` in an isolated scratch directory under
-   the system temp folder.
+1. `namespaces` runs a minimal shell in Bubblewrap with the native offline
+   seccomp filter, an isolated PID namespace and a read-only root.
+2. `configuration` resolves `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
+3. `runner` verifies the launcher and opens state for recovery.
+4. `policy` checks the workspace, applicable root boundaries and launcher
+   placement if a workspace was provided.
+5. `sandbox` runs a complete launcher handshake and shell command in a
+   temporary workspace.
 
-A successful probe also lists `"features": ["read-only", "proxy-only"]`.
-
-Rust hosts embedding `agent-sandbox` can call `Sandbox::probe(&config)` for a
-lightweight check that verifies runner availability and namespace support
-without opening the state directory or validating workspace policy.
+The bridge feature list describes its request vocabulary. A particular
+network request still requires authorization. Rust hosts can use
+`Sandbox::probe` for the platform check and
+`LinuxHostTransport::validate_resources` to preflight an approved policy
+without opening persistent state.
 
 ## Configuration
 
@@ -189,11 +152,11 @@ a new session is created.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `workspace` | from host / request | Pins the workspace path. Must be absolute or `~/...` if specified. |
-| `readRoots` | `[]` | Read-only directories re-exposed inside `hiddenRoots` (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.vanora`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
+| `readRoots` | `[]` | Read-only directories exposed inside the sandbox (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.vanora`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
 | `writeRoots` | `[]` | Additional writable directories alongside `workspace`. Subject to the same forbidden-path checks as `readRoots`. |
 | `hiddenRoots` | `["/home", "/root", "/run", "/mnt", "/media"]` | Directories replaced with empty read-only `tmpfs` mounts. `$HOME` and `$XDG_RUNTIME_DIR` are always appended. `/` is rejected. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox (globs `*`/`?` are rejected; symlinks fail closed). |
-| `denyWrite` | `[".env", ".vanora"]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). `<workspace>/.vanora` and existing `.git` paths (top-level, `.gitmodules` submodules, and bounded nested repositories) are always mounted read-only. |
+| `denyWrite` | `[".env", ".vanora"]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git`, `.env` and `.vanora`, including when this list is empty. |
 | `network` | `"offline"` | Host-trusted network policy: `"offline"`, `"proxy-only"`, or `"unrestricted"`. A caller may always request `"offline"`, or the exact mode configured here (`"proxy-only"` requires `"network": "proxy-only"` with `proxyDomains`; `"unrestricted"` does not grant `"proxy-only"`, and `"proxy-only"` cannot request direct networking). |
 | `proxyDomains` | `{}` | Destination rules for `"proxy-only"` (must be empty in other modes; duplicate keys are rejected). Empty means no egress. |
 | `allowLocalBinding` | `false` | In `"proxy-only"`, permits proxied connections to host loopback only when the destination also has an exact `"allow"` rule in `proxyDomains`. Does not permit other private networks. |
@@ -205,11 +168,12 @@ a new session is created.
 
 **Notes on `toolRoots` and `denyWrite` globs:**
 
-- The Linux backend automatically merges `toolRoots` from
-  `$VANORA_AGENT_DIR/sandbox.json` (default `~/.vanora/agent/sandbox.json`)
-  into `readRoots`. If your Vanora configuration stores `toolRoots` in
-  `~/.vanora/sandbox.json`, list those folders directly in `readRoots` inside
-  `linux-policy.json` (or set `VANORA_AGENT_DIR` to `~/.vanora`).
+- Vanora resolves `toolRoots` once and supplies them to the SDK via
+  `ResourcePolicy`. Standalone bridge users should place tool directories
+  in `readRoots` in the Linux policy. A scoped grant adds only the approved
+  read and write directories for its sandbox instance. Read-only and tool
+  grants cannot overlap writable directories. Close a one-shot instance as
+  soon as its command ends.
 - Exact `denyWrite` entries cost no directory scan. Glob patterns walk writable
   roots before and after each command; prefer patterns with a literal directory
   prefix (such as `certs/*.pem`) rather than leading wildcards (such as
@@ -240,16 +204,20 @@ networking, set `"network": "proxy-only"` with an allowlist in
 
 How `proxy-only` works:
 
-- **Namespace & socket isolation**: The runner creates a private network
-  namespace with no route to the host network, binds a TCP listener on
+- **Namespace & socket isolation**: Bubblewrap creates a private network
+  namespace with no route to the host network. PID 1 binds a TCP listener on
   `127.0.0.1:0`, and passes that listener fd to the host process via
-  `SCM_RIGHTS` before forking init. Seccomp (`ProxyRouted` mode) restricts
+  `SCM_RIGHTS` before forking the workload. Seccomp (`ProxyRouted` mode) restricts
   `socket()` to `AF_INET`/`AF_INET6` and `socketpair()` to `AF_UNIX`
   stream/seqpacket, blocking standalone host Unix-socket connections.
 - **Proxy environment injection**: The runner strips inherited proxy variables
   and sets `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, and `https_proxy` to the
   sandbox loopback listener. Changing proxy variables inside the command cannot
   open an alternate outbound route.
+- **Per-call destinations** are exact `NetworkTarget { host, port }` pairs.
+  Each target must pass the trusted `proxyDomains` policy. With scoped
+  destinations, even another port on an allowed host is denied. The
+  standalone bridge uses the host policy without an additional target list.
 - **Rule syntax** (up to 4,096 rules; `"deny"` always takes precedence over
   `"allow"`; default deny):
   - Exact hostname or public IP literal (e.g., `"index.crates.io"`, `"[2606:4700:4700::1111]"`)
@@ -333,18 +301,6 @@ cancel, `128 + signal` on signal) / `timeout` / `error`, optional `timing`
 (when `SANDBOX_BRIDGE_TIMING=1`), and `done`, plus `cleanup` if session release
 fails.
 
-### Differences between the Linux and Windows bridges
-
-| Behavior | `sandbox-bridge.exe` (Windows) | `linux-sandbox-bridge` (Linux) |
-| --- | --- | --- |
-| Command stdin | Left open | Closed immediately (EOF) |
-| Session authority | Broker service (reconnects once on idle restart) | In-process engine |
-| Default `shell` | `powershell` (`bash` and `cmd` also supported) | `bash` (`powershell` maps to `pwsh`; `cmd` refused) |
-| Forwarded `env` keys | `PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`, `CI`, `RUSTUP_HOME` | `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI`, `RUSTUP_HOME` |
-| Workspace selection | Resolved by broker from `cwd` (`OpenWorkspace`) | `workspace` field (or `linux-policy.json`) |
-| `--probe` features | `["read-only"]` | `["read-only", "proxy-only"]` |
-| `read_only` enforcement | Write-restricted token omits workspace SID | Read-only bind mounts (nothing on host writable) |
-
 ## Crash recovery
 
 Kernel namespaces clean up automatically when processes exit. On-disk state
@@ -364,8 +320,8 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 
 | Event | Outcome |
 | --- | --- |
-| Host or bridge killed (`SIGKILL` / crash) | Closing the control socket causes `linux-sandbox-runner` to kill init and collapse the namespaces. The next startup cleans up the unlocked session directory and placeholders. |
-| Runner monitor or sandbox PID 1 killed | Kernel destroys the namespace; the host reports `error`, releases placeholders, and keeps the session usable. |
+| Host or bridge killed (`SIGKILL` / crash) | Bubblewrap terminates PID 1 on parent death, destroying the PID namespace. The next startup cleans up the unlocked session directory and placeholders. |
+| Bubblewrap monitor or sandbox PID 1 killed | Kernel destroys the namespace; the host reports `error`, releases placeholders, and keeps the session usable. |
 | `--parent-pid` process exits | Bridge cancels any active command, releases the session, and exits. |
 | Operating system crash | Next startup deletes unlocked session directories; orphaned placeholders are reclaimed via their xattr marker on next use. |
 
@@ -374,15 +330,15 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 - **Shared host UID**: Isolation relies on namespaces, mounts, capability
   drops, and seccomp rather than a distinct OS account.
 - **Path-based write protection vs. aliases**: Read-only bind mounts protect
-  the mounted path, not pre-existing hard links or bind mounts pointing to the
-  same inode inside writable roots. Use `read-only` mode or a disposable copy
+  the mounted path. Multiply linked exact protected files are rejected.
+  Other pre-existing aliases can matter for directory contents. Use `read-only` mode or a disposable copy
   when running untrusted workloads.
-- **Denylist read hiding**: Everything outside `hiddenRoots` and `denyRead`
-  readable by your account remains readable inside the sandbox.
+- **Runtime visibility** includes system configuration under `/etc` and the
+  installed runtime under `/usr`. Avoid keeping credentials in these locations.
 - **Bounded nested `.git` scan**: Undeclared nested repositories deeper than
   depth 4, past 10,000 entries / 50 ms, or inside skipped build/cache folders
   (`node_modules`, `target`, `.venv`, `.cache`, etc.) are not auto-protected,
-  and `.vanora` is auto-protected only in `workspace` (not extra `writeRoots`).
+  although each write root protects its own three reserved names.
 - **`unrestricted` networking exposes host Unix sockets**: When host policy
   explicitly enables `unrestricted` networking, commands share the host network
   namespace and may connect to abstract or non-hidden filesystem Unix sockets.

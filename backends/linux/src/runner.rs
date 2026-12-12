@@ -1,29 +1,11 @@
-//! The sandbox runner: builds one command's namespaces and file system view
-//! and runs the command in it.
+//! The trusted, single-threaded PID 1 inside a Bubblewrap sandbox.
 //!
-//! The host starts the runner as an ordinary child with a control socket on
-//! descriptor 3. Three processes take part:
-//!
-//! - the **monitor** (the runner as started) reads the spec, creates user,
-//!   mount, PID, IPC, UTS and cgroup namespaces (plus a network namespace for
-//!   offline and proxy-only modes) and forks. In proxy mode it hands the host a
-//!   listener in the new network namespace and waits for acceptance;
-//! - **init**, PID 1 of the new PID namespace, builds the mount tree, forks
-//!   the command and reaps every process in the namespace. When the command's
-//!   main process exits, init kills everything else and reports the exit
-//!   status. When init dies for any reason the kernel kills the whole
-//!   namespace, so no process outlives its command;
-//! - the **command** itself, which keeps no capability: it runs as the user's
-//!   own uid inside the user namespace, under `no_new_privs`.
-//!
-//! The monitor stays outside the PID namespace so the host can end
-//! everything by killing it: init has `PR_SET_PDEATHSIG = SIGKILL`. The
-//! monitor also kills init when the host closes the control socket, so a
-//! crashed host ends its commands too.
-//!
-//! Everything here is single-threaded, so code after `fork` may allocate.
+//! The launcher accepts a command from the host on descriptor 3, hands
+//! back a private listener for proxy mode, and forks a child to acquire
+//! the terminal and install seccomp. It reaps the command's descendants
+//! before reporting its status. If Bubblewrap loses its parent or is killed,
+//! --die-with-parent terminates PID 1 and the kernel tears down the tree.
 
-use crate::namespaces::unshare_error;
 use crate::proxy_transport::{receive_packet, send_packet};
 use crate::spec::{
     MAX_SPEC_BYTES, MountOp, ProxyAck, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage,
@@ -34,18 +16,15 @@ use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-
-/// Where the staging tmpfs goes before the first `pivot_root`. Nothing is
-/// written to the host's `/tmp`: the tmpfs is mounted over it in the
-/// sandbox's private mount namespace and moved away by the pivot.
-const STAGING: &str = "/tmp";
-const NEW_ROOT: &str = "/newroot";
-const OLD_ROOT: &str = "/oldroot";
-const EMPTY_FILE: &str = "/empty";
+use std::path::Path;
 
 /// Entry point of the runner binary. Returns the process exit code.
 pub fn main() -> i32 {
+    // In particular, never use kill(-1) in the host's PID namespace.
+    if std::process::id() != 1 {
+        eprintln!("linux-sandbox-runner must be PID 1 inside Bubblewrap");
+        return 64;
+    }
     if let Err(error) = check_control(RUNNER_CONTROL_FD) {
         eprintln!("linux-sandbox-runner: {error}; this program is started by the sandbox bridge");
         return 64;
@@ -65,14 +44,17 @@ pub fn main() -> i32 {
             return 1;
         }
     };
-    match monitor(&control, &spec) {
-        Ok(code) => code,
+    match run_command(&control, &spec) {
+        Ok(code) => {
+            send(&control, &RunnerMessage::Exited { code });
+            0
+        }
         Err(error) => {
             send(
                 &control,
                 &RunnerMessage::Error {
-                    stage: "namespace".into(),
-                    message: error,
+                    stage: error.stage.into(),
+                    message: error.message,
                 },
             );
             1
@@ -158,6 +140,12 @@ fn validate_spec(spec: &RunnerSpec) -> Result<(), String> {
             path.display()
         ));
     }
+    // A previous command may have left links in the persistent private
+    // /tmp. Refuse redirected mount destinations before spawning any tool.
+    for path in &paths[3..] {
+        crate::namespaces::open_path(path)
+            .map_err(|error| format!("cannot verify sandbox mount {}: {error}", path.display()))?;
+    }
     if spec.argv.is_empty() || spec.max_processes == 0 {
         return Err("spec has no argv or no process allowance".into());
     }
@@ -173,13 +161,11 @@ fn validate_spec(spec: &RunnerSpec) -> Result<(), String> {
 
 fn send(control: &OwnedFd, message: &RunnerMessage) {
     let bytes = serde_json::to_vec(message).expect("runner message serializes");
-    // A host that went away cannot be told anything; the monitor notices the
-    // closed socket on its own.
     let _ = send_packet(control, &bytes, None);
 }
 
 fn proxy_port(control: &OwnedFd) -> Result<u16, String> {
-    loopback_up().map_err(|error| format!("cannot enable proxy loopback: {error}"))?;
+    // Bubblewrap configures loopback before dropping CAP_NET_ADMIN.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|error| format!("cannot bind the proxy listener: {error}"))?;
     let port = listener
@@ -192,7 +178,7 @@ fn proxy_port(control: &OwnedFd) -> Result<u16, String> {
     .expect("proxy listener message serializes");
     send_packet(control, &offer, Some(&listener))
         .map_err(|error| format!("cannot offer the proxy listener: {error}"))?;
-    // Do not fork any descendants with a copy of the listener, including init.
+    // Do not fork any descendants with a copy of the listener, including the workload.
     drop(listener);
     let Some((bytes, None)) = receive_packet(control, 128)
         .map_err(|error| format!("cannot read proxy acknowledgement: {error}"))?
@@ -225,176 +211,6 @@ fn proxy_environment(environment: &[(String, String)], port: Option<u16>) -> Vec
     environment
 }
 
-fn monitor(control: &OwnedFd, spec: &RunnerSpec) -> Result<i32, String> {
-    // SIG_IGN can survive exec. The monitor and init both need child status.
-    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
-        return Err(format!(
-            "cannot reset SIGCHLD: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-    let mut flags = libc::CLONE_NEWUSER
-        | libc::CLONE_NEWNS
-        | libc::CLONE_NEWPID
-        | libc::CLONE_NEWIPC
-        | libc::CLONE_NEWUTS
-        | libc::CLONE_NEWCGROUP;
-    let namespaces = if spec.network != RunnerNetwork::Unrestricted {
-        flags |= libc::CLONE_NEWNET;
-        "user, mount, PID, IPC, UTS, cgroup, network"
-    } else {
-        "user, mount, PID, IPC, UTS, cgroup"
-    };
-    cvt(unsafe { libc::unshare(flags) })
-        .map_err(|error| unshare_error("sandbox runner", namespaces, error))?;
-    write_file("/proc/self/setgroups", b"deny")?;
-    write_file("/proc/self/uid_map", format!("{uid} {uid} 1\n").as_bytes())?;
-    write_file("/proc/self/gid_map", format!("{gid} {gid} 1\n").as_bytes())?;
-
-    let port = if spec.network == RunnerNetwork::ProxyOnly {
-        match proxy_port(control) {
-            Ok(port) => Some(port),
-            Err(message) => {
-                send(
-                    control,
-                    &RunnerMessage::Error {
-                        stage: "proxy".into(),
-                        message,
-                    },
-                );
-                return Ok(1);
-            }
-        }
-    } else {
-        None
-    };
-    let (alive_read, alive_write) = pipe()?;
-    let init =
-        cvt(unsafe { libc::fork() }).map_err(|error| format!("cannot fork init: {error}"))?;
-    if init == 0 {
-        drop(alive_write);
-        let code = init_main(control, spec, port, alive_read);
-        unsafe { libc::_exit(code) };
-    }
-    drop(alive_read);
-    // Keep the write end open: init watches it to learn whether this process
-    // died before init could arm PR_SET_PDEATHSIG.
-    let _alive = alive_write;
-    // Init's exit is what ends the command, so the monitor must notice it at
-    // once: the host waits for the control socket to close, and this process
-    // holds it open. A pidfd becomes readable the moment init exits; without
-    // one (Linux before 5.3) a short poll interval bounds the delay.
-    let init_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, init, 0) };
-    // SAFETY: pidfd_open returned a new descriptor when non-negative.
-    let init_fd = (init_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(init_fd as RawFd) });
-    let interval = if init_fd.is_some() { -1 } else { 10 };
-    loop {
-        let mut polls = [
-            libc::pollfd {
-                fd: control.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: init_fd.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let ready = unsafe { libc::poll(polls.as_mut_ptr(), 2, interval) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(format!("cannot monitor sandbox init: {error}"));
-            }
-        }
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(init, &mut status, libc::WNOHANG) };
-        if waited == init {
-            return Ok(0);
-        }
-        if waited < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(format!("cannot reap sandbox init: {error}"));
-            }
-        }
-        if ready > 0 && polls[0].revents != 0 {
-            // No more inbound packets are valid. EOF or any further input
-            // ends the sandbox rather than risking a broken control channel.
-            unsafe { libc::kill(init, libc::SIGKILL) };
-        }
-    }
-}
-
-/// PID 1 of the sandbox. Returns the exit code of init itself; the command's
-/// status travels on the control socket.
-fn init_main(control: &OwnedFd, spec: &RunnerSpec, port: Option<u16>, alive: OwnedFd) -> i32 {
-    if unsafe {
-        libc::prctl(
-            libc::PR_SET_PDEATHSIG,
-            libc::SIGKILL as libc::c_ulong,
-            0,
-            0,
-            0,
-        )
-    } != 0
-    {
-        send(
-            control,
-            &RunnerMessage::Error {
-                stage: "namespace".into(),
-                message: format!(
-                    "cannot arm the monitor death signal: {}",
-                    io::Error::last_os_error()
-                ),
-            },
-        );
-        return 1;
-    }
-    let mut poll = libc::pollfd {
-        fd: alive.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    if unsafe { libc::poll(&mut poll, 1, 0) } != 0 {
-        // The monitor already died: its end of the pipe is closed.
-        return 1;
-    }
-    drop(alive);
-    if let Err(error) = build_root(spec) {
-        send(
-            control,
-            &RunnerMessage::Error {
-                stage: "mount".into(),
-                message: error,
-            },
-        );
-        return 1;
-    }
-    if spec.network == RunnerNetwork::Offline {
-        let _ = loopback_up();
-    }
-    match run_command(control, spec, port) {
-        Ok(code) => {
-            send(control, &RunnerMessage::Exited { code });
-            0
-        }
-        Err(error) => {
-            send(
-                control,
-                &RunnerMessage::Error {
-                    stage: error.stage.into(),
-                    message: error.message,
-                },
-            );
-            127
-        }
-    }
-}
-
 struct StartupFailure {
     stage: &'static str,
     message: String,
@@ -409,13 +225,23 @@ impl From<String> for StartupFailure {
     }
 }
 
-fn run_command(
-    control: &OwnedFd,
-    spec: &RunnerSpec,
-    port: Option<u16>,
-) -> Result<u32, StartupFailure> {
-    // The monitor and init count against the same limit.
-    let allowance = libc::rlim_t::from(spec.max_processes) + 2;
+fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, StartupFailure> {
+    // Ignored signals survive exec. PID 1 needs SIGCHLD delivery to reap
+    // children even if the embedding application chose SIG_IGN.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(format!("cannot reset SIGCHLD: {}", io::Error::last_os_error()).into());
+    }
+    cvt(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })
+        .map_err(|error| format!("cannot protect the launcher: {error}"))?;
+    let port = (spec.network == RunnerNetwork::ProxyOnly)
+        .then(|| proxy_port(control))
+        .transpose()
+        .map_err(|message| StartupFailure {
+            stage: "proxy",
+            message,
+        })?;
+    // Only this init process counts against the workload's limit.
+    let allowance = libc::rlim_t::from(spec.max_processes) + 1;
     let limit = libc::rlimit {
         rlim_cur: allowance,
         rlim_max: allowance,
@@ -447,8 +273,6 @@ fn run_command(
         )
         .into());
     }
-    cvt(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })
-        .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
 
     let executable = cstring(spec.executable.as_os_str())?;
     let cwd = cstring(spec.cwd.as_os_str())?;
@@ -619,6 +443,13 @@ unsafe fn exec_child(
         let mut empty: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut empty);
         libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+        // Close the private control channel before installing the command's
+        // filter. The error pipe stays open only until successful exec.
+        if libc::close(RUNNER_CONTROL_FD) != 0
+            || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+        {
+            return ExecFailure::last_exec_error();
+        }
         // Descriptors other than stdio must not reach the command.
         if libc::syscall(
             libc::SYS_close_range,
@@ -775,530 +606,6 @@ fn reap_all(main: libc::pid_t) -> Result<u32, String> {
     }
 }
 
-fn build_root(spec: &RunnerSpec) -> Result<(), String> {
-    // Nothing done here may reach the host's mount namespace.
-    mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
-    mount(
-        Some("tmpfs"),
-        STAGING,
-        Some("tmpfs"),
-        libc::MS_NOSUID | libc::MS_NODEV,
-        Some("mode=0755"),
-    )?;
-    cvt(unsafe { libc::chdir(c(STAGING).as_ptr()) })
-        .map_err(|error| format!("chdir {STAGING}: {error}"))?;
-    for dir in ["newroot", "oldroot"] {
-        std::fs::create_dir(Path::new(STAGING).join(dir))
-            .map_err(|error| format!("mkdir {dir}: {error}"))?;
-    }
-    std::fs::write(Path::new(STAGING).join("empty"), b"")
-        .map_err(|error| format!("create empty file: {error}"))?;
-    pivot_root(STAGING, &format!("{STAGING}/oldroot"))?;
-    cvt(unsafe { libc::chdir(c("/").as_ptr()) }).map_err(|error| format!("chdir /: {error}"))?;
-    let proc = format!("{OLD_ROOT}/proc");
-
-    // The whole host tree, read-only, without devices or set-uid programs.
-    bind(OLD_ROOT.as_ref(), NEW_ROOT.as_ref(), true, &proc)?;
-    set_attributes(
-        NEW_ROOT.as_ref(),
-        true,
-        MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
-        &proc,
-    )?;
-
-    // A private /tmp shared by the session's commands.
-    let session_tmp = old(&spec.session_tmp);
-    for tmp in ["/tmp", "/var/tmp"] {
-        let target = new(Path::new(tmp));
-        if std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
-            bind(&session_tmp, &target, false, &proc)?;
-        }
-    }
-
-    let mut read_only_later = Vec::new();
-    for op in &spec.mounts {
-        match op {
-            MountOp::Hide { target } => {
-                let target = new(target);
-                ensure_mount_point(&target, true)?;
-                mount_at(
-                    Some("tmpfs"),
-                    &target,
-                    Some("tmpfs"),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    Some("mode=0755,size=1m"),
-                    &proc,
-                )?;
-                read_only_later.push(open_path(&target)?);
-            }
-            MountOp::HideFile { target } => {
-                let target = new(target);
-                bind(EMPTY_FILE.as_ref(), &target, false, &proc)?;
-                set_attributes(&target, false, MOUNT_ATTR_RDONLY, &proc)?;
-            }
-            MountOp::Bind { path, writable } => {
-                let source = old(path);
-                let target = new(path);
-                let is_dir = std::fs::symlink_metadata(&source)
-                    .map_err(|error| format!("bind source {}: {error}", path.display()))?
-                    .is_dir();
-                ensure_mount_point(&target, is_dir)?;
-                bind(&source, &target, true, &proc)?;
-                let mut attributes = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
-                if !writable {
-                    attributes |= MOUNT_ATTR_RDONLY;
-                }
-                set_attributes(&target, true, attributes, &proc)?;
-            }
-            MountOp::ReadOnly { path } => {
-                let target = new(path);
-                bind(&target, &target, true, &proc)?;
-                set_attributes(&target, true, MOUNT_ATTR_RDONLY, &proc)?;
-            }
-        }
-    }
-
-    mount_proc(&proc)?;
-    build_dev(&proc)?;
-    for fd in read_only_later {
-        set_attributes_fd(&fd, false, MOUNT_ATTR_RDONLY)?;
-    }
-
-    // Drop the host tree and the staging tmpfs, then enter the new root.
-    umount_detach(OLD_ROOT)?;
-    cvt(unsafe { libc::chdir(c(NEW_ROOT).as_ptr()) })
-        .map_err(|error| format!("chdir {NEW_ROOT}: {error}"))?;
-    pivot_root(".", ".")?;
-    umount_detach(".")?;
-    cvt(unsafe { libc::chdir(c("/").as_ptr()) }).map_err(|error| format!("chdir /: {error}"))?;
-    Ok(())
-}
-
-fn mount_proc(proc: &str) -> Result<(), String> {
-    let target = new(Path::new("/proc"));
-    mount_at(
-        Some("proc"),
-        &target,
-        Some("proc"),
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        None,
-        proc,
-    )
-}
-
-fn build_dev(proc: &str) -> Result<(), String> {
-    let dev = new(Path::new("/dev"));
-    mount_at(
-        Some("tmpfs"),
-        &dev,
-        Some("tmpfs"),
-        libc::MS_NOSUID,
-        Some("mode=0755,size=1m"),
-        proc,
-    )?;
-    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let source = old(&Path::new("/dev").join(name));
-        if std::fs::metadata(&source).is_err() {
-            continue;
-        }
-        let target = dev.join(name);
-        std::fs::write(&target, b"").map_err(|error| format!("create /dev/{name}: {error}"))?;
-        bind(&source, &target, false, proc)?;
-    }
-    for (link, target) in [
-        ("fd", "/proc/self/fd"),
-        ("stdin", "/proc/self/fd/0"),
-        ("stdout", "/proc/self/fd/1"),
-        ("stderr", "/proc/self/fd/2"),
-        ("ptmx", "pts/ptmx"),
-    ] {
-        std::os::unix::fs::symlink(target, dev.join(link))
-            .map_err(|error| format!("create /dev/{link}: {error}"))?;
-    }
-    for dir in ["pts", "shm"] {
-        std::fs::create_dir(dev.join(dir))
-            .map_err(|error| format!("create /dev/{dir}: {error}"))?;
-    }
-    // A private pseudo-terminal instance; tools that open one still work.
-    let _ = mount_at(
-        Some("devpts"),
-        &dev.join("pts"),
-        Some("devpts"),
-        libc::MS_NOSUID | libc::MS_NOEXEC,
-        Some("newinstance,ptmxmode=0666,mode=0620"),
-        proc,
-    );
-    mount_at(
-        Some("tmpfs"),
-        &dev.join("shm"),
-        Some("tmpfs"),
-        libc::MS_NOSUID | libc::MS_NODEV,
-        Some("mode=1777"),
-        proc,
-    )?;
-    let dev_fd = open_path(&dev)?;
-    set_attributes_fd(&dev_fd, false, MOUNT_ATTR_RDONLY)
-}
-
-fn loopback_up() -> io::Result<()> {
-    let socket =
-        cvt(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
-    // SAFETY: socket() returned a new descriptor.
-    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo\0") {
-        *slot = *byte as libc::c_char;
-    }
-    cvt(unsafe {
-        libc::ioctl(
-            socket.as_raw_fd(),
-            libc::SIOCGIFFLAGS as libc::Ioctl,
-            &mut request,
-        )
-    })?;
-    unsafe { request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short };
-    cvt(unsafe {
-        libc::ioctl(
-            socket.as_raw_fd(),
-            libc::SIOCSIFFLAGS as libc::Ioctl,
-            &request,
-        )
-    })?;
-    Ok(())
-}
-
-// --- Mount helpers -------------------------------------------------------
-
-const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
-const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
-const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
-const AT_RECURSIVE: libc::c_uint = 0x8000;
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-
-#[repr(C)]
-struct MountAttr {
-    attr_set: u64,
-    attr_clr: u64,
-    propagation: u64,
-    userns_fd: u64,
-}
-
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
-fn new(path: &Path) -> PathBuf {
-    Path::new(NEW_ROOT).join(path.strip_prefix("/").unwrap_or(path))
-}
-
-fn old(path: &Path) -> PathBuf {
-    Path::new(OLD_ROOT).join(path.strip_prefix("/").unwrap_or(path))
-}
-
-/// Opens `path` as an `O_PATH` handle without following any symbolic link
-/// on the way, so a link planted in a writable folder cannot redirect a
-/// mount.
-fn open_path(path: &Path) -> Result<OwnedFd, String> {
-    let name = cstring(path.as_os_str())?;
-    let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
-        mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS,
-    };
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            libc::AT_FDCWD,
-            name.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        return Err(match error.raw_os_error() {
-            Some(libc::ELOOP) => format!("{} contains a symbolic link", display(path)),
-            Some(libc::ENOSYS) => {
-                "openat2 is not available; Linux 5.12 or newer is required".into()
-            }
-            _ => format!("cannot open {}: {error}", display(path)),
-        });
-    }
-    // SAFETY: openat2 returned a new descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-}
-
-/// Shows a sandbox path as the host path it stands for.
-fn display(path: &Path) -> String {
-    for prefix in [NEW_ROOT, OLD_ROOT] {
-        if let Ok(rest) = path.strip_prefix(prefix) {
-            return format!("/{}", rest.display());
-        }
-    }
-    path.display().to_string()
-}
-
-fn fd_path(proc: &str, fd: &OwnedFd) -> String {
-    format!("{proc}/self/fd/{}", fd.as_raw_fd())
-}
-
-fn bind(source: &Path, target: &Path, recursive: bool, proc: &str) -> Result<(), String> {
-    let source_fd = open_path(source)?;
-    let target_fd = open_path(target)?;
-    let mut flags = libc::MS_BIND;
-    if recursive {
-        flags |= libc::MS_REC;
-    }
-    mount(
-        Some(&fd_path(proc, &source_fd)),
-        &fd_path(proc, &target_fd),
-        None,
-        flags,
-        None,
-    )
-    .map_err(|error| format!("bind {} on {}: {error}", display(source), display(target)))
-}
-
-fn mount_at(
-    source: Option<&str>,
-    target: &Path,
-    kind: Option<&str>,
-    flags: libc::c_ulong,
-    data: Option<&str>,
-    proc: &str,
-) -> Result<(), String> {
-    let target_fd = open_path(target)?;
-    mount(source, &fd_path(proc, &target_fd), kind, flags, data).map_err(|error| {
-        format!(
-            "mount {} on {}: {error}",
-            kind.unwrap_or("?"),
-            display(target)
-        )
-    })
-}
-
-fn mount(
-    source: Option<&str>,
-    target: &str,
-    kind: Option<&str>,
-    flags: libc::c_ulong,
-    data: Option<&str>,
-) -> Result<(), String> {
-    let source = source.map(c);
-    let target_c = c(target);
-    let kind = kind.map(c);
-    let data = data.map(c);
-    let pointer = |value: &Option<CString>| {
-        value
-            .as_ref()
-            .map_or(std::ptr::null(), |value| value.as_ptr())
-    };
-    cvt(unsafe {
-        libc::mount(
-            pointer(&source),
-            target_c.as_ptr(),
-            pointer(&kind),
-            flags,
-            pointer(&data).cast(),
-        )
-    })
-    .map(|_| ())
-    .map_err(|error| format!("mount {target}: {error}"))
-}
-
-fn set_attributes(
-    path: &Path,
-    recursive: bool,
-    attributes: u64,
-    _proc: &str,
-) -> Result<(), String> {
-    let fd = open_path(path)?;
-    set_attributes_fd(&fd, recursive, attributes)
-        .map_err(|error| format!("{} ({})", error, display(path)))
-}
-
-fn set_attributes_fd(fd: &OwnedFd, recursive: bool, attributes: u64) -> Result<(), String> {
-    let attr = MountAttr {
-        attr_set: attributes,
-        attr_clr: 0,
-        propagation: 0,
-        userns_fd: 0,
-    };
-    let mut flags = libc::AT_EMPTY_PATH as libc::c_uint;
-    if recursive {
-        flags |= AT_RECURSIVE;
-    }
-    let empty = c("");
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_mount_setattr,
-            fd.as_raw_fd(),
-            empty.as_ptr(),
-            flags,
-            &attr as *const MountAttr,
-            std::mem::size_of::<MountAttr>(),
-        )
-    };
-    if result < 0 {
-        let error = io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(libc::ENOSYS) {
-            "mount_setattr is not available; Linux 5.12 or newer is required".into()
-        } else {
-            format!("cannot restrict a mount: {error}")
-        });
-    }
-    Ok(())
-}
-
-/// Creates a missing mount point inside a hidden folder's tmpfs or private
-/// `/tmp` without following symlinks under `/newroot`.
-fn ensure_mount_point(target: &Path, is_dir: bool) -> Result<(), String> {
-    let relative = target
-        .strip_prefix(NEW_ROOT)
-        .map_err(|_| format!("mount point {} escapes {NEW_ROOT}", display(target)))?;
-    ensure_mount_point_at(Path::new(NEW_ROOT), relative, is_dir)
-        .map_err(|error| format!("cannot create mount point {}: {error}", display(target)))
-}
-
-fn ensure_mount_point_at(root: &Path, relative: &Path, is_dir: bool) -> io::Result<()> {
-    let mut components = Vec::new();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(name) => components.push(name),
-            std::path::Component::CurDir => {}
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "mount point path must be relative with normal components",
-                ));
-            }
-        }
-    }
-    let Some((last, parents)) = components.split_last() else {
-        return Ok(());
-    };
-    let root_c = CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let fd = cvt(unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    })?;
-    // SAFETY: `open` returned a fresh descriptor owned exclusively by this frame.
-    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    for name in parents {
-        let name_c = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
-        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let next = match cvt(unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) }) {
-            Ok(fd) => fd,
-            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
-                if let Err(mkdir_error) =
-                    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), name_c.as_ptr(), 0o755) })
-                    && mkdir_error.raw_os_error() != Some(libc::EEXIST)
-                {
-                    return Err(mkdir_error);
-                }
-                cvt(unsafe { libc::openat(dir.as_raw_fd(), name_c.as_ptr(), flags) })?
-            }
-            Err(error) => return Err(error),
-        };
-        // SAFETY: `openat` returned a fresh directory descriptor.
-        dir = unsafe { OwnedFd::from_raw_fd(next) };
-    }
-
-    let last_c = CString::new(last.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "component contains NUL"))?;
-    let check_existing = |dir_fd: RawFd| -> io::Result<()> {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        cvt(unsafe {
-            libc::fstatat(
-                dir_fd,
-                last_c.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        })?;
-        let file_type = stat.st_mode & libc::S_IFMT;
-        if is_dir {
-            if file_type == libc::S_IFDIR {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "existing mount point is not a directory",
-                ))
-            }
-        } else if !matches!(file_type, libc::S_IFDIR | libc::S_IFLNK) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "existing mount point is not a non-directory target",
-            ))
-        }
-    };
-    match check_existing(dir.as_raw_fd()) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
-        Err(error) => return Err(error),
-    }
-
-    if is_dir {
-        match cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), last_c.as_ptr(), 0o755) }) {
-            Ok(_) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                check_existing(dir.as_raw_fd())
-            }
-            Err(error) => Err(error),
-        }
-    } else {
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        match cvt(unsafe { libc::openat(dir.as_raw_fd(), last_c.as_ptr(), flags, 0o600) }) {
-            Ok(fd) => {
-                // SAFETY: `openat` created a fresh descriptor owned here.
-                let _file = unsafe { OwnedFd::from_raw_fd(fd) };
-                Ok(())
-            }
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                check_existing(dir.as_raw_fd())
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-fn pivot_root(new_root: &str, put_old: &str) -> Result<(), String> {
-    let (new_root_c, put_old_c) = (c(new_root), c(put_old));
-    cvt(unsafe {
-        libc::syscall(
-            libc::SYS_pivot_root,
-            new_root_c.as_ptr(),
-            put_old_c.as_ptr(),
-        )
-    } as i32)
-    .map(|_| ())
-    .map_err(|error| format!("pivot_root {new_root}: {error}"))
-}
-
-fn umount_detach(target: &str) -> Result<(), String> {
-    cvt(unsafe { libc::umount2(c(target).as_ptr(), libc::MNT_DETACH) })
-        .map(|_| ())
-        .map_err(|error| format!("umount {target}: {error}"))
-}
-
-// --- Small helpers -------------------------------------------------------
-
-fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|error| format!("cannot write {path}: {error}"))
-}
-
 fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [0; 2];
     cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })
@@ -1309,10 +616,6 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
 
 fn cstring(value: &OsStr) -> Result<CString, String> {
     CString::new(value.as_bytes()).map_err(|_| "value contains NUL".into())
-}
-
-fn c(value: &str) -> CString {
-    CString::new(value).expect("constant contains no NUL")
 }
 
 fn cvt<T: Default + PartialOrd>(value: T) -> io::Result<T> {
@@ -1420,58 +723,5 @@ mod tests {
         assert_eq!(field("CapAmb:"), "0000000000000000");
         // The bounding set is best-effort: a container's seccomp policy can deny
         // PR_CAPBSET_DROP even when the current capability sets are cleared.
-    }
-
-    #[test]
-    fn ensure_mount_point_refuses_symlinks_without_touching_target() {
-        let base = std::env::temp_dir().join(format!(
-            "vanora-runner-mp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let root = base.join("newroot");
-        let outside = base.join("outside");
-        std::fs::create_dir_all(root.join("tmp")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("tmp/shared")).unwrap();
-
-        assert!(ensure_mount_point_at(&root, Path::new("tmp/shared/ro"), true).is_err());
-        assert!(!outside.join("ro").exists());
-        assert!(ensure_mount_point_at(&root, Path::new("tmp/shared/file"), false).is_err());
-        assert!(!outside.join("file").exists());
-
-        // Symlink as the final mountpoint component must also be rejected.
-        std::os::unix::fs::symlink(&outside, root.join("tmp/leaf_link")).unwrap();
-        assert!(ensure_mount_point_at(&root, Path::new("tmp/leaf_link"), true).is_err());
-        assert!(ensure_mount_point_at(&root, Path::new("tmp/leaf_link"), false).is_err());
-
-        // Real nested directories and files succeed and are idempotent.
-        ensure_mount_point_at(&root, Path::new("tmp/real/sub"), true).unwrap();
-        ensure_mount_point_at(&root, Path::new("tmp/real/sub"), true).unwrap();
-        assert!(root.join("tmp/real/sub").is_dir());
-        ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
-        ensure_mount_point_at(&root, Path::new("tmp/real/file"), false).unwrap();
-        assert!(root.join("tmp/real/file").is_file());
-
-        // Traverse-only (0711) ancestor directories succeed via O_PATH, and existing
-        // non-regular mount targets (such as FIFOs) are accepted for non-dir binds.
-        use std::os::unix::fs::PermissionsExt;
-        let exec_only = root.join("tmp/exec_only");
-        std::fs::create_dir_all(exec_only.join("inner")).unwrap();
-        let fifo = exec_only.join("inner/pipe");
-        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
-        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let dir_res = ensure_mount_point_at(&root, Path::new("tmp/exec_only/inner/sub"), true);
-        let fifo_res = ensure_mount_point_at(&root, Path::new("tmp/exec_only/inner/pipe"), false);
-        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o755)).unwrap();
-        dir_res.unwrap();
-        fifo_res.unwrap();
-        assert!(exec_only.join("inner/sub").is_dir());
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

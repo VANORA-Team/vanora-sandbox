@@ -1,6 +1,5 @@
-//! Builds one command's sandbox and runs the command in it. Started by the
-//! bridge (or any `LinuxSandbox` host) with a control socket on descriptor 3;
-//! see `linux_agent_sandbox::runner`.
+//! Trusted PID 1 started inside Bubblewrap with a control socket on fd 3.
+//! See `linux_agent_sandbox::runner`.
 
 #[cfg(target_os = "linux")]
 fn main() {

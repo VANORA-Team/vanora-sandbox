@@ -7,8 +7,8 @@
 
 use agent_sandbox_core::{
     CreateSessionRequest, HostError, HostErrorStage, HostTransport, NetworkMode, NetworkPolicy,
-    Policy, PolicySource, ProcessLimits, RunOptions, SandboxBackend, SandboxEvent,
-    SessionConstraints, SpawnRequest,
+    NetworkTarget, Policy, PolicySource, ProcessLimits, ResourcePolicy, RunOptions, SandboxBackend,
+    SandboxEvent, SessionConstraints, SpawnRequest,
 };
 use linux_agent_sandbox::policy::{HostContext, LinuxPolicyConfig, ResolvedPolicy};
 use linux_agent_sandbox::{
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -32,7 +32,6 @@ fn probing_uses_the_startup_checks_without_opening_state() {
         runner: "relative-runner".into(),
         state_dir: root.join("state"),
         policy_file: root.join("policy.json"),
-        vanora_settings: None,
     };
     let error = LinuxHostTransport::probe(&config).unwrap_err();
     assert_eq!(error.stage, HostErrorStage::Configuration);
@@ -56,12 +55,8 @@ fn probing_uses_the_startup_checks_without_opening_state() {
 
 #[test]
 fn workspace_probe_checks_runner_placement_without_creating_a_session() {
-    let mut fixture = Fixture::without_namespace_probe();
-    let install = fixture.root.join("install");
-    fs::create_dir(&install).unwrap();
-    let runner = install.join("runner");
-    symlink(&fixture.config.runner, &runner).unwrap();
-    fixture.config.runner = runner;
+    let fixture = Fixture::without_namespace_probe();
+    let install = fixture.config.runner.parent().unwrap();
     fixture.policy(
         &serde_json::json!({ "readRoots": [&install], "writeRoots": [&install] }).to_string(),
     );
@@ -101,25 +96,14 @@ fn report_unavailable(reason: &str) {
 fn sandbox_workloads_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        // A host can allow unshare while denying the runner's identity mapping.
-        // Check the real runner once so all workload fixtures use the same gate.
+        // Check the real launcher once so all fixtures use the same gate.
         let probe = Fixture::without_namespace_probe().bridge_probe(None);
         if probe["ok"] == true {
             return true;
         }
         let reason = probe["reason"].as_str().unwrap();
-        let mapping_denied = probe["stage"] == "sandbox"
-            && reason
-                .strip_prefix("sandbox namespace failed: cannot write /proc/self/")
-                .and_then(|error| error.split_once(": "))
-                .is_some_and(|(file, error)| {
-                    matches!(file, "setgroups" | "uid_map" | "gid_map")
-                        && [libc::EACCES, libc::EPERM]
-                            .iter()
-                            .any(|errno| error.ends_with(&format!("(os error {errno})")))
-                });
         assert!(
-            probe["stage"] == "namespaces" || mapping_denied,
+            probe["stage"] == "namespaces",
             "unexpected sandbox preflight failure: {probe}"
         );
         report_unavailable(reason);
@@ -152,7 +136,6 @@ impl Fixture {
             runner: PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-runner")),
             state_dir: root.join("state/vanora/sandbox"),
             policy_file: root.join("config/vanora/sandbox/linux-policy.json"),
-            vanora_settings: None,
         };
         fs::create_dir_all(config.policy_file.parent().unwrap()).unwrap();
         Self {
@@ -173,8 +156,7 @@ impl Fixture {
             .env("HOME", &self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
-            .env("VANORA_SANDBOX_RUNNER", &self.config.runner)
-            .env("VANORA_AGENT_DIR", self.root.join("agent"));
+            .env("PATH", &self.workspace);
         if let Some(workspace) = workspace {
             command.arg("--workspace").arg(workspace);
         }
@@ -272,6 +254,8 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
+    // Mandatory protections survive a host policy with no user deny rules.
+    fixture.policy(r#"{"denyWrite":[]}"#);
     let mut engine = fixture.engine();
     let session = session(&mut engine, &fixture, NetworkMode::Offline);
     let out = run(
@@ -610,14 +594,23 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
     fixture.policy(
         r#"{"network":"proxy-only","proxyDomains":{"127.0.0.2":"allow"},"allowLocalBinding":true}"#,
     );
-    let mut engine = fixture.engine();
-    let session = session(&mut engine, &fixture, NetworkMode::ProxyOnly);
-    assert_eq!(
-        engine.session_network(session).unwrap(),
-        NetworkMode::ProxyOnly
-    );
     let listener = proxy_upstream();
     let upstream = listener.local_addr().unwrap();
+    let resources = ResourcePolicy {
+        domains: vec![NetworkTarget {
+            host: upstream.ip().to_string(),
+            port: upstream.port(),
+        }],
+        ..Default::default()
+    };
+    let mut host = LinuxHostTransport::open_with(fixture.config.clone(), &fixture.workspace)
+        .unwrap()
+        .with_resources(&resources)
+        .unwrap();
+    let profile = host.resolve_profile("workspace").unwrap();
+    let mut options = RunOptions::new(&fixture.workspace);
+    options.network = Some(NetworkMode::ProxyOnly);
+    let session = host.create_session(&profile, &options).unwrap();
     let server = std::thread::spawn(move || {
         let mut stream = accept_upstream(&listener);
         let mut request = String::new();
@@ -629,11 +622,7 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
             )
             .unwrap();
     });
-    let bash = engine
-        .session_policy(session)
-        .unwrap()
-        .resolve_tool("bash")
-        .unwrap();
+    let bash = host.resolve_tool("workspace", "bash").unwrap();
     let script = format!(
         r#"
         set -eu
@@ -649,6 +638,11 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
         if (exec 8<>/dev/tcp/127.0.0.2/{upstream_port}) 2>/dev/null; then exit 10; fi
         exec 8<>/dev/tcp/127.0.0.1/$port
         printf 'GET http://denied.invalid/ HTTP/1.1\r\nHost: denied.invalid\r\n\r\n' >&8
+        IFS= read -r -t 5 status <&8
+        [[ "$status" = 'HTTP/1.1 403 '* ]]
+        exec 8>&-
+        exec 8<>/dev/tcp/127.0.0.1/$port
+        printf 'CONNECT 127.0.0.2:1 HTTP/1.1\r\nHost: 127.0.0.2:1\r\n\r\n' >&8
         IFS= read -r -t 5 status <&8
         [[ "$status" = 'HTTP/1.1 403 '* ]]
         exec 8>&-
@@ -669,23 +663,22 @@ fn proxy_only_uses_private_loopback_and_managed_egress() {
     .into_iter()
     .map(|(name, value)| (name.into(), value.into()))
     .collect();
-    engine
-        .spawn(
-            session,
-            &bash,
-            &["bash".into(), "-c".into(), script],
-            &fixture.workspace,
-            &environment,
-            false,
-            Some(Duration::from_secs(10)),
-        )
-        .unwrap();
-    let out = collect(|| engine.poll_event(session).unwrap());
+    host.spawn(
+        session,
+        &bash,
+        &["bash".into(), "-c".into(), script],
+        &fixture.workspace,
+        &environment,
+        false,
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
+    let out = collect(|| host.read_event(session).unwrap());
     assert_eq!(out.code, Some(0), "{out:?}");
     assert!(out.stdout.starts_with("HTTP/1.1 200 OK\r\n"), "{out:?}");
     assert!(out.stdout.ends_with("via-proxy\n"), "{out:?}");
     server.join().unwrap();
-    engine.release_session(session).unwrap();
+    host.release_session(session).unwrap();
 }
 
 #[test]
@@ -761,6 +754,128 @@ fn proxy_tunnel_is_closed(release: bool) {
     }
 }
 
+// Unlike the ordinary workspace fixtures, this exercises a grant across
+// two independent transports and verifies its effects from a real shell.
+#[test]
+fn scoped_roots_expose_only_the_approved_data_for_one_instance() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let sdk = fixture.root.join("sdk");
+    let build = fixture.root.join("build");
+    fs::create_dir(&sdk).unwrap();
+    fs::create_dir(&build).unwrap();
+    fs::write(sdk.join("input"), "hello").unwrap();
+    fs::write(sdk.join("secret"), "hidden").unwrap();
+    fs::write(build.join("locked"), "protected").unwrap();
+    let resources = ResourcePolicy {
+        read_roots: vec![sdk.clone()],
+        write_roots: vec![build.clone()],
+        deny_read: vec![sdk.join("secret")],
+        deny_write: vec![build.join("locked")],
+        ..Default::default()
+    };
+    let open =
+        || LinuxHostTransport::open_with(fixture.config.clone(), &fixture.workspace).unwrap();
+    let run = |mut host: LinuxHostTransport, script: &str| {
+        let profile = host.resolve_profile("workspace").unwrap();
+        let options = RunOptions::new(&fixture.workspace);
+        let session = host.create_session(&profile, &options).unwrap();
+        let bash = host.resolve_tool("workspace", "bash").unwrap();
+        host.spawn(
+            session,
+            &bash,
+            &["bash".into(), "-c".into(), script.into()],
+            &fixture.workspace,
+            &BTreeMap::from([
+                ("SDK".into(), sdk.to_string_lossy().into_owned()),
+                ("BUILD".into(), build.to_string_lossy().into_owned()),
+            ]),
+            false,
+            None,
+        )
+        .unwrap();
+        let out = collect(|| host.read_event(session).unwrap());
+        assert_eq!(out.code, Some(0), "{out:?}");
+        host.release_session(session).unwrap();
+    };
+    run(
+        open().with_resources(&resources).unwrap(),
+        r#"
+        set -eu
+        cat "$SDK/input" > "$BUILD/output"
+        if touch "$SDK/bad" || cat "$SDK/secret" || echo changed > "$BUILD/locked" ||
+            mkdir "$BUILD/.git" || rm -f "$BUILD/.env"; then exit 1; fi
+        test -f "$BUILD/output"
+    "#,
+    );
+    assert_eq!(fs::read_to_string(build.join("output")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(build.join("locked")).unwrap(),
+        "protected"
+    );
+    assert!(!build.join(".git").exists() && !build.join(".env").exists());
+    run(
+        open(),
+        r#"test ! -e "$SDK/input" && test ! -e "$BUILD/output""#,
+    );
+    let validate = |resources: &ResourcePolicy, read_only| {
+        LinuxHostTransport::validate_resources(
+            &fixture.config,
+            &fixture.workspace,
+            read_only,
+            resources,
+        )
+        .unwrap_err()
+        .stage
+    };
+    assert_eq!(validate(&resources, true), HostErrorStage::PolicyDenied);
+    let mut overlap = resources.clone();
+    overlap.tool_roots.push(build.clone());
+    assert_eq!(validate(&overlap, false), HostErrorStage::PolicyDenied);
+    let mut denied = resources;
+    denied.domains.push(NetworkTarget {
+        host: "denied.invalid".into(),
+        port: 443,
+    });
+    assert_eq!(validate(&denied, false), HostErrorStage::PolicyDenied);
+    fixture
+        .policy(r#"{"network":"proxy-only","proxyDomains":{"*":"allow","denied.invalid":"deny"}}"#);
+    assert_eq!(validate(&denied, false), HostErrorStage::PolicyDenied);
+}
+
+// Proxy mode uses a private network namespace. Only a direct-network
+// policy can connect to a host listener without the proxy handshake.
+#[test]
+fn explicit_host_network_keeps_filesystem_isolation() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.policy(r#"{"network":"unrestricted"}"#);
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Unrestricted);
+    let listener = proxy_upstream();
+    let upstream = listener.local_addr().unwrap();
+    let out = run(
+        &mut engine,
+        session,
+        &format!(
+            "echo direct >/dev/tcp/{}/{} && ! touch .git/rejected",
+            upstream.ip(),
+            upstream.port()
+        ),
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let mut message = String::new();
+    accept_upstream(&listener)
+        .read_to_string(&mut message)
+        .unwrap();
+    assert_eq!(message, "direct\n");
+    assert!(!fixture.workspace.join(".git/rejected").exists());
+}
+
 #[test]
 fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
     if let Err(reason) = namespaces_available() {
@@ -776,10 +891,11 @@ fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
     let error = host.create_session(&profile, &options).unwrap_err();
     assert_eq!(error.stage, HostErrorStage::PolicyDenied);
 
-    // Other requests still use the legacy policy cap.
     options.network = Some(NetworkMode::Unrestricted);
-    let offline = host.create_session(&profile, &options).unwrap();
-    host.release_session(offline).unwrap();
+    assert_eq!(
+        host.create_session(&profile, &options).unwrap_err().stage,
+        HostErrorStage::PolicyDenied
+    );
 
     fixture.policy(r#"{"network":"proxy-only"}"#);
     let profile = host.resolve_profile("workspace").unwrap();
@@ -789,10 +905,12 @@ fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
 }
 
 #[test]
-fn proxy_startup_errors_are_reported_without_namespace_support() {
+fn proxy_startup_errors_are_reported_by_the_confined_launcher() {
     use linux_agent_sandbox::spec::{MAX_SPEC_BYTES, RUNNER_PROTOCOL_VERSION};
 
-    let mut fixture = Fixture::without_namespace_probe();
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
     fixture.config.runner = fixture.root.join("pretend-runner");
     let prologue = format!(
         "#!/bin/sh\nset -e\nPATH=/usr/bin:/bin dd bs={MAX_SPEC_BYTES} count=1 of=/dev/null <&3 2>/dev/null\n"
@@ -1056,6 +1174,40 @@ fn a_symlinked_protected_path_refuses_the_command() {
         )
         .unwrap_err();
     assert!(error.message.contains("symbolic link"), "{error:?}");
+}
+
+// A reused session must not follow a replacement directory, even when
+// its absolute name and all of its parents still look valid.
+#[test]
+fn replacing_a_root_invalidates_an_open_session() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let root = fixture.root.join("output");
+    fs::create_dir(&root).unwrap();
+    fixture.policy(&serde_json::json!({"writeRoots": [&root]}).to_string());
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    fs::rename(&root, fixture.root.join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let write = format!("touch '{}/unexpected'", root.display());
+    let result = engine.spawn(
+        session,
+        Path::new("/bin/sh"),
+        &["sh".into(), "-c".into(), write],
+        &fixture.workspace,
+        &BTreeMap::new(),
+        false,
+        None,
+    );
+    if result.is_ok() {
+        collect(|| engine.poll_event(session).unwrap());
+    }
+    assert!(
+        result.is_err() && !root.join("unexpected").exists(),
+        "{result:?}"
+    );
+    engine.release_session(session).unwrap();
 }
 
 #[test]

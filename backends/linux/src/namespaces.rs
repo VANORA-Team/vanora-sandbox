@@ -1,126 +1,328 @@
-//! Linux namespace readiness and diagnostics shared by the host and runner.
+//! The host fixes the executable, namespaces and filesystem before entering
+//! the trusted PID 1 launcher. No command text is interpreted by Bubblewrap.
 
+use crate::seccomp::{FilterMode, probe_filter};
+use crate::spec::{MountOp, RUNNER_CONTROL_FD, RunnerNetwork, RunnerSpec};
+use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
-const PROBE_NAMESPACES: &str = "user, mount, PID, network";
-const PROBE_FLAGS: libc::c_int =
-    libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
+const LAUNCHER: &str = "/linux-sandbox-runner";
+const BWRAP: &str = "/usr/bin/bwrap";
 
-/// Whether this process may create the namespaces a sandbox needs. Probed once
-/// in a forked child so the caller's namespaces are untouched.
+/// A successful probe includes execution of the system shell under the
+/// architecture-specific BPF program. In particular it exercises AppArmor's
+/// rules for the real bwrap executable, independent of the embedding process.
 pub fn namespaces_available() -> Result<(), String> {
     static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
-    PROBE
-        .get_or_init(|| {
-            probe_namespaces(|| {
-                if unsafe { libc::unshare(PROBE_FLAGS) } == 0 {
-                    Ok(())
-                } else {
-                    Err(unsafe { *libc::__errno_location() })
-                }
-            })
-        })
-        .clone()
+    PROBE.get_or_init(|| probe(RunnerNetwork::Offline)).clone()
 }
 
-/// Runs a check that uses only async-signal-safe operations following `fork`.
-fn probe_namespaces(check: impl FnOnce() -> Result<(), libc::c_int>) -> Result<(), String> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-        return Err(format!(
-            "cannot open the namespace probe pipe: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: pipe2 returned two new descriptors, each owned by one File.
-    let (mut reader, writer) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(format!(
-            "cannot fork the namespace probe: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    if pid == 0 {
-        // Write the entire errno in one atomic pipe write. Leave both descriptors
-        // to _exit so the child runs no Rust destructors after the fork.
-        if let Err(errno) = check() {
-            let bytes = errno.to_ne_bytes();
-            loop {
-                let written =
-                    unsafe { libc::write(writer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
-                if written == bytes.len() as isize {
-                    unsafe { libc::_exit(1) };
-                }
-                if written >= 0 || unsafe { *libc::__errno_location() } != libc::EINTR {
-                    unsafe { libc::_exit(2) };
-                }
-            }
-        }
-        unsafe { libc::_exit(0) };
-    }
-
-    drop(writer);
-    let mut status = 0;
-    while unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("cannot reap the namespace probe: {error}"));
-        }
-    }
-    match status {
-        status if libc::WIFSIGNALED(status) => Err(format!(
-            "namespace probe was terminated by signal {}",
-            libc::WTERMSIG(status)
-        )),
-        status if libc::WIFEXITED(status) => match libc::WEXITSTATUS(status) {
-            0 => Ok(()),
-            1 => {
-                let mut bytes = [0; size_of::<libc::c_int>()];
-                reader
-                    .read_exact(&mut bytes)
-                    .map_err(|error| format!("cannot read the namespace probe error: {error}"))?;
-                Err(unshare_error(
-                    "sandbox host process",
-                    PROBE_NAMESPACES,
-                    io::Error::from_raw_os_error(libc::c_int::from_ne_bytes(bytes)),
-                ))
-            }
-            code => Err(format!(
-                "namespace probe exited with status {code} without reporting an error"
-            )),
-        },
-        _ => Err(format!(
-            "namespace probe returned unexpected wait status {status}"
-        )),
+pub(crate) fn probe_network(network: RunnerNetwork) -> Result<(), String> {
+    static PROXY: OnceLock<Result<(), String>> = OnceLock::new();
+    static DIRECT: OnceLock<Result<(), String>> = OnceLock::new();
+    match network {
+        RunnerNetwork::Offline => namespaces_available(),
+        RunnerNetwork::ProxyOnly => PROXY.get_or_init(|| probe(network)).clone(),
+        RunnerNetwork::Unrestricted => DIRECT.get_or_init(|| probe(network)).clone(),
     }
 }
 
-pub(crate) fn unshare_error(context: &str, namespaces: &str, error: io::Error) -> String {
-    let process = std::env::current_exe()
-        .map(|path| format!("{context} ({})", path.display()))
-        .unwrap_or_else(|_| context.to_owned());
-    let (name, hint) = match error.raw_os_error() {
-        Some(libc::EPERM) => (
-            "EPERM",
-            "Check kernel namespace settings and the AppArmor or container seccomp policy for this process",
-        ),
-        Some(libc::EACCES) => (
-            "EACCES",
-            "Check the AppArmor or other access-control policy for this process",
-        ),
-        Some(libc::ENOSPC) => (
-            "ENOSPC",
-            "Check namespace quotas under /proc/sys/user and namespace nesting limits",
-        ),
-        Some(libc::EINVAL) => (
-            "EINVAL",
-            "Check whether the running kernel supports the requested namespaces",
-        ),
-        _ => return format!("{process}: unshare({namespaces}) failed: {error}"),
+fn probe(network: RunnerNetwork) -> Result<(), String> {
+    let mut sandbox = Bubblewrap::runtime(network)?;
+    sandbox.command.args(["--tmpfs", "/tmp"]);
+    let filter = match network {
+        RunnerNetwork::Offline => FilterMode::Offline,
+        RunnerNetwork::ProxyOnly => FilterMode::ProxyRouted,
+        RunnerNetwork::Unrestricted => FilterMode::Unrestricted,
     };
-    format!("{process}: unshare({namespaces}) failed with {name}: {error}. {hint}")
+    sandbox.data("--seccomp", &probe_filter(filter))?;
+    let output = sandbox.finish()
+        .args(["/bin/sh", "-c", "test \"$$\" = 1 && test -r /proc/self/status && test -c /dev/tty && test ! -w / && : >/tmp/ok"])
+        .output()
+        .map_err(|error| format!("cannot execute system Bubblewrap ({BWRAP}): {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "Bubblewrap sandbox probe ({BWRAP}, {network:?}) failed ({}): {}. Check Bubblewrap support for --ro-bind-fd and --as-pid-1, unprivileged user namespaces, AppArmor and container seccomp policy",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// Retain directory handles across commands so replacing a grant, even
+/// with another directory of the same name, cannot transfer its authority.
+pub(crate) struct RootPins(BTreeMap<PathBuf, File>);
+
+impl RootPins {
+    pub(crate) fn capture(plan: &[MountOp]) -> Result<Self, String> {
+        let mut pins = BTreeMap::new();
+        for op in plan {
+            if let MountOp::Bind { path, .. } = op {
+                let file = open_path(path).map_err(|error| {
+                    format!("cannot pin sandbox root {}: {error}", path.display())
+                })?;
+                pins.insert(path.clone(), file);
+            }
+        }
+        Ok(Self(pins))
+    }
+
+    pub(crate) fn verify(&self, plan: &[MountOp]) -> Result<(), String> {
+        for op in plan {
+            if let MountOp::Bind { path, .. } = op {
+                self.get(path)?;
+            }
+        }
+        for (path, file) in &self.0 {
+            let original = file.metadata().map_err(|error| error.to_string())?;
+            let current = open_path(path).and_then(|f| f.metadata());
+            if !current.is_ok_and(|st| (st.dev(), st.ino()) == (original.dev(), original.ino())) {
+                return Err(format!(
+                    "sandbox root {} changed since approval",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, path: &Path) -> Result<&File, String> {
+        self.0
+            .get(path)
+            .ok_or_else(|| format!("sandbox root {} was not approved", path.display()))
+    }
+}
+
+/// Constructs a command whose file descriptors stay owned until spawn. All
+/// mount sources have already been opened by the time bwrap is executed.
+pub(crate) fn launcher(
+    runner: &Path,
+    spec: &RunnerSpec,
+    roots: &RootPins,
+) -> Result<Command, String> {
+    roots.verify(&spec.mounts)?;
+    let mut sandbox = Bubblewrap::runtime(spec.network)?;
+    for target in ["/tmp", "/var/tmp"] {
+        sandbox.bind(&spec.session_tmp, Path::new(target), true)?;
+    }
+    let mut readonly = Vec::new();
+    for mount in &spec.mounts {
+        match mount {
+            MountOp::Hide { target } => {
+                // Child mounts may need new parents in an otherwise empty
+                // tree. Seal the tmpfs only once all of them are in place.
+                sandbox.command.arg("--tmpfs").arg(target);
+                readonly.push(target);
+            }
+            MountOp::HideFile { target } => {
+                sandbox.command.args(["--perms", "0000"]);
+                sandbox.data("--ro-bind-data", &[])?;
+                sandbox.command.arg(target);
+            }
+            MountOp::Bind { path, writable } => {
+                let handle = roots
+                    .get(path)?
+                    .try_clone()
+                    .map_err(|error| error.to_string())?;
+                sandbox.bind_file(handle, path, *writable)?;
+            }
+            MountOp::ReadOnly { path } => sandbox.bind(path, path, false)?,
+        }
+    }
+    for target in readonly.into_iter().rev() {
+        // An explicit grant can replace the hidden directory itself.
+        if !spec
+            .mounts
+            .iter()
+            .any(|op| matches!(op, MountOp::Bind { path, .. } if path == target))
+        {
+            sandbox.command.arg("--remount-ro").arg(target);
+        }
+    }
+    sandbox.bind(runner, Path::new(LAUNCHER), false)?;
+    let mut command = sandbox.finish();
+    command.arg(LAUNCHER);
+    Ok(command)
+}
+
+struct Bubblewrap {
+    command: Command,
+    descriptors: Vec<File>,
+}
+
+impl Bubblewrap {
+    fn runtime(network: RunnerNetwork) -> Result<Self, String> {
+        let executable = std::fs::canonicalize(BWRAP).map_err(|error| {
+            format!("system Bubblewrap is unavailable at {BWRAP}: {error}. Install the distribution's bubblewrap package")
+        })?;
+        for path in executable.ancestors() {
+            let meta = std::fs::metadata(path)
+                .map_err(|error| format!("cannot verify {}: {error}", path.display()))?;
+            if meta.uid() != 0
+                || meta.mode() & 0o022 != 0
+                || (path == executable && (!meta.is_file() || meta.mode() & 0o6000 != 0))
+            {
+                return Err(format!(
+                    "untrusted system Bubblewrap path {}",
+                    path.display()
+                ));
+            }
+        }
+        let mut command = Command::new(executable);
+        command.env_clear().current_dir("/").args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--as-pid-1",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup",
+            "--cap-drop",
+            "ALL",
+            "--die-with-parent",
+            "--chdir",
+            "/",
+        ]);
+        if network != RunnerNetwork::Unrestricted {
+            command.arg("--unshare-net");
+        }
+        let mut sandbox = Self {
+            command,
+            descriptors: Vec::new(),
+        };
+        // Start from an empty root. Preserve merged-/usr layouts without
+        // exposing the rest of the host through a recursive bind of /.
+        for dir in [
+            "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+        ] {
+            let path = Path::new(dir);
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = std::fs::read_link(path)
+                        .map_err(|error| format!("cannot resolve {dir}: {error}"))?;
+                    sandbox.command.arg("--symlink").arg(target).arg(path);
+                }
+                Ok(_) => sandbox.bind(path, path, false)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("cannot inspect {dir}: {error}")),
+            }
+        }
+        sandbox.command.args(["--dev", "/dev", "--proc", "/proc"]);
+        Ok(sandbox)
+    }
+
+    fn bind(&mut self, source: &Path, target: &Path, writable: bool) -> Result<(), String> {
+        let file = open_path(source)
+            .map_err(|error| format!("cannot pin bind source {}: {error}", source.display()))?;
+        self.bind_file(file, target, writable)
+    }
+
+    fn bind_file(&mut self, file: File, target: &Path, writable: bool) -> Result<(), String> {
+        self.descriptor(
+            if writable {
+                "--bind-fd"
+            } else {
+                "--ro-bind-fd"
+            },
+            file,
+        )?;
+        self.command.arg(target);
+        Ok(())
+    }
+
+    fn data(&mut self, option: &str, data: &[u8]) -> Result<(), String> {
+        // Anonymous data keeps the readiness probe independent of writable
+        // host directories and avoids blocking on the capacity of a pipe.
+        let fd = unsafe { libc::memfd_create(c"bwrap-data".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!(
+                "cannot create {option} data: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: memfd_create returned a new descriptor that we own.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(data)
+            .and_then(|_| file.rewind())
+            .map_err(|error| format!("cannot prepare {option} data: {error}"))?;
+        self.descriptor(option, file)
+    }
+
+    fn descriptor(&mut self, option: &str, mut file: File) -> Result<(), String> {
+        // Another thread can free fd 3 while the launch plan is built.
+        // Keep bind and data fds clear of the launcher's dup2 destination.
+        if file.as_raw_fd() <= RUNNER_CONTROL_FD {
+            let copy = unsafe {
+                libc::fcntl(
+                    file.as_raw_fd(),
+                    libc::F_DUPFD_CLOEXEC,
+                    RUNNER_CONTROL_FD + 1,
+                )
+            };
+            if copy < 0 {
+                return Err(format!(
+                    "cannot reserve {option} descriptor: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: fcntl returned a fresh close-on-exec descriptor.
+            file = unsafe { File::from_raw_fd(copy) };
+        }
+        self.command.arg(option).arg(file.as_raw_fd().to_string());
+        self.descriptors.push(file);
+        Ok(())
+    }
+
+    fn finish(self) -> Command {
+        let Self {
+            mut command,
+            descriptors,
+        } = self;
+        command.args(["--remount-ro", "/", "--"]);
+        // SAFETY: Only async-signal-safe syscalls run after fork. Keep CLOEXEC
+        // in the parent so concurrent workloads never share these descriptors.
+        unsafe {
+            command.pre_exec(move || {
+                for file in &descriptors {
+                    if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        command
+    }
+}
+
+/// The final component must also be a real file or directory. O_NOFOLLOW
+/// with O_PATH would instead return a handle to the symbolic link itself.
+pub(crate) fn open_path(path: &Path) -> io::Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 returned a new descriptor that we own.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
 }

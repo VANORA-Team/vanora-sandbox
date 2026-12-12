@@ -7,7 +7,9 @@
 //! which every session hides. A caller can only narrow the resolved policy
 //! (see [`ResolvedPolicy::narrow`]), never widen it.
 
-use agent_sandbox_core::{NetworkMode, NetworkPolicy, Policy, ProcessLimits, SessionConstraints};
+use agent_sandbox_core::{
+    NetworkMode, NetworkPolicy, NetworkTarget, Policy, ProcessLimits, SessionConstraints,
+};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -316,6 +318,18 @@ impl BindBoundaries {
         if root == Path::new("/") {
             return Err(format!("the {kind} must not be the root folder"));
         }
+        if ["/tmp", "/var/tmp", "/var", "/run"]
+            .iter()
+            .any(|dir| root == Path::new(dir))
+            || ["/dev", "/proc", "/sys", "/linux-sandbox-runner"]
+                .iter()
+                .any(|dir| root.starts_with(dir))
+        {
+            return Err(format!(
+                "the {kind} {} overlaps a reserved sandbox path",
+                root.display()
+            ));
+        }
         for (path, boundary) in &self.0 {
             let contains = is_same_or_child(path, root);
             // Narrow roots inside the home are allowed, but nothing can
@@ -398,6 +412,8 @@ pub struct ResolvedPolicy {
     pub network_ceiling: NetworkMode,
     #[serde(deserialize_with = "deserialize_proxy_domains")]
     pub proxy_domains: BTreeMap<String, String>,
+    #[serde(default)]
+    pub proxy_targets: Vec<NetworkTarget>,
     pub hash: String,
 }
 
@@ -529,9 +545,10 @@ impl ResolvedPolicy {
         let proxy_domains = config.proxy_domains.clone();
         if network_ceiling == NetworkMode::ProxyOnly {
             #[cfg(target_os = "linux")]
-            crate::managed_proxy::ProxyPolicy {
+            agent_sandbox_core::managed_proxy::ProxyPolicy {
                 domains: proxy_domains.clone(),
                 allow_local_binding: config.allow_local_binding,
+                ..Default::default()
             }
             .validate()?;
             #[cfg(not(target_os = "linux"))]
@@ -562,7 +579,90 @@ impl ResolvedPolicy {
             },
             environment_allow,
         };
-        Self::seal(policy, hidden_roots, tools, network_ceiling, proxy_domains)
+        Self::seal(
+            policy,
+            hidden_roots,
+            tools,
+            network_ceiling,
+            proxy_domains,
+            Vec::new(),
+        )
+    }
+
+    /// The trusted host supplies only the grants for this instance. Combine
+    /// them before resolving denials, and bind the exact proxy targets to the
+    /// same policy hash used for session creation and reuse.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_host(
+        mut config: LinuxPolicyConfig,
+        workspace: &Path,
+        host: &HostContext,
+        read_only: bool,
+        resources: &agent_sandbox_core::ResourcePolicy,
+    ) -> Result<Self, String> {
+        if read_only && !resources.write_roots.is_empty() {
+            return Err("a read-only sandbox cannot grant additional write roots".into());
+        }
+        fn exact(path: &Path) -> Result<String, String> {
+            if !path.is_absolute() || is_glob(path) || normalize(path)? != path {
+                return Err(format!(
+                    "expected an absolute, exact path: {}",
+                    path.display()
+                ));
+            }
+            path.to_str()
+                .map(String::from)
+                .ok_or_else(|| "sandbox grants require UTF-8 paths".into())
+        }
+        fn directory(root: &Path) -> Result<String, String> {
+            if !root.is_dir() || !std::fs::canonicalize(root).is_ok_and(|path| path == root) {
+                return Err(format!(
+                    "grant must identify an existing canonical directory: {}",
+                    root.display()
+                ));
+            }
+            exact(root)
+        }
+        for root in resources.tool_roots.iter().chain(&resources.read_roots) {
+            config.read_roots.push(directory(root)?);
+        }
+        for root in &resources.write_roots {
+            config.write_roots.push(directory(root)?);
+        }
+        for path in &resources.deny_read {
+            config.deny_read.push(exact(path)?);
+        }
+        for path in &resources.deny_write {
+            config.deny_write.push(exact(path)?);
+        }
+        let mut resolved = Self::resolve(&config, workspace, host)?;
+        if read_only {
+            resolved = resolved.read_only()?;
+        }
+        if resources.domains.is_empty() {
+            return Ok(resolved);
+        }
+        if resolved.network_ceiling != NetworkMode::ProxyOnly {
+            return Err("the Linux policy does not permit managed proxy domains".into());
+        }
+        let mut targets = resources.domains.clone();
+        targets.sort();
+        targets.dedup();
+        agent_sandbox_core::managed_proxy::ProxyPolicy {
+            domains: resolved.proxy_domains.clone(),
+            allow_local_binding: config.allow_local_binding,
+            targets: targets.clone(),
+            authorization: None,
+        }
+        .validate()?;
+        Self::seal(
+            resolved.policy,
+            resolved.hidden_roots,
+            resolved.tools,
+            resolved.network_ceiling,
+            resolved.proxy_domains,
+            targets,
+        )
     }
 
     /// Builds a policy from a frontend [`Policy`] supplied inline through the
@@ -600,6 +700,7 @@ impl ResolvedPolicy {
         tools: BTreeMap<String, PathBuf>,
         network_ceiling: NetworkMode,
         proxy_domains: BTreeMap<String, String>,
+        proxy_targets: Vec<NetworkTarget>,
     ) -> Result<Self, String> {
         #[derive(Serialize)]
         struct Projection<'a> {
@@ -609,14 +710,16 @@ impl ResolvedPolicy {
             tools: &'a BTreeMap<String, PathBuf>,
             network_ceiling: NetworkMode,
             proxy_domains: &'a BTreeMap<String, String>,
+            proxy_targets: &'a [NetworkTarget],
         }
         let bytes = serde_json::to_vec(&Projection {
-            schema: 2,
+            schema: 3,
             policy: &policy,
             hidden_roots: &hidden_roots,
             tools: &tools,
             network_ceiling,
             proxy_domains: &proxy_domains,
+            proxy_targets: &proxy_targets,
         })
         .map_err(|error| format!("cannot serialize policy: {error}"))?;
         let hash = Sha256::digest(bytes)
@@ -629,6 +732,7 @@ impl ResolvedPolicy {
             tools,
             network_ceiling,
             proxy_domains,
+            proxy_targets,
             hash,
         })
     }
@@ -717,6 +821,7 @@ impl ResolvedPolicy {
             self.tools.clone(),
             ceiling,
             self.proxy_domains.clone(),
+            self.proxy_targets.clone(),
         )
     }
 
@@ -734,6 +839,7 @@ impl ResolvedPolicy {
             self.tools.clone(),
             self.network_ceiling,
             self.proxy_domains.clone(),
+            self.proxy_targets.clone(),
         )
     }
 

@@ -9,8 +9,7 @@
 //! per command. A session is the state commands share: a policy, a network
 //! mode and a private `/tmp` with `$HOME` inside it.
 
-use crate::managed_proxy::{ProxyPolicy, serve};
-use crate::namespaces::namespaces_available;
+use crate::namespaces::{RootPins, namespaces_available, probe_network};
 use crate::plan::{DenyScan, Roots, plan_mounts};
 use crate::policy::{DEFAULT_PATH, HostContext, LinuxPolicyConfig, PROFILE, ResolvedPolicy};
 use crate::proxy_transport::{receive_packet, send_packet, take_listener};
@@ -22,11 +21,12 @@ use crate::state::{SessionDir, StateDir};
 use agent_sandbox_core::host_client::{
     HostError, HostErrorStage, HostTransport, ResolvedProfile, RunOptions, ToolDescriptor,
 };
+use agent_sandbox_core::managed_proxy::{ProxyPolicy, serve};
 use agent_sandbox_core::{
     BackendCapabilities, BackendKind, Capability, CreateSessionRequest, Enforcement, ErrorStage,
-    LauncherKind, NetworkMode, PolicySource, SandboxBackend, SandboxError, SandboxEvent,
-    SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, Session, SessionId,
-    SpawnRequest, Workload, WorkloadId,
+    LauncherKind, NetworkMode, PolicySource, ResourcePolicy, SandboxBackend, SandboxError,
+    SandboxEvent, SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, Session,
+    SessionId, SpawnRequest, Workload, WorkloadId,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
@@ -37,7 +37,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -60,19 +60,11 @@ pub struct LinuxSandboxConfig {
     pub state_dir: PathBuf,
     /// The user's policy file; a missing file means the defaults.
     pub policy_file: PathBuf,
-    /// Vanora's `sandbox.json`, whose `toolRoots` become read roots.
-    pub vanora_settings: Option<PathBuf>,
 }
 
 impl LinuxSandboxConfig {
-    /// Standard locations:
-    ///
-    /// - runner: `$VANORA_SANDBOX_RUNNER`, else `linux-sandbox-runner` next
-    ///   to the current executable;
-    /// - state: `$XDG_STATE_HOME/vanora/sandbox` (`~/.local/state/...`);
-    /// - policy: `$XDG_CONFIG_HOME/vanora/sandbox/linux-policy.json`;
-    /// - Vanora settings: `$VANORA_AGENT_DIR/sandbox.json`
-    ///   (`~/.vanora/agent/sandbox.json`).
+    /// Locate the sibling launcher and XDG policy/state. Runner selection
+    /// belongs to the trusted embedder and never comes from the environment.
     pub fn from_environment() -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -84,22 +76,74 @@ impl LinuxSandboxConfig {
                 .filter(|path| path.is_absolute())
                 .unwrap_or_else(|| home.join(fallback))
         };
-        let runner = match std::env::var_os("VANORA_SANDBOX_RUNNER") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()
-                .map_err(|error| format!("cannot locate the current executable: {error}"))?
-                .with_file_name("linux-sandbox-runner"),
-        };
-        let agent_dir = std::env::var_os("VANORA_AGENT_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| home.join(".vanora/agent"));
+        let runner = std::env::current_exe()
+            .map_err(|error| format!("cannot locate the current executable: {error}"))?
+            .with_file_name("linux-sandbox-runner");
         Ok(Self {
             runner,
             state_dir: xdg("XDG_STATE_HOME", ".local/state").join("vanora/sandbox"),
             policy_file: xdg("XDG_CONFIG_HOME", ".config").join("vanora/sandbox/linux-policy.json"),
-            vanora_settings: Some(agent_dir.join("sandbox.json")),
         })
+    }
+
+    fn host(&self) -> Result<HostContext, String> {
+        HostContext::from_environment(self.state_dir.clone(), vec![self.policy_file.clone()])
+    }
+
+    /// Resolve the same roots as the actual transport without opening state.
+    /// A multicall host uses the write roots to decide whether to stage itself.
+    pub fn policy_and_roots(
+        &self,
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+    ) -> Result<(ResolvedPolicy, Roots), HostError> {
+        let host = self.host().map_err(HostError::configuration)?;
+        self.resolve_for(&host, workspace, read_only, resources)
+    }
+
+    fn resolve_for(
+        &self,
+        host: &HostContext,
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+    ) -> Result<(ResolvedPolicy, Roots), HostError> {
+        let config =
+            LinuxPolicyConfig::load(&self.policy_file).map_err(HostError::configuration)?;
+        let denied = |message: String| HostError::new(HostErrorStage::PolicyDenied, message);
+        let policy = ResolvedPolicy::for_host(config, workspace, host, read_only, resources)
+            .map_err(denied)?;
+        let roots = Roots::resolve(&policy, host).map_err(denied)?;
+        let expected = std::fs::canonicalize(workspace)
+            .map_err(|error| HostError::configuration(format!("invalid workspace: {error}")))?;
+        if expected != roots.workspace {
+            return Err(denied(
+                "workspace differs from the trusted Linux policy".into(),
+            ));
+        }
+        for root in resources.tool_roots.iter().chain(&resources.read_roots) {
+            if roots
+                .write
+                .iter()
+                .any(|(_, write)| write.starts_with(root) || root.starts_with(write))
+            {
+                return Err(denied(format!(
+                    "read-only grant {} overlaps a write root",
+                    root.display()
+                )));
+            }
+        }
+        plan_mounts(
+            &policy,
+            &roots,
+            &DenyScan::default(),
+            policy.network_ceiling,
+        )
+        .map_err(denied)?;
+        probe_network(policy.network_ceiling.into())
+            .map_err(|error| HostError::new(HostErrorStage::BackendUnavailable, error))?;
+        Ok((policy, roots))
     }
 }
 
@@ -131,6 +175,7 @@ impl std::fmt::Debug for LinuxSandbox {
 
 struct LiveSession {
     policy: ResolvedPolicy,
+    pins: RootPins,
     network: NetworkMode,
     dir: SessionDir,
     workload: Option<ActiveWorkload>,
@@ -145,9 +190,8 @@ impl LinuxSandbox {
     }
 
     fn open_checked(config: LinuxSandboxConfig) -> Result<Self, SandboxError> {
-        let mut protected = vec![config.policy_file.clone()];
-        protected.extend(config.vanora_settings.clone());
-        let host = HostContext::from_environment(config.state_dir.clone(), protected)
+        let host = config
+            .host()
             .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
         let (state, _report) = StateDir::open(&config.state_dir)
             .map_err(|message| sandbox_error(ErrorStage::Recovery, message))?;
@@ -163,15 +207,11 @@ impl LinuxSandbox {
         &self.host
     }
 
-    /// The user's configuration, re-read on every call so edits apply to the
-    /// next session. Vanora's `toolRoots` are added as read roots.
+    /// Read the trusted Linux policy for the next session. Application
+    /// settings are already resolved by the caller into ResourcePolicy.
     pub fn load_config(&self) -> Result<LinuxPolicyConfig, SandboxError> {
-        let mut config = LinuxPolicyConfig::load(&self.config.policy_file)
-            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
-        if let Some(settings) = &self.config.vanora_settings {
-            config.read_roots.extend(vanora_tool_roots(settings)?);
-        }
-        Ok(config)
+        LinuxPolicyConfig::load(&self.config.policy_file)
+            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))
     }
 
     /// The policy for `workspace` under the user's configuration.
@@ -201,6 +241,19 @@ impl LinuxSandbox {
         network: NetworkMode,
     ) -> Result<SessionId, SandboxError> {
         self.validate_session_policy(&policy)?;
+        if policy.effective_network(Some(network)) != network
+            || (!policy.proxy_targets.is_empty() && network != NetworkMode::ProxyOnly)
+        {
+            return Err(sandbox_error(
+                ErrorStage::Authorization,
+                "the requested network mode is incompatible with the Linux sandbox policy",
+            ));
+        }
+        let roots = Roots::resolve(&policy, &self.host)
+            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
+        let pins = plan_mounts(&policy, &roots, &DenyScan::default(), network)
+            .and_then(|plan| RootPins::capture(&plan))
+            .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
         let session_id = SessionId::new_v4();
         let dir = self
             .state
@@ -209,8 +262,9 @@ impl LinuxSandbox {
         self.sessions.insert(
             session_id,
             LiveSession {
-                network: policy.effective_network(Some(network)),
+                network,
                 policy,
+                pins,
                 dir,
                 workload: None,
             },
@@ -319,15 +373,17 @@ impl LinuxSandbox {
         let proxy = (session.network == NetworkMode::ProxyOnly).then(|| ProxyPolicy {
             domains: session.policy.proxy_domains.clone(),
             allow_local_binding: session.policy.policy.network.allow_local_binding,
+            targets: session.policy.proxy_targets.clone(),
+            authorization: None,
         });
-        // Use the canonical path we checked, not the configured alias. The
-        // runner is executed on the host before it sets up the sandbox.
+        // Pin the verified launcher before entering the private mount tree.
         let started =
             trusted_runner_path(&runner, &roots, &session_storage, Some(&spec.session_tmp))
                 .and_then(|runner| {
                     start_runner(
                         &runner,
                         &spec,
+                        &session.pins,
                         proxy,
                         workload,
                         session.policy.policy.process.max_output_bytes,
@@ -625,37 +681,6 @@ impl Drop for LinuxSandbox {
     }
 }
 
-fn vanora_tool_roots(settings: &Path) -> Result<Vec<String>, SandboxError> {
-    let text = match std::fs::read_to_string(settings) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(sandbox_error(
-                ErrorStage::Configuration,
-                format!("cannot read {}: {error}", settings.display()),
-            ));
-        }
-    };
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-        sandbox_error(
-            ErrorStage::Configuration,
-            format!("invalid {}: {error}", settings.display()),
-        )
-    })?;
-    Ok(value
-        .get("toolRoots")
-        .and_then(serde_json::Value::as_array)
-        .map(|roots| {
-            roots
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter(|root| Path::new(root).is_absolute() || root.starts_with("~/"))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
 /// Everything the runner needs, computed against the file system as it is
 /// right before the command starts.
 fn prepare(
@@ -674,6 +699,12 @@ fn prepare(
     }
     let roots = Roots::resolve(&session.policy, host)?;
     let cwd = roots.working_directory(&session.policy, cwd)?;
+    session.pins.verify(&plan_mounts(
+        &session.policy,
+        &roots,
+        &DenyScan::default(),
+        session.network,
+    )?)?;
     let deny = DenyScan::scan(&session.policy, &roots)?;
     // Existing exact paths go through the same step: a placeholder another
     // session placed is adopted (or replaced, if that session removed it in
@@ -696,8 +727,7 @@ fn prepare(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     rebase_workspace_environment(&mut values, &roots);
-    // The session's private folders, like the Windows broker's TEMP and
-    // USERPROFILE. These win over anything the caller sent.
+    // The private session folders take precedence over caller values.
     for (name, value) in [
         ("HOME", "/tmp/home"),
         ("TMPDIR", "/tmp"),
@@ -718,11 +748,7 @@ fn prepare(
     }
     let spec = RunnerSpec {
         version: RUNNER_PROTOCOL_VERSION,
-        network: match session.network {
-            NetworkMode::Offline => RunnerNetwork::Offline,
-            NetworkMode::ProxyOnly => RunnerNetwork::ProxyOnly,
-            NetworkMode::Unrestricted => RunnerNetwork::Unrestricted,
-        },
+        network: session.network.into(),
         session_tmp,
         mounts,
         executable: executable.to_path_buf(),
@@ -810,7 +836,7 @@ enum EndReason {
     Terminated(String),
 }
 
-/// Kills the runner's monitor, which takes the whole sandbox with it. The
+/// Kills the Bubblewrap monitor, which takes the whole sandbox with it. The
 /// monitor is reaped only under the same lock, so its pid cannot be reused
 /// before a kill reaches it.
 struct Killer {
@@ -948,6 +974,7 @@ impl Drop for ProxyService {
 fn start_runner(
     runner: &Path,
     spec: &RunnerSpec,
+    pins: &RootPins,
     mut proxy_policy: Option<ProxyPolicy>,
     workload: WorkloadId,
     max_output_bytes: u64,
@@ -990,8 +1017,7 @@ fn start_runner(
     } else {
         (None, None)
     };
-    let mut command = Command::new(runner);
-    command.env_clear();
+    let mut command = crate::namespaces::launcher(runner, spec, pins)?;
     if let Some(slave) = pty_slave.as_ref() {
         let stdin = slave
             .try_clone()
@@ -1031,19 +1057,32 @@ fn start_runner(
             runner.display()
         )
     })?;
+    drop(command);
     drop(runner_end);
     let killer = Arc::new(Killer {
         pid: child.id() as libc::pid_t,
         reaped: Mutex::new(false),
         output_limit: AtomicBool::new(false),
     });
-    let fail = |child: &mut Child, message: String| {
+    let fail = |child: &mut Child, mut message: String| {
         // A started proxy may also try to kill the monitor. Serialize kill
         // and reap so it cannot signal a reused PID after startup failure.
         let mut reaped = killer.reaped.lock().unwrap_or_else(|p| p.into_inner());
         let _ = child.kill();
         let result = child.wait();
         *reaped = true;
+        // Bubblewrap itself cannot report failures on the launcher socket.
+        // Surface its diagnostic without waiting on an inherited writer.
+        if let Some(stderr) = child.stderr.take() {
+            let mut detail = Vec::new();
+            if unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == 0 {
+                let _ = stderr.take(4096).read_to_end(&mut detail);
+                if !detail.is_empty() {
+                    message.push_str(": ");
+                    message.push_str(String::from_utf8_lossy(&detail).trim());
+                }
+            }
+        }
         Err(match result {
             Ok(_) => message,
             Err(error) => format!("{message}; cannot reap the runner: {error}"),
@@ -1388,9 +1427,7 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
         (Some(EndReason::Timeout), _, _) => {
             failed(ErrorStage::Timeout, "workload timed out".into())
         }
-        // A terminated workload ends with exit code 1, as on Windows, where
-        // the runner ends the Job object with that code: a bridge client sees
-        // `{"type":"exit","code":1}` after a cancel on both platforms.
+        // A bridge client sees `{"type":"exit","code":1}` after cancellation.
         (Some(EndReason::Terminated(_)), _, _) => SandboxEvent::Exited {
             workload_id: id,
             code: Some(1),
@@ -1437,23 +1474,34 @@ pub fn linux_capabilities() -> BackendCapabilities {
     };
     let limitations = [
         "commands-run-as-the-user-uid-inside-a-user-namespace",
-        "reads-outside-hidden-folders-follow-the-user-permissions",
+        "system-runtime-directories-remain-readable",
         "with-host-network-unix-sockets-outside-hidden-folders-stay-connectable",
         "max-processes-counts-threads",
         "a-pseudo-terminal-merges-stderr-into-stdout",
         "closing-stdin-does-not-end-a-pseudo-terminal",
     ];
+    let mut capabilities = vec![
+        Capability::ReadRoots,
+        Capability::WriteRoots,
+        Capability::FilesystemWriteIsolation,
+        Capability::ReadIsolation,
+        Capability::NetworkIsolation,
+        Capability::ProcessTreeIsolation,
+        Capability::Pseudoconsole,
+        Capability::CrashRecovery,
+    ];
+    for (mode, capability) in [
+        (RunnerNetwork::ProxyOnly, Capability::ProxyDomains),
+        (RunnerNetwork::Unrestricted, Capability::DirectNetwork),
+    ] {
+        if probe_network(mode).is_ok() {
+            capabilities.push(capability);
+        }
+    }
     BackendCapabilities {
         backend: BackendKind::Linux,
         enforcement: Enforcement::Strong,
-        capabilities: vec![
-            Capability::FilesystemWriteIsolation,
-            Capability::ReadIsolation,
-            Capability::NetworkIsolation,
-            Capability::ProcessTreeIsolation,
-            Capability::Pseudoconsole,
-            Capability::CrashRecovery,
-        ],
+        capabilities,
         limitations: limitations.iter().map(|value| (*value).into()).collect(),
         protocol_version: BackendCapabilities::PROTOCOL_VERSION,
         security: SecurityModel {
@@ -1468,14 +1516,14 @@ pub fn linux_capabilities() -> BackendCapabilities {
                 guarantee(
                     SecurityDomain::FilesystemWrite,
                     SecurityAssurance::Strong,
-                    "read-only bind of the host tree; workspace and write roots bound writable, or read-only in a read-only session; .git and denyWrite bound read-only",
+                    "Bubblewrap read-only runtime; workspace and write roots bound writable, or read-only in a read-only session; .git and denyWrite bound read-only",
                     &["new denyWrite pattern matches are quarantined after the command, not refused"],
                 ),
                 guarantee(
                     SecurityDomain::FilesystemRead,
                     SecurityAssurance::Partial,
-                    "home, /root, /run, /mnt and /media hidden behind empty tmpfs; denyRead masked",
-                    &["other folders the user can read stay readable"],
+                    "Bubblewrap empty root with explicit runtime and policy mounts; denyRead masked",
+                    &["system binaries, libraries and /etc remain readable"],
                 ),
                 guarantee(
                     SecurityDomain::Network,
@@ -1623,7 +1671,7 @@ impl SandboxBackend for LinuxBackend {
             enforcement: capabilities.enforcement,
             limitations: capabilities.limitations,
             metadata: BTreeMap::from([
-                ("isolation".into(), "user-namespaces".into()),
+                ("isolation".into(), "bubblewrap-seccomp".into()),
                 (
                     "network".into(),
                     match network {
@@ -1716,6 +1764,7 @@ pub struct LinuxHostTransport {
     engine: LinuxSandbox,
     workspace: PathBuf,
     read_only: bool,
+    resources: ResourcePolicy,
 }
 
 impl LinuxHostTransport {
@@ -1732,6 +1781,7 @@ impl LinuxHostTransport {
             engine,
             workspace,
             read_only: false,
+            resources: ResourcePolicy::default(),
         })
     }
 
@@ -1769,15 +1819,35 @@ impl LinuxHostTransport {
         self
     }
 
+    /// Bind resources to this transport. Validation is repeated at session
+    /// creation so edits to the host policy invalidate a resolved profile.
+    pub fn with_resources(mut self, resources: &ResourcePolicy) -> Result<Self, HostError> {
+        self.resources = resources.clone();
+        self.policy()?;
+        Ok(self)
+    }
+
+    pub fn validate_resources(
+        config: &LinuxSandboxConfig,
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+    ) -> Result<NetworkMode, HostError> {
+        config
+            .policy_and_roots(workspace, read_only, resources)
+            .map(|(policy, _)| policy.network_ceiling)
+    }
+
     fn policy(&self) -> Result<ResolvedPolicy, HostError> {
-        let policy = self
-            .engine
-            .resolve_policy(&self.workspace)
-            .map_err(host_error)?;
-        if self.read_only {
-            return policy.read_only().map_err(HostError::configuration);
-        }
-        Ok(policy)
+        self.engine
+            .config
+            .resolve_for(
+                self.engine.host(),
+                &self.workspace,
+                self.read_only,
+                &self.resources,
+            )
+            .map(|(policy, _)| policy)
     }
 }
 
@@ -1840,10 +1910,14 @@ impl HostTransport for LinuxHostTransport {
             ));
         }
         let network = policy.effective_network(options.network);
-        if options.network == Some(NetworkMode::ProxyOnly) && network != NetworkMode::ProxyOnly {
+        if options
+            .network
+            .is_some_and(|requested| requested != network)
+            || (!policy.proxy_targets.is_empty() && network != NetworkMode::ProxyOnly)
+        {
             return Err(HostError::new(
                 HostErrorStage::PolicyDenied,
-                "the trusted Linux policy does not grant proxy-only network access",
+                "the requested network mode is incompatible with the trusted Linux policy or domain grant",
             ));
         }
         self.engine

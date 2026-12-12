@@ -3,15 +3,13 @@ name = "linux-agent-sandbox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Linux backend for the Agent Sandbox contract (unprivileged namespaces)"
+description = "Linux backend for the Agent Sandbox contract (Bubblewrap and seccomp)"
 license.workspace = true
 
 [lib]
 name = "linux_agent_sandbox"
 path = "src/lib.rs"
 
-# The Windows crate already builds binaries named `sandbox-bridge` and
-# `sandbox-runner` in this workspace, so the Linux ones carry a prefix.
 [[bin]]
 name = "linux-sandbox-bridge"
 path = "src/bin/linux-sandbox-bridge.rs"

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const RUNNER_PROTOCOL_VERSION: u32 = 2;
+pub const RUNNER_PROTOCOL_VERSION: u32 = 3;
 
 /// The runner reads its spec from this descriptor, a `SOCK_SEQPACKET`
 /// socket, and writes [`RunnerMessage`]s back on it.
@@ -38,6 +38,17 @@ pub enum RunnerNetwork {
     Offline,
     ProxyOnly,
     Unrestricted,
+}
+
+impl From<agent_sandbox_core::NetworkMode> for RunnerNetwork {
+    fn from(network: agent_sandbox_core::NetworkMode) -> Self {
+        use agent_sandbox_core::NetworkMode;
+        match network {
+            NetworkMode::Offline => Self::Offline,
+            NetworkMode::ProxyOnly => Self::ProxyOnly,
+            NetworkMode::Unrestricted => Self::Unrestricted,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

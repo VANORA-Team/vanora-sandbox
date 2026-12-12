@@ -1,10 +1,8 @@
 //! Linux backend for the Agent Sandbox contract.
 //!
-//! Each command runs in fresh, unprivileged Linux namespaces (user, mount,
-//! PID, IPC, UTS, cgroup and, when not unrestricted, network) built by
-//! `linux-sandbox-runner`. No root, setuid helper or installation step is
-//! needed; the kernel must allow unprivileged user namespaces. See
-//! `backends/linux/README.md` for the model and its limits.
+//! System Bubblewrap creates per-command namespaces and an explicit mount
+//! tree. A trusted PID 1 launcher handles proxy handoff, terminals, seccomp
+//! and process cleanup. See `backends/linux/README.md` for requirements.
 //!
 //! On other hosts the crate still links, and [`LinuxBackend`] refuses every
 //! operation. It never falls back to running a command unsandboxed.
@@ -15,8 +13,6 @@ pub mod spec;
 
 #[cfg(target_os = "linux")]
 mod backend;
-#[cfg(target_os = "linux")]
-mod managed_proxy;
 #[cfg(target_os = "linux")]
 mod namespaces;
 #[cfg(target_os = "linux")]

@@ -332,6 +332,18 @@ fn socket_block(
         .expect("a socket block fits in a jump offset");
 }
 
+/// Bubblewrap expects a native array of sock_filter instructions, without
+/// the process-local pointer in sock_fprog.
+pub(super) fn probe_filter(mode: FilterMode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for op in program(mode) {
+        bytes.extend(op.code.to_ne_bytes());
+        bytes.extend([op.jt, op.jf]);
+        bytes.extend(op.k.to_ne_bytes());
+    }
+    bytes
+}
+
 /// Installs the program on the calling thread, returning the kernel errno on failure.
 pub(super) fn install(mode: FilterMode) -> Result<(), libc::c_int> {
     install_program(&program(mode))

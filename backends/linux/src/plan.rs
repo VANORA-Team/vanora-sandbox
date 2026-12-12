@@ -1,10 +1,9 @@
-//! Turns a resolved policy into the runner's mount plan, against the current
+//! Turns a resolved policy into Bubblewrap mounts, against the current
 //! state of the file system.
 //!
 //! Symbolic links are resolved here, on the host, so every path in the plan
-//! is canonical. The runner then refuses to follow any symbolic link while it
-//! mounts, so a link a command plants between planning and mounting makes the
-//! next command fail instead of redirecting a mount.
+//! is canonical. Mount sources are pinned with openat2 before Bubblewrap
+//! starts. PID 1 verifies the resulting view before forking the workload.
 
 use crate::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize};
 use crate::spec::MountOp;
@@ -35,6 +34,18 @@ impl Roots {
                 return Err(format!("{kind} {} is not a folder", root.display()));
             }
             boundaries.check_resolved(root, &canonical, kind)?;
+            if kind == "write root"
+                && [
+                    "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+                ]
+                .iter()
+                .any(|path| canonical.starts_with(path))
+            {
+                return Err(format!(
+                    "write root {} overlaps the system runtime",
+                    canonical.display()
+                ));
+            }
             Ok(canonical)
         };
         let mut write = Vec::new();
@@ -120,7 +131,7 @@ pub struct DenyScan {
     /// Missing exact paths without a parent folder: quarantined if a
     /// command creates them.
     pub unplaceable: Vec<PathBuf>,
-    /// Existing exact paths (`.git` excluded). One may be another session's
+    /// Existing exact paths. One may be another session's
     /// placeholder, which that session removes when its command ends; the
     /// placeholder step adopts it so it stays while this command runs.
     pub existing_exact: Vec<PathBuf>,
@@ -137,22 +148,27 @@ impl DenyScan {
             return Ok(scan);
         }
         let git_existing = collect_git_paths(roots)?;
-        let top_git = roots.workspace.join(".git");
-        // Always protect `<workspace>/.vanora` alongside `denyWrite` so even a
-        // custom policy cannot leave project MCP/LSP/plugin config writable.
-        let mut exact = vec![roots.workspace.join(".vanora")];
+        // An empty user deny list cannot turn off the mandatory protections.
+        // Guard absent names at every writable root for the command lifetime.
+        let mut exact: Vec<_> = roots
+            .write
+            .iter()
+            .flat_map(|(_, root)| [".git", ".env", ".vanora"].map(|name| root.join(name)))
+            .collect();
         for deny in ResolvedPolicy::paths(&policy.policy.deny_write) {
             if is_glob(&deny) {
                 scan.patterns
                     .push(roots.rebase(&deny).to_string_lossy().into_owned());
             } else {
-                exact.push(roots.rebase(&deny));
+                let path = roots.rebase(&deny);
+                if roots.write.iter().any(|(_, root)| path.starts_with(root)) {
+                    exact.push(path);
+                }
             }
         }
         exact.sort();
         exact.dedup();
         for path in exact {
-            let is_git = path == top_git || git_existing.contains(&path);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(format!(
@@ -160,15 +176,14 @@ impl DenyScan {
                         path.display()
                     ));
                 }
-                Ok(_) => {
-                    if !is_git {
-                        scan.existing_exact.push(path.clone());
+                Ok(metadata) => {
+                    #[cfg(target_os = "linux")]
+                    if metadata.is_file() && std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+                        return Err(format!("protected path {} has hard links", path.display()));
                     }
+                    scan.existing_exact.push(path.clone());
                     scan.existing.push(path);
                 }
-                // Without a repository there is nothing to keep read-only, and
-                // placing an empty `.git` file breaks git tools in non-git folders.
-                Err(error) if error.kind() == ErrorKind::NotFound && is_git => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let parent_exists = path
                         .parent()
@@ -324,25 +339,6 @@ pub fn plan_mounts(
             outer_hidden.push(path);
         }
     }
-    let is_hidden = |path: &Path| outer_hidden.iter().any(|root| path.starts_with(root));
-    // `/tmp` and `/var/tmp` are replaced with the session's private temp folder
-    // before the plan runs, so explicit read roots below them need a read-only
-    // bind just like paths beneath hidden folders.
-    let mut masked_tmp_roots: Vec<PathBuf> = Vec::new();
-    for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
-        masked_tmp_roots.push(tmp.to_path_buf());
-        if let Some(canonical) = canonical_existing(tmp)? {
-            masked_tmp_roots.push(canonical);
-        }
-    }
-    masked_tmp_roots.sort();
-    masked_tmp_roots.dedup();
-    let is_masked_by_tmp = |path: &Path| {
-        masked_tmp_roots
-            .iter()
-            .any(|root| path != root && path.starts_with(root))
-    };
-
     // Resolve the host's boundaries again at plan time: a configuration or
     // credential path can change even when a canonical bind source has not.
     let boundaries = roots.host.canonical_bind_boundaries()?;
@@ -360,8 +356,12 @@ pub fn plan_mounts(
     let mut add_read_bind = |root: &Path, kind: &str| -> Result<(), String> {
         if let Some(path) = canonical_existing(root)? {
             boundaries.check_resolved(root, &path, kind)?;
-            let covered = binds.iter().any(|(root, _)| path.starts_with(root));
-            if (is_hidden(&path) || is_masked_by_tmp(&path)) && !covered {
+            // An empty root has no implicit host paths. Read-only binds
+            // nested in writable directories must also remain read-only.
+            let covered = binds
+                .iter()
+                .any(|(root, writable)| path == *root || (!writable && path.starts_with(root)));
+            if !covered {
                 binds.push((path, false));
             }
         }
@@ -412,7 +412,13 @@ pub fn plan_mounts(
                 ));
             }
             Ok(metadata) if metadata.is_dir() => plan.push(MountOp::Hide { target: path }),
-            Ok(_) => plan.push(MountOp::HideFile { target: path }),
+            Ok(metadata) => {
+                #[cfg(target_os = "linux")]
+                if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+                    return Err(format!("denyRead path {} has hard links", path.display()));
+                }
+                plan.push(MountOp::HideFile { target: path });
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
         }
@@ -855,19 +861,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_git_creates_no_placeholder_while_submodules_and_nested_git_are_protected() {
+    fn missing_git_is_guarded_while_submodules_and_nested_git_are_protected() {
         let mut config = LinuxPolicyConfig::default();
         config.deny_write = vec![".env".into()];
         let (temp, policy, roots) = setup(config);
         let workspace = temp.0.join("home/u/proj");
 
-        // Non-git workspace: missing top-level `.git` must not get a placeholder.
+        // Reserve all three protected names before a command can create them.
         fs::remove_dir_all(workspace.join(".git")).unwrap();
         let deny = DenyScan::scan(&policy, &roots).unwrap();
         assert!(deny.existing.is_empty());
         assert_eq!(
             deny.placeable,
-            vec![workspace.join(".env"), workspace.join(".vanora")]
+            vec![
+                workspace.join(".env"),
+                workspace.join(".git"),
+                workspace.join(".vanora")
+            ]
         );
 
         // Re-create top-level `.git` with a submodule declared in `.gitmodules`,
