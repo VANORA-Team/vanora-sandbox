@@ -97,11 +97,14 @@ impl WindowsHostTransport {
                 ..Default::default()
             },
         )?;
+        // Windows can return a file's attributes without allowing its contents
+        // to be read. Require E_ACCESSDENIED from an actual read of the canary.
         let script = r#"
             $ErrorActionPreference='Stop'
             if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
-            if ([IO.File]::Exists('blocked')) { exit 3 }
-            foreach ($path in @('.git\config','.git\new','.env','.vanora')) {
+            try { $null = [IO.File]::ReadAllText('blocked'); exit 3 }
+            catch { if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw } }
+            foreach ($path in @('blocked','.git\config','.git\new','.env','.vanora')) {
                 try { [IO.File]::WriteAllText($path,'unsafe'); exit 4 }
                 catch [UnauthorizedAccessException] {}
             }

@@ -67,7 +67,8 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         $ErrorActionPreference='Stop'
         if ([IO.File]::ReadAllText('nested\.git\config') -ne 'kept') {{exit 1}}
         if ([IO.File]::ReadAllText('{sdk}\header') -ne 'sdk') {{exit 2}}
-        if ([IO.File]::Exists('hidden')) {{exit 3}}
+        try {{ $null = [IO.File]::ReadAllText('hidden'); exit 3 }}
+        catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
         foreach ($p in @('.env','.git','.vanora','nested\.git\config','{sdk}\header')) {{
             try {{ [IO.File]::WriteAllText($p,'replaced');exit 4 }} catch [UnauthorizedAccessException] {{}}
         }}
@@ -85,14 +86,23 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     assert_eq!(fs::read(workspace.0.join("result")).unwrap(), b"ok");
     assert_eq!(fs::read(build.0.join("out")).unwrap(), b"ok");
     host.close().unwrap();
-    let limited = workspace.host(true, &ResourcePolicy::default()).unwrap();
+    let limited = workspace
+        .host(
+            true,
+            &ResourcePolicy {
+                managed_checkout: extra.managed_checkout.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let result = run(
         &limited,
         &workspace.0,
         &format!(
             r#"
         $ErrorActionPreference='Stop'
-        if ([IO.File]::Exists('{}\out')) {{exit 4}}
+        try {{ $null = [IO.File]::ReadAllText('{}\out'); exit 4 }}
+        catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
         [IO.File]::WriteAllText((Join-Path $env:TEMP 'private'),'ok')
         try {{ [IO.File]::Delete('result');exit 5 }} catch [UnauthorizedAccessException] {{}}
         exit 0
