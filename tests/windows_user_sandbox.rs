@@ -26,8 +26,18 @@ fn app_container_writes_the_workspace_and_protects_host_paths() {
     let config = SandboxConfig::new(&workspace).windows_user_app_container(vec![], None);
     assert!(Sandbox::probe(&config).unwrap().supports_read_only());
     let sandbox = Sandbox::open(config).unwrap();
-    let command = Command::shell_with("cmd", r"echo workspace> allowed.txt && (echo denied> .env) && exit /b 11 || (echo denied> .git\config) && exit /b 12 || type ..\outside.txt && exit /b 13 || (echo denied> .vanora) && exit /b 14 || exit /b 0")
-        .stdin(Vec::new()).timeout(Duration::from_secs(20));
+    // Check the effects of every attempt independently of cmd's group status.
+    // Run the positive control last so a truncated command cannot pass.
+    let command = Command::shell_with(
+        "cmd",
+        concat!(
+            r"echo denied> .env & echo denied> .git\config & ",
+            r"type ..\outside.txt & echo denied> .vanora & ",
+            "echo workspace> allowed.txt & type allowed.txt && exit /b 0",
+        ),
+    )
+    .stdin(Vec::new())
+    .timeout(Duration::from_secs(20));
     let output = sandbox.output(&command).unwrap();
     assert_eq!(output.code, Some(0), "{output:?}");
     assert_eq!(
@@ -45,7 +55,7 @@ fn app_container_writes_the_workspace_and_protects_host_paths() {
         "original"
     );
     assert!(!workspace.join(".vanora").exists());
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("outside"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "workspace");
 }
 
 #[test]
