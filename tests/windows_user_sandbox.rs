@@ -78,10 +78,14 @@ fn app_container_read_only_and_offline_are_independent_of_the_service() {
     );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let output = sandbox.output(&Command::shell(format!(
+    // The first Windows PowerShell launch in a fresh AppContainer can be slow.
+    let command = Command::shell(format!(
         "try {{ $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1', {}); exit 9 }} catch {{ 'offline' }}",
         listener.local_addr().unwrap().port(),
-    )).stdin(Vec::new()).timeout(Duration::from_secs(20))).unwrap();
+    ))
+    .stdin(Vec::new())
+    .timeout(Duration::from_secs(60));
+    let output = sandbox.output(&command).unwrap();
     assert_eq!(output.code, Some(0), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "offline");
 }
