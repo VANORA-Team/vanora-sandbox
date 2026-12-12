@@ -417,9 +417,11 @@ impl Policy {
                     .push_str("(allow network-outbound (remote tcp (param \"PROXY\")))\n");
             }
             (NetworkMode::Unrestricted, None) => {
+                // The macOS resolver uses a Unix socket. Proxy clients leave
+                // DNS to the host and must not reach this socket themselves.
                 profile.source.push_str(
                     r#"
-(allow network-outbound (remote ip "*:*"))
+(allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))
 (allow mach-lookup
     (global-name "com.apple.networkd")
     (global-name "com.apple.SystemConfiguration.DNSConfiguration")

@@ -231,6 +231,18 @@ fn macos_seatbelt_only_the_authenticated_proxy_port_is_reachable() -> Result<()>
         ..Default::default()
     };
     let restricted = f.host(true, &policy)?;
+    // An IP-only check misses broken DNS. Exercise the system resolver
+    // socket without sending a query or relying on Internet access.
+    let resolver = r#"/usr/bin/perl -MIO::Socket::UNIX -e '
+        IO::Socket::UNIX->new(Peer => "/private/var/run/mDNSResponder") or exit 1;
+    '"#;
+    for (sandbox, mode, status) in [
+        (&host, NetworkMode::Unrestricted, 0),
+        (&host, NetworkMode::Offline, 1),
+        (&restricted, NetworkMode::ProxyOnly, 1),
+    ] {
+        collect(f.run(sandbox, resolver, mode)?, Some(status))?;
+    }
     let body = r#"
         set -eu
         proxy="$HTTPS_PROXY"

@@ -28,8 +28,9 @@ changes are required.
   and common credential directories. The preflight checks existing links and
   rejects nested volumes, unsupported protected symlinks and hard links
   crossing access boundaries. New hard links are disabled.
-- Offline is the default. Direct IP access must be explicitly selected.
-  Proxy-only mode requires exact approved host and port pairs. A command can
+- Offline is the default. Direct connections and system DNS lookups require
+  `unrestricted` mode. In `proxy-only` mode the host resolves approved
+  destinations. Each grant specifies an exact host and port. A command can
   reach only its own loopback port. The backend reserves the port in both
   address families and provides a random HTTP Basic credential in the proxy
   URLs. The [host proxy](../../contract/managed_proxy.rs) checks each
