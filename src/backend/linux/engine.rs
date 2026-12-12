@@ -472,7 +472,9 @@ impl LinuxSandbox {
             .remove(&session_id)
             .ok_or_else(|| sandbox_error(ErrorStage::Session, "unknown session"))?;
         let mut result = Ok(());
+        let mut deny = None;
         if let Some(workload) = session.workload.take() {
+            deny = workload.deny;
             if !workload.finished {
                 workload.killer.kill();
                 let deadline = Instant::now() + RELEASE_WAIT;
@@ -495,11 +497,10 @@ impl LinuxSandbox {
             }
         }
         if result.is_ok() {
-            session
-                .dir
-                .release_placeholders()
-                .map_err(|message| sandbox_error(ErrorStage::Recovery, message))?;
-            drop(session);
+            let (_, errors) = cleanup_files(&mut session.dir, deny);
+            if !errors.is_empty() {
+                return Err(sandbox_error(ErrorStage::Recovery, errors.join("; ")));
+            }
         } else {
             // Keep the folder (and its lock) out of reach of deletion while a
             // process may still use it; recovery cleans it once it is free.
@@ -1335,40 +1336,49 @@ fn receive(
     Ok(Some((message, fd)))
 }
 
-/// The workload's end: removes placeholders, quarantines what the command
-/// created against `denyWrite`, and turns the outcome into events.
+// Explicit release can bypass the terminal event. Both paths must apply
+// the deny rules after the worker has stopped and before dropping its state.
+fn cleanup_files(
+    dir: &mut SessionDir,
+    deny: Option<(DenyScan, Roots)>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut errors = Vec::new();
+    if let Err(message) = dir.release_placeholders() {
+        errors.push(message);
+    }
+    let mut moved = Vec::new();
+    if let Some((scan, roots)) = deny {
+        match scan
+            .created_since(&roots)
+            .and_then(|created| dir.quarantine(&created))
+        {
+            Ok(paths) => moved = paths,
+            Err(message) => errors.push(message),
+        }
+    }
+    (moved, errors)
+}
+
 fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
     let workload = session.workload.as_mut().expect("workload is active");
     workload.finished = true;
     workload.stdin = None;
     let id = workload.id;
     let mut events = Vec::new();
-    let mut cleanup_errors = Vec::new();
-    if let Err(message) = session.dir.release_placeholders() {
-        cleanup_errors.push(message);
-    }
-    if let Some((deny, roots)) = workload.deny.take() {
-        match deny
-            .created_since(&roots)
-            .and_then(|created| session.dir.quarantine(&created))
-        {
-            Ok(moved) if !moved.is_empty() => {
-                let names = moved
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                events.push(SandboxEvent::Stderr {
-                    workload_id: id,
-                    bytes: format!(
-                        "vanora-sandbox: moved to quarantine because the policy denies writing them: {names}\n"
-                    )
-                    .into_bytes(),
-                });
-            }
-            Ok(_) => {}
-            Err(message) => cleanup_errors.push(message),
-        }
+    let (moved, cleanup_errors) = cleanup_files(&mut session.dir, workload.deny.take());
+    if !moved.is_empty() {
+        let names = moved
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        events.push(SandboxEvent::Stderr {
+            workload_id: id,
+            bytes: format!(
+                "vanora-sandbox: moved to quarantine because the policy denies writing them: {names}\n"
+            )
+            .into_bytes(),
+        });
     }
     let ended_by = workload.killer.ended_by.get();
     let failed = |stage: ErrorStage, message: String| SandboxEvent::Failed {

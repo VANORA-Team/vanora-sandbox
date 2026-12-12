@@ -1114,6 +1114,34 @@ fn deny_patterns_protect_existing_files_and_quarantine_new_ones() {
         fs::read(fixture.workspace.join("private/key")).unwrap(),
         b"k"
     );
+
+    // Releasing an active session must enforce the same quarantine even
+    // when the host never requests the terminal event.
+    engine
+        .spawn(
+            session,
+            Path::new("/bin/sh"),
+            &[
+                "sh".into(),
+                "-c".into(),
+                "echo new > released.pem && printf R && read done".into(),
+            ],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            false,
+            None,
+        )
+        .unwrap();
+    loop {
+        match engine.poll_event(session).unwrap() {
+            SandboxEvent::Stdout { .. } => break,
+            SandboxEvent::Started { .. } | SandboxEvent::NoEvent => {}
+            event => panic!("write did not complete: {event:?}"),
+        }
+    }
+    assert!(fixture.workspace.join("released.pem").is_file());
+    engine.release_session(session).unwrap();
+    assert!(!fixture.workspace.join("released.pem").exists());
 }
 
 #[test]
