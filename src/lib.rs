@@ -513,7 +513,7 @@ impl Sandbox {
             Err(error)
                 if matches!(
                     error.stage,
-                    HostErrorStage::Transport | HostErrorStage::BrokerUnavailable
+                    HostErrorStage::Transport | HostErrorStage::BackendUnavailable
                 ) =>
             {
                 match self.reconnect(generation) {
@@ -617,7 +617,7 @@ fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
     }
     let WindowsBackend::Service { pipe_name } = &config.windows_backend else {
         return Err(HostError::new(
-            HostErrorStage::BrokerUnavailable,
+            HostErrorStage::BackendUnavailable,
             "cannot probe a sandbox broker sidecar without starting it",
         ));
     };
@@ -711,7 +711,7 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
 #[cfg(not(any(windows, target_os = "linux")))]
 fn unavailable_backend() -> HostError {
     HostError::new(
-        HostErrorStage::BrokerUnavailable,
+        HostErrorStage::BackendUnavailable,
         "no sandbox backend can run commands on this platform",
     )
 }
@@ -832,7 +832,7 @@ mod tests {
             self.connected()?;
             if self.behavior.refuse_online && options.network == Some(NetworkMode::Unrestricted) {
                 return Err(HostError::new(
-                    HostErrorStage::BrokerUnavailable,
+                    HostErrorStage::BackendUnavailable,
                     "the broker refused the session",
                 ));
             }

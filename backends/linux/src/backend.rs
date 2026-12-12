@@ -1701,7 +1701,7 @@ fn host_error(error: SandboxError) -> HostError {
         ErrorStage::Session | ErrorStage::Workload => HostErrorStage::WorkloadStartFailed,
         ErrorStage::Transport => HostErrorStage::Transport,
         ErrorStage::Recovery => HostErrorStage::CleanupFailed,
-        ErrorStage::Unsupported => HostErrorStage::BrokerUnavailable,
+        ErrorStage::Unsupported => HostErrorStage::BackendUnavailable,
         ErrorStage::Timeout => HostErrorStage::Timeout,
     };
     let mut host = HostError::new(stage, error.message);
@@ -1737,7 +1737,7 @@ impl LinuxHostTransport {
 
     fn check_namespaces() -> Result<(), HostError> {
         namespaces_available()
-            .map_err(|message| HostError::new(HostErrorStage::BrokerUnavailable, message))
+            .map_err(|message| HostError::new(HostErrorStage::BackendUnavailable, message))
     }
 
     /// Check the runner and kernel support without opening the engine's state directory.

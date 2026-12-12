@@ -779,7 +779,7 @@ fn denied(message: impl Into<String>) -> HostError {
 }
 
 fn unavailable(error: SandboxError) -> HostError {
-    HostError::new(HostErrorStage::BrokerUnavailable, error.to_string())
+    HostError::new(HostErrorStage::BackendUnavailable, error.to_string())
 }
 
 fn configuration(error: SandboxError) -> HostError {

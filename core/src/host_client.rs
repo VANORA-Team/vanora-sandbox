@@ -248,7 +248,7 @@ pub struct ResolvedProfile {
 pub enum HostErrorStage {
     Authorization,
     Configuration,
-    BrokerUnavailable,
+    BackendUnavailable,
     Transport,
     Protocol,
     PolicyDenied,
@@ -1053,14 +1053,14 @@ pub struct RunResult {
 /// A broken connection then leaves open whether the workload started: the
 /// broker may have received the spawn and started it before the reply was
 /// lost. Callers reconnect and try again on [`HostErrorStage::Transport`] and
-/// [`HostErrorStage::BrokerUnavailable`] (the bridges and `agent_sandbox`
+/// [`HostErrorStage::BackendUnavailable`] (the bridges and `agent_sandbox`
 /// do), which could run the command twice, so such an error is reported as
 /// [`HostErrorStage::WorkloadStartFailed`] instead. Whatever started was
 /// ended: the broker releases a connection's sessions when it closes.
 fn sent_error(mut error: HostError) -> HostError {
     if matches!(
         error.stage,
-        HostErrorStage::Transport | HostErrorStage::BrokerUnavailable
+        HostErrorStage::Transport | HostErrorStage::BackendUnavailable
     ) {
         error.stage = HostErrorStage::WorkloadStartFailed;
         error.retryable = false;
@@ -1111,7 +1111,7 @@ fn keep_idle_session(
 /// The Windows broker reports a session it re-checked and found changed as
 /// `Authorization` ("recreate the session"), a dead runner as `Transport`, a
 /// session that is no longer ready as `Configuration` (its session stage),
-/// and stages it has no other name for as `BrokerUnavailable`. Those may be
+/// and stages it has no other name for as `BackendUnavailable`. Those may be
 /// stale and are retried once, as is anything unexpected.
 fn refusal_may_be_stale(stage: HostErrorStage) -> bool {
     match stage {
@@ -1122,7 +1122,7 @@ fn refusal_may_be_stale(stage: HostErrorStage) -> bool {
         | HostErrorStage::Timeout => false,
         HostErrorStage::Authorization
         | HostErrorStage::Configuration
-        | HostErrorStage::BrokerUnavailable
+        | HostErrorStage::BackendUnavailable
         | HostErrorStage::Transport
         | HostErrorStage::Protocol
         | HostErrorStage::Terminated

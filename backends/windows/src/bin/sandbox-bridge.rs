@@ -462,7 +462,7 @@ fn serve(
                 if !fresh
                     && matches!(
                         error.stage,
-                        HostErrorStage::Transport | HostErrorStage::BrokerUnavailable
+                        HostErrorStage::Transport | HostErrorStage::BackendUnavailable
                     ) =>
             {
                 connection.take();

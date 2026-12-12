@@ -83,7 +83,7 @@ impl WindowsHostTransport<WindowsControlPipeTransport> {
             .arg(parent_pid.to_string());
         let child = command.spawn().map_err(|_| {
             HostError::new(
-                HostErrorStage::BrokerUnavailable,
+                HostErrorStage::BackendUnavailable,
                 "failed to start sandbox broker sidecar",
             )
         })?;
@@ -687,7 +687,7 @@ fn map_error_for_context(error: crate::error::SandboxError, context: ErrorContex
             | (_, crate::error::ErrorStage::TokenCreate)
             | (_, crate::error::ErrorStage::JobCreate)
             | (_, crate::error::ErrorStage::StdioCreate) => HostErrorStage::WorkloadStartFailed,
-            _ => HostErrorStage::BrokerUnavailable,
+            _ => HostErrorStage::BackendUnavailable,
         },
         message: described(&error),
         retryable: cleanup || matches!(error.stage, crate::error::ErrorStage::Ipc),

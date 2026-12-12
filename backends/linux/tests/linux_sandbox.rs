@@ -48,7 +48,7 @@ fn probing_uses_the_startup_checks_without_opening_state() {
 
     config.runner = std::env::current_exe().unwrap();
     let expected = namespaces_available()
-        .map_err(|message| HostError::new(HostErrorStage::BrokerUnavailable, message));
+        .map_err(|message| HostError::new(HostErrorStage::BackendUnavailable, message));
     assert_eq!(LinuxHostTransport::probe(&config), expected);
     assert!(!config.state_dir.exists());
     fs::remove_dir_all(root).unwrap();
