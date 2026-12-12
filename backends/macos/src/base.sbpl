@@ -1,6 +1,7 @@
 (version 1)
 (deny default)
-(allow process-exec process-fork)
+(allow process-fork)
+(deny file-link)
 (allow signal process-info* (target same-sandbox))
 (allow sysctl-read
     (sysctl-name-prefix "hw.")

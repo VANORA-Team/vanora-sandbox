@@ -7,8 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    fs::{self, File, OpenOptions},
+    io::Read,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -23,7 +24,11 @@ const BIN: &[&str] = &[
     "/opt/homebrew/bin",
 ];
 const SYSTEM: &[&str] = &[
-    "/System",
+    // The /System/Volumes/Data alias must never make the data volume
+    // readable as part of the system runtime.
+    "/System/Library",
+    "/System/Applications",
+    "/System/Cryptexes",
     "/usr/lib",
     "/usr/share",
     "/usr/libexec",
@@ -335,7 +340,38 @@ impl Policy {
             if !ENVIRONMENT.contains(&key.as_str()) {
                 return Err(denied(format!("environment variable not allowed: {key}")));
             }
-            profile.command.env(key, value);
+            // The host may have GIT_CONFIG_VALUE_n entries containing
+            // credentials. Only the facade's bounded safe.directory pairs
+            // below may cross this boundary.
+            if !key.starts_with("GIT_CONFIG_KEY_") && !key.starts_with("GIT_CONFIG_VALUE_") {
+                profile.command.env(key, value);
+            }
+        }
+        let count = env
+            .get("GIT_CONFIG_COUNT")
+            .map_or("0", String::as_str)
+            .parse::<usize>()
+            .map_err(|_| denied("invalid Git configuration count"))?;
+        if count > agent_sandbox_core::command::MAX_GIT_SAFE_DIRECTORIES {
+            return Err(denied("too many Git safe directories"));
+        }
+        for index in 0..count {
+            let key = format!("GIT_CONFIG_KEY_{index}");
+            let value = format!("GIT_CONFIG_VALUE_{index}");
+            if env.get(&key).map(String::as_str) != Some("safe.directory")
+                || !env.get(&value).is_some_and(|v| {
+                    !v.contains('*')
+                        && canonical(Path::new(v)).is_ok_and(|p| self.workspace.starts_with(p))
+                })
+            {
+                return Err(denied(
+                    "only absolute Git safe.directory entries are permitted",
+                ));
+            }
+            profile
+                .command
+                .env(key, "safe.directory")
+                .env(&value, &env[&value]);
         }
         profile
             .command
@@ -352,6 +388,7 @@ impl Policy {
         profile.param("CONTROL", &private.control)?;
         profile.param("BLOCKED", &private.blocked)?;
         profile.param("GATE", &private.gate)?;
+        profile.rule("allow file-read-metadata", "literal", &private.root)?;
         if tty {
             profile.source.push_str("(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n(allow file-read* file-write-data (literal \"/dev/tty\"))\n");
         }
@@ -389,26 +426,30 @@ impl Policy {
         readonly.extend(SYSTEM.iter().map(PathBuf::from));
         readonly.extend(self.resources.read_roots.iter().cloned());
         let mut anchors = BTreeSet::new();
-        for (i, path) in std::iter::once(&self.workspace)
+        for path in std::iter::once(&self.workspace)
             .chain(&readonly)
             .chain(&self.resources.write_roots)
-            .enumerate()
         {
-            profile.rule("allow file-read* file-map-executable", "subpath", path)?;
+            profile.rule(
+                "allow file-read* file-map-executable process-exec",
+                "subpath",
+                path,
+            )?;
             ancestors.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-            if i == 0
-                || self.resources.write_roots.contains(path)
-                || self.resources.read_roots.contains(path)
-            {
-                inspect_tree(path, &mut anchors)?;
-            }
+        }
+        let mut boundaries = readonly.clone();
+        boundaries.extend(self.resources.deny_write.iter().cloned());
+        boundaries.extend(self.resources.deny_read.iter().cloned());
+        let mut metadata = GitMetadata::default();
+        for path in self.roots.keys() {
+            inspect_tree(path, &boundaries, &mut anchors, &mut metadata)?;
         }
         for ancestor in ancestors {
             profile.rule("allow file-read-metadata", "literal", &ancestor)?;
         }
         for name in ["home", "cache", "tmp"] {
             profile.rule(
-                "allow file-read* file-map-executable file-write*",
+                "allow file-read* file-map-executable process-exec file-write*",
                 "subpath",
                 &private.root.join(name),
             )?;
@@ -416,6 +457,31 @@ impl Policy {
         for path in self.writable() {
             profile.rule("allow file-write*", "subpath", path)?;
             anchors.insert(path.clone());
+        }
+        // Denials must follow the write grants they narrow.
+        for path in &metadata.directories {
+            if self.writable().any(|r| r.starts_with(path))
+                || metadata.linked_files.iter().any(|p| p.starts_with(path))
+            {
+                return Err(denied("Git metadata overlaps a grant or hard link"));
+            }
+            if self.writable().any(|r| path.starts_with(r)) {
+                profile.protect(path, "deny file-write*", self.writable(), &mut anchors)?;
+            }
+        }
+        for path in self.writable() {
+            // Host checkouts may already live under a .vanora directory.
+            // Match only configuration below the authorized root, without
+            // ever embedding a user path in a regular expression.
+            let key = format!("W{}", profile.source.len());
+            profile.param(&key, path)?;
+            let prefix = "/[^/]+".repeat(path.components().count() - 1);
+            profile.source.push_str(&format!(
+                r#"
+(deny file-write* (require-all (subpath (param "{key}"))
+    (regex #"^{prefix}(/[^/]+)*/[.][vV][aA][nN][oO][rR][aA](/|$)")))
+"#
+            ));
         }
         for path in readonly.iter().chain(&self.resources.deny_write) {
             profile.protect(path, "deny file-write*", self.writable(), &mut anchors)?;
@@ -432,7 +498,7 @@ impl Policy {
             profile.rule("deny file-write-unlink", "literal", &anchor)?;
         }
         profile.source.push_str(r#"
-(deny file-write* (regex #"/[.]([gG][iI][tT]|[eE][nN][vV]([.][^/]*)?|[vV][aA][nN][oO][rR][aA])(/|$)"))
+(deny file-write* (regex #"/[.][gG][iI][tT](/|$)"))
 (deny file-read* file-write* file-map-executable process-exec
     (regex #"/[.]([eE][nN][vV]([.][^/]*)?|[sS][sS][hH]|[aA][wW][sS]|[gG][nN][uU][pP][gG]|[kK][uU][bB][eE])(/|$)"))
 "#);
@@ -441,10 +507,17 @@ impl Policy {
     }
 }
 
-// A path-based policy cannot distinguish two pre-existing hard links to the
-// same inode. Refuse such grants before launch. Keep ancestors of protected
-// entries in place so renaming their parents cannot move them past a deny.
-fn inspect_tree(root: &Path, anchors: &mut BTreeSet<PathBuf>) -> Result<()> {
+// Hard links must all belong to the same grant. Cargo, for example, commonly
+// links target/debug/foo to target/debug/deps/foo-<hash>. An alias across a
+// read-only or hidden subtree cannot safely be granted.
+fn inspect_tree(
+    root: &Path,
+    boundaries: &[PathBuf],
+    anchors: &mut BTreeSet<PathBuf>,
+    git: &mut GitMetadata,
+) -> Result<()> {
+    let device = root.metadata().map_err(unavailable)?.dev();
+    let mut links = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).map_err(unavailable)? {
@@ -452,10 +525,21 @@ fn inspect_tree(root: &Path, anchors: &mut BTreeSet<PathBuf>) -> Result<()> {
             let meta = entry.metadata().map_err(unavailable)?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                ".git" | ".env" | ".vanora" | ".aws" | ".ssh" | ".gnupg" | ".kube"
-            ) || name.starts_with(".env.")
+            if meta.dev() != device {
+                return Err(denied("Seatbelt cannot safely include a nested volume"));
+            }
+            if matches!(name.as_str(), ".git" | ".vanora" | ".env") && meta.is_symlink() {
+                return Err(denied("protected entries must not be symbolic links"));
+            }
+            if name == ".git" && meta.is_file() {
+                git.inspect(&path)?;
+            }
+            if boundaries.contains(&path)
+                || matches!(
+                    name.as_str(),
+                    ".git" | ".env" | ".vanora" | ".aws" | ".ssh" | ".gnupg" | ".kube"
+                )
+                || name.starts_with(".env.")
             {
                 anchors.extend(
                     dir.ancestors()
@@ -463,16 +547,84 @@ fn inspect_tree(root: &Path, anchors: &mut BTreeSet<PathBuf>) -> Result<()> {
                         .map(PathBuf::from),
                 );
             } else if meta.is_file() && meta.nlink() > 1 {
-                return Err(denied(format!(
-                    "Seatbelt cannot isolate hard-linked file {}",
-                    path.display()
-                )));
+                git.linked_files.push(path);
+                let (count, total) = links.entry(meta.ino()).or_insert((0_u64, meta.nlink()));
+                if *total != meta.nlink() {
+                    return Err(denied("file links changed during Seatbelt preflight"));
+                }
+                *count += 1;
             } else if meta.is_dir() {
                 dirs.push(path);
             }
         }
     }
+    if links.values().any(|(count, total)| count != total) {
+        return Err(denied(
+            "Seatbelt cannot isolate a hard link across resource boundaries",
+        ));
+    }
     Ok(())
+}
+
+#[derive(Default)]
+struct GitMetadata {
+    directories: BTreeSet<PathBuf>,
+    linked_files: Vec<PathBuf>,
+}
+
+impl GitMetadata {
+    // A worktree or submodule may put its metadata in an ordinary directory
+    // with no ".git" component. Protect the common directory as well.
+    fn inspect(&mut self, file: &Path) -> Result<()> {
+        if let Some(target) = Self::pointer(file, "gitdir:")? {
+            if let Some(common) = Self::pointer(&target.join("commondir"), "")? {
+                self.directories.insert(common);
+            }
+            self.directories.insert(target);
+        }
+        Ok(())
+    }
+
+    fn pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>> {
+        let handle = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(file)
+        {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && prefix.is_empty() => {
+                return Ok(None);
+            }
+            Err(e) => return Err(unavailable(e)),
+        };
+        if !handle.metadata().map_err(unavailable)?.is_file() {
+            return Err(denied("invalid Git pointer file"));
+        }
+        let mut value = String::new();
+        handle
+            .take(65537)
+            .read_to_string(&mut value)
+            .map_err(unavailable)?;
+        if value.len() > 65536 {
+            return Err(denied("oversized Git pointer file"));
+        }
+        let Some(target) = value.trim().strip_prefix(prefix).map(str::trim) else {
+            return Ok(None);
+        };
+        if target.is_empty() || target.contains(['\0', '\r', '\n']) {
+            return Err(denied("invalid Git pointer target"));
+        }
+        let path = file
+            .parent()
+            .expect("Git file parent")
+            .join(target)
+            .canonicalize()
+            .map_err(unavailable)?;
+        if !path.is_dir() {
+            return Err(denied("invalid Git metadata directory"));
+        }
+        Ok(Some(path))
+    }
 }
 
 struct Profile {

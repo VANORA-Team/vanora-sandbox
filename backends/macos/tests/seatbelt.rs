@@ -7,7 +7,7 @@ use agent_sandbox_core::{
 };
 use macos_agent_sandbox::MacosHostTransport;
 use std::{
-    fs, io,
+    fs,
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -42,7 +42,6 @@ impl Fixture {
     fn run(&self, host: &SandboxHost, script: &str, mode: NetworkMode) -> Result<WorkloadHandle> {
         let mut options = RunOptions::new(&self.workspace);
         options.network = Some(mode);
-        options.timeout = Some(Duration::from_secs(15));
         Ok(host.run(&["bash".into(), "-c".into(), script.into()], options)?)
     }
 }
@@ -79,6 +78,11 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     fs::create_dir(&sdk)?;
     fs::create_dir(&output)?;
     fs::create_dir_all(f.workspace.join("nested/.git"))?;
+    for directory in ["worktree", "metadata", "common"] {
+        fs::create_dir(f.workspace.join(directory))?;
+    }
+    fs::write(f.workspace.join("worktree/.git"), "gitdir: ../metadata\n")?;
+    fs::write(f.workspace.join("metadata/commondir"), "../common\n")?;
     fs::write(sdk.join("input"), "data")?;
     fs::write(f.workspace.join("hidden"), "private")?;
     fs::write(f.workspace.join("immutable"), "frozen")?;
@@ -106,6 +110,10 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
         if touch nested/.GiT/new; then exit 15; fi
         if touch nested/.env; then exit 16; fi
         if mv nested moved; then exit 17; fi
+        if touch metadata/new; then exit 21; fi
+        if touch common/new; then exit 22; fi
+        if ln immutable link && printf changed > link; then exit 23; fi
+        if ln hidden another && cat another; then exit 24; fi
         test -z "${SSH_AUTH_SOCK-}${GITHUB_TOKEN-}"
         printf ready
         read -r done
@@ -125,6 +133,9 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     assert_eq!(fs::read_to_string(output.join("result"))?, "data");
     assert_eq!(fs::read_to_string(f.workspace.join("local"))?, "local");
     assert_eq!(fs::read_to_string(f.workspace.join("immutable"))?, "frozen");
+    fs::hard_link(f.workspace.join("hidden"), f.workspace.join("public"))?;
+    assert!(f.run(&granted, "cat public", NetworkMode::Offline).is_err());
+    fs::remove_file(f.workspace.join("public"))?;
     fs::rename(&output, f.root.join("old-output"))?;
     fs::create_dir(&output)?;
     assert!(
@@ -152,7 +163,6 @@ fn macos_seatbelt_read_only_preserves_private_storage_pipes_and_pty() -> Result<
     for tty in [false, true] {
         let mut options = RunOptions::new(&f.workspace);
         options.tty = tty;
-        options.timeout = Some(Duration::from_secs(15));
         let mut child = host.run(&[
             "bash".into(), "-c".into(),
             r#"read -r value || exit 21; if test -t 0; then stty size; else echo pipe; fi; echo "reply-$value"; exit 23"#.into()
@@ -233,11 +243,9 @@ fn macos_seatbelt_reaps_detached_descendants_at_exit_cancel_and_timeout() -> Res
             if test "$1" != exit; then read -r done; fi
         "#;
         let mut options = RunOptions::new(&f.workspace);
-        options.timeout = Some(Duration::from_secs(if action == "timeout" {
-            2
-        } else {
-            15
-        }));
+        if action == "timeout" {
+            options.timeout = Some(Duration::from_secs(2));
+        }
         let mut command = host.run(
             &[
                 "bash".into(),
@@ -271,13 +279,28 @@ fn macos_seatbelt_reaps_detached_descendants_at_exit_cancel_and_timeout() -> Res
         }
         assert_eq!(timed_out, action == "timeout");
         let pid = String::from_utf8(output)?.trim().parse::<libc::pid_t>()?;
-        // SAFETY: signal zero checks existence without delivering a signal.
-        assert_eq!(
-            unsafe { libc::kill(pid, 0) },
-            -1,
-            "{action} left a descendant"
-        );
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        // launchd may still have a zombie to reap after the process has
+        // released every descriptor and lost the ability to execute.
+        // SAFETY: proc_pidinfo writes at most the supplied structure size.
+        let live = unsafe {
+            let mut info = std::mem::zeroed::<libc::proc_bsdinfo>();
+            let size = std::mem::size_of_val(&info) as libc::c_int;
+            let n = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            );
+            if n != size {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+            }
+            n == size && info.pbi_status != 5
+        };
+        assert!(!live, "{action} left a descendant");
     }
     Ok(())
 }

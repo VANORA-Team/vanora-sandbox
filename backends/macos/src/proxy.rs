@@ -34,7 +34,9 @@ pub struct Proxy {
     url: String,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<()>>>,
-    // The Seatbelt localhost filter admits both address families.
+    // Keep both address families reserved until the workload has stopped,
+    // even if an error causes the accept loop to return early.
+    _ipv4: TcpListener,
     _ipv6: TcpListener,
 }
 
@@ -49,6 +51,7 @@ impl Proxy {
         policy.validate().map_err(denied)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
         let port = listener.local_addr().map_err(unavailable)?.port();
+        let ipv4 = listener.try_clone().map_err(unavailable)?;
         let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).map_err(unavailable)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&shutdown);
@@ -61,6 +64,7 @@ impl Proxy {
             url: format!("http://sandbox:{key}@127.0.0.1:{port}"),
             shutdown,
             worker: Some(worker),
+            _ipv4: ipv4,
             _ipv6: ipv6,
         })
     }
