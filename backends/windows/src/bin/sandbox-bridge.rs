@@ -769,10 +769,7 @@ fn main() {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{
-        DEFAULT_PIPE, Input, parent_pid, parse_input, probe, probe_pipe, usable_features,
-        workspace_root,
-    };
+    use super::{probe, usable_features, workspace_root};
 
     #[test]
     fn the_workspace_root_is_the_enclosing_repository_or_the_folder() {

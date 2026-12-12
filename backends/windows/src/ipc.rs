@@ -356,7 +356,6 @@ pub fn validate_spawn_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Environment, SpawnRequest};
 
     #[test]
     fn output_travels_in_hex_and_older_frames_still_decode() {

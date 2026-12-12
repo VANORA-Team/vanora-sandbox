@@ -249,8 +249,3 @@ fn state_io(api: &'static str, error: io::Error) -> SandboxError {
     state_error(format!("{api}: {error}"))
         .with_win32_error(error.raw_os_error().unwrap_or(0) as u32)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

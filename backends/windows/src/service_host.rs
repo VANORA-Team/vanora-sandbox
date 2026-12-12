@@ -1249,19 +1249,6 @@ mod tests {
             assert!(validate_service_name(bad).is_err());
         }
     }
-
-    struct BrokenProfile;
-    impl ServiceApplication for BrokenProfile {
-        fn start(&mut self) -> Result<(), SandboxError> {
-            Ok(())
-        }
-        fn stop(&mut self) -> Result<(), SandboxError> {
-            Ok(())
-        }
-        fn health_check(&self) -> Result<(), SandboxError> {
-            Err(service_error("profile guardian lost").with_win32_error(6))
-        }
-    }
 }
 
 #[cfg(test)]

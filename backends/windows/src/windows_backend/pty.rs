@@ -145,8 +145,3 @@ fn pty_hresult_error(api: &'static str, result: i32) -> SandboxError {
     SandboxError::new(ErrorStage::StdioCreate, api, "ConPTY API failed")
         .with_win32_error(result as u32)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

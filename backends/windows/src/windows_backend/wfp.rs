@@ -903,34 +903,6 @@ fn filter_prefix(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{EnvironmentPolicy, NetworkMode, NetworkPolicy, Policy, ProcessPolicy};
-    fn plan(binding: bool) -> FirewallPlan {
-        FirewallPlan::from_policy(
-            &Policy {
-                workspace: r"C:\Owned".into(),
-                read_roots: vec![r"C:\Owned".into()],
-                write_roots: vec![],
-                deny_read: vec![],
-                deny_write: vec![],
-                read_only: false,
-                network: NetworkPolicy {
-                    mode: NetworkMode::ProxyOnly,
-                    proxy_ports: vec![18080],
-                    allow_local_binding: binding,
-                },
-                process: ProcessPolicy {
-                    tty: false,
-                    preserve_descendants: false,
-                    max_processes: 4,
-                    max_output_bytes: 1024,
-                    timeout_ms: 1000,
-                },
-                environment: EnvironmentPolicy { allow: vec![] },
-            },
-            "S-1-5-21-111-222-333-1001",
-        )
-        .unwrap()
-    }
     #[test]
     fn user_descriptor_has_one_exact_match_filter_ace() {
         use windows_sys::Win32::Security::{

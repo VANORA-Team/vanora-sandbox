@@ -1,8 +1,4 @@
-//! The portable `Sandbox` over the real Windows transport and control pipe,
-//! against a broker that is a fake. Like the real broker, the fake keeps a
-//! session busy, refusing another spawn, until the end of its workload was
-//! read, so these tests show whether a cancelled, abandoned or timed-out
-//! command is finished before its session runs the next one.
+//! Broker negotiation and reconnection over the real Windows control pipe.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
 
@@ -20,11 +16,9 @@ use agent_sandbox::platform::policy_catalog::{
 };
 use agent_sandbox::platform::service_host::ServiceControlListener;
 use agent_sandbox::platform::windows_backend::{ControlPipeServer, OwnedHandle};
-use agent_sandbox::{Command, HostErrorStage, Sandbox, SandboxConfig, SessionId};
+use agent_sandbox::{Command, Sandbox, SandboxConfig, SessionId};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -80,8 +74,6 @@ struct BrokerState {
     /// Sessions whose workload's end is unread, and whether it was
     /// terminated.
     busy: Mutex<BTreeMap<SessionId, bool>>,
-    /// Workloads run until they are terminated.
-    hold: AtomicBool,
 }
 
 struct FakeBroker {
@@ -185,11 +177,8 @@ impl FakeBroker {
                     }
                     ControlMessage::ReadEvent { session_id, .. } => {
                         let mut busy = broker.busy.lock().unwrap();
-                        match busy.get(&session_id).copied() {
-                            Some(terminated)
-                                if terminated || !broker.hold.load(Ordering::SeqCst) =>
-                            {
-                                busy.remove(&session_id);
+                        match busy.remove(&session_id) {
+                            Some(terminated) => {
                                 // A terminated workload ends with code 1.
                                 ControlReply::Event(IpcFrame::new(
                                     1,
@@ -199,13 +188,7 @@ impl FakeBroker {
                                     },
                                 ))
                             }
-                            _ => {
-                                drop(busy);
-                                // The real broker waits for the runner before
-                                // it says that nothing happened.
-                                std::thread::sleep(Duration::from_millis(20));
-                                ControlReply::NoEvent
-                            }
+                            None => ControlReply::NoEvent,
                         }
                     }
                     _ => ControlReply::Accepted,
@@ -215,10 +198,6 @@ impl FakeBroker {
         .unwrap();
         listener.activate().unwrap();
         Self { listener, state }
-    }
-
-    fn hold(&self, hold: bool) {
-        self.state.hold.store(hold, Ordering::SeqCst);
     }
 
     fn count(&self, request: &str) -> usize {

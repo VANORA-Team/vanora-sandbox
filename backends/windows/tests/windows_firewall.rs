@@ -1,8 +1,8 @@
-//! Native network checks. COM checks do not add Defender rules. Elevated WFP
-//! metadata checks use an unassigned SID and clean their unique namespace.
+//! These native COM checks do not add Defender rules.
 #![cfg(windows)]
 #![allow(clippy::result_large_err)]
 use windows_agent_sandbox::windows_backend::NetFwBackend;
+
 #[test]
 fn firewall_rule_enumerator_reads_a_fresh_broker_group() {
     let backend = NetFwBackend::new(format!(
@@ -19,34 +19,7 @@ fn firewall_rule_enumerator_reads_a_fresh_broker_group() {
         inventory.enumerated_rules
     );
 }
-fn elevated() -> bool {
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    let mut raw = std::ptr::null_mut();
-    assert_ne!(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) },
-        0
-    );
-    let token = unsafe {
-        windows_agent_sandbox::windows_backend::OwnedHandle::from_raw(raw, "OpenProcessToken(test)")
-            .unwrap()
-    };
-    let mut value = 0u32;
-    let mut returned = 0;
-    assert_ne!(
-        unsafe {
-            GetTokenInformation(
-                token.raw(),
-                TokenElevation,
-                (&mut value as *mut u32).cast(),
-                4,
-                &mut returned,
-            )
-        },
-        0
-    );
-    value != 0
-}
+
 #[test]
 fn detached_rule_uses_sddl_and_rejects_invalid_address_or_port_combinations() {
     use windows_agent_sandbox::firewall::{FirewallAction, FirewallDirection, FirewallRuleSpec};

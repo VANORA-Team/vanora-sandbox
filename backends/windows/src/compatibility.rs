@@ -241,8 +241,3 @@ pub fn validate_matrix(matrix: &[CompatibilityCase]) -> Result<(), SandboxError>
 fn matrix_error(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorStage::Setup, "CompatibilityMatrix", message)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}
