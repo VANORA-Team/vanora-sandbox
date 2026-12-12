@@ -63,8 +63,8 @@ pub struct LinuxSandboxConfig {
 }
 
 impl LinuxSandboxConfig {
-    /// Locate the sibling launcher and XDG policy/state. Runner selection
-    /// belongs to the trusted embedder and never comes from the environment.
+    /// The host executable contains the launcher. Only policy and state
+    /// locations come from the user's environment.
     pub fn from_environment() -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -77,8 +77,7 @@ impl LinuxSandboxConfig {
                 .unwrap_or_else(|| home.join(fallback))
         };
         let runner = std::env::current_exe()
-            .map_err(|error| format!("cannot locate the current executable: {error}"))?
-            .with_file_name("linux-sandbox-runner");
+            .map_err(|error| format!("cannot locate the current executable: {error}"))?;
         Ok(Self {
             runner,
             state_dir: xdg("XDG_STATE_HOME", ".local/state").join("vanora/sandbox"),
@@ -620,6 +619,9 @@ fn validate_runner(runner: &Path) -> Result<(), SandboxError> {
     };
     if !runner.is_absolute() {
         return Err(invalid("must be an absolute path"));
+    }
+    if !crate::embedded::registered() && std::env::current_exe().is_ok_and(|exe| exe == runner) {
+        return Err(invalid("requires agent_sandbox::init() at program startup"));
     }
     let metadata =
         std::fs::metadata(runner).map_err(|error| invalid(&format!("is not usable: {error}")))?;

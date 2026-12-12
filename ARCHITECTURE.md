@@ -56,9 +56,10 @@ checks their identities again at launch and reserves missing protected names.
 State is private to the user and journalled for recovery.
 
 The host starts system Bubblewrap directly with an explicit filesystem
-view and a fresh PID namespace. `linux-sandbox-runner` runs as PID 1 inside
-that view. In proxy mode it passes the isolated loopback listener to the
-host over a private socketpair. Its child acquires the controlling terminal,
+view and a fresh PID namespace. It mounts the host executable read-only at
+`/linux-sandbox-runner` and starts its embedded launcher as PID 1. In proxy
+mode it passes the isolated loopback listener to the host over a private
+socketpair. Its child acquires the controlling terminal,
 closes the control channel and installs the native syscall filter before
 executing the requested command. PID 1 kills and reaps remaining jobs when
 the command ends. The host drains streams, stops proxy workers, releases

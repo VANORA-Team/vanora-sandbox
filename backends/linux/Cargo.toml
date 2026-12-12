@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "linux-sandbox-bridge"
 path = "src/bin/linux-sandbox-bridge.rs"
 
-[[bin]]
-name = "linux-sandbox-runner"
-path = "src/bin/linux-sandbox-runner.rs"
-
 [dependencies]
 agent-sandbox-core.workspace = true
 serde = { version = "1.0", features = ["derive"] }

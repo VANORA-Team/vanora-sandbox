@@ -699,6 +699,7 @@ mod probe {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    linux_agent_sandbox::embedded::init();
     // A host that stops reading must not kill the bridge with SIGPIPE before
     // it has released its session.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };

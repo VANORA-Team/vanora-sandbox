@@ -46,6 +46,10 @@ fn probing_uses_the_startup_checks_without_opening_state() {
     assert_eq!(error.stage, HostErrorStage::Configuration);
 
     config.runner = std::env::current_exe().unwrap();
+    let error = LinuxHostTransport::probe(&config).unwrap_err();
+    assert_eq!(error.stage, HostErrorStage::Configuration);
+
+    config.runner = PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-bridge"));
     let expected = namespaces_available()
         .map_err(|message| HostError::new(HostErrorStage::BackendUnavailable, message));
     assert_eq!(LinuxHostTransport::probe(&config), expected);
@@ -133,7 +137,7 @@ impl Fixture {
         let root = fs::canonicalize(root).unwrap();
         let workspace = root.join("workspace");
         let config = LinuxSandboxConfig {
-            runner: PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-runner")),
+            runner: PathBuf::from(env!("CARGO_BIN_EXE_linux-sandbox-bridge")),
             state_dir: root.join("state/vanora/sandbox"),
             policy_file: root.join("config/vanora/sandbox/linux-policy.json"),
         };

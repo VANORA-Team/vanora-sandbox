@@ -20,7 +20,7 @@ mod namespaces;
 #[cfg(target_os = "linux")]
 mod proxy_transport;
 #[cfg(target_os = "linux")]
-pub mod runner;
+mod runner;
 #[cfg(target_os = "linux")]
 mod seccomp;
 #[cfg(target_os = "linux")]

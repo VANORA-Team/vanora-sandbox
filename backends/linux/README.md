@@ -4,9 +4,9 @@ The Linux backend starts each workload with system Bubblewrap and a native
 seccomp BPF program. It requires an unprivileged, non-setuid installation at
 `/usr/bin/bwrap`. No service or privileged provisioning is involved.
 
-Vanora dispatches its own trusted launcher inside the sandbox. Other Rust
-hosts can install `linux-sandbox-runner` alongside their executable. Non-Rust
-hosts may use the optional `linux-sandbox-bridge` JSON-lines interface.
+Rust hosts embed the launcher through `agent_sandbox::init()`. Non-Rust
+hosts can use the `linux-sandbox-bridge` JSON-lines interface. The bridge
+also embeds the launcher.
 
 ## What a sandboxed command can and cannot do
 
@@ -80,24 +80,19 @@ other sessions.
 
 ## Building
 
-Requires Rust 1.85 or newer:
-
-```sh
-cargo build --release --locked -p linux-agent-sandbox \
-  --bin linux-sandbox-runner --bin linux-sandbox-bridge
-```
-
-Install the built binaries in a trusted directory **outside** the workspace and
-every sandbox-writable root. Do not point a sandbox at `target/release` inside
-a repository checkout that is also a writable workspace: writable sessions
-refuse to start if the runner's configured path or resolved target lies inside
-any write root or session directory.
-
 Rust hosts call `agent_sandbox::init()` before parsing arguments or starting
 threads. The backend uses the host executable and stages a verified copy
-outside writable roots when needed. Standalone deployments use
-`linux-sandbox-runner` next to the host executable. Only trusted Rust code
-can set a different path through `SandboxConfig::runner`.
+outside writable roots when needed.
+
+To build the optional JSON-lines bridge, use Rust 1.85 or newer.
+
+```sh
+cargo build --release --locked -p linux-agent-sandbox --bin linux-sandbox-bridge
+```
+
+Install `linux-sandbox-bridge` in a trusted directory outside the workspace
+and every sandbox-writable root. A writable session refuses to start if the
+bridge or its resolved target lies inside a write root or session directory.
 
 ## Checking readiness
 

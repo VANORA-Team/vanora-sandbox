@@ -78,17 +78,10 @@ On Linux, the trusted policy still lives at
 `$XDG_CONFIG_HOME/vanora/sandbox/linux-policy.json`, with `~/.config` as the
 default configuration directory. See the [policy fields](backends/linux/README.md#configuration).
 
-On Linux, build the standalone launcher and optional bridge with
-
-```sh
-cargo build --release --locked -p linux-agent-sandbox \
-  --bin linux-sandbox-runner --bin linux-sandbox-bridge
-```
-
-Hosts that call `agent_sandbox::init()` embed the launcher. The Linux backend
-stages a verified copy when the host runs from a writable checkout. Hosts
-using the standalone launcher install it beside the host executable outside
-all writable roots.
+On Linux, `agent_sandbox::init()` lets the backend use the host executable
+as its launcher. It stages a verified copy when the host runs from a writable
+checkout. Non-Rust hosts can install the self-contained
+[JSON-lines bridge](backends/linux/README.md#using-the-bridge).
 
 On macOS, the system supplies the launcher. On Windows, Cargo links the
 Microsoft MXC Rust SDK directly into the host executable. For terminal support,

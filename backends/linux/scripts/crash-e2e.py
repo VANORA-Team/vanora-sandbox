@@ -51,8 +51,11 @@ def runner_pids():
     pids = []
     for exe in glob.glob("/proc/[0-9]*/exe"):
         try:
-            if os.readlink(exe).endswith("linux-sandbox-runner"):
-                pids.append(int(exe.split("/")[2]))
+            if not os.path.samefile(exe, bridge_path):
+                continue
+            with open(os.path.join(os.path.dirname(exe), "cmdline"), "rb") as args:
+                if args.read().split(b"\0", 1)[0] == b"/linux-sandbox-runner":
+                    pids.append(int(exe.split("/")[2]))
         except OSError:
             pass
     return pids
@@ -120,7 +123,9 @@ check("A: placeholder removed, session folders cleaned", not os.path.exists(plac
 for label, pick in [("B: monitor", lambda monitor: monitor), ("C: sandbox init", lambda monitor: children(monitor)[0])]:
     marker = "vanora-crash-" + label[0].lower()
     bridge = start_long(marker)
-    monitors = [pid for pid in runner_pids() if pid in children(bridge.pid)]
+    # Bubblewrap monitors the bridge's embedded PID 1 from the parent namespace.
+    runners = set(runner_pids())
+    monitors = [pid for pid in children(bridge.pid) if runners.intersection(children(pid))]
     os.kill(pick(monitors[0]), signal.SIGKILL)
     events = read_until(bridge, {"done"})
     kinds = [event["type"] for event in events]

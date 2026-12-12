@@ -7,6 +7,7 @@
 //! ```no_run
 //! use agent_sandbox::{Command, NetworkMode, Sandbox, SandboxConfig};
 //!
+//! agent_sandbox::init();
 //! let sandbox = Sandbox::open(SandboxConfig::new("/path/to/project"))?;
 //! let output = sandbox.output(&Command::shell("cargo test").network(NetworkMode::Offline))?;
 //! println!("exit code {:?}", output.code);
