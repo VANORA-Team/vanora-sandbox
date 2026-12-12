@@ -156,7 +156,7 @@ jobs:
           $destination = Join-Path 'dist' $name
           New-Item -ItemType Directory -Force -Path $destination | Out-Null
           Copy-Item "target/$env:TARGET/release/agent-sandbox.exe" -Destination $destination
-          Copy-Item LICENSE, README.md, backends/windows/MXC-LICENSE.md -Destination $destination
+          Copy-Item LICENSE, README.md, src/backend/windows/MXC-LICENSE.md -Destination $destination
           Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
           Get-Item (Join-Path 'dist' "$name.zip")
 

@@ -14,35 +14,26 @@
 //! # Ok::<(), agent_sandbox::HostError>(())
 //! ```
 //!
-//! The crate links the backend for the build target and makes every platform
-//! decision itself:
-//!
-//! | Target  | Backend                 | How a sandbox opens                                         |
-//! | ------- | ----------------------- | ----------------------------------------------------------- |
-//! | Windows | `windows-agent-sandbox` | Microsoft MXC ProcessContainer |
-//! | Linux   | `linux-agent-sandbox`   | Bubblewrap + seccomp |
-//! | macOS   | `macos-agent-sandbox`   | Seatbelt via sandbox-exec                                       |
-//!
 //! Opening is fail-closed: a platform that cannot sandbox returns an error, and
 //! nothing ever falls back to running a command unsandboxed. What a platform
 //! can enforce is data, not a platform check: ask
 //! [`Sandbox::capabilities`]. Check whether the runtime is available before
 //! opening a workspace with [`Sandbox::probe`].
-//!
-//! Backend implementations depend on `agent-sandbox-core`. Applications
-//! use the same host API on every supported target.
 
-use agent_sandbox_core::command::{git_safe_directory_environment, shell_argv};
-use agent_sandbox_core::{RunOptions, SandboxHost};
+pub(crate) mod backend;
+pub(crate) mod contract;
+
+use crate::contract::command::{git_safe_directory_environment, shell_argv};
+use crate::contract::{RunOptions, SandboxHost};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub use agent_sandbox_core::command::{DEFAULT_SHELL, POWERSHELL_UTF8_PREFIX};
-pub use agent_sandbox_core::host_client::HOST_CLIENT_PROTOCOL_VERSION;
-pub use agent_sandbox_core::{
+pub use crate::contract::command::{DEFAULT_SHELL, POWERSHELL_UTF8_PREFIX};
+pub use crate::contract::host_client::HOST_CLIENT_PROTOCOL_VERSION;
+pub use crate::contract::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, HostError,
     HostErrorStage, NetworkMode, NetworkTarget, ResourcePolicy, SandboxError, SandboxEvent,
     SecurityAssurance, SecurityDomain, SecurityGuarantee, SecurityModel, SessionId, WorkloadEvents,
@@ -51,13 +42,12 @@ pub use agent_sandbox_core::{
 
 pub mod host_client_ffi;
 
-use agent_sandbox_core as contract;
 #[cfg(target_os = "linux")]
-use linux_agent_sandbox as platform;
+use backend::linux as platform;
 #[cfg(target_os = "macos")]
-use macos_agent_sandbox as platform;
+use backend::macos as platform;
 #[cfg(windows)]
-use windows_agent_sandbox as platform;
+use backend::windows as platform;
 
 /// Register the current executable as the platform's sandbox host. Call
 /// this at the beginning of `main`, before parsing arguments or starting
@@ -139,7 +129,7 @@ pub fn platform_limitations() -> &'static [&'static str] {
 /// Resolve the default command shell used by the backend.
 pub fn default_shell_program() -> PathBuf {
     if cfg!(windows) {
-        contract::runtime::windows_command_shell()
+        contract::command::windows_command_shell()
     } else {
         PathBuf::from(DEFAULT_SHELL)
     }
@@ -764,7 +754,7 @@ fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
 
 #[cfg(target_os = "linux")]
 fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostError> {
-    use agent_sandbox_core::SandboxHostConfig;
+    use crate::contract::SandboxHostConfig;
     let transport = platform::LinuxHostTransport::open_with(
         linux_locations(config)?,
         config.workspace.clone(),
@@ -795,11 +785,9 @@ fn open_platform(_config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), Host
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use agent_sandbox_core::{
-        HostTransport, ResolvedProfile, SandboxHostConfig, ToolDescriptor, runtime::LauncherKind,
-    };
+    use crate::contract::{HostTransport, ResolvedProfile, SandboxHostConfig, ToolDescriptor};
     use std::collections::VecDeque;
 
     /// What the fake backend saw, and the events it will report. The C ABI
@@ -864,7 +852,6 @@ mod tests {
             self.connected()?;
             Ok(ResolvedProfile {
                 profile: profile.into(),
-                policy_id: profile.into(),
                 policy_hash: "hash".into(),
                 allowed_environment: [
                     "CI",
@@ -881,15 +868,9 @@ mod tests {
         }
         fn resolve_tool(&mut self, _: &str, name: &str) -> Result<ToolDescriptor, HostError> {
             Ok(ToolDescriptor {
-                tool_id: name.into(),
                 command_name: name.into(),
                 absolute_executable: std::env::temp_dir().join(name),
-                version: None,
-                runtime_roots: Vec::new(),
                 policy_compatible: true,
-                prefix_args: Vec::new(),
-                runtime_profile_id: None,
-                launcher_kind: LauncherKind::Direct,
             })
         }
         fn create_session(

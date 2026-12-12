@@ -38,7 +38,7 @@ Offline is the default. A direct-network grant permits host networking and
 may expose local services. It does not relax filesystem controls. Direct
 networking and managed proxy access are separate capabilities.
 
-The [managed HTTP proxy](core/src/managed_proxy.rs) checks destination rules
+The [managed HTTP proxy](src/contract/managed_proxy.rs) checks destination rules
 and exact approved host and port pairs, resolves names, rejects prohibited
 addresses and connects to the vetted addresses. A redirect requires a new
 request. HTTP CONNECT authorizes the destination socket. The proxy does not
@@ -66,7 +66,7 @@ The workspace and granted directories expose their contents. The system
 runtime includes `/etc` and `/usr`. Protect sensitive material outside those
 paths. Path-based controls require special care with pre-existing aliases,
 nested repositories and concurrent changes. The Linux guide describes the
-[exact limitations](backends/linux/README.md#known-limits), including the
+[exact limitations](src/backend/linux/README.md#known-limits), including the
 post-exit quarantine for new `denyWrite` pattern matches. Quarantine cannot
 guarantee that a matching file was never created.
 
@@ -86,13 +86,13 @@ Windows release with the necessary security updates. Existing Windows
 access controls still apply. The host must decline unsupported filesystem
 rules and unverified network modes. Strict proxy-only domain grants are
 unavailable. Do not replace them with unrestricted networking. See the
-[Windows backend guide](backends/windows/README.md) for packaging and checks.
+[Windows backend guide](src/backend/windows/README.md) for packaging and checks.
 
 ## Readiness and recovery
 
 Call `agent_sandbox::init()` before argument parsing or thread creation.
 Use `Sandbox::probe` on the intended configuration, then inspect
 `Sandbox::capabilities` and its limitations after opening the sandbox.
-The [Linux state journal](backends/linux/README.md#crash-recovery)
+The [Linux state journal](src/backend/linux/README.md#crash-recovery)
 tracks temporary directories and placeholder identities for recovery. Check
 the target platform's own lifecycle behavior when qualifying a release.

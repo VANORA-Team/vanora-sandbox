@@ -61,6 +61,10 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     }
     assert!(support?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;
+    // The piped command below must still succeed on this same sandbox
+    // after cancelling and releasing a terminal and its descendants.
+    #[cfg(windows)]
+    cancel_interactive_terminal(&sandbox)?;
     #[cfg(unix)]
     let script =
         "echo changed > .env; echo changed > ../sdk/header; cat ../sdk/header > ../output/result";
@@ -127,6 +131,62 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(result.code, Some(0), "{result:?}");
     assert_eq!(fs::read(selected.join("task.txt"))?, b"confined");
     assert_eq!(fs::read(checkout.join("input.txt"))?, b"original");
+    Ok(())
+}
+
+// ConPTY re-enters the embedding executable. Only this harness registers the
+// terminal host before processing arguments, as a real application does.
+#[cfg(windows)]
+fn cancel_interactive_terminal(
+    sandbox: &agent_sandbox::Sandbox,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use agent_sandbox::{Capability, Command, SandboxEvent};
+    use std::{fs, time::Duration};
+
+    let advertised = sandbox.capabilities()?;
+    assert!(advertised.capabilities.contains(&Capability::Pseudoconsole));
+    let script = r#"
+        [Console]::WriteLine("ready")
+        $line = [Console]::ReadLine()
+        $ErrorActionPreference='Stop'
+        $child = [Diagnostics.ProcessStartInfo]::new()
+        $child.FileName = "$PSHOME\powershell.exe"
+        $child.UseShellExecute = $false
+        $child.Arguments = '-NoProfile -Command "$file=[IO.File]::Open(''held'', ''CreateNew'', ''ReadWrite'', ''None'');[Console]::WriteLine(''locked'');[Threading.ManualResetEvent]::new($false).WaitOne()"'
+        [Console]::WriteLine("size=" + [Console]::WindowWidth + "," + [Console]::WindowHeight + "," + $line)
+        [Diagnostics.Process]::Start($child).WaitForExit()
+    "#;
+    let mut child = sandbox.run(
+        &Command::shell(script)
+            .tty(true)
+            .timeout(Duration::from_secs(60)),
+    )?;
+    let mut output = String::new();
+    let mut sent = false;
+    loop {
+        match child.next_event()? {
+            SandboxEvent::Stdout { bytes, .. } => {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+                if !sent && output.contains("ready") {
+                    child.resize(31, 108)?;
+                    child.write_stdin(b"input\r")?;
+                    sent = true;
+                }
+                if output.contains("size=108,31,input") && output.contains("locked") {
+                    break;
+                }
+            }
+            event @ (SandboxEvent::Failed { .. } | SandboxEvent::Exited { .. }) => {
+                panic!("ConPTY ended before the descendant locked its file: {event:?}\n{output}")
+            }
+            _ => {}
+        }
+    }
+    let held = sandbox.workspace().join("held");
+    assert_eq!(fs::File::open(&held).unwrap_err().raw_os_error(), Some(32));
+    child.cancel("test")?;
+    child.release()?;
+    fs::remove_file(held)?;
     Ok(())
 }
 

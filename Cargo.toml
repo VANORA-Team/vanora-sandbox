@@ -1,40 +1,14 @@
-[workspace]
-members = [".", "core", "backends/windows", "backends/linux", "backends/macos"]
-resolver = "2"
-
-[workspace.package]
+[package]
+name = "agent-sandbox"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
+description = "Cross-platform sandbox for coding agents"
 license = "GPL-3.0-or-later"
 
-# Dependency direction: backends -> core; agent-sandbox -> core and the backend
-# for the build target. Downstream code depends on agent-sandbox only.
-[workspace.dependencies]
-libc = "=0.2.191"
-mxc-sdk = "=1.2.0"
-rustix = { version = "=1.1.6", features = ["process"] }
-tempfile = "=3.27.0"
-agent-sandbox-core = { path = "core", version = "0.2.0" }
-windows-agent-sandbox = { path = "backends/windows", version = "0.2.0" }
-linux-agent-sandbox = { path = "backends/linux", version = "0.2.0" }
-macos-agent-sandbox = { path = "backends/macos", version = "0.2.0" }
-
-[package]
-name = "agent-sandbox"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "Cross-platform Agent sandbox: the portable contract and the backend for the build target"
-license.workspace = true
-
+# The SDK tests run as an integration target so Cargo provides the host executable.
 [lib]
-name = "agent_sandbox"
-path = "src/lib.rs"
-
-[[bin]]
-name = "agent-sandbox"
-path = "src/bin/agent-sandbox.rs"
+test = false
 
 # The executable under test must register its own SDK entry point in main.
 [[test]]
@@ -42,17 +16,32 @@ name = "desktop_sandbox"
 harness = false
 
 [dependencies]
-agent-sandbox-core.workspace = true
-serde_json = "1.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+uuid = { version = "=1.26.1", features = ["serde", "v4"] }
 
-[target.'cfg(windows)'.dependencies]
-windows-agent-sandbox.workspace = true
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+base64 = "=0.22.1"
+libc = "=0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-linux-agent-sandbox.workspace = true
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-libc.workspace = true
+tempfile = "=3.27.0"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-macos-agent-sandbox.workspace = true
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = "=1.2.0"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

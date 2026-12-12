@@ -4,20 +4,21 @@ The trusted host authorizes an action. `agent-sandbox` translates its effective
 policy into a local OS boundary and streams the result. The command and its
 descendants run inside that boundary.
 
-## Crates
+## Modules
+
+The SDK consists of one crate, `agent-sandbox`. Applications call
+`agent_sandbox::init()` at the start of `main`, before parsing arguments or
+creating threads. The build target selects the platform implementation.
+The private `backend` module implements the [`HostTransport` trait](src/contract/host_client.rs)
+defined by the private `contract` module.
 
 | Component | Responsibility |
 | --- | --- |
-| [agent-sandbox](src/lib.rs) | Portable `Sandbox`, `SandboxConfig`, `Command` and `SandboxProbe`. The build target selects one transport. |
-| [agent-sandbox-core](core/src/lib.rs) | Policies, host transport contract, capabilities, workload events, environment handling and a shared managed HTTP proxy |
-| [linux-agent-sandbox](backends/linux/src/lib.rs) | Bubblewrap, seccomp, embedded PID 1 launcher and state recovery |
-| [macos-agent-sandbox](backends/macos/src/lib.rs) | Parameterized Seatbelt rules, process supervision and managed proxy access |
-| [windows-agent-sandbox](backends/windows/src/lib.rs) | Microsoft MXC ProcessContainer integration |
-
-An application depends on `agent-sandbox` and calls `agent_sandbox::init()`
-at the start of `main`, before parsing arguments or creating threads. The
-facade selects the backend at build time. Both the facade and the backends
-depend on `agent-sandbox-core`, which defines the transport contract.
+| [Public API](src/lib.rs) | Portable `Sandbox`, `SandboxConfig`, `Command` and `SandboxProbe` |
+| [Shared contract](src/contract/mod.rs) | Policies, host transport contract, capabilities, workload events, environment handling and a shared managed HTTP proxy |
+| [Linux backend](src/backend/linux/mod.rs) | Bubblewrap, seccomp, embedded PID 1 launcher and state recovery |
+| [macOS backend](src/backend/macos/mod.rs) | Parameterized Seatbelt rules, process supervision and managed proxy access |
+| [Windows backend](src/backend/windows/mod.rs) | Microsoft MXC ProcessContainer integration |
 
 ## Command lifecycle
 
@@ -67,16 +68,16 @@ host over a private socketpair. Its child acquires the controlling terminal,
 closes the control channel and installs the native syscall filter before
 executing the requested command. PID 1 kills and reaps remaining jobs when
 the command ends. The host drains streams, stops proxy workers, releases
-placeholders and handles quarantine. See the [Linux lifecycle](backends/linux/README.md#how-a-command-runs).
+placeholders and handles quarantine. See the [Linux lifecycle](src/backend/linux/README.md#how-a-command-runs).
 
 ### macOS
 
-The [policy compiler](backends/macos/src/policy.rs) emits a fixed set of SBPL
+The [policy compiler](src/backend/macos/policy.rs) emits a fixed set of SBPL
 rule forms. Paths travel as parameters to `/usr/bin/sandbox-exec`. The
 transport sets up a private home, temporary storage and a new process group.
 Proxy mode uses a per-command loopback endpoint and credentials. Separate
 network probes check the permitted endpoint and an unrelated host listener.
-The [supervisor](backends/macos/src/tree.rs) also checks inherited sandbox
+The [supervisor](src/backend/macos/tree.rs) also checks inherited sandbox
 identity to locate detached descendants.
 
 ### Windows
@@ -86,12 +87,12 @@ in ProcessContainer. Filesystem rules express read-only, read-write and
 denied paths. Piped commands use the SDK directly. For terminal commands,
 the host starts a second instance of itself attached to a ConPTY.
 `agent_sandbox::init()` handles that invocation and launches the command
-through the SDK. See the [Windows guide](backends/windows/README.md).
+through the SDK. See the [Windows guide](src/backend/windows/README.md).
 
 ## Protocols
 
 | Boundary | Interface |
 | --- | --- |
-| Rust host and backend | In-process [HostTransport](core/src/host_client.rs), profile and workload IDs, typed events |
+| Rust host and backend | In-process [HostTransport](src/contract/host_client.rs), profile and workload IDs, typed events |
 | Rust-opened sandbox and C caller | [Host ABI v1.2](src/host_client_ffi.rs), UTF-8 JSON events and errors copied into caller-owned buffers |
-| Linux host and PID 1 | [Runner Protocol v3](backends/linux/src/spec.rs), private `AF_UNIX` `SOCK_SEQPACKET` on fd 3. A single JSON spec is limited to 128 KiB. Proxy mode transfers a listener with `SCM_RIGHTS` and waits for acknowledgement before start. The launcher reports startup failure or the command PID followed by exit or failure. |
+| Linux host and PID 1 | [Runner Protocol v3](src/backend/linux/spec.rs), private `AF_UNIX` `SOCK_SEQPACKET` on fd 3. A single JSON spec is limited to 128 KiB. Proxy mode transfers a listener with `SCM_RIGHTS` and waits for acknowledgement before start. The launcher reports startup failure or the command PID followed by exit or failure. |

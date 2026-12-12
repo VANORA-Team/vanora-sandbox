@@ -6,23 +6,16 @@ version = 4
 name = "agent-sandbox"
 version = "0.2.0"
 dependencies = [
- "agent-sandbox-core",
- "libc",
- "linux-agent-sandbox",
- "macos-agent-sandbox",
- "serde_json",
- "windows-agent-sandbox",
-]
-
-[[package]]
-name = "agent-sandbox-core"
-version = "0.2.0"
-dependencies = [
  "base64 0.22.1",
+ "libc",
+ "mxc-sdk",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -529,20 +522,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "linux-agent-sandbox"
-version = "0.2.0"
-dependencies = [
- "agent-sandbox-core",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "uuid",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -568,16 +547,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "macos-agent-sandbox"
-version = "0.2.0"
-dependencies = [
- "agent-sandbox-core",
- "libc",
- "sha2 0.10.9",
- "uuid",
-]
 
 [[package]]
 name = "memchr"
@@ -1230,9 +1199,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
+checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
@@ -1336,18 +1305,6 @@ dependencies = [
  "windows-core",
  "windows-future",
  "windows-numerics",
-]
-
-[[package]]
-name = "windows-agent-sandbox"
-version = "0.2.0"
-dependencies = [
- "agent-sandbox-core",
- "mxc-sdk",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

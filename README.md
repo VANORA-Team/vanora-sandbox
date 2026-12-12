@@ -20,8 +20,8 @@ Offline is the default. Managed proxy access needs its own capability and
 explicit policy. Direct access must be trusted by the application and still
 runs inside the filesystem sandbox. Windows domain grants remain unavailable.
 
-See the [Linux guide](backends/linux/README.md), [macOS guide](backends/macos/README.md),
-[Windows guide](backends/windows/README.md), [architecture](ARCHITECTURE.md)
+See the [Linux guide](src/backend/linux/README.md), [macOS guide](src/backend/macos/README.md),
+[Windows guide](src/backend/windows/README.md), [architecture](ARCHITECTURE.md)
 and [security model](SECURITY.md).
 
 ## Embedding as a Rust library
@@ -77,14 +77,14 @@ Vanora resolves application settings, including `toolRoots`, before opening
 the SDK. Run `vanora sandbox status` or `/sandbox status` to check the host.
 On Linux, the trusted policy lives at
 `$XDG_CONFIG_HOME/vanora/sandbox/linux-policy.json`, with `~/.config` as the
-default configuration directory. See the [policy fields](backends/linux/README.md#configuration).
+default configuration directory. See the [policy fields](src/backend/linux/README.md#configuration).
 
 On Linux, Bubblewrap runs the host executable as PID 1 inside the sandbox.
 If the executable is inside a writable root, the backend stages a verified
 copy in private state. On macOS, the system supplies the launcher. On
 Windows, Cargo links the Microsoft MXC Rust SDK into the host executable.
 `agent_sandbox::init()` also registers the
-[Windows terminal entry point](backends/windows/README.md#embedding-the-terminal-entry-point).
+[Windows terminal entry point](src/backend/windows/README.md#embedding-the-terminal-entry-point).
 
 ## Other interfaces
 
@@ -93,8 +93,8 @@ the compiled contract. Use `Sandbox::probe` for runtime checks and
 `Sandbox::run` or `Sandbox::output` to execute commands.
 
 A Rust host can expose an open sandbox through the
-[caller-buffer C ABI](src/host_client_ffi.rs). Backend authors can depend
-directly on [`agent-sandbox-core`](core/src/lib.rs) for the host contracts.
+[caller-buffer C ABI](src/host_client_ffi.rs). The [shared contract](src/contract/mod.rs)
+and platform backends are private modules of the `agent-sandbox` crate.
 
 ## License
 
