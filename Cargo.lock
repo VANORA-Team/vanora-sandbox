@@ -166,6 +166,9 @@ name = "macos-agent-sandbox"
 version = "0.2.0"
 dependencies = [
  "agent-sandbox-core",
+ "libc",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

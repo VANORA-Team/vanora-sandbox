@@ -3,7 +3,7 @@ name = "macos-agent-sandbox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "macOS backend placeholder for the Agent Sandbox contract"
+description = "macOS Seatbelt backend for the Agent Sandbox contract"
 license.workspace = true
 
 [lib]
@@ -12,4 +12,9 @@ path = "src/lib.rs"
 
 [dependencies]
 agent-sandbox-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+sha2 = "0.10"
+uuid = { version = "1.18", features = ["v4"] }
 
