@@ -79,8 +79,8 @@ workloads require separate validation on the target machine.
 
 ### Windows
 
-The Windows backend uses Microsoft MXC ProcessContainer and requires its OS
-prerequisites and trusted, architecture-matched executable. Existing Windows
+The Windows backend uses Microsoft MXC ProcessContainer and requires a supported
+Windows release with the necessary security updates. Existing Windows
 access controls still apply. The host must decline unsupported filesystem
 rules and unverified network modes. Strict proxy-only domain grants are
 unavailable. Do not replace them with unrestricted networking. See the

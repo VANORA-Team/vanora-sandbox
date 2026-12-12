@@ -10,9 +10,9 @@ command on the bare host.
 
 | Execution host | Isolation | Prerequisites |
 | --- | --- | --- |
-| Linux | Bubblewrap, PID namespaces and native seccomp BPF | System `/usr/bin/bwrap` 0.10+, unprivileged user namespaces, supported Linux ABI, trusted PID 1 launcher |
+| Linux | Bubblewrap, PID namespaces and native seccomp BPF | System `/usr/bin/bwrap` with fd-based bind mounts, unprivileged user namespaces, supported Linux ABI, trusted PID 1 launcher |
 | macOS | Seatbelt profile per workload | `/usr/bin/sandbox-exec` and a successful runtime probe |
-| Windows | Microsoft MXC ProcessContainer | Compatible OS build and matching verified `wxc-exec.exe` |
+| Windows | Microsoft MXC ProcessContainer | Compatible Windows 11 build and the linked Microsoft Rust SDK |
 
 Use `Sandbox::probe` on the actual execution host. After opening an instance,
 check `Sandbox::capabilities` and its limitations. Network modes are distinct.
@@ -37,14 +37,13 @@ use std::time::Duration;
 fn build(workspace: PathBuf, sdk: PathBuf, output: PathBuf) -> Result<(), HostError> {
     let resources = ResourcePolicy {
         read_roots: vec![sdk],
-        write_roots: vec![output.clone()],
+        write_roots: vec![output],
         ..Default::default()
     };
     let config = SandboxConfig::new(workspace).resources(resources);
     Sandbox::probe(&config)?;
     let sandbox = Sandbox::open(config)?;
     let command = Command::shell("cargo check --offline --locked")
-        .env("CARGO_TARGET_DIR", output.to_string_lossy().into_owned())
         .timeout(Duration::from_secs(120));
     let result = sandbox.output(&command)?;
     println!("exit code {:?}", result.code);
@@ -89,8 +88,10 @@ application such as Vanora can instead expose its trusted launcher with the
 `linux-programs` feature and set the launcher path programmatically. Runner
 selection through environment variables or user settings has been removed.
 
-On macOS, the system supplies the launcher. On Windows, use the MXC artifact
-for the execution host's architecture and verify its digest. The current
+On macOS, the system supplies the launcher. On Windows, Cargo links the
+Microsoft MXC Rust SDK directly into the host executable. For terminal support,
+[register the ConPTY entry point](backends/windows/README.md#embedding-the-terminal-entry-point)
+before parsing arguments. The current
 release no longer uses the old Windows service, dedicated local accounts,
 provisioner or persistent workspace grants. An upgrade does not remove these
 objects. If you installed them, use the previous release's uninstall procedure

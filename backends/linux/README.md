@@ -64,8 +64,9 @@ other sessions.
 
 ## Requirements
 
-- System Bubblewrap 0.10 or later at `/usr/bin/bwrap`, installed by the
-  distribution. The executable and its parent directories must be root-owned
+- System Bubblewrap at `/usr/bin/bwrap` with `--bind-fd`, `--ro-bind-fd`
+  and `--as-pid-1`, including distributions that backport these features.
+  The executable and its parent directories must be root-owned
   and protected against group and other writes. The backend never searches
   the workspace or command PATH.
 - Linux with `openat2`, `close_range(CLOSE_RANGE_CLOEXEC)`, unprivileged

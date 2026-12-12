@@ -76,8 +76,7 @@ identity to locate detached descendants.
 
 ### Windows
 
-The trusted Windows transport prepares a private MXC configuration and
-launches the verified `wxc-exec.exe` for the execution architecture. The
+The Windows transport uses the official `mxc-sdk` Rust crate in process. The
 selected backend is ProcessContainer. Filesystem rules express read-only,
 read-write and denied paths. The host manages terminal input and output,
 lifetime and cleanup. There is no Windows service installation or per-user
@@ -88,6 +87,6 @@ ACL provisioning stage. See the [Windows guide](backends/windows/README.md).
 | Boundary | Interface |
 | --- | --- |
 | Rust host and backend | In-process [HostTransport](core/src/host_client.rs), profile and workload IDs, typed events |
-| Rust-opened sandbox and C caller | [Host ABI v1.1](src/host_client_ffi.rs), UTF-8 JSON events and errors copied into caller-owned buffers |
+| Rust-opened sandbox and C caller | [Host ABI v1.2](src/host_client_ffi.rs), UTF-8 JSON events and errors copied into caller-owned buffers |
 | Standalone Linux bridge | [JSON lines](backends/linux/README.md#using-the-bridge) on stdin and stdout with a cancellation message |
 | Linux host and PID 1 | [Runner Protocol v3](backends/linux/src/spec.rs), private `AF_UNIX` `SOCK_SEQPACKET` on fd 3. A single JSON spec is limited to 128 KiB. Proxy mode transfers a listener with `SCM_RIGHTS` and waits for acknowledgement before start. The launcher reports startup failure or the command PID followed by exit or failure. |
