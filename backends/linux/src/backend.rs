@@ -853,10 +853,11 @@ enum EndReason {
     Terminated(String),
 }
 
-/// Kills the Bubblewrap monitor, which takes the whole sandbox with it. The
-/// monitor is reaped only under the same lock, so its pid cannot be reused
-/// before a kill reaches it.
+/// Closing the host's write side cancels the workload. Keep the read side
+/// open until PID 1 has finished. The monitor is reaped under the same lock
+/// used to signal it, so its PID cannot be reused before a kill reaches it.
 struct Killer {
+    control: OwnedFd,
     pid: libc::pid_t,
     reaped: Mutex<bool>,
     output_limit: AtomicBool,
@@ -869,7 +870,10 @@ impl Killer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*reaped {
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            unsafe {
+                libc::shutdown(self.control.as_raw_fd(), libc::SHUT_WR);
+                libc::kill(self.pid, libc::SIGKILL);
+            }
         }
     }
 }
@@ -1077,6 +1081,7 @@ fn start_runner(
     drop(command);
     drop(runner_end);
     let killer = Arc::new(Killer {
+        control: host_end,
         pid: child.id() as libc::pid_t,
         reaped: Mutex::new(false),
         output_limit: AtomicBool::new(false),
@@ -1085,6 +1090,7 @@ fn start_runner(
         // A started proxy may also try to kill the monitor. Serialize kill
         // and reap so it cannot signal a reused PID after startup failure.
         let mut reaped = killer.reaped.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe { libc::shutdown(killer.control.as_raw_fd(), libc::SHUT_WR) };
         let _ = child.kill();
         let result = child.wait();
         *reaped = true;
@@ -1105,7 +1111,7 @@ fn start_runner(
             Err(error) => format!("{message}; cannot reap the runner: {error}"),
         })
     };
-    if let Err(error) = send_packet(&host_end, &bytes, None) {
+    if let Err(error) = send_packet(&killer.control, &bytes, None) {
         return fail(
             &mut child,
             format!("cannot send the spec to the runner: {error}"),
@@ -1114,7 +1120,7 @@ fn start_runner(
     let deadline = Instant::now() + START_WAIT;
     let mut proxy = None;
     loop {
-        match receive(&host_end, Some(deadline)) {
+        match receive(&killer.control, Some(deadline)) {
             Ok(Some((RunnerMessage::ProxyListener { version }, Some(fd))))
                 if version == RUNNER_PROTOCOL_VERSION && proxy_policy.is_some() =>
             {
@@ -1131,7 +1137,7 @@ fn start_runner(
                     proxy_ready: RUNNER_PROTOCOL_VERSION,
                 })
                 .expect("proxy acknowledgement serializes");
-                if let Err(error) = send_packet(&host_end, &ack, None) {
+                if let Err(error) = send_packet(&killer.control, &ack, None) {
                     return fail(
                         &mut child,
                         format!("cannot acknowledge proxy listener: {error}"),
@@ -1276,7 +1282,7 @@ fn start_runner(
             error: None,
         };
         loop {
-            let message = match receive(&host_end, None) {
+            let message = match receive(&waiter_killer.control, None) {
                 Ok(Some((
                     message @ (RunnerMessage::Exited { .. } | RunnerMessage::Error { .. }),
                     None,

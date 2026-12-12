@@ -3,8 +3,8 @@
 //! The launcher accepts a command from the host on descriptor 3, hands
 //! back a private listener for proxy mode, and forks a child to acquire
 //! the terminal and install seccomp. It reaps the command's descendants
-//! before reporting its status. If Bubblewrap loses its parent or is killed,
-//! --die-with-parent terminates PID 1 and the kernel tears down the tree.
+//! before reporting its status. It watches the host socket independently
+//! of Bubblewrap's parent-death signal.
 
 use crate::proxy_transport::{receive_packet, send_packet};
 use crate::spec::{
@@ -229,6 +229,10 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, StartupFailu
     if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
         return Err(format!("cannot reset SIGCHLD: {}", io::Error::last_os_error()).into());
     }
+    // An exec that changes security profiles can clear the signal Bubblewrap
+    // armed before launching us. Restore it for loss of the monitor itself.
+    cvt(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })
+        .map_err(|error| format!("cannot watch the Bubblewrap monitor: {error}"))?;
     cvt(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })
         .map_err(|error| format!("cannot protect the launcher: {error}"))?;
     let port = (spec.network == RunnerNetwork::ProxyOnly)
@@ -288,6 +292,8 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, StartupFailu
     let mut env_ptrs: Vec<*const libc::c_char> = env.iter().map(|value| value.as_ptr()).collect();
     env_ptrs.push(std::ptr::null());
 
+    let child_events =
+        child_signals().map_err(|error| format!("cannot watch sandbox children: {error}"))?;
     let (error_read, error_write) = pipe()?;
     let child = cvt(unsafe { libc::fork() })
         .map_err(|error| format!("cannot fork the command: {error}"))?;
@@ -317,7 +323,7 @@ fn run_command(control: &OwnedFd, spec: &RunnerSpec) -> Result<u32, StartupFailu
         });
     }
     send(control, &RunnerMessage::Started { pid: child as u32 });
-    reap_all(child).map_err(StartupFailure::from)
+    reap_all(child, control, &child_events).map_err(StartupFailure::from)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,13 +579,72 @@ unsafe fn drop_capabilities() -> Result<(), libc::c_int> {
     Ok(())
 }
 
-/// Reaps every process in the namespace. When `main` exits, everything else
-/// is killed; the result is `main`'s status as a shell reports it.
-fn reap_all(main: libc::pid_t) -> Result<u32, String> {
+/// Block SIGCHLD before fork so a short-lived child cannot exit between
+/// waitpid and poll unnoticed. The command resets its signal mask in exec_child.
+fn child_signals() -> io::Result<OwnedFd> {
+    // SAFETY: the launcher is single-threaded and owns the new descriptor.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        cvt(libc::sigemptyset(&mut mask))?;
+        cvt(libc::sigaddset(&mut mask, libc::SIGCHLD))?;
+        cvt(libc::sigprocmask(
+            libc::SIG_BLOCK,
+            &mask,
+            std::ptr::null_mut(),
+        ))?;
+        let fd = cvt(libc::signalfd(-1, &mask, libc::SFD_CLOEXEC))?;
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// After the startup handshake the host sends no more messages. Readability
+/// on the control channel means cancellation or loss of the host.
+fn host_closed(control: &OwnedFd, children: &OwnedFd) -> io::Result<bool> {
+    let mut fds = [control, children].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        cvt(ready)?;
+        if fds[0].revents != 0 {
+            return Ok(true);
+        }
+        let mut info = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
+        // SAFETY: the kernel writes one signal record, whose contents we discard.
+        cvt(unsafe {
+            libc::read(
+                children.as_raw_fd(),
+                info.as_mut_ptr().cast(),
+                size_of_val(&info),
+            )
+        })?;
+        return Ok(false);
+    }
+}
+
+/// Reap orphans while the command is running. Once the main command exits
+/// or the host disconnects, kill and reap the entire namespace.
+fn reap_all(main: libc::pid_t, control: &OwnedFd, children: &OwnedFd) -> Result<u32, String> {
     let mut code = None;
+    let mut stopping = false;
     loop {
         let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        let flags = if stopping { 0 } else { libc::WNOHANG };
+        let pid = unsafe { libc::waitpid(-1, &mut status, flags) };
+        if pid == 0 {
+            if host_closed(control, children)
+                .map_err(|error| format!("cannot watch sandbox lifetime: {error}"))?
+            {
+                stopping = true;
+                unsafe { libc::kill(-1, libc::SIGKILL) };
+            }
+            continue;
+        }
         if pid < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -598,7 +663,7 @@ fn reap_all(main: libc::pid_t) -> Result<u32, String> {
             } else {
                 128 + libc::WTERMSIG(status) as u32
             });
-            // Background jobs, `nohup`, daemons: nothing outlives the command.
+            stopping = true;
             unsafe { libc::kill(-1, libc::SIGKILL) };
         }
     }
