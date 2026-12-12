@@ -479,13 +479,8 @@ mod tests {
         )
         .expect("monitor");
         std::fs::write(root.join("new.secret"), b"secret").expect("new deny object");
-        // Poll the monitor instead of waiting for a fixed interval.
-        for _ in 0..10_000 {
-            if monitor.changed() {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        // The worker exits when it observes a change or a scan fails.
+        monitor.worker.take().expect("worker").join().expect("scan");
         assert!(monitor.changed(), "monitor must report the new object");
         monitor
             .restart(snapshot, config, Duration::from_millis(10))
