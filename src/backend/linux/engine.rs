@@ -94,6 +94,47 @@ impl LinuxSandboxConfig {
         self.resolve_for(&host, workspace, read_only, resources)
     }
 
+    pub fn network_limits(
+        &self,
+        workspace: &Path,
+        read_only: bool,
+        resources: &ResourcePolicy,
+        limit: Option<NetworkMode>,
+        requested: NetworkMode,
+    ) -> Result<crate::NetworkLimits, HostError> {
+        let (policy, roots) = self.policy_and_roots(workspace, read_only, resources)?;
+        let mut ceiling = limit.unwrap_or(policy.network_ceiling);
+        if policy.effective_network(Some(ceiling)) != ceiling
+            || (!policy.proxy_targets.is_empty() && ceiling != NetworkMode::ProxyOnly)
+        {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "conflicting host network policies",
+            ));
+        }
+        // An optional online mode may be unavailable even when the base
+        // sandbox works. An explicit request must still report that failure.
+        if ceiling != NetworkMode::Offline
+            && policy.proxy_targets.is_empty()
+            && let Err(error) = Self::check_mode(&policy, &roots, ceiling)
+        {
+            if requested != NetworkMode::Offline {
+                return Err(error);
+            }
+            ceiling = NetworkMode::Offline;
+        }
+        let has_proxy_destinations = ceiling == NetworkMode::ProxyOnly
+            && policy.proxy_domains.iter().any(|(host, action)| {
+                action == "allow"
+                    && (host == "*"
+                        || (host.contains('.') && host.parse::<std::net::IpAddr>().is_err()))
+            });
+        Ok(crate::NetworkLimits {
+            ceiling,
+            has_proxy_destinations,
+        })
+    }
+
     fn resolve_for(
         &self,
         host: &HostContext,
@@ -141,16 +182,26 @@ impl LinuxSandboxConfig {
                 )));
             }
         }
-        plan_mounts(
-            &policy,
-            &roots,
-            &DenyScan::default(),
-            policy.network_ceiling,
-        )
-        .map_err(denied)?;
-        probe_network(policy.network_ceiling.into())
-            .map_err(|error| HostError::new(HostErrorStage::BackendUnavailable, error))?;
+        // Opening a workspace does not request all the host's permissions.
+        // Explicit destinations, however, require the proxy at admission.
+        let required = if policy.proxy_targets.is_empty() {
+            NetworkMode::Offline
+        } else {
+            NetworkMode::ProxyOnly
+        };
+        Self::check_mode(&policy, &roots, required)?;
         Ok((policy, roots))
+    }
+
+    fn check_mode(
+        policy: &ResolvedPolicy,
+        roots: &Roots,
+        mode: NetworkMode,
+    ) -> Result<(), HostError> {
+        plan_mounts(policy, roots, &DenyScan::default(), mode)
+            .map_err(|error| HostError::new(HostErrorStage::PolicyDenied, error))?;
+        probe_network(mode.into())
+            .map_err(|error| HostError::new(HostErrorStage::BackendUnavailable, error))
     }
 }
 
@@ -235,6 +286,8 @@ impl LinuxSandbox {
                 "the requested network mode is incompatible with the Linux sandbox policy",
             ));
         }
+        probe_network(network.into())
+            .map_err(|message| sandbox_error(ErrorStage::Unsupported, message))?;
         let roots = Roots::resolve(&policy, &self.host)
             .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
         let pins = plan_mounts(&policy, &roots, &DenyScan::default(), network)

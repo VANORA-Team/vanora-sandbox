@@ -635,26 +635,20 @@ fn platform_network_limits(
     config: &SandboxConfig,
     limit: Option<NetworkMode>,
     destinations: &[NetworkTarget],
-    _requested: NetworkMode,
+    requested: NetworkMode,
 ) -> Result<NetworkLimits, HostError> {
     if !destinations.is_empty() {
         return Err(HostError::configuration(
             "configure proxyDomains in linux-policy.json",
         ));
     }
-    let (ceiling, has_proxy_destinations) =
-        platform::embedded::network_limits(&config.workspace, config.read_only, &config.resources)?;
-    if limit.is_some_and(|mode| mode != NetworkMode::Offline && mode != ceiling) {
-        return Err(HostError::new(
-            HostErrorStage::PolicyDenied,
-            "conflicting host network policies",
-        ));
-    }
-    let ceiling = limit.unwrap_or(ceiling);
-    Ok(NetworkLimits {
-        ceiling,
-        has_proxy_destinations: ceiling == NetworkMode::ProxyOnly && has_proxy_destinations,
-    })
+    platform::embedded::network_limits(
+        &config.workspace,
+        config.read_only,
+        &config.resources,
+        limit,
+        requested,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]

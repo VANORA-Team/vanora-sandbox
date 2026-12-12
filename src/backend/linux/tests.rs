@@ -945,6 +945,29 @@ fn sdk_reports_policy_denied_instead_of_silently_running_an_offline_session() {
     options.network = Some(NetworkMode::ProxyOnly);
     let proxy = host.create_session(&profile, &options).unwrap();
     host.release_session(proxy).unwrap();
+
+    // Direct networking must expose the resolver files. Give the read-only
+    // preflight a protected alias of one of them so only that mode fails.
+    fixture.policy(r#"{"network":"unrestricted"}"#);
+    let mut preflight = fixture.config.clone();
+    preflight.state_dir = fixture.root.join("protected");
+    std::os::unix::fs::symlink("/etc/hosts", &preflight.state_dir).unwrap();
+    let limits = |requested| {
+        preflight.network_limits(
+            &fixture.workspace,
+            false,
+            &ResourcePolicy::default(),
+            None,
+            requested,
+        )
+    };
+    let offline = limits(NetworkMode::Offline).unwrap();
+    assert_eq!(offline.ceiling, NetworkMode::Offline);
+    assert!(!offline.has_proxy_destinations);
+    assert_eq!(
+        limits(NetworkMode::Unrestricted).unwrap_err().stage,
+        HostErrorStage::PolicyDenied
+    );
 }
 
 #[test]

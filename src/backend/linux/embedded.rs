@@ -109,14 +109,11 @@ pub fn network_limits(
     workspace: &Path,
     read_only: bool,
     resources: &ResourcePolicy,
-) -> Result<(NetworkMode, bool), HostError> {
+    limit: Option<NetworkMode>,
+    requested: NetworkMode,
+) -> Result<crate::NetworkLimits, HostError> {
     let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
-    let (policy, _) = config.policy_and_roots(workspace, read_only, resources)?;
-    let allows_domains = policy.proxy_domains.iter().any(|(host, action)| {
-        action == "allow"
-            && (host == "*" || (host.contains('.') && host.parse::<std::net::IpAddr>().is_err()))
-    });
-    Ok((policy.network_ceiling, allows_domains))
+    config.network_limits(workspace, read_only, resources, limit, requested)
 }
 
 /// Stage the multicall binary if any writable root contains the original.
