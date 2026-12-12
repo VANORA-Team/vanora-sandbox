@@ -62,8 +62,10 @@ impl Runner {
         );
         let (watchdog, stopped) = mpsc::channel();
         let watchdog_job = Arc::clone(&job);
+        // Allow the runner to report a workload timeout before killing its job.
+        let deadline = Duration::from_millis(timeout.max(15_000) + 10_000);
         std::thread::spawn(move || {
-            if stopped.recv_timeout(Duration::from_secs(25)).is_err() {
+            if stopped.recv_timeout(deadline).is_err() {
                 let _ = watchdog_job.terminate(99);
             }
         });
@@ -374,7 +376,7 @@ fn conpty_input_close_and_timeout_release_console() {
 #[test]
 fn required_compatibility_cases_run_through_pipe_and_conpty() {
     use serde_json::json;
-    use windows_agent_sandbox::compatibility::compatibility_matrix;
+    use windows_agent_sandbox::compatibility::{CompatibilityFamily, compatibility_matrix};
     let mut results = Vec::new();
     let mut failures = Vec::new();
     for case in compatibility_matrix() {
@@ -392,9 +394,14 @@ fn required_compatibility_cases_run_through_pipe_and_conpty() {
             results.push(json!({ "case": case.id, "status": "skipped-missing-host-tool" }));
             continue;
         };
+        // These PowerShell probes also start the C# compiler through Add-Type.
+        let timeout = match case.family {
+            CompatibilityFamily::Crypto | CompatibilityFamily::NativeLoader => 60_000,
+            _ => 15_000,
+        };
         for tty in [false, true] {
             // The watchdog covers the runner's lifetime, so give each workload its own budget.
-            let mut runner = Runner::new(1024 * 1024, 15_000);
+            let mut runner = Runner::new(1024 * 1024, timeout);
             let args = case.args.iter().map(String::as_str).collect::<Vec<_>>();
             runner.spawn(&executable.to_string_lossy(), &args, tty);
             let (stdout, stderr, terminal) = runner.finish();
