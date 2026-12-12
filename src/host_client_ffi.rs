@@ -87,7 +87,40 @@ pub const HOST_ABI_MAJOR: u16 = 1;
 /// 1 added [`agent_sandbox_host_last_error`], the wait of
 /// [`agent_sandbox_host_next_event`], and its keeping of an event that did
 /// not fit.
-pub const HOST_ABI_MINOR: u16 = 1;
+/// 2 added JSON capability reporting for an already-open sandbox.
+pub const HOST_ABI_MINOR: u16 = 2;
+
+/// Return the actual backend capabilities as UTF-8 JSON. A null or undersized
+/// output buffer receives -3 and the required byte count.
+///
+/// # Safety
+/// The caller owns the live host and output buffers throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn agent_sandbox_host_capabilities(
+    handle: *mut HostHandle,
+    out: *mut u8,
+    out_len: usize,
+    required_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || required_len.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller supplies a live, exclusively borrowed handle.
+        let handle = unsafe { &mut *handle };
+        let encoded = handle
+            .sandbox
+            .capabilities()
+            .map_err(|error| error.to_string())
+            .and_then(|report| serde_json::to_vec(&report).map_err(|error| error.to_string()));
+        match encoded {
+            // SAFETY: the caller guarantees the output storage.
+            Ok(bytes) => unsafe { write_buffer(&bytes, out, out_len, required_len) },
+            Err(error) => handle.fail(error),
+        }
+    }))
+    .unwrap_or(-2)
+}
 
 /// Return the ABI and control-protocol versions without allocating memory.
 ///
@@ -326,6 +359,29 @@ mod tests {
         assert_eq!(unsafe { agent_sandbox_host_abi_version(&mut version) }, 0);
         assert_eq!(version.abi_major, HOST_ABI_MAJOR);
         assert_eq!(version.protocol_version, HOST_CLIENT_PROTOCOL_VERSION);
+        let (sandbox, _) = sandbox([]);
+        let mut handle = HostHandle::from_sandbox(sandbox);
+        let mut required = 0;
+        assert_eq!(
+            unsafe { agent_sandbox_host_capabilities(&mut handle, null_mut(), 0, &mut required) },
+            -3
+        );
+        let mut buffer = vec![0; required];
+        assert_eq!(
+            unsafe {
+                agent_sandbox_host_capabilities(
+                    &mut handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut required,
+                )
+            },
+            1
+        );
+        let report: crate::BackendCapabilities =
+            serde_json::from_slice(&buffer[..required]).unwrap();
+        assert_eq!(report.backend, crate::PLATFORM_BACKEND);
+        assert_eq!(report.protocol_version, version.protocol_version);
     }
 
     /// Starts `command`, a JSON argv, in the workspace.
