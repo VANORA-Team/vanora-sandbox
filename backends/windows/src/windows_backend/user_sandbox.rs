@@ -440,10 +440,19 @@ impl HostTransport for WindowsUserSandbox {
         let mut args = vec![application_path.clone()];
         args.extend(argv.iter().skip(1).cloned());
         match args.as_mut_slice() {
-            [.., flag, script]
+            [_, options @ .., flag, script]
                 if executable.tool_id == "powershell" && flag.eq_ignore_ascii_case("-Command") =>
             {
                 script.insert_str(0, POWERSHELL_UTILITY);
+                // Windows PowerShell's default STA pumps COM messages while the
+                // pipeline thread waits. That wait can fail with E_ACCESSDENIED
+                // in an AppContainer. Use a plain MTA wait for shell commands.
+                if !options
+                    .iter()
+                    .any(|arg| arg.eq_ignore_ascii_case("-Sta") || arg.eq_ignore_ascii_case("-Mta"))
+                {
+                    args.insert(1, "-Mta".into());
+                }
             }
             _ => {}
         }
