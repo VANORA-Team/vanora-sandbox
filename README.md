@@ -10,7 +10,7 @@ command on the bare host.
 
 | Execution host | Isolation | Prerequisites |
 | --- | --- | --- |
-| Linux | Bubblewrap, PID namespaces and native seccomp BPF | System `/usr/bin/bwrap` with fd-based bind mounts, unprivileged user namespaces, supported Linux ABI, trusted PID 1 launcher |
+| Linux | Bubblewrap, PID namespaces and native seccomp BPF | System `/usr/bin/bwrap` with fd-based bind mounts, unprivileged user namespaces and a supported Linux ABI |
 | macOS | Seatbelt profile per workload | `/usr/bin/sandbox-exec` and a successful runtime probe |
 | Windows | Microsoft MXC ProcessContainer | Compatible Windows 11 build and the linked Microsoft Rust SDK |
 
@@ -20,7 +20,7 @@ Offline is the default. Managed proxy access needs its own capability and
 explicit policy. Direct access must be trusted by the application and still
 runs inside the filesystem sandbox. Windows domain grants remain unavailable.
 
-See the [Linux guide](backends/linux/README.md), [macOS implementation](backends/macos/src/lib.rs),
+See the [Linux guide](backends/linux/README.md), [macOS guide](backends/macos/README.md),
 [Windows guide](backends/windows/README.md), [architecture](ARCHITECTURE.md)
 and [security model](SECURITY.md).
 
@@ -28,18 +28,21 @@ and [security model](SECURITY.md).
 
 Use Rust edition 2024 and depend on `agent-sandbox`. Call `agent_sandbox::init()`
 at the beginning of `main`, before argument parsing and thread creation.
-The library handles platform-specific startup. A host can supply a read-only
-SDK and an independent build directory for an offline command.
+The library handles platform-specific startup and selects the backend for
+the build target. This example grants read access to an SDK directory and
+write access to a separate build directory for an offline command.
 
 ```rust
 use agent_sandbox::{Command, HostError, ResourcePolicy, Sandbox, SandboxConfig};
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn build(workspace: PathBuf, sdk: PathBuf, output: PathBuf) -> Result<(), HostError> {
+fn main() -> Result<(), HostError> {
+    agent_sandbox::init();
+    let workspace = PathBuf::from("/path/to/project");
     let resources = ResourcePolicy {
-        read_roots: vec![sdk],
-        write_roots: vec![output],
+        read_roots: vec![PathBuf::from("/path/to/sdk")],
+        write_roots: vec![PathBuf::from("/path/to/output")],
         ..Default::default()
     };
     let config = SandboxConfig::new(workspace).resources(resources);
@@ -67,38 +70,31 @@ failure. Never return it to an ordinary session pool.
   interactive execution use `Sandbox::run` or `run_unless`, then the workload
   handle's `events`, `write_stdin`, `close_stdin`, `resize` and `cancel` methods.
   A terminal typically merges the two output streams.
-- `agent_sandbox::contract` exposes the portable backend and host contracts.
-  `agent_sandbox::platform` exposes the selected platform implementation.
 
-## Distribution and migration
+## Deployment
 
 Vanora resolves application settings, including `toolRoots`, before opening
 the SDK. Run `vanora sandbox status` or `/sandbox status` to check the host.
-On Linux, the trusted policy still lives at
+On Linux, the trusted policy lives at
 `$XDG_CONFIG_HOME/vanora/sandbox/linux-policy.json`, with `~/.config` as the
 default configuration directory. See the [policy fields](backends/linux/README.md#configuration).
 
-On Linux, `agent_sandbox::init()` lets the backend use the host executable
-as its launcher. It stages a verified copy when the host runs from a writable
-checkout. Non-Rust hosts can install the self-contained
-[JSON-lines bridge](backends/linux/README.md#using-the-bridge).
-
-On macOS, the system supplies the launcher. On Windows, Cargo links the
-Microsoft MXC Rust SDK directly into the host executable. For terminal support,
-[register the ConPTY entry point](backends/windows/README.md#embedding-the-terminal-entry-point)
-before parsing arguments. The current
-release no longer uses the old Windows service, dedicated local accounts,
-provisioner or persistent workspace grants. An upgrade does not remove these
-objects. If you installed them, use the previous release's uninstall procedure
-to clean them up.
+On Linux, Bubblewrap runs the host executable as PID 1 inside the sandbox.
+If the executable is inside a writable root, the backend stages a verified
+copy in private state. On macOS, the system supplies the launcher. On
+Windows, Cargo links the Microsoft MXC Rust SDK into the host executable.
+`agent_sandbox::init()` also registers the
+[Windows terminal entry point](backends/windows/README.md#embedding-the-terminal-entry-point).
 
 ## Other interfaces
 
+Run [`agent-sandbox --print-interface`](src/bin/agent-sandbox.rs) to see
+the compiled contract. Use `Sandbox::probe` for runtime checks and
+`Sandbox::run` or `Sandbox::output` to execute commands.
+
 A Rust host can expose an open sandbox through the
-[caller-buffer C ABI](src/host_client_ffi.rs). The standalone
-[Linux JSON-lines bridge](backends/linux/README.md#using-the-bridge) supports
-streaming to a host that does not link Rust. `agent-sandbox --print-interface`
-describes the compiled contract. It does not probe the running machine.
+[caller-buffer C ABI](src/host_client_ffi.rs). Backend authors can depend
+directly on [`agent-sandbox-core`](core/src/lib.rs) for the host contracts.
 
 ## License
 

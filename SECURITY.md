@@ -20,7 +20,7 @@ require their own controls.
   Use a new instance for one-time grants and close it when the workload ends.
 - Grant the smallest usable directories. Reject filesystem roots, whole home
   directories, credential locations and grants that override denials. Keep
-  trusted tools, configuration and helper binaries outside writable roots.
+  trusted tools, configuration and installed executables outside writable roots.
 - Treat workspace contents as readable unless an explicit read denial applies.
   Preventing a write to `.env` or Git metadata does not hide its contents.
   Avoid exposing credentials through the environment, command line, logs or
@@ -54,8 +54,10 @@ workload listener to the host.
 System Bubblewrap creates the mount, user, PID, IPC, UTS and cgroup namespaces.
 Offline and proxy-only commands also receive a private network namespace.
 The application provides a read-only system runtime, approved root mounts
-and private temporary storage. Linux uses the caller's UID. The trusted
-launcher closes inherited descriptors, drops capabilities and applies
+and private temporary storage. Linux uses the caller's UID. Bubblewrap
+mounts the host executable read-only as the PID 1 launcher. When its source
+is in a writable root, the backend uses a verified copy from private state.
+The launcher closes inherited descriptors, drops capabilities and applies
 `no_new_privs` and a native BPF filter before running the command. PID 1
 reaps descendants. Bubblewrap's parent-death handling ends the namespace
 if the host disappears.
@@ -88,8 +90,9 @@ unavailable. Do not replace them with unrestricted networking. See the
 
 ## Readiness and recovery
 
-Call `Sandbox::probe` before dispatch and inspect `Sandbox::capabilities`
-and its limitations. On Linux the standalone bridge also accepts `--probe`
-and an optional `--workspace`. The [Linux state journal](backends/linux/README.md#crash-recovery)
+Call `agent_sandbox::init()` before argument parsing or thread creation.
+Use `Sandbox::probe` on the intended configuration, then inspect
+`Sandbox::capabilities` and its limitations after opening the sandbox.
+The [Linux state journal](backends/linux/README.md#crash-recovery)
 tracks temporary directories and placeholder identities for recovery. Check
 the target platform's own lifecycle behavior when qualifying a release.

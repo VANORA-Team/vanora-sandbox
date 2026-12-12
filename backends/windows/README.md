@@ -5,7 +5,6 @@ into the host. Each command runs in a fresh Windows Process Security
 Environment (PSEC). Ship the host executable and the
 [Microsoft license](MXC-LICENSE.md). Keep the executable outside writable
 workspaces. No separate MXC installation, service or executable is required.
-If an earlier release installed a service, use its original uninstaller.
 
 The backend requires a Windows 11 x64 or ARM64 client listed in the
 [MXC 1.2.0 support matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md).
@@ -25,14 +24,10 @@ the SDK with `SpawnStdio::Inherit`. The host owns the terminal, including
 input, merged output and resize. The SDK confines the process tree to a job
 and the host also places the terminal instance in a kill-on-close job.
 
-Applications that offer terminal mode must call the following at the start
-of `main`, before parsing arguments or starting other application code.
+Call `agent_sandbox::init()` at the start of `main`, before parsing arguments
+or creating threads, as in the [Rust example](../../README.md#embedding-as-a-rust-library).
 Ordinary invocations register the terminal entry point and return immediately.
 Hosts that omit this call expose only piped execution.
-
-```rust
-agent_sandbox::init();
-```
 
 ## Policy and process lifetime
 
@@ -66,6 +61,6 @@ Offline mode governs the isolated command and its descendants.
 Run `cargo test --locked --workspace` from the SDK root. The tests require
 no staging or manual setup. On supported Windows clients, the suite runs
 the actual SDK and exercises both piped and terminal workloads. The
-`conpty` test target provides its own entry point to exercise terminal
+[`conpty` test target](tests/conpty.rs) provides its own entry point to exercise terminal
 startup. On Windows Server and unsupported Windows clients, tests verify
 that sandbox creation fails with the specific OS compatibility error.

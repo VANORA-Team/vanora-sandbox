@@ -4,15 +4,15 @@ The Linux backend starts each workload with system Bubblewrap and a native
 seccomp BPF program. It requires an unprivileged, non-setuid installation at
 `/usr/bin/bwrap`. No service or privileged provisioning is involved.
 
-Rust hosts embed the launcher through `agent_sandbox::init()`. Non-Rust
-hosts can use the `linux-sandbox-bridge` JSON-lines interface. The bridge
-also embeds the launcher.
+Call `agent_sandbox::init()` at the start of the host's `main`, before
+parsing arguments or starting threads. The [Rust API](../../README.md#embedding-as-a-rust-library)
+uses the same executable for the host and the sandbox's PID 1 launcher.
 
 ## What a sandboxed command can and cannot do
 
 | Action | Result |
 | --- | --- |
-| Create, edit, rename, or delete files inside the workspace | Allowed (`read-only` mode mounts the workspace read-only and drops `writeRoots`) |
+| Create, edit, rename, or delete files inside the workspace | Allowed in workspace-write mode. Read-only mode mounts the workspace and policy `writeRoots` read-only. |
 | Write through `.git` (top-level, `.gitmodules` submodules, and nested repositories) | Refused: mounted read-only (see [Known limits](#known-limits)) |
 | Write through `.env`, `.git` or `.vanora` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
@@ -40,9 +40,12 @@ also embeds the launcher.
    `/dev`, private temporary directories, then the approved roots and masks.
    The host opens bind sources with `openat2(RESOLVE_NO_SYMLINKS)` and
    passes descriptors using `--bind-fd` and `--ro-bind-fd`.
-3. Bubblewrap executes the trusted launcher at `/linux-sandbox-runner` as
-   PID 1. It verifies the mount paths, exchanges messages with the host
-   through a private socket on fd 3 and hands over any proxy listener.
+3. Bubblewrap mounts the host executable read-only at the internal path
+   `/linux-sandbox-runner`. If a writable root contains the executable,
+   the backend first stages a verified copy in private state. Bubblewrap
+   starts that executable as PID 1. The embedded launcher verifies the
+   mount paths, exchanges messages with the host through a private socket
+   on fd 3 and hands over any proxy listener.
    It sets resource limits, joins a fresh session keyring and forks once.
    The command child acquires a controlling terminal when requested, closes
    the control socket, enables `no_new_privs`, clears capabilities and
@@ -55,7 +58,7 @@ also embeds the launcher.
 
 ### Sessions
 
-Each open `Sandbox` (or running `linux-sandbox-bridge`) holds one session per
+Each open `Sandbox` can reuse an idle session for the same
 `(policy_hash, network)` across commands. A session owns a private `0700`
 directory under `~/.local/state/vanora/sandbox/sessions/` (`$XDG_STATE_HOME` is
 honored) mounted as `/tmp` and `/var/tmp` with `HOME=/tmp/home`, so sequential
@@ -78,49 +81,20 @@ other sessions.
   restrictions, must permit the system Bubblewrap launch and syscall filter.
   Check the actual user's readiness result before enabling command execution.
 
-## Building
-
-Rust hosts call `agent_sandbox::init()` before parsing arguments or starting
-threads. The backend uses the host executable and stages a verified copy
-outside writable roots when needed.
-
-To build the optional JSON-lines bridge, use Rust 1.85 or newer.
-
-```sh
-cargo build --release --locked -p linux-agent-sandbox --bin linux-sandbox-bridge
-```
-
-Install `linux-sandbox-bridge` in a trusted directory outside the workspace
-and every sandbox-writable root. A writable session refuses to start if the
-bridge or its resolved target lies inside a write root or session directory.
-
 ## Checking readiness
 
-Verify a deployment from the exact user account, AppArmor profile, and
-container context in which it will run:
+Run `Sandbox::probe(&config)` under the user account, AppArmor profile and
+container restrictions that will apply to real commands. The probe validates
+the workspace, resource grants and launcher location. It also runs a shell
+under Bubblewrap with the native offline seccomp filter. It does not create
+a session or stage the executable.
 
-```sh
-linux-sandbox-bridge --probe --workspace /path/to/project
-```
+Open the same configuration with `Sandbox::open(config)` and check
+`Sandbox::capabilities` before dispatch. Direct networking and managed
+proxy access require separate policy approval and runtime checks.
 
-The command prints one JSON line without modifying the project and exits `0`
-when ready (`1` on failure, `2` on invalid arguments). It runs five stages in
-order:
-
-1. `namespaces` runs a minimal shell in Bubblewrap with the native offline
-   seccomp filter, an isolated PID namespace and a read-only root.
-2. `configuration` resolves `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
-3. `runner` verifies the launcher and opens state for recovery.
-4. `policy` checks the workspace, applicable root boundaries and launcher
-   placement if a workspace was provided.
-5. `sandbox` runs a complete launcher handshake and shell command in a
-   temporary workspace.
-
-The bridge feature list describes its request vocabulary. A particular
-network request still requires authorization. Rust hosts can use
-`Sandbox::probe` for the platform check and
-`LinuxHostTransport::validate_resources` to preflight an approved policy
-without opening persistent state.
+The [Linux integration tests](../../tests/linux_sandbox.rs) exercise real
+namespaces, mounts, process cleanup, terminal I/O and network isolation.
 
 ## Configuration
 
@@ -149,7 +123,7 @@ a new session is created.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `workspace` | from host / request | Pins the workspace path. Must be absolute or `~/...` if specified. |
+| `workspace` | from `SandboxConfig` | Pins the workspace path. Must be absolute or `~/...` if specified. |
 | `readRoots` | `[]` | Read-only directories exposed inside the sandbox (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.vanora`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
 | `writeRoots` | `[]` | Additional writable directories alongside `workspace`. Subject to the same forbidden-path checks as `readRoots`. |
 | `hiddenRoots` | `["/home", "/root", "/run", "/mnt", "/media"]` | Directories replaced with empty read-only `tmpfs` mounts. `$HOME` and `$XDG_RUNTIME_DIR` are always appended. `/` is rejected. |
@@ -164,19 +138,17 @@ a new session is created.
 | `environmentAllow` | built-in allowlist | Replaces the default list of environment variable names a command may receive. |
 | `tools` | `bash`, `sh`, `dash`, `zsh`, `git`, `node`, `python3` (from `/usr/local/bin`, `/usr/bin`, `/bin`) | Maps registered command names to absolute executable paths; entries add to or override defaults. |
 
-**Notes on `toolRoots` and `denyWrite` globs:**
+### Tool roots and write restrictions
 
-- Vanora resolves `toolRoots` once and supplies them to the SDK via
-  `ResourcePolicy`. Standalone bridge users should place tool directories
-  in `readRoots` in the Linux policy. A scoped grant adds only the approved
-  read and write directories for its sandbox instance. Read-only and tool
-  grants cannot overlap writable directories. Close a one-shot instance as
-  soon as its command ends.
+- Vanora resolves `toolRoots` and supplies them through
+  `ResourcePolicy::tool_roots`. The backend mounts these directories
+  read-only. Tool and read grants cannot overlap writable directories.
+  Additional grants apply to the entire `Sandbox` instance. Close a
+  one-shot instance as soon as its command ends.
 - Exact `denyWrite` entries cost no directory scan. Glob patterns walk writable
-  roots before and after each command; prefer patterns with a literal directory
-  prefix (such as `certs/*.pem`) rather than leading wildcards (such as
-  `*.pem`) so the walk skips unrelated directories like `node_modules` and
-  `target`.
+  roots before and after each command. Use a literal directory prefix
+  such as `certs/*.pem` so the walk skips unrelated directories like
+  `node_modules` and `target`.
 - Files quarantined after a command are stored in
   `~/.local/state/vanora/sandbox/quarantine/<session>/` with original paths
   recorded in `manifest.tsv`. Across filesystems (`EXDEV`), regular files are
@@ -208,14 +180,14 @@ How `proxy-only` works:
   `SCM_RIGHTS` before forking the workload. Seccomp (`ProxyRouted` mode) restricts
   `socket()` to `AF_INET`/`AF_INET6` and `socketpair()` to `AF_UNIX`
   stream/seqpacket, blocking standalone host Unix-socket connections.
-- **Proxy environment injection**: The runner strips inherited proxy variables
+- The launcher strips inherited proxy variables
   and sets `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, and `https_proxy` to the
   sandbox loopback listener. Changing proxy variables inside the command cannot
   open an alternate outbound route.
-- **Per-call destinations** are exact `NetworkTarget { host, port }` pairs.
-  Each target must pass the trusted `proxyDomains` policy. With scoped
-  destinations, even another port on an allowed host is denied. The
-  standalone bridge uses the host policy without an additional target list.
+- The host can restrict `ResourcePolicy::domains` to exact
+  `NetworkTarget { host, port }` pairs. Each target must pass the trusted
+  `proxyDomains` policy. With a target list, even another port on an
+  allowed host is denied. An empty list leaves the policy rules in force.
 - **Rule syntax** (up to 4,096 rules; `"deny"` always takes precedence over
   `"allow"`; default deny):
   - Exact hostname or public IP literal (e.g., `"index.crates.io"`, `"[2606:4700:4700::1111]"`)
@@ -244,9 +216,8 @@ How `proxy-only` works:
 
 ## Terminals
 
-Hosts embedding `agent-sandbox` or `linux-agent-sandbox` can request a
-pseudo-terminal with `Command::tty(true)` (`linux-sandbox-bridge` always runs
-commands over pipes):
+Use `Command::tty(true)` with `Sandbox::run` to request a pseudo-terminal.
+The returned workload handle accepts input and window-size changes.
 
 - The host opens a PTY pair (`posix_openpt`), sets the slave as standard input,
   output, and error, and the confined child calls `setsid()` and `TIOCSCTTY`
@@ -260,43 +231,6 @@ commands over pipes):
 - `resize(rows, cols)` applies `TIOCSWINSZ` (both dimensions must be non-zero).
 
 Confinement is identical between pipes and PTYs.
-
-## Using the bridge
-
-Non-Rust hosts can drive the Linux backend through `linux-sandbox-bridge`:
-
-```sh
-echo '{"command":"cargo check","cwd":"/path/to/project","workspace":"/path/to/project","timeout_ms":120000}' \
-  | linux-sandbox-bridge --parent-pid $$
-```
-
-CLI flags:
-
-- `--probe [--workspace <dir>]` — checks readiness and exits.
-- `--parent-pid <pid>` — monitors the parent process (via `pidfd_open`, with
-  `kill(pid, 0)` fallback only if `pidfd_open` is unsupported) and cancels any
-  running command, releases the session, and exits if the parent disappears.
-
-Each JSON line accepts the following request fields.
-
-| Field | Meaning |
-| --- | --- |
-| `command`, `cwd` | Required command string and working directory. |
-| `workspace` | Optional project root, defaulting to `cwd`. Must match a pinned `workspace` in `linux-policy.json`. |
-| `shell` | `bash` (default), `sh`, `zsh`, `dash`, or `powershell`/`pwsh` (mapped to registered `pwsh`). Path inputs use basename only; `cmd` is refused. |
-| `network` | Optional `"offline"` or `"proxy-only"`. Overrides `network_access`. |
-| `network_access` | Legacy boolean; `true` requests `unrestricted` (granted only when host policy sets `"network": "unrestricted"`). Keep omitted or `false` when using `network`. |
-| `read_only` | Optional boolean. When `true`, mounts the workspace read-only, drops `writeRoots`, and creates no placeholders. |
-| `timeout_ms` | Optional per-command timeout counted from `started`. |
-| `env` | Optional string map; bridge forwards `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `CI`, and `RUSTUP_HOME`. Setting `VANORA_SANDBOX_SHELL` inside `env` overrides `shell` and is stripped before forwarding. |
-| `git_safe_directories` | Optional array of up to two absolute paths (optional trailing `/*`). |
-| `profile` | Optional; only `"workspace"` is valid. |
-
-Send `{"type":"cancel"}` on stdin to cancel an in-flight command. The bridge
-emits `preparing`, `started`, `stdout`, `stderr`, terminal `exit` (`1` on
-cancel, `128 + signal` on signal) / `timeout` / `error`, optional `timing`
-(when `SANDBOX_BRIDGE_TIMING=1`), and `done`, plus `cleanup` if session release
-fails.
 
 ## Crash recovery
 
@@ -317,9 +251,8 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 
 | Event | Outcome |
 | --- | --- |
-| Host or bridge killed (`SIGKILL` / crash) | Bubblewrap terminates PID 1 on parent death, destroying the PID namespace. The next startup cleans up the unlocked session directory and placeholders. |
-| Bubblewrap monitor or sandbox PID 1 killed | Kernel destroys the namespace; the host reports `error`, releases placeholders, and keeps the session usable. |
-| `--parent-pid` process exits | Bridge cancels any active command, releases the session, and exits. |
+| Host killed (`SIGKILL` / crash) | Bubblewrap terminates PID 1 on parent death, destroying the PID namespace. The next startup cleans up the unlocked session directory and placeholders. |
+| Bubblewrap monitor or sandbox PID 1 killed | The kernel destroys the namespace. The host reports the failure and releases placeholders. |
 | Operating system crash | Next startup deletes unlocked session directories; orphaned placeholders are reclaimed via their xattr marker on next use. |
 
 ## Known limits

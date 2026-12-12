@@ -1,8 +1,10 @@
 # macOS Seatbelt backend
 
-`MacosHostTransport` runs a registered executable under
-`/usr/bin/sandbox-exec`. Each launch receives a fresh profile. No helper
-daemon, entitlement, elevated user or host permission changes are required.
+Use the [Rust API](../../README.md#embedding-as-a-rust-library) to call
+`agent_sandbox::init()` and open a `Sandbox`. On macOS the backend runs
+each registered executable under `/usr/bin/sandbox-exec` with a fresh
+profile. No helper daemon, entitlement, elevated user or host permission
+changes are required.
 
 ## What a command can access
 

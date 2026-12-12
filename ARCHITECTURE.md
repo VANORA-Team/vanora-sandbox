@@ -10,12 +10,14 @@ descendants run inside that boundary.
 | --- | --- |
 | [agent-sandbox](src/lib.rs) | Portable `Sandbox`, `SandboxConfig`, `Command` and `SandboxProbe`. The build target selects one transport. |
 | [agent-sandbox-core](core/src/lib.rs) | Policies, host transport contract, capabilities, workload events, environment handling and a shared managed HTTP proxy |
-| [linux-agent-sandbox](backends/linux/src/lib.rs) | Bubblewrap, seccomp, PID 1 launcher, state recovery and optional bridge |
+| [linux-agent-sandbox](backends/linux/src/lib.rs) | Bubblewrap, seccomp, embedded PID 1 launcher and state recovery |
 | [macos-agent-sandbox](backends/macos/src/lib.rs) | Parameterized Seatbelt rules, process supervision and managed proxy access |
-| [windows-agent-sandbox](backends/windows/) | Microsoft MXC ProcessContainer integration |
+| [windows-agent-sandbox](backends/windows/src/lib.rs) | Microsoft MXC ProcessContainer integration |
 
-The facade depends on core and the selected backend. Backends depend on
-core. Platform-specific launch details stay below the portable API.
+An application depends on `agent-sandbox` and calls `agent_sandbox::init()`
+at the start of `main`, before parsing arguments or creating threads. The
+facade selects the backend at build time. Both the facade and the backends
+depend on `agent-sandbox-core`, which defines the transport contract.
 
 ## Command lifecycle
 
@@ -56,10 +58,12 @@ checks their identities again at launch and reserves missing protected names.
 State is private to the user and journalled for recovery.
 
 The host starts system Bubblewrap directly with an explicit filesystem
-view and a fresh PID namespace. It mounts the host executable read-only at
-`/linux-sandbox-runner` and starts its embedded launcher as PID 1. In proxy
-mode it passes the isolated loopback listener to the host over a private
-socketpair. Its child acquires the controlling terminal,
+view and a fresh PID namespace. Bubblewrap mounts the host executable
+read-only at `/linux-sandbox-runner`. If the original lies in a writable
+root, the backend supplies a verified copy from private state. At this
+internal path, `agent_sandbox::init()` runs the embedded launcher as PID 1.
+In proxy mode the launcher passes the isolated loopback listener to the
+host over a private socketpair. Its child acquires the controlling terminal,
 closes the control channel and installs the native syscall filter before
 executing the requested command. PID 1 kills and reaps remaining jobs when
 the command ends. The host drains streams, stops proxy workers, releases
@@ -77,11 +81,12 @@ identity to locate detached descendants.
 
 ### Windows
 
-The Windows transport uses the official `mxc-sdk` Rust crate in process. The
-selected backend is ProcessContainer. Filesystem rules express read-only,
-read-write and denied paths. The host manages terminal input and output,
-lifetime and cleanup. There is no Windows service installation or per-user
-ACL provisioning stage. See the [Windows guide](backends/windows/README.md).
+The Windows transport uses the official `mxc-sdk` Rust crate to run commands
+in ProcessContainer. Filesystem rules express read-only, read-write and
+denied paths. Piped commands use the SDK directly. For terminal commands,
+the host starts a second instance of itself attached to a ConPTY.
+`agent_sandbox::init()` handles that invocation and launches the command
+through the SDK. See the [Windows guide](backends/windows/README.md).
 
 ## Protocols
 
@@ -89,5 +94,4 @@ ACL provisioning stage. See the [Windows guide](backends/windows/README.md).
 | --- | --- |
 | Rust host and backend | In-process [HostTransport](core/src/host_client.rs), profile and workload IDs, typed events |
 | Rust-opened sandbox and C caller | [Host ABI v1.2](src/host_client_ffi.rs), UTF-8 JSON events and errors copied into caller-owned buffers |
-| Standalone Linux bridge | [JSON lines](backends/linux/README.md#using-the-bridge) on stdin and stdout with a cancellation message |
 | Linux host and PID 1 | [Runner Protocol v3](backends/linux/src/spec.rs), private `AF_UNIX` `SOCK_SEQPACKET` on fd 3. A single JSON spec is limited to 128 KiB. Proxy mode transfers a listener with `SCM_RIGHTS` and waits for acknowledgement before start. The launcher reports startup failure or the command PID followed by exit or failure. |
