@@ -24,7 +24,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
     System::{
-        Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+        Console::{
+            COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+            STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        },
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
         JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -283,12 +286,31 @@ fn inherited_pipe(arg: OsString) -> io::Result<File> {
     }
 }
 
-fn spawn_in_console(input: File) -> Result<MxcProcess, HostError> {
+fn console_stdio() -> io::Result<[File; 2]> {
+    // The private host inherits only the control pipes. Its standard handles
+    // can still be redirected, which makes MXC select pipe mode even though
+    // Windows attached this process to the parent's ConPTY.
+    let input = File::options().read(true).write(true).open("CONIN$")?;
+    let output = File::options().read(true).write(true).open("CONOUT$")?;
+    // SAFETY: Only the dedicated terminal process changes its standard
+    // handles. It keeps both devices open until the MXC workload exits.
+    unsafe {
+        checked(SetStdHandle(STD_INPUT_HANDLE, input.as_raw_handle()))?;
+        checked(SetStdHandle(STD_OUTPUT_HANDLE, output.as_raw_handle()))?;
+        checked(SetStdHandle(STD_ERROR_HANDLE, output.as_raw_handle()))?;
+    }
+    Ok([input, output])
+}
+
+fn spawn_in_console(input: File) -> Result<(MxcProcess, [File; 2]), HostError> {
+    // Consume the request before rejecting a launch. Otherwise the parent can
+    // still be writing a request larger than the pipe when we close our end.
+    let config: LaunchConfig = serde_json::from_reader(BufReader::new(input))
+        .map_err(|_| denied("invalid MXC terminal request"))?;
+    let stdio = console_stdio().map_err(start)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
         return Err(denied("MXC requires a private console"));
     }
-    let config: LaunchConfig = serde_json::from_reader(BufReader::new(input))
-        .map_err(|_| denied("invalid MXC terminal request"))?;
     check_windows_support()?;
     let mut request = config.into_request()?;
     // The parent times the whole job. A second timer here could turn a
@@ -297,7 +319,8 @@ fn spawn_in_console(input: File) -> Result<MxcProcess, HostError> {
     probe(&request)?;
     let mut options = SpawnExtendedOptions::default();
     options.stdio = SpawnStdio::Inherit;
-    v1::spawn_with_extended_options(request, options).map_err(start)
+    let child = v1::spawn_with_extended_options(request, options).map_err(start)?;
+    Ok((child, stdio))
 }
 
 fn run_in_console() -> Result<i32, HostError> {
@@ -307,10 +330,13 @@ fn run_in_console() -> Result<i32, HostError> {
     let child = spawn_in_console(input);
     // Only acknowledge a real PSEC launch. Neither the request nor the
     // response is mixed with terminal traffic or passed to the workload.
-    let outcome = child.as_ref().map(|p| p.id()).map_err(ToString::to_string);
+    let outcome = child
+        .as_ref()
+        .map(|(p, _)| p.id())
+        .map_err(ToString::to_string);
     serde_json::to_writer(&mut report, &outcome).map_err(start)?;
     report.write_all(b"\n").map_err(start)?;
-    let Ok(mut child) = child else {
+    let Ok((mut child, _stdio)) = child else {
         // The parent already has the error. It has no terminal reader yet.
         return Ok(1);
     };
