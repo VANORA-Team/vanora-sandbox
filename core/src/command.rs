@@ -1,8 +1,7 @@
 //! What a command request turns into before the host client runs it: the
 //! command line of a shell, and the git configuration a sandboxed git needs.
 //!
-//! The bridges and the `agent-sandbox` facade share this, so every entry point
-//! treats the same request the same way on every platform.
+//! The SDK and the platform backends use the same command preparation.
 
 use std::collections::BTreeMap;
 use std::path::Path;

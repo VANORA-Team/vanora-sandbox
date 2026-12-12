@@ -2,6 +2,12 @@
 //! Other Unix hosts can build and check the adapter but cannot open a transport.
 #![cfg(unix)]
 
+/// Restrictions shared by the backend and the portable host report.
+pub const LIMITATIONS: &[&str] = &[
+    "Seatbelt inherits the host uid and cannot override system privacy restrictions.",
+    "Detached descendants are identified by their inherited sandbox profile. There is no PID namespace or crash recovery.",
+];
+
 mod policy;
 mod process;
 mod proxy;
@@ -160,10 +166,7 @@ impl HostTransport for MacosHostTransport {
         if self.probe_network(NetworkMode::Unrestricted).is_ok() {
             capabilities.push(DirectNetwork);
         }
-        let limitations = vec![
-            "Seatbelt inherits the host uid and cannot override system privacy restrictions.".to_string(),
-            "Detached descendants are identified by their inherited sandbox profile. There is no PID namespace or crash recovery.".to_string(),
-        ];
+        let limitations: Vec<String> = LIMITATIONS.iter().map(|value| (*value).into()).collect();
         let guarantees = [
             (SecurityDomain::FilesystemRead, "Seatbelt read allowlist"),
             (

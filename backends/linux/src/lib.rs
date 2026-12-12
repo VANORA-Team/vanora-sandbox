@@ -7,6 +7,16 @@
 //! On other hosts the crate still links, and [`LinuxBackend`] refuses every
 //! operation. It never falls back to running a command unsandboxed.
 
+/// Restrictions shared by the backend and the portable host report.
+pub const LIMITATIONS: &[&str] = &[
+    "commands-run-as-the-user-uid-inside-a-user-namespace",
+    "system-runtime-directories-remain-readable",
+    "with-host-network-unix-sockets-outside-hidden-folders-stay-connectable",
+    "max-processes-counts-threads",
+    "a-pseudo-terminal-merges-stderr-into-stdout",
+    "closing-stdin-does-not-end-a-pseudo-terminal",
+];
+
 pub mod plan;
 pub mod policy;
 pub mod spec;

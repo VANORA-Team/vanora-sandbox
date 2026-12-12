@@ -136,6 +136,11 @@ pub fn builtin_runner(
 }
 
 fn current_executable() -> Result<PathBuf, HostError> {
+    if !registered() {
+        return Err(HostError::configuration(
+            "call agent_sandbox::init() at program startup before using the sandbox",
+        ));
+    }
     std::env::current_exe().map_err(|error| {
         HostError::configuration(format!("cannot locate the current executable: {error}"))
     })

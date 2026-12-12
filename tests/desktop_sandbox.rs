@@ -1,19 +1,29 @@
 //! The portable host must forward approved directories and keep them isolated
 //! from a second instance. Backend-only tests cannot exercise facade selection.
-#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
-use agent_sandbox::{Command, ResourcePolicy, Sandbox, SandboxConfig, SessionId};
-use std::{fs, path::PathBuf, time::Duration};
-
-struct Tree(PathBuf);
-impl Drop for Tree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+// This test is the embedding host. Its executable must also handle the
+// SDK's private child entry point before any test threads are started.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    agent_sandbox::init();
+    #[cfg(target_os = "macos")]
+    proxy_requires_approved_destinations_at_preflight()?;
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    confined_workload_has_only_its_own_write_grant()?;
+    Ok(())
 }
 
-#[test]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::error::Error>> {
+    use agent_sandbox::{Command, ResourcePolicy, Sandbox, SandboxConfig, SessionId};
+    use std::{fs, path::PathBuf, time::Duration};
+
+    struct Tree(PathBuf);
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let tree = Tree(
         std::env::temp_dir()
             .canonicalize()?
@@ -28,43 +38,28 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     fs::write(sdk.join("header"), "input")?;
     fs::write(workspace.join(".env"), "keep")?;
     let config = SandboxConfig::new(&workspace);
-    #[cfg(target_os = "linux")]
-    let config = {
-        if let Err(reason) = agent_sandbox::platform::namespaces_available() {
-            assert_ne!(
-                std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref(),
-                Ok("1"),
-                "{reason}"
-            );
-            eprintln!("Linux sandbox unavailable: {reason}");
-            return Ok(());
-        }
-        config.runner(env!("CARGO_BIN_EXE_agent-sandbox"))
-    };
     let granted = config.clone().resources(ResourcePolicy {
         read_roots: vec![sdk.clone()],
         write_roots: vec![out.clone()],
         ..Default::default()
     });
+    let support = Sandbox::probe(&granted);
     #[cfg(windows)]
-    {
-        if let Err(reason) = agent_sandbox::platform::check_windows_support() {
-            assert_eq!(
-                reason.stage,
-                agent_sandbox::HostErrorStage::BackendUnavailable
-            );
-            assert!(
-                reason
-                    .message
-                    .contains("requires a supported Windows 11 client"),
-                "{reason}"
-            );
-            assert_eq!(Sandbox::probe(&granted).unwrap_err(), reason);
-            assert_eq!(Sandbox::open(granted).unwrap_err(), reason);
-            return Ok(());
-        }
+    if let Err(reason) = &support {
+        assert_eq!(
+            reason.stage,
+            agent_sandbox::HostErrorStage::BackendUnavailable
+        );
+        assert!(
+            reason
+                .message
+                .contains("requires a supported Windows 11 client"),
+            "{reason}"
+        );
+        assert_eq!(&Sandbox::open(granted).unwrap_err(), reason);
+        return Ok(());
     }
-    assert!(Sandbox::probe(&granted)?.supports_read_only());
+    assert!(support?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;
     #[cfg(unix)]
     let script =
@@ -107,9 +102,8 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
 // A transport probe can run with no destinations. The host must reject
 // that configuration before advertising a usable proxy session.
 #[cfg(target_os = "macos")]
-#[test]
 fn proxy_requires_approved_destinations_at_preflight() -> Result<(), Box<dyn std::error::Error>> {
-    use agent_sandbox::{HostErrorStage, NetworkMode};
+    use agent_sandbox::{HostErrorStage, NetworkMode, SandboxConfig};
 
     let config = SandboxConfig::new(std::env::temp_dir().canonicalize()?);
     let proxy = Some(NetworkMode::ProxyOnly);

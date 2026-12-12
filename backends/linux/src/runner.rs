@@ -18,7 +18,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Entry point of the runner binary. Returns the process exit code.
+/// Private entry point of the embedded sandbox process.
 pub fn main() -> i32 {
     // In particular, never use kill(-1) in the host's PID namespace.
     if std::process::id() != 1 {
@@ -26,7 +26,7 @@ pub fn main() -> i32 {
         return 64;
     }
     if let Err(error) = check_control(RUNNER_CONTROL_FD) {
-        eprintln!("linux-sandbox-runner: {error}; this program is started by the sandbox bridge");
+        eprintln!("linux-sandbox-runner: {error}; the sandbox host must supply the control socket");
         return 64;
     }
     // SAFETY: descriptor 3 is open and nothing else in this process owns it.
@@ -104,9 +104,7 @@ fn receive_spec(control: &OwnedFd) -> Result<RunnerSpec, String> {
     let spec: RunnerSpec =
         serde_json::from_slice(&bytes).map_err(|error| format!("the spec is invalid: {error}"))?;
     if spec.version != RUNNER_PROTOCOL_VERSION {
-        return Err(
-            "runner protocol version mismatch; rebuild the bridge and runner together".into(),
-        );
+        return Err("sandbox control protocol version mismatch".into());
     }
     validate_spec(&spec)?;
     Ok(spec)

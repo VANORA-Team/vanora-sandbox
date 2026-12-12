@@ -1,6 +1,14 @@
 //! Windows restricted execution using Microsoft's MXC Rust SDK and ProcessContainer.
 #![cfg(windows)]
 
+/// Restrictions shared by the backend and the portable host report.
+pub const LIMITATIONS: &[&str] = &[
+    "MXC protects exact paths at launch. New nested directories cannot be enumerated in advance.",
+    "Windows ALL_APPLICATION_PACKAGES may grant additional system access",
+    "MXC cannot enforce a host proxy without private-network ingress",
+    "Microsoft MXC may collect required diagnostic data outside the workload",
+];
+
 mod command;
 mod launcher;
 mod policy;
@@ -167,11 +175,7 @@ impl HostTransport for WindowsHostTransport {
             enforcement: Enforcement::Partial,
             capabilities,
             protocol_version: BackendCapabilities::PROTOCOL_VERSION,
-            limitations: vec![
-                "Windows ALL_APPLICATION_PACKAGES may grant additional system access".into(),
-                "MXC cannot enforce a host proxy without private-network ingress".into(),
-                "Microsoft MXC may collect required diagnostic data outside the workload".into(),
-            ],
+            limitations: LIMITATIONS.iter().map(|value| (*value).into()).collect(),
             security: SecurityModel {
                 model_version: SecurityModel::MODEL_VERSION,
                 guarantees: [

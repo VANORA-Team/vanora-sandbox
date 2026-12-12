@@ -1,7 +1,7 @@
 //! Linux sandbox policy: the user's configuration file and its resolution
 //! into an immutable, hashed policy for one workspace.
 //!
-//! There is no administrator catalog on Linux. The bridge runs as the user,
+//! There is no administrator catalog on Linux. The host runs as the user,
 //! so the authority is the user's own configuration file, which a sandboxed
 //! command can neither read nor write: it lives under the user's home folder,
 //! which every session hides. A caller can only narrow the resolved policy
@@ -94,7 +94,7 @@ pub const TOOL_SEARCH_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The name of the only profile. The bridge sends it as `profile`.
+/// The name of the only profile.
 pub const PROFILE: &str = "workspace";
 
 fn default_deny_write() -> Vec<String> {
@@ -164,7 +164,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinuxPolicyConfig {
-    /// Fixes the workspace. When absent, the bridge request decides it.
+    /// Fixes the workspace. When absent, the host selects it.
     #[serde(default)]
     pub workspace: Option<String>,
     /// Extra read-only folders inside hidden folders, such as tool roots

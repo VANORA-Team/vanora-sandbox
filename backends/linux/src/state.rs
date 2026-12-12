@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Namespaces need no cleanup: the kernel ends a sandbox's processes and
-//! mounts with it. What can outlive a crashed bridge is files: a session's
+//! mounts with it. A host crash can leave files behind, including a session's
 //! temp folder and the empty placeholders it put in the workspace. Every
 //! placeholder is journalled before it appears under its final name, and any
 //! process that opens the state folder releases what a dead owner left. Each

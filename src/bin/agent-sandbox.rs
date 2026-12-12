@@ -13,7 +13,7 @@ fn main() {
             "supported_backends": ["windows", "linux", "macos", "other"],
             "capability_protocol_version": BackendCapabilities::PROTOCOL_VERSION,
             "host_client": {
-                "protocol_version": agent_sandbox::contract::host_client::HOST_CLIENT_PROTOCOL_VERSION,
+                "protocol_version": agent_sandbox::HOST_CLIENT_PROTOCOL_VERSION,
                 "transports": ["mxc-process-container", "bubblewrap-seccomp", "seatbelt"],
                 "authority": "trusted-host-policy",
                 "resources": ["toolRoots", "readRoots", "writeRoots", "denyRead", "denyWrite", "domains"]
@@ -29,8 +29,6 @@ fn main() {
         );
         return;
     }
-    eprintln!(
-        "agent-sandbox: the platform bridges run commands; use --print-interface for the contract"
-    );
+    eprintln!("usage: agent-sandbox --print-interface");
     std::process::exit(78);
 }

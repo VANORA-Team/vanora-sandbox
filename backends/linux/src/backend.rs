@@ -2,7 +2,7 @@
 //!
 //! [`LinuxSandbox`] is the engine. [`LinuxBackend`] exposes it through the
 //! portable [`SandboxBackend`] contract and [`LinuxHostTransport`] through
-//! the host client's [`HostTransport`], which the bridge uses.
+//! the host client's [`HostTransport`].
 //!
 //! There is no privileged broker: unprivileged user namespaces need none, so
 //! the engine runs inside the caller's process and starts one runner process
@@ -170,8 +170,8 @@ fn sandbox_error(stage: ErrorStage, message: impl Into<String>) -> SandboxError 
     }
 }
 
-/// The sandbox engine. Not thread-safe by itself; the bridge drives it from
-/// one thread and [`LinuxHostTransport`] wraps it for the host client.
+/// The sandbox engine. [`LinuxHostTransport`] provides serialized access
+/// to the engine for the host client.
 pub struct LinuxSandbox {
     config: LinuxSandboxConfig,
     host: HostContext,
@@ -1444,7 +1444,6 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
         (Some(EndReason::Timeout), _, _) => {
             failed(ErrorStage::Timeout, "workload timed out".into())
         }
-        // A bridge client sees `{"type":"exit","code":1}` after cancellation.
         (Some(EndReason::Terminated(_)), _, _) => SandboxEvent::Exited {
             workload_id: id,
             code: Some(1),
@@ -1489,14 +1488,6 @@ pub fn linux_capabilities() -> BackendCapabilities {
         mechanism: mechanism.into(),
         limitations: limitations.iter().map(|value| (*value).into()).collect(),
     };
-    let limitations = [
-        "commands-run-as-the-user-uid-inside-a-user-namespace",
-        "system-runtime-directories-remain-readable",
-        "with-host-network-unix-sockets-outside-hidden-folders-stay-connectable",
-        "max-processes-counts-threads",
-        "a-pseudo-terminal-merges-stderr-into-stdout",
-        "closing-stdin-does-not-end-a-pseudo-terminal",
-    ];
     let mut capabilities = vec![
         Capability::ReadRoots,
         Capability::WriteRoots,
@@ -1519,7 +1510,7 @@ pub fn linux_capabilities() -> BackendCapabilities {
         backend: BackendKind::Linux,
         enforcement: Enforcement::Strong,
         capabilities,
-        limitations: limitations.iter().map(|value| (*value).into()).collect(),
+        limitations: crate::LIMITATIONS.iter().map(|value| (*value).into()).collect(),
         protocol_version: BackendCapabilities::PROTOCOL_VERSION,
         security: SecurityModel {
             model_version: SecurityModel::MODEL_VERSION,

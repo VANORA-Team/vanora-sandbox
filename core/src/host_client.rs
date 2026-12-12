@@ -951,8 +951,8 @@ pub struct RunResult {
 /// A broken connection then leaves open whether the workload started: the
 /// backend may have received the spawn and started it before the reply was
 /// lost. Callers reconnect and try again on [`HostErrorStage::Transport`] and
-/// [`HostErrorStage::BackendUnavailable`] (the bridges and `agent_sandbox`
-/// do), which could run the command twice, so such an error is reported as
+/// [`HostErrorStage::BackendUnavailable`]. To avoid running the command twice,
+/// the SDK reports such an error as
 /// [`HostErrorStage::WorkloadStartFailed`] instead. Whatever started was
 /// ended: the backend releases a connection's sessions when it closes.
 fn sent_error(mut error: HostError) -> HostError {

@@ -29,10 +29,8 @@
 //! [`Sandbox::capabilities`]. Check whether the runtime is available before
 //! opening a workspace with [`Sandbox::probe`].
 //!
-//! Two modules are deliberately not portable. [`platform`] is the selected
-//! backend crate, for native entry points; [`contract`] is the contract the
-//! backends implement, for a program that supplies its own transport.
-//! Portable code needs neither.
+//! Backend implementations depend on `agent-sandbox-core`. Applications
+//! use the same host API on every supported target.
 
 use agent_sandbox_core::command::{git_safe_directory_environment, shell_argv};
 use agent_sandbox_core::{RunOptions, SandboxHost};
@@ -42,7 +40,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub use agent_sandbox_core::command::DEFAULT_SHELL;
+pub use agent_sandbox_core::command::{DEFAULT_SHELL, POWERSHELL_UTF8_PREFIX};
+pub use agent_sandbox_core::host_client::HOST_CLIENT_PROTOCOL_VERSION;
 pub use agent_sandbox_core::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, HostError,
     HostErrorStage, NetworkMode, NetworkTarget, ResourcePolicy, SandboxError, SandboxEvent,
@@ -52,22 +51,13 @@ pub use agent_sandbox_core::{
 
 pub mod host_client_ffi;
 
-/// The contract the backends implement: [`contract::SandboxBackend`],
-/// [`contract::HostTransport`], [`contract::SandboxHost`] and the policy
-/// types. Not portable; [`Sandbox`] covers what portable code needs.
-pub use agent_sandbox_core as contract;
-
-/// The selected backend crate. Not portable: its types differ per platform.
-#[cfg(windows)]
-pub use windows_agent_sandbox as platform;
-
-/// The selected backend crate. Not portable: its types differ per platform.
+use agent_sandbox_core as contract;
 #[cfg(target_os = "linux")]
-pub use linux_agent_sandbox as platform;
-
-/// The selected backend crate. Not portable: its types differ per platform.
+use linux_agent_sandbox as platform;
 #[cfg(target_os = "macos")]
-pub use macos_agent_sandbox as platform;
+use macos_agent_sandbox as platform;
+#[cfg(windows)]
+use windows_agent_sandbox as platform;
 
 /// Register the current executable as the platform's sandbox host. Call
 /// this at the beginning of `main`, before parsing arguments or starting
@@ -114,6 +104,62 @@ pub const PLATFORM_BACKEND: BackendKind = if cfg!(windows) {
     BackendKind::Other
 };
 
+/// The isolation mechanism selected at build time.
+pub const fn backend_name() -> &'static str {
+    match PLATFORM_BACKEND {
+        BackendKind::Linux => "bubblewrap-seccomp",
+        BackendKind::Macos => "seatbelt",
+        BackendKind::Windows => "mxc-process-container",
+        BackendKind::Other => "unavailable",
+    }
+}
+
+/// The runtime used to launch sandboxed workloads on this host.
+pub fn runtime_description() -> &'static str {
+    match PLATFORM_BACKEND {
+        BackendKind::Linux if runtime_builtin() => "built-in launcher with /usr/bin/bwrap",
+        BackendKind::Macos => "/usr/bin/sandbox-exec",
+        BackendKind::Windows => "Microsoft MXC SDK",
+        _ => "unavailable",
+    }
+}
+
+/// Known constraints of the selected backend, also available before opening a session.
+pub fn platform_limitations() -> &'static [&'static str] {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        platform::LIMITATIONS
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        &["No native sandbox is available on this platform."]
+    }
+}
+
+/// Resolve the default command shell used by the backend.
+pub fn default_shell_program() -> PathBuf {
+    if cfg!(windows) {
+        contract::runtime::windows_command_shell()
+    } else {
+        PathBuf::from(DEFAULT_SHELL)
+    }
+}
+
+/// The sandbox distribution name of this platform, if supported.
+pub fn distribution_target() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("win32-x64"),
+        ("windows", "aarch64") => Some("win32-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("linux", "loongarch64") => Some("linux-loongarch64"),
+        ("linux", "riscv64") => Some("linux-riscv64"),
+        _ => None,
+    }
+}
+
 /// Network access the execution host permits after applying the backend's policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkLimits {
@@ -128,7 +174,6 @@ pub struct SandboxConfig {
     profile: String,
     read_only: bool,
     resources: ResourcePolicy,
-    runner: Option<PathBuf>,
 }
 
 impl SandboxConfig {
@@ -140,7 +185,6 @@ impl SandboxConfig {
             profile: "workspace".into(),
             read_only: false,
             resources: ResourcePolicy::default(),
-            runner: None,
         }
     }
 
@@ -160,12 +204,6 @@ impl SandboxConfig {
     /// Bind the resolved host policy to every workload of this instance.
     pub fn resources(mut self, resources: ResourcePolicy) -> Self {
         self.resources = resources;
-        self
-    }
-
-    /// Location of the trusted in-binary launcher selected by the embedding host.
-    pub fn runner(mut self, runner: impl Into<PathBuf>) -> Self {
-        self.runner = Some(runner.into());
         self
     }
 
@@ -510,7 +548,7 @@ impl Sandbox {
         match host.run_unless(argv, options.clone(), &mut cancelled) {
             // The connection broke while the sandbox was idle, as when the
             // backend restarts, and its sessions are gone. Open the
-            // workspace again and try once more, as the bridges do.
+            // workspace again and try once more.
             Err(error)
                 if matches!(
                     error.stage,
@@ -711,32 +749,14 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
 fn linux_locations(config: &SandboxConfig) -> Result<platform::LinuxSandboxConfig, HostError> {
     let mut locations =
         platform::LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
-    if let Some(runner) = &config.runner {
-        locations.runner = runner.clone();
-    } else if platform::embedded::registered() {
-        locations.runner = platform::embedded::builtin_runner(
-            &config.workspace,
-            config.read_only,
-            &config.resources,
-        )?;
-    }
+    locations.runner =
+        platform::embedded::builtin_runner(&config.workspace, config.read_only, &config.resources)?;
     Ok(locations)
 }
 
 #[cfg(target_os = "linux")]
 fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
-    if config.runner.is_none() && platform::embedded::registered() {
-        platform::embedded::probe_builtin(&config.workspace, config.read_only, &config.resources)?;
-    } else {
-        let locations = linux_locations(config)?;
-        platform::LinuxHostTransport::probe(&locations)?;
-        platform::LinuxHostTransport::validate_resources(
-            &locations,
-            &config.workspace,
-            config.read_only,
-            &config.resources,
-        )?;
-    }
+    platform::embedded::probe_builtin(&config.workspace, config.read_only, &config.resources)?;
     Ok(SandboxProbe {
         read_only_supported: true,
     })
