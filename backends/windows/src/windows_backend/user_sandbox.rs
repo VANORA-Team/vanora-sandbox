@@ -400,6 +400,15 @@ impl HostTransport for WindowsUserSandbox {
             ("TMP".into(), temp.display().to_string()),
             ("SYSTEMROOT".into(), self.system_root.display().to_string()),
             ("WINDIR".into(), self.system_root.display().to_string()),
+            // Windows PowerShell discovers built-in cmdlets such as Write-Output
+            // here. Never inherit the caller's user or third-party module paths.
+            (
+                "PSMODULEPATH".into(),
+                self.system_root
+                    .join(r"System32\WindowsPowerShell\v1.0\Modules")
+                    .display()
+                    .to_string(),
+            ),
             (
                 "COMSPEC".into(),
                 self.system_root
