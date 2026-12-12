@@ -30,6 +30,16 @@ use crate::runner_runtime::LocalWorkload;
 
 const PROTECTED_ENTRIES: &[&str] = &[".git", ".env", ".vanora"];
 
+// An AppContainer can read Windows PowerShell's binaries but lack a PSDrive
+// for the system volume. Module discovery then fails even with PSModulePath
+// set. Load the signed Windows PowerShell 5.1 assembly without resolving a
+// filesystem path or granting the package access to the volume root.
+const POWERSHELL_UTILITY: &str = concat!(
+    "Import-Module -Assembly ([Reflection.Assembly]::Load(",
+    "'Microsoft.PowerShell.Commands.Utility, Version=3.0.0.0, Culture=neutral, ",
+    "PublicKeyToken=31bf3856ad364e35')) -ErrorAction Stop;",
+);
+
 /// One workspace served using the caller's own AppContainer profiles.
 pub struct WindowsUserSandbox {
     workspace: String,
@@ -420,6 +430,14 @@ impl HostTransport for WindowsUserSandbox {
         let application_path = normalized(&executable.absolute_executable)?;
         let mut args = vec![application_path.clone()];
         args.extend(argv.iter().skip(1).cloned());
+        match args.as_mut_slice() {
+            [.., flag, script]
+                if executable.tool_id == "powershell" && flag.eq_ignore_ascii_case("-Command") =>
+            {
+                script.insert_str(0, POWERSHELL_UTILITY);
+            }
+            _ => {}
+        }
         let process = SpawnedProcess::spawn_current_suspended(&ProcessSpec {
             application_path,
             argv: args,
