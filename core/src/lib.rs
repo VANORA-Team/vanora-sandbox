@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub mod command;
 pub mod environment;
 pub mod host_client;
+pub mod managed_proxy;
 pub mod runtime;
 
 pub use environment::{EnvironmentPolicy, EnvironmentSnapshot};
