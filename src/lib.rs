@@ -637,29 +637,40 @@ fn platform_network_limits(
     requested: NetworkMode,
 ) -> Result<NetworkLimits, HostError> {
     let ceiling = limit.unwrap_or(NetworkMode::Offline);
-    if ceiling != NetworkMode::ProxyOnly {
-        if !destinations.is_empty() {
-            return Err(HostError::configuration("proxy domains require proxy-only"));
-        }
+    if ceiling != NetworkMode::ProxyOnly && !destinations.is_empty() {
+        return Err(HostError::configuration("proxy domains require proxy-only"));
+    }
+    if ceiling == NetworkMode::Offline {
         return Ok(NetworkLimits {
             ceiling,
             has_proxy_destinations: false,
         });
     }
+
     #[cfg(target_os = "macos")]
-    let probe = {
-        let mut proxy = config.resources.clone();
-        proxy.domains = destinations.to_vec();
-        NativeTransport::open(&config.workspace, config.read_only, &proxy)?
-            .probe_network(NetworkMode::ProxyOnly)
+    let probe = if ceiling == NetworkMode::ProxyOnly && destinations.is_empty() {
+        // Seatbelt can probe a disposable proxy without any destinations,
+        // but a real proxy session always requires explicit targets.
+        Err(HostError::configuration(
+            "proxy-only requires at least one approved destination",
+        ))
+    } else {
+        let mut resources = config.resources.clone();
+        resources.domains = destinations.to_vec();
+        NativeTransport::open(&config.workspace, config.read_only, &resources)?
+            .probe_network(ceiling)
     };
     #[cfg(not(target_os = "macos"))]
     let probe = {
         let _ = config;
-        Err::<(), _>(HostError::new(
-            HostErrorStage::BackendUnavailable,
-            "the current sandbox backend cannot enforce proxy-only networking",
-        ))
+        if ceiling == NetworkMode::Unrestricted {
+            Ok(())
+        } else {
+            Err(HostError::new(
+                HostErrorStage::BackendUnavailable,
+                "the current sandbox backend cannot enforce proxy-only networking",
+            ))
+        }
     };
     match probe {
         Ok(()) => Ok(NetworkLimits {

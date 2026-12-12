@@ -116,3 +116,21 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(fs::read(out.join("result"))?, b"input");
     Ok(())
 }
+
+// A transport probe can run with no destinations. The host must reject
+// that configuration before advertising a usable proxy session.
+#[cfg(target_os = "macos")]
+#[test]
+fn proxy_requires_approved_destinations_at_preflight() -> Result<(), Box<dyn std::error::Error>> {
+    use agent_sandbox::{HostErrorStage, NetworkMode};
+
+    let config = SandboxConfig::new(std::env::temp_dir().canonicalize()?);
+    let proxy = Some(NetworkMode::ProxyOnly);
+    let error = config
+        .network_limits(proxy, &[], NetworkMode::ProxyOnly)
+        .unwrap_err();
+    assert_eq!(error.stage, HostErrorStage::Configuration);
+    let offline = config.network_limits(proxy, &[], NetworkMode::Offline)?;
+    assert_eq!(offline.ceiling, NetworkMode::Offline);
+    Ok(())
+}
