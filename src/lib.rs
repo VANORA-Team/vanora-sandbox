@@ -806,7 +806,7 @@ pub(crate) mod tests {
         /// Bytes written to the last workload's stdin, and whether it was
         /// closed.
         stdin: Vec<u8>,
-        stdin_closed: bool,
+        pub(crate) stdin_closed: bool,
     }
 
     /// A backend whose connection is `broken` fails every request as a

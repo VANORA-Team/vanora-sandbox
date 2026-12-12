@@ -222,8 +222,8 @@ pub unsafe extern "C" fn agent_sandbox_host_next_event(
 }
 
 /// Start one workload from a UTF-8 JSON argv array and a UTF-8 cwd, absolute
-/// or relative to the workspace. The command remains argv-shaped; no shell
-/// parsing is performed. It runs offline and without a timeout.
+/// or relative to the workspace. The command runs offline without shell
+/// parsing or a timeout. Its standard input is empty and closed at startup.
 ///
 /// Returns `0` on success. On `-1`, `error_required` holds the length of the
 /// error's text, which [`agent_sandbox_host_last_error`] copies out.
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn agent_sandbox_host_run_json(
                     .map_err(|_| "cwd is not valid UTF-8".to_owned())?;
                 handle
                     .sandbox
-                    .run(&Command::new(command).cwd(cwd))
+                    .run(&Command::new(command).cwd(cwd).stdin(Vec::new()))
                     .map_err(|error| error.to_string())
             });
         match started {
@@ -426,9 +426,12 @@ mod tests {
             workload_id: WorkloadId::nil(),
             bytes: b"hello".to_vec(),
         };
-        let (sandbox, _) = sandbox([output.clone(), exited(7)]);
+        let (sandbox, seen) = sandbox([output.clone(), exited(7)]);
         let mut handle = HostHandle::from_sandbox(sandbox);
         assert_eq!(run(&mut handle, r#"["tool"]"#).0, 0);
+        // The C caller can only poll for output. A tool waiting for EOF
+        // must be able to finish without a separate stdin operation.
+        assert!(seen.lock().unwrap().stdin_closed);
         let (result, required, _) = poll(&mut handle, 0, 0);
         assert_eq!(result, -3);
         assert_eq!(poll(&mut handle, 0, required), (1, required, Some(output)));
