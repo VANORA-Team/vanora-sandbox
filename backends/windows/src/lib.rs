@@ -15,6 +15,7 @@ use agent_sandbox_core::{
     ToolDescriptor, WorkloadId,
 };
 use command::command_line;
+pub use launcher::check_windows_support;
 use launcher::{Area, Helper};
 use policy::Policy;
 use process::Process;

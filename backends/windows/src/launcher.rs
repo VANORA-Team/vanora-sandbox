@@ -66,7 +66,9 @@ fn version_field(name: &str, number: bool) -> Result<String, HostError> {
     }
 }
 
-fn supported_windows() -> Result<(), HostError> {
+/// Check the Windows release and servicing level without launching a helper.
+/// A supported release still needs a successful per-policy PSEC probe.
+pub fn check_windows_support() -> Result<(), HostError> {
     let build = version_field("CurrentBuildNumber", false)?;
     let revision = version_field("UBR", true)?
         .parse::<u32>()
@@ -94,7 +96,7 @@ pub struct Helper {
 
 impl Helper {
     pub fn open() -> Result<Self, HostError> {
-        supported_windows()?;
+        check_windows_support()?;
         let mut buffer = [0u16; 32768];
         let size = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
             as usize;

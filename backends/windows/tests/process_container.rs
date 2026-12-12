@@ -1,5 +1,5 @@
 //! End-to-end tests for the signed helper on patched Windows 11 machines.
-//! Run with --include-ignored after staging MXC next to this test executable.
+//! Other Windows releases must reject startup for the documented OS reason.
 
 #![cfg(windows)]
 
@@ -11,7 +11,9 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use windows_agent_sandbox::WindowsHostTransport;
+use windows_agent_sandbox::{WindowsHostTransport, check_windows_support};
+
+mod support;
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -23,14 +25,29 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         Self(root)
     }
-    fn host(&self, read_only: bool, resources: &ResourcePolicy) -> SandboxHost {
+    fn host(&self, read_only: bool, resources: &ResourcePolicy) -> Option<SandboxHost> {
+        if let Err(reason) = check_windows_support() {
+            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            assert!(
+                reason
+                    .message
+                    .contains("requires a supported Windows 11 client"),
+                "{reason}"
+            );
+            let result = WindowsHostTransport::open(&self.0, read_only, resources);
+            assert_eq!(result.err(), Some(reason));
+            return None;
+        }
+        support::stage();
         let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
         transport.probe().unwrap();
-        SandboxHost::connect_with_transport(
-            SandboxHostConfig::in_process("workspace", &self.0).unwrap(),
-            Box::new(transport),
+        Some(
+            SandboxHost::connect_with_transport(
+                SandboxHostConfig::in_process("workspace", &self.0).unwrap(),
+                Box::new(transport),
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 }
 impl Drop for Fixture {
@@ -78,7 +95,6 @@ fn strict_proxy_is_refused_before_any_command_runs() {
 }
 
 #[test]
-#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
 fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     let (workspace, sdk, build) = (Fixture::new(), Fixture::new(), Fixture::new());
     fs::create_dir_all(workspace.0.join(r"nested\.git")).unwrap();
@@ -92,7 +108,9 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         ..Default::default()
     };
     fs::write(workspace.0.join("hidden"), "secret").unwrap();
-    let host = workspace.host(false, &extra);
+    let Some(host) = workspace.host(false, &extra) else {
+        return;
+    };
     let script = format!(
         r#"
         $ErrorActionPreference='Stop'
@@ -116,7 +134,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     assert_eq!(fs::read(workspace.0.join("result")).unwrap(), b"ok");
     assert_eq!(fs::read(build.0.join("out")).unwrap(), b"ok");
     host.close().unwrap();
-    let limited = workspace.host(true, &ResourcePolicy::default());
+    let limited = workspace.host(true, &ResourcePolicy::default()).unwrap();
     let result = run(
         &limited,
         &workspace.0,
@@ -136,10 +154,11 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
 }
 
 #[test]
-#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
 fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
     let workspace = Fixture::new();
-    let host = workspace.host(false, &ResourcePolicy::default());
+    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        return;
+    };
     let mut options = RunOptions::new(&workspace.0);
     options.tty = true;
     options.timeout = Some(Duration::from_secs(60));
@@ -182,10 +201,11 @@ fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
 }
 
 #[test]
-#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
 fn host_loopback_stays_closed_even_for_direct_egress() {
     let workspace = Fixture::new();
-    let host = workspace.host(false, &ResourcePolicy::default());
+    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        return;
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let command = shell_argv(
@@ -217,10 +237,11 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
 }
 
 #[test]
-#[ignore = "requires Windows 11 with PSEC and the signed MXC helper"]
 fn a_new_hard_link_cannot_reuse_a_previously_valid_workspace() {
     let workspace = Fixture::new();
-    let host = workspace.host(false, &ResourcePolicy::default());
+    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        return;
+    };
     let external = Fixture::new();
     let original = external.0.join("private");
     fs::write(&original, b"kept").unwrap();

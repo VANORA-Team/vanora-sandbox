@@ -5,6 +5,10 @@
 use agent_sandbox::{Command, ResourcePolicy, Sandbox, SandboxConfig, SessionId};
 use std::{fs, path::PathBuf, time::Duration};
 
+#[cfg(windows)]
+#[path = "../backends/windows/tests/support/mod.rs"]
+mod mxc_fixture;
+
 struct Tree(PathBuf);
 impl Drop for Tree {
     fn drop(&mut self) {
@@ -13,7 +17,6 @@ impl Drop for Tree {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "requires a Windows 11 MXC release host")]
 fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::error::Error>> {
     let tree = Tree(
         std::env::temp_dir()
@@ -53,6 +56,25 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
         write_roots: vec![out.clone()],
         ..Default::default()
     });
+    #[cfg(windows)]
+    {
+        if let Err(reason) = agent_sandbox::platform::check_windows_support() {
+            assert_eq!(
+                reason.stage,
+                agent_sandbox::HostErrorStage::BackendUnavailable
+            );
+            assert!(
+                reason
+                    .message
+                    .contains("requires a supported Windows 11 client"),
+                "{reason}"
+            );
+            assert_eq!(Sandbox::probe(&granted).unwrap_err(), reason);
+            assert_eq!(Sandbox::open(granted).unwrap_err(), reason);
+            return Ok(());
+        }
+        mxc_fixture::stage();
+    }
     assert!(Sandbox::probe(&granted)?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;
     #[cfg(unix)]
