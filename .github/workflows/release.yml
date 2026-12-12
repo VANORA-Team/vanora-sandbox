@@ -1,7 +1,7 @@
 name: Release
 
 # Run by hand from the Actions tab (or `gh workflow run release.yml`). Builds the
-# backend binaries for Windows x64 and Linux x64 from the selected ref and
+# backend binaries for Windows x64/ARM64 and Linux x64 from the selected ref and
 # publishes them as a GitHub release.
 
 on:
@@ -90,8 +90,15 @@ jobs:
           - artifact: win32-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            package: windows-agent-sandbox
-            binaries: sandbox-bridge sandbox-broker sandbox-runner sandbox-provisioner
+            package: agent-sandbox
+            binaries: agent-sandbox
+            exe: .exe
+            archive: zip
+          - artifact: win32-arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            package: agent-sandbox
+            binaries: agent-sandbox
             exe: .exe
             archive: zip
           # musl gives static binaries that do not depend on the host's glibc.
@@ -179,6 +186,7 @@ jobs:
           foreach ($bin in ($env:BINARIES -split '\s+')) {
             Copy-Item (Join-Path "target/$env:TARGET/release" "$bin$env:EXE") -Destination $destination
           }
+          ./backends/windows/scripts/stage-mxc.ps1 -Target $env:TARGET -Destination $destination
           Copy-Item LICENSE, README.md -Destination $destination
           Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
           Get-Item (Join-Path 'dist' "$name.zip")
