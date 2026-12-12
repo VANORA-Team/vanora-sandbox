@@ -28,6 +28,14 @@ pub fn stop(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     if result < 0 {
         let error = io::Error::last_os_error();
+        // Darwin skips zombies when signalling a process group and returns
+        // EPERM if no live member remains. Only accept that result for a
+        // confirmed exit. The supervisor still sweeps the inherited profile.
+        if error.raw_os_error() == Some(libc::EPERM)
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            return Ok(status);
+        }
         if error.raw_os_error() != Some(libc::ESRCH) {
             let _ = child.kill();
             let _ = child.wait();
