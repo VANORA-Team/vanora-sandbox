@@ -38,8 +38,10 @@ disabled. Git receives exact repository names for the current invocation.
 
 - Read-only grants protect existing metadata. Explicit read denials take
   priority. The writable-tree walk protects `.git`, `.env`, and `.vanora`
-  even if the entries are missing in an existing directory. Git pointers
-  cannot add read grants outside approved roots. Ambiguous paths, junctions
+  even if the entries are missing in an existing directory. Git metadata
+  inside a writable directory stays read-only when a worktree or the top
+  level of a read-only grant points to it. Git pointers cannot add read
+  grants outside approved roots. Ambiguous paths, junctions
   in writable trees, and hard-linked writable files are refused.
 - MXC accepts exact paths. A directory created after launch has no generated
   rules for new nested names until the next launch. Native Windows package

@@ -278,6 +278,18 @@ impl Policy {
         for root in &write {
             scan(root, &mut protected, &mut guards)?;
         }
+        // A read-only checkout may keep its metadata in a writable grant.
+        // Check just the root entry without walking SDK or tool directories.
+        if !write.is_empty() {
+            for root in &read {
+                let entry = root.join(".git");
+                match fs::symlink_metadata(&entry) {
+                    Ok(_) => protect_git_metadata(&entry, &mut protected, &mut guards)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(denied(error)),
+                }
+            }
+        }
         for path in protected {
             if write.iter().any(|root| within(root, &path)) {
                 return Err(denied("a nested grant overrides a protected entry"));
@@ -452,14 +464,8 @@ fn scan(
                 .any(|name| entry.file_name().eq_ignore_ascii_case(name))
             {
                 guards.push(lock_directory(&dir)?);
-                if entry.file_name().eq_ignore_ascii_case(".git") && metadata.is_file() {
-                    guards.push(inspect(&path, true)?);
-                    if let Some(target) = pointer(&path, "gitdir:")? {
-                        if let Some(common) = pointer(&target.join("commondir"), "")? {
-                            protected.insert(common);
-                        }
-                        protected.insert(target);
-                    }
+                if entry.file_name().eq_ignore_ascii_case(".git") {
+                    protect_git_metadata(&path, protected, guards)?;
                 }
             } else if metadata.is_dir() {
                 pending.push(path);
@@ -471,11 +477,39 @@ fn scan(
     Ok(())
 }
 
-fn pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, HostError> {
-    if !file.try_exists().map_err(denied)? {
-        return Ok(None);
+fn protect_git_metadata(
+    entry: &Path,
+    protected: &mut BTreeSet<PathBuf>,
+    guards: &mut Vec<File>,
+) -> Result<(), HostError> {
+    let guard = inspect(entry, true)?;
+    let directory = if guard.metadata().map_err(denied)?.is_dir() {
+        entry.to_owned()
+    } else {
+        let Some(target) = pointer(entry, "gitdir:", &guard)? else {
+            return Ok(());
+        };
+        protected.insert(target.clone());
+        target
+    };
+    guards.push(guard);
+    // Both a real .git directory and a linked gitdir can share metadata.
+    let common = directory.join("commondir");
+    match fs::symlink_metadata(&common) {
+        Ok(_) => {
+            let guard = inspect(&common, true)?;
+            if let Some(target) = pointer(&common, "", &guard)? {
+                protected.insert(target);
+            }
+            guards.push(guard);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(denied(error)),
     }
-    let guard = inspect(file, true)?;
+    Ok(())
+}
+
+fn pointer(file: &Path, prefix: &str, guard: &File) -> Result<Option<PathBuf>, HostError> {
     if guard.metadata().map_err(denied)?.len() > 65536 {
         return Err(denied("oversized Git pointer"));
     }

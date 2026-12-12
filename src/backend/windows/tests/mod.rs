@@ -32,6 +32,22 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     fs::write(workspace.0.join(r"nested\.git\config"), "kept").unwrap();
     fs::write(workspace.0.join(".env"), "kept").unwrap();
     fs::write(sdk.0.join("header"), "sdk").unwrap();
+    // Both checkouts store Git metadata inside the writable build tree.
+    for name in ["metadata", "common"] {
+        let dir = build.0.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config"), "kept").unwrap();
+    }
+    fs::write(
+        sdk.0.join(".git"),
+        format!("gitdir: {}\n", build.0.join("metadata").display()),
+    )
+    .unwrap();
+    fs::write(
+        workspace.0.join(r"nested\.git\commondir"),
+        format!("{}\n", build.0.join("common").display()),
+    )
+    .unwrap();
     let extra = ResourcePolicy {
         managed_checkout: Some(checkout.clone()),
         read_roots: vec![sdk.0.clone()],
@@ -72,6 +88,10 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         foreach ($p in @('.env','.git','.vanora','nested\.git\config','{sdk}\header')) {{
             try {{ [IO.File]::WriteAllText($p,'replaced');exit 4 }} catch [UnauthorizedAccessException] {{}}
         }}
+        foreach ($p in @('{build}\metadata\config','{build}\common\config')) {{
+            if ([IO.File]::ReadAllText($p) -ne 'kept') {{exit 5}}
+            try {{ [IO.File]::WriteAllText($p,'replaced') }} catch [UnauthorizedAccessException] {{}}
+        }}
         [IO.File]::WriteAllText('result','ok')
         [IO.File]::WriteAllText('{build}\out','ok')
         [Console]::Write([Console]::ReadLine())
@@ -82,6 +102,13 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         build = build.0.to_string_lossy().replace('\'', "''")
     );
     let result = run(&host, &workspace.0, &script);
+    for name in ["metadata", "common"] {
+        assert_eq!(
+            fs::read(build.0.join(name).join("config")).unwrap(),
+            b"kept",
+            "{name}"
+        );
+    }
     assert_eq!(result, (17, "line".into(), "error".into()));
     assert_eq!(fs::read(workspace.0.join("result")).unwrap(), b"ok");
     assert_eq!(fs::read(build.0.join("out")).unwrap(), b"ok");
