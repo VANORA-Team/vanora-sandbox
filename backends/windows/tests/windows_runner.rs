@@ -375,7 +375,6 @@ fn conpty_input_close_and_timeout_release_console() {
 fn required_compatibility_cases_run_through_pipe_and_conpty() {
     use serde_json::json;
     use windows_agent_sandbox::compatibility::compatibility_matrix;
-    let mut runner = Runner::new(1024 * 1024, 15_000);
     let mut results = Vec::new();
     let mut failures = Vec::new();
     for case in compatibility_matrix() {
@@ -394,6 +393,8 @@ fn required_compatibility_cases_run_through_pipe_and_conpty() {
             continue;
         };
         for tty in [false, true] {
+            // The watchdog covers the runner's lifetime, so give each workload its own budget.
+            let mut runner = Runner::new(1024 * 1024, 15_000);
             let args = case.args.iter().map(String::as_str).collect::<Vec<_>>();
             runner.spawn(&executable.to_string_lossy(), &args, tty);
             let (stdout, stderr, terminal) = runner.finish();
