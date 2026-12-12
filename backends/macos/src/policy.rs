@@ -165,8 +165,21 @@ impl Policy {
         }
         let mut roots = BTreeMap::new();
         let home = std::env::var_os("HOME").and_then(|p| PathBuf::from(p).canonicalize().ok());
-        let mut bind = |path: &Path| -> Result<PathBuf> {
-            let path = canonical(path)?;
+        let resolved = canonical(workspace)?;
+        let managed_data = if let Some(checkout) = &requested.managed_checkout {
+            if resolved != workspace || canonical(checkout)? != *checkout {
+                return Err(denied("managed checkout paths must not use aliases"));
+            }
+            agent_sandbox_core::validate_managed_workspace(checkout, workspace).map_err(denied)?
+        } else {
+            None
+        };
+        let mut bind = |path: PathBuf, is_workspace: bool| -> Result<PathBuf> {
+            // A managed checkout only authorizes the selected workspace.
+            // Extra grants cannot expose its surrounding application data.
+            if !is_workspace && managed_data.is_some_and(|data| data.starts_with(&path)) {
+                return Err(denied("additional grant covers managed checkout data"));
+            }
             if !path.is_dir()
                 || path.parent().is_none()
                 || matches!(
@@ -182,6 +195,9 @@ impl Policy {
                 )
                 || home.as_ref().is_some_and(|home| home.starts_with(&path))
                 || path.components().any(|part| {
+                    if part.as_os_str().eq_ignore_ascii_case(".vanora") {
+                        return !is_workspace || managed_data.is_none();
+                    }
                     matches!(
                         part.as_os_str()
                             .to_str()
@@ -198,7 +214,7 @@ impl Policy {
             roots.insert(path.clone(), File::open(&path).map_err(unavailable)?);
             Ok(path)
         };
-        let workspace = bind(workspace)?;
+        let workspace = bind(resolved, true)?;
         let mut resources = requested.clone();
         for root in resources
             .tool_roots
@@ -206,7 +222,7 @@ impl Policy {
             .chain(&mut resources.read_roots)
             .chain(&mut resources.write_roots)
         {
-            *root = bind(root)?;
+            *root = bind(canonical(root)?, false)?;
         }
         for root in resources
             .deny_read

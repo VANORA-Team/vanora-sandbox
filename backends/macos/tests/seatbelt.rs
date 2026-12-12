@@ -72,7 +72,7 @@ fn collect(mut child: WorkloadHandle, expected: Option<u32>) -> Result<String> {
 
 #[test]
 fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
     let sdk = f.root.join("SDK");
     let output = f.root.join("output");
     fs::create_dir(&sdk)?;
@@ -143,6 +143,35 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
             .is_err()
     );
     assert!(!output.join("invalid").exists());
+
+    let checkout = f.root.join(".vanora/tasks/checkout");
+    f.workspace = checkout.join("src");
+    fs::create_dir_all(&f.workspace)?;
+    fs::write(checkout.join("private"), "hidden")?;
+    let managed = ResourcePolicy {
+        managed_checkout: Some(checkout.clone()),
+        ..Default::default()
+    };
+    let mut expanded = managed.clone();
+    expanded.read_roots.push(f.root.clone());
+    let alias = f.root.join("alias");
+    symlink(&checkout, &alias)?;
+    let mut redirected = managed.clone();
+    redirected.managed_checkout = Some(alias);
+    for request in [&ResourcePolicy::default(), &expanded, &redirected] {
+        let rejected = MacosHostTransport::open(&f.workspace, false, request);
+        assert_eq!(rejected.err().unwrap().stage, HostErrorStage::PolicyDenied);
+    }
+    let host = f.host(false, &managed)?;
+    collect(
+        f.run(
+            &host,
+            "if cat ../private || mkdir .vanora; then exit 1; fi; touch result",
+            NetworkMode::Offline,
+        )?,
+        Some(0),
+    )?;
+    assert!(f.workspace.join("result").is_file());
     Ok(())
 }
 
