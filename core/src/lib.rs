@@ -56,6 +56,10 @@ pub enum Enforcement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
+    ReadRoots,
+    WriteRoots,
+    ProxyDomains,
+    DirectNetwork,
     FilesystemWriteIsolation,
     ReadIsolation,
     NetworkIsolation,
@@ -163,6 +167,27 @@ impl BackendCapabilities {
             security: SecurityModel::unavailable(limitation),
         }
     }
+}
+
+/// One authorized HTTP proxy destination. Ports are always explicit after normalization.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkTarget {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The trusted host binds this resource set to one sandbox instance. Backends
+/// must reject any entry that cannot be enforced under the host policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ResourcePolicy {
+    pub tool_roots: Vec<std::path::PathBuf>,
+    pub read_roots: Vec<std::path::PathBuf>,
+    pub write_roots: Vec<std::path::PathBuf>,
+    pub deny_read: Vec<std::path::PathBuf>,
+    pub deny_write: Vec<std::path::PathBuf>,
+    pub domains: Vec<NetworkTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
