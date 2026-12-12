@@ -31,8 +31,7 @@ Ordinary invocations register the terminal entry point and return immediately.
 Hosts that omit this call expose only piped execution.
 
 ```rust
-#[cfg(windows)]
-agent_sandbox::platform::run_mxc_pty_if_requested();
+agent_sandbox::init();
 ```
 
 ## Policy and process lifetime

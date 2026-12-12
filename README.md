@@ -26,8 +26,10 @@ and [security model](SECURITY.md).
 
 ## Embedding as a Rust library
 
-Use Rust edition 2024 and depend on `agent-sandbox`. A host can supply a
-read-only SDK and an independent build directory for an offline command.
+Use Rust edition 2024 and depend on `agent-sandbox`. Call `agent_sandbox::init()`
+at the beginning of `main`, before argument parsing and thread creation.
+The library handles platform-specific startup. A host can supply a read-only
+SDK and an independent build directory for an offline command.
 
 ```rust
 use agent_sandbox::{Command, HostError, ResourcePolicy, Sandbox, SandboxConfig};
@@ -83,10 +85,10 @@ cargo build --release --locked -p linux-agent-sandbox \
   --bin linux-sandbox-runner --bin linux-sandbox-bridge
 ```
 
-Install the launcher beside the host outside all writable roots. A multicall
-application such as Vanora can instead expose its trusted launcher with the
-`linux-programs` feature and set the launcher path programmatically. Runner
-selection through environment variables or user settings has been removed.
+Hosts that call `agent_sandbox::init()` embed the launcher. The Linux backend
+stages a verified copy when the host runs from a writable checkout. Hosts
+using the standalone launcher install it beside the host executable outside
+all writable roots.
 
 On macOS, the system supplies the launcher. On Windows, Cargo links the
 Microsoft MXC Rust SDK directly into the host executable. For terminal support,

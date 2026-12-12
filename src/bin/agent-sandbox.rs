@@ -1,14 +1,7 @@
 use agent_sandbox::{BackendCapabilities, BackendKind, PLATFORM_BACKEND};
 
 fn main() {
-    // Bubblewrap binds the host executable to this path for its PID 1 launcher.
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().next().as_deref() == Some(std::ffi::OsStr::new("/linux-sandbox-runner"))
-    {
-        std::process::exit(agent_sandbox::platform::runner::main());
-    }
-    #[cfg(windows)]
-    agent_sandbox::platform::run_mxc_pty_if_requested();
+    agent_sandbox::init();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--print-interface") {
         let value = serde_json::json!({

@@ -68,10 +68,38 @@ pub use linux_agent_sandbox as platform;
 #[cfg(target_os = "macos")]
 pub use macos_agent_sandbox as platform;
 
-/// The host binary dispatches the trusted Linux launcher before starting threads.
-#[cfg(all(target_os = "linux", feature = "linux-programs"))]
-pub mod programs {
-    pub use linux_agent_sandbox::runner;
+/// Register the current executable as the platform's sandbox host. Call
+/// this at the beginning of `main`, before parsing arguments or starting
+/// threads. A private backend invocation runs to completion and exits here.
+pub fn init() {
+    #[cfg(target_os = "linux")]
+    platform::embedded::init();
+    #[cfg(windows)]
+    platform::run_mxc_pty_if_requested();
+}
+
+/// Whether the selected runtime can use this executable without a separate launcher.
+pub fn runtime_builtin() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::embedded::registered()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(any(windows, target_os = "macos"))
+    }
+}
+
+/// Fingerprint any independent backend policy that can invalidate host approvals.
+pub fn policy_version() -> Result<Option<String>, HostError> {
+    #[cfg(target_os = "linux")]
+    {
+        platform::embedded::policy_version().map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
 }
 
 /// The backend this build links.
@@ -84,6 +112,13 @@ pub const PLATFORM_BACKEND: BackendKind = if cfg!(windows) {
 } else {
     BackendKind::Other
 };
+
+/// Network access the execution host permits after applying the backend's policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkLimits {
+    pub ceiling: NetworkMode,
+    pub has_proxy_destinations: bool,
+}
 
 /// The workspace and resources for a single execution policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +166,26 @@ impl SandboxConfig {
     pub fn runner(mut self, runner: impl Into<PathBuf>) -> Self {
         self.runner = Some(runner.into());
         self
+    }
+
+    /// Resolve the host's network limits without granting them to a command.
+    /// An explicit request must be enforceable. If optional proxy access is
+    /// unavailable an offline session may still start with no proxy grants.
+    pub fn network_limits(
+        &self,
+        limit: Option<NetworkMode>,
+        destinations: &[NetworkTarget],
+        requested: NetworkMode,
+    ) -> Result<NetworkLimits, HostError> {
+        self.validate_workspace()?;
+        let limits = platform_network_limits(self, limit, destinations, requested)?;
+        if requested != NetworkMode::Offline && requested != limits.ceiling {
+            return Err(HostError::new(
+                HostErrorStage::PolicyDenied,
+                "requested network mode exceeds host policy",
+            ));
+        }
+        Ok(limits)
     }
 
     fn validate_workspace(&self) -> Result<(), HostError> {
@@ -546,6 +601,78 @@ impl Sandbox {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn platform_network_limits(
+    config: &SandboxConfig,
+    limit: Option<NetworkMode>,
+    destinations: &[NetworkTarget],
+    _requested: NetworkMode,
+) -> Result<NetworkLimits, HostError> {
+    if !destinations.is_empty() {
+        return Err(HostError::configuration(
+            "configure proxyDomains in linux-policy.json",
+        ));
+    }
+    let (ceiling, has_proxy_destinations) =
+        platform::embedded::network_limits(&config.workspace, config.read_only, &config.resources)?;
+    if limit.is_some_and(|mode| mode != NetworkMode::Offline && mode != ceiling) {
+        return Err(HostError::new(
+            HostErrorStage::PolicyDenied,
+            "conflicting host network policies",
+        ));
+    }
+    let ceiling = limit.unwrap_or(ceiling);
+    Ok(NetworkLimits {
+        ceiling,
+        has_proxy_destinations: ceiling == NetworkMode::ProxyOnly && has_proxy_destinations,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_network_limits(
+    config: &SandboxConfig,
+    limit: Option<NetworkMode>,
+    destinations: &[NetworkTarget],
+    requested: NetworkMode,
+) -> Result<NetworkLimits, HostError> {
+    let ceiling = limit.unwrap_or(NetworkMode::Offline);
+    if ceiling != NetworkMode::ProxyOnly {
+        if !destinations.is_empty() {
+            return Err(HostError::configuration("proxy domains require proxy-only"));
+        }
+        return Ok(NetworkLimits {
+            ceiling,
+            has_proxy_destinations: false,
+        });
+    }
+    #[cfg(target_os = "macos")]
+    let probe = {
+        let mut proxy = config.resources.clone();
+        proxy.domains = destinations.to_vec();
+        NativeTransport::open(&config.workspace, config.read_only, &proxy)?
+            .probe_network(NetworkMode::ProxyOnly)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let probe = {
+        let _ = config;
+        Err::<(), _>(HostError::new(
+            HostErrorStage::BackendUnavailable,
+            "the current sandbox backend cannot enforce proxy-only networking",
+        ))
+    };
+    match probe {
+        Ok(()) => Ok(NetworkLimits {
+            ceiling,
+            has_proxy_destinations: !destinations.is_empty(),
+        }),
+        Err(_) if requested == NetworkMode::Offline => Ok(NetworkLimits {
+            ceiling: NetworkMode::Offline,
+            has_proxy_destinations: false,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(target_os = "macos")]
 use platform::MacosHostTransport as NativeTransport;
 #[cfg(windows)]
@@ -574,20 +701,30 @@ fn linux_locations(config: &SandboxConfig) -> Result<platform::LinuxSandboxConfi
         platform::LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
     if let Some(runner) = &config.runner {
         locations.runner = runner.clone();
+    } else if platform::embedded::registered() {
+        locations.runner = platform::embedded::builtin_runner(
+            &config.workspace,
+            config.read_only,
+            &config.resources,
+        )?;
     }
     Ok(locations)
 }
 
 #[cfg(target_os = "linux")]
 fn probe_platform(config: &SandboxConfig) -> Result<SandboxProbe, HostError> {
-    let locations = linux_locations(config)?;
-    platform::LinuxHostTransport::probe(&locations)?;
-    platform::LinuxHostTransport::validate_resources(
-        &locations,
-        &config.workspace,
-        config.read_only,
-        &config.resources,
-    )?;
+    if config.runner.is_none() && platform::embedded::registered() {
+        platform::embedded::probe_builtin(&config.workspace, config.read_only, &config.resources)?;
+    } else {
+        let locations = linux_locations(config)?;
+        platform::LinuxHostTransport::probe(&locations)?;
+        platform::LinuxHostTransport::validate_resources(
+            &locations,
+            &config.workspace,
+            config.read_only,
+            &config.resources,
+        )?;
+    }
     Ok(SandboxProbe {
         read_only_supported: true,
     })

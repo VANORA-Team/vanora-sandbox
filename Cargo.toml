@@ -12,6 +12,8 @@ license = "GPL-3.0-or-later"
 # for the build target. Downstream code depends on agent-sandbox only.
 [workspace.dependencies]
 mxc-sdk = "=1.2.0"
+rustix = { version = "=1.1.6", features = ["process"] }
+tempfile = "=3.27.0"
 agent-sandbox-core = { path = "core", version = "0.2.0" }
 windows-agent-sandbox = { path = "backends/windows", version = "0.2.0" }
 linux-agent-sandbox = { path = "backends/linux", version = "0.2.0" }
@@ -36,9 +38,6 @@ path = "src/bin/agent-sandbox.rs"
 [dependencies]
 agent-sandbox-core.workspace = true
 serde_json = "1.0"
-
-[features]
-linux-programs = []
 
 [target.'cfg(windows)'.dependencies]
 windows-agent-sandbox.workspace = true

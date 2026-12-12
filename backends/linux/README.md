@@ -93,9 +93,11 @@ a repository checkout that is also a writable workspace: writable sessions
 refuse to start if the runner's configured path or resolved target lies inside
 any write root or session directory.
 
-The default launcher is `linux-sandbox-runner` next to the host executable.
-Only trusted Rust code can select a verified multicall executable via
-`SandboxConfig::runner`. Environment and settings overrides are unsupported.
+Rust hosts call `agent_sandbox::init()` before parsing arguments or starting
+threads. The backend uses the host executable and stages a verified copy
+outside writable roots when needed. Standalone deployments use
+`linux-sandbox-runner` next to the host executable. Only trusted Rust code
+can set a different path through `SandboxConfig::runner`.
 
 ## Checking readiness
 

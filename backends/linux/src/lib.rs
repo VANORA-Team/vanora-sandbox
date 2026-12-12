@@ -14,6 +14,8 @@ pub mod spec;
 #[cfg(target_os = "linux")]
 mod backend;
 #[cfg(target_os = "linux")]
+pub mod embedded;
+#[cfg(target_os = "linux")]
 mod namespaces;
 #[cfg(target_os = "linux")]
 mod proxy_transport;

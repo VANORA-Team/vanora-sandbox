@@ -27,3 +27,7 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
