@@ -1,4 +1,4 @@
-//! Translate the immutable host policy into an MXC 1.0.0 one-shot request.
+//! Bind the approved roots and prepare inputs for a single MXC command.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,6 @@ use std::{
 use agent_sandbox_core::{
     HostError, NetworkMode, ResourcePolicy, environment::private_session_paths,
 };
-use serde_json::json;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -24,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{
     denied,
-    launcher::{Area, Helper, Request},
+    launcher::{Area, HostPaths, LaunchConfig, Request},
 };
 
 fn local(path: &Path) -> Result<PathBuf, HostError> {
@@ -126,6 +125,12 @@ impl Policy {
         let workspace = canonical(workspace)?;
         let mut resources = resources.clone();
         let mut guards = Vec::new();
+        let managed_data = if let Some(checkout) = &mut resources.managed_checkout {
+            *checkout = canonical(checkout)?;
+            agent_sandbox_core::validate_managed_workspace(checkout, &workspace).map_err(denied)?
+        } else {
+            None
+        };
         for path in resources
             .read_roots
             .iter_mut()
@@ -133,6 +138,9 @@ impl Policy {
             .chain(&mut resources.tool_roots)
         {
             *path = canonical(path)?;
+            if managed_data.is_some_and(|data| within(path, data) || within(data, path)) {
+                return Err(denied("additional grant overlaps managed checkout data"));
+            }
         }
         for path in resources
             .deny_read
@@ -172,11 +180,12 @@ impl Policy {
                 .chain(&resources.read_roots)
                 .chain(&resources.tool_roots)
                 .any(|blocked| within(path, blocked))
-                || path.components().any(|part| {
-                    PROTECTED
-                        .iter()
-                        .any(|entry| part.as_os_str().eq_ignore_ascii_case(entry))
-                })
+                || (managed_data.is_none() || path != &workspace)
+                    && path.components().any(|part| {
+                        PROTECTED
+                            .iter()
+                            .any(|entry| part.as_os_str().eq_ignore_ascii_case(entry))
+                    })
             {
                 return Err(denied("write grant inside a protected path"));
             }
@@ -206,8 +215,8 @@ impl Policy {
         Ok(cwd)
     }
 
-    pub fn paths(&self, helper: &Helper) -> Vec<PathBuf> {
-        let system = helper.system.join("System32");
+    pub fn paths(&self, host: &HostPaths) -> Vec<PathBuf> {
+        let system = host.system.join("System32");
         let mut paths = vec![system.clone(), system.join(r"WindowsPowerShell\v1.0")];
         for tool in &self.resources.tool_roots {
             paths.extend(
@@ -239,7 +248,7 @@ impl Policy {
 
     pub fn request(
         &self,
-        helper: &Helper,
+        host: &HostPaths,
         line: String,
         cwd: &Path,
         env: &BTreeMap<String, String>,
@@ -257,12 +266,12 @@ impl Policy {
             write.push(self.workspace.clone());
         }
         if write.iter().any(|root| {
-            within(&helper.executable, root)
-                || within(root, &helper.system)
-                || within(&helper.system, root)
+            within(&host.executable, root)
+                || within(root, &host.system)
+                || within(&host.system, root)
         }) {
             return Err(denied(
-                "MXC installation and system directories must be outside writable roots",
+                "the host executable and Windows directory must be outside writable roots",
             ));
         }
         let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
@@ -297,7 +306,7 @@ impl Policy {
                 guards.push(inspect(&canonical(path)?, true)?);
             }
         }
-        let area = Area::new(&[read.as_slice(), write.as_slice()].concat())?;
+        let area = Area::new(read.iter().chain(&write))?;
         if blocked
             .iter()
             .chain(&r.deny_write)
@@ -305,45 +314,37 @@ impl Policy {
         {
             return Err(denied("MXC private directory overlaps a denied root"));
         }
-        let env = self.environment(helper, &area, env)?;
-        let request_path = area.root.join("request.json");
-        blocked.insert(request_path);
         write.push(area.work.clone());
-        let egress = match network {
-            NetworkMode::Offline => "deny",
-            NetworkMode::Unrestricted => "allow",
-            NetworkMode::ProxyOnly => {
-                return Err(denied(
-                    "MXC cannot restrict ingress while allowing a host proxy",
-                ));
-            }
+        let config = LaunchConfig {
+            command: line,
+            cwd: unicode_path(cwd)?,
+            environment: self.environment(host, &area, env)?,
+            timeout_ms: timeout
+                .map(|t| u32::try_from(t.as_millis().max(1)).map_err(denied))
+                .transpose()?,
+            readwrite_paths: write
+                .into_iter()
+                .map(unicode_path)
+                .collect::<Result<_, _>>()?,
+            readonly_paths: read
+                .into_iter()
+                .map(unicode_path)
+                .collect::<Result<_, _>>()?,
+            denied_paths: blocked
+                .into_iter()
+                .map(unicode_path)
+                .collect::<Result<_, _>>()?,
+            network,
         };
-        let ms = timeout
-            .map(|t| u32::try_from(t.as_millis().max(1)).map_err(denied))
-            .transpose()?
-            .unwrap_or(0);
-        // Windows PowerShell loads Win32k during DLL initialization. Keep
-        // desktop objects isolated and deny clipboard, system changes and
-        // input injection independently of the Win32k switch.
-        let config = json!({
-            "version":"1.0.0","containment":"processcontainer",
-            "lifecycle":{"destroyOnExit":true,"preservePolicy":false},
-            "process":{"commandLine":line,"cwd":cwd,"env":env,"inheritDefaultEnv":false,"timeout":ms},
-            "filesystem":{"readwritePaths":write,"readonlyPaths":read,"deniedPaths":blocked},
-            "network":{"egress":{"default":egress},"ingress":{"default":"deny","hostLoopback":"deny"}},
-            "fallback":{"allowDaclMutation":false},
-            "ui":{"disable":false,"clipboard":"none","injection":false},
-            "processContainer":{"ui":{"isolation":"container","desktopSystemControl":false,"systemSettings":"none","ime":false}}
-        });
-        area.seal(config, guards)
+        area.bind(config, guards)
     }
 
     fn environment(
         &self,
-        helper: &Helper,
+        host: &HostPaths,
         area: &Area,
         env: &BTreeMap<String, String>,
-    ) -> Result<Vec<String>, HostError> {
+    ) -> Result<Vec<(String, String)>, HostError> {
         let mut values = env.clone();
         values.extend(private_session_paths(&area.work));
         if let Some(home) = env.get("RUSTUP_HOME") {
@@ -390,7 +391,7 @@ impl Policy {
             values.remove(&format!("GIT_CONFIG_VALUE_{i}"));
         }
         values.insert("GIT_CONFIG_COUNT".into(), count.to_string());
-        let system = helper.system.join("System32");
+        let system = host.system.join("System32");
         let home = area.work.join("home");
         for (key, path) in [
             ("TEMP", area.work.join("tmp")),
@@ -399,8 +400,8 @@ impl Policy {
             ("USERPROFILE", home.clone()),
             ("LOCALAPPDATA", home.join(r"AppData\Local")),
             ("APPDATA", home.join(r"AppData\Roaming")),
-            ("SYSTEMROOT", helper.system.clone()),
-            ("WINDIR", helper.system.clone()),
+            ("SYSTEMROOT", host.system.clone()),
+            ("WINDIR", host.system.clone()),
             ("COMSPEC", system.join("cmd.exe")),
             (
                 "PSMODULEPATH",
@@ -411,16 +412,19 @@ impl Policy {
         }
         values.insert(
             "PATH".into(),
-            std::env::join_paths(self.paths(helper))
+            std::env::join_paths(self.paths(host))
                 .map_err(denied)?
                 .to_string_lossy()
                 .into_owned(),
         );
-        Ok(values
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect())
+        Ok(values.into_iter().collect())
     }
+}
+
+fn unicode_path(path: PathBuf) -> Result<String, HostError> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| denied("MXC paths must be Unicode"))
 }
 
 const PROTECTED: [&str; 3] = [".git", ".env", ".vanora"];

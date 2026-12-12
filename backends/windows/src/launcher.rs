@@ -1,29 +1,23 @@
-//! The release helper and the immutable request shared by probe and launch.
+//! Windows host discovery, PSEC verification and per-command resources.
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
-        process::CommandExt,
-    },
+    fs::{self, File},
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
     ptr::null_mut,
 };
 
-use agent_sandbox_core::{HostError, SessionId};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use windows_sys::Win32::{
-    Storage::FileSystem::FILE_SHARE_READ,
-    System::{
-        Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
-        SystemInformation::GetSystemWindowsDirectoryW,
-        Threading::CREATE_NO_WINDOW,
-    },
+use agent_sandbox_core::{HostError, NetworkMode, SessionId};
+use mxc_sdk::v1::{
+    self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
+    NetworkIngressPolicy, NetworkPolicy, UiPolicy,
+};
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::System::{
+    Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
+    SystemInformation::GetSystemWindowsDirectoryW,
 };
 
 use super::{denied, unavailable};
@@ -66,35 +60,37 @@ fn version_field(name: &str, number: bool) -> Result<String, HostError> {
     }
 }
 
-/// Check the Windows release and servicing level without launching a helper.
+/// Check the Windows release and servicing level before invoking the SDK.
 /// A supported release still needs a successful per-policy PSEC probe.
 pub fn check_windows_support() -> Result<(), HostError> {
     let build = version_field("CurrentBuildNumber", false)?;
     let revision = version_field("UBR", true)?
         .parse::<u32>()
         .map_err(unavailable)?;
-    let minimum = match build.as_str() {
-        "26100" | "26200" => 9278,
-        "26300" => 9550,
-        "28000" => 2804,
-        _ => u32::MAX,
+    let supported = match build.as_str() {
+        "26100" | "26200" => revision >= 9278,
+        "26300" => revision >= 9550,
+        "28000" => revision >= 2804,
+        _ => false,
     };
-    if version_field("InstallationType", false)? != "Client" || revision < minimum {
+    if !supported
+        || !matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
+        || version_field("InstallationType", false)? != "Client"
+    {
         return Err(unavailable(format!(
-            "MXC v1.2.0 requires a supported Windows 11 client and security updates (found {build}.{revision}). See https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md"
+            "MXC v1.2.0 requires a supported Windows 11 client (x64 or ARM64) and security updates (found {build}.{revision}). See https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md"
         )));
     }
     Ok(())
 }
 
-pub struct Helper {
+/// ConPTY launches re-enter this host executable with an isolated environment.
+pub struct HostPaths {
     pub executable: PathBuf,
     pub system: PathBuf,
-    _dir: File,
-    _image: File,
 }
 
-impl Helper {
+impl HostPaths {
     pub fn open() -> Result<Self, HostError> {
         check_windows_support()?;
         let mut buffer = [0u16; 32768];
@@ -104,50 +100,8 @@ impl Helper {
             return Err(unavailable("Windows system directory unavailable"));
         }
         let system = canonical(Path::new(&OsString::from_wide(&buffer[..size])))?;
-        let binary = canonical(&std::env::current_exe().map_err(unavailable)?)?;
-        let directory = binary
-            .parent()
-            .ok_or_else(|| unavailable("unknown installation directory"))?
-            .join("mxc");
-        let dir = lock_directory(&directory).map_err(|error| unavailable(format!("Missing trusted mxc/ directory beside the application. Reinstall the Windows distribution: {error}")))?;
-        let executable = directory.join("wxc-exec.exe");
-        let mut image = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&executable)
-            .map_err(|error| {
-                unavailable(format!(
-                    "Missing mxc/wxc-exec.exe. Reinstall the Windows distribution: {error}"
-                ))
-            })?;
-        if canonical(&executable)? != executable {
-            return Err(unavailable(
-                "MXC helper must be a regular file in the installation directory",
-            ));
-        }
-        let key = match std::env::consts::ARCH {
-            "aarch64" => "arm64/wxc-exec.exe",
-            "x86_64" => "x64/wxc-exec.exe",
-            _ => return Err(unavailable("MXC requires x64 or ARM64")),
-        };
-        let expected = include_str!("../mxc.sha256")
-            .lines()
-            .filter_map(|line| line.split_once("  "))
-            .find_map(|(hash, path)| (path == key).then_some(hash))
-            .ok_or_else(|| unavailable("MXC release pin missing"))?;
-        let mut sha = Sha256::new();
-        io::copy(&mut image, &mut sha).map_err(unavailable)?;
-        if format!("{:x}", sha.finalize()) != expected {
-            return Err(unavailable(
-                "unexpected MXC binary. Reinstall the signed v1.2.0 helper for this architecture",
-            ));
-        }
-        Ok(Self {
-            executable,
-            system,
-            _dir: dir,
-            _image: image,
-        })
+        let executable = canonical(&std::env::current_exe().map_err(unavailable)?)?;
+        Ok(Self { executable, system })
     }
 
     pub fn launcher_env(&self, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -161,49 +115,41 @@ impl Helper {
             ("WINDIR", self.system.clone()),
         ]
     }
-
-    pub fn probe(&self, request: &Request) -> Result<(), HostError> {
-        // A probe without a config can exit successfully even when the
-        // requested filesystem and networking features cannot be enforced.
-        let output = Command::new(&self.executable)
-            .creation_flags(CREATE_NO_WINDOW)
-            .current_dir(&request.area.root)
-            .env_clear()
-            .envs(self.launcher_env(&request.area.root))
-            .args(["--probe", "--config"])
-            .arg(&request.path)
-            .output()
-            .map_err(unavailable)?;
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        if !output.status.success()
-            || report.get("error").is_some()
-            || report["tier"] != "base-container"
-            || report["needsDaclAugmentation"] != false
-            || report["probes"]["baseContainerApiPresent"] != true
-            || report["probes"]["baseContainerSupportsDenyPaths"] != true
-        {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reason = report["error"].as_str().unwrap_or(stderr.trim());
-            return Err(unavailable(format!(
-                "MXC cannot enforce this ProcessContainer request. Check Windows updates and PSEC support. {reason}"
-            )));
-        }
-        Ok(())
-    }
 }
 
-/// Only the work directory is writable. The helper reads its configuration
-/// from a sibling, held without write or delete sharing until all processes exit.
+/// The SDK's generic host check cannot verify these particular restrictions.
+/// Native ProcessContainer never needs to widen ACLs. Require that guarantee
+/// explicitly on the same request we pass to the SDK for execution.
+pub fn probe(request: &ContainerRequest) -> Result<(), HostError> {
+    let report = v1::probe(Some(request)).map_err(unavailable)?;
+    if let Some(reason) = report.error {
+        return Err(unavailable(format!(
+            "MXC rejected the ProcessContainer request: {reason}"
+        )));
+    }
+    if report.tier != Some("base-container")
+        || report.needs_dacl_augmentation != Some(false)
+        || !report.probes.base_container_api_present
+        || !report.probes.base_container_supports_deny_paths
+    {
+        return Err(unavailable(
+            "MXC requires native ProcessContainer with denied paths and no ACL augmentation",
+        ));
+    }
+    Ok(())
+}
+
+/// Only the work directory is granted to the workload.
 pub struct Area {
     pub root: PathBuf,
     pub work: PathBuf,
 }
 
 impl Area {
-    pub fn new(roots: &[PathBuf]) -> Result<Self, HostError> {
+    pub fn new<'a>(roots: impl IntoIterator<Item = &'a PathBuf>) -> Result<Self, HostError> {
         // Windows may abbreviate a user name in TEMP to its 8.3 alias.
         let parent = canonical(&std::env::temp_dir().canonicalize().map_err(unavailable)?)?;
-        if roots.iter().any(|p| within(&parent, p)) {
+        if roots.into_iter().any(|p| within(&parent, p)) {
             return Err(denied(
                 "the MXC control directory would be inside a granted root",
             ));
@@ -220,28 +166,14 @@ impl Area {
         Ok(area)
     }
 
-    pub fn seal(self, config: Value, mut guards: Vec<File>) -> Result<Request, HostError> {
+    pub fn bind(self, config: LaunchConfig, mut guards: Vec<File>) -> Result<Request, HostError> {
         guards.push(lock_directory(&self.root)?);
-        let path = self.root.join("request.json");
-        let bytes = serde_json::to_vec(&config).map_err(unavailable)?;
-        File::create_new(&path)
-            .and_then(|mut file| file.write_all(&bytes))
-            .map_err(unavailable)?;
-        let mut lock = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-            .map_err(unavailable)?;
-        let mut readback = Vec::new();
-        lock.read_to_end(&mut readback).map_err(unavailable)?;
-        if readback != bytes {
-            return Err(denied("MXC request changed before launch"));
-        }
         Ok(Request {
-            path,
-            _lock: lock,
-            _guards: guards,
-            area: self,
+            config,
+            guards: Guards {
+                _locks: guards,
+                area: self,
+            },
         })
     }
 }
@@ -253,8 +185,74 @@ impl Drop for Area {
 }
 
 pub struct Request {
-    pub path: PathBuf,
-    _lock: File,
-    _guards: Vec<File>,
+    pub config: LaunchConfig,
+    pub guards: Guards,
+}
+
+/// Keep the path bindings live through process-tree teardown and release
+/// them before removing the private directories.
+pub struct Guards {
+    _locks: Vec<File>,
     pub area: Area,
+}
+
+/// The SDK request is not serializable. The ConPTY child receives only these
+/// approved inputs and builds the same typed request as a piped launch.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchConfig {
+    pub command: String,
+    pub cwd: String,
+    pub environment: Vec<(String, String)>,
+    pub timeout_ms: Option<u32>,
+    pub readwrite_paths: Vec<String>,
+    pub readonly_paths: Vec<String>,
+    pub denied_paths: Vec<String>,
+    pub network: NetworkMode,
+}
+
+impl LaunchConfig {
+    pub fn into_request(self) -> Result<ContainerRequest, HostError> {
+        let egress = match self.network {
+            NetworkMode::Offline => NetworkAction::Deny,
+            NetworkMode::Unrestricted => NetworkAction::Allow,
+            NetworkMode::ProxyOnly => {
+                return Err(denied(
+                    "MXC cannot restrict ingress while allowing a host proxy",
+                ));
+            }
+        };
+        Ok(ContainerRequest {
+            containment: Containment::ProcessContainer(Default::default()),
+            working_directory: Some(self.cwd),
+            environment: Some(self.environment),
+            inherit_default_environment: Some(false),
+            timeout_ms: self.timeout_ms,
+            filesystem: Some(FilesystemPolicy {
+                readwrite_paths: self.readwrite_paths,
+                readonly_paths: self.readonly_paths,
+                denied_paths: self.denied_paths,
+                clear_policy_on_exit: Some(true),
+            }),
+            network: Some(NetworkPolicy {
+                egress: Some(NetworkEgressPolicy {
+                    default: Some(egress),
+                    ..Default::default()
+                }),
+                ingress: Some(NetworkIngressPolicy {
+                    default: Some(NetworkAction::Deny),
+                    host_loopback: Some(NetworkAction::Deny),
+                }),
+                runtime_config: None,
+            }),
+            // Windows PowerShell needs Win32k during DLL initialization. The
+            // ProcessContainer defaults still isolate desktop objects and deny
+            // system control, clipboard access and input injection.
+            ui: Some(UiPolicy {
+                disable: false,
+                ..Default::default()
+            }),
+            ..ContainerRequest::new(self.command)
+        })
+    }
 }

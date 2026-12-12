@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 # Dependency direction: backends -> core; agent-sandbox -> core and the backend
 # for the build target. Downstream code depends on agent-sandbox only.
 [workspace.dependencies]
+mxc-sdk = "=1.2.0"
 agent-sandbox-core = { path = "core", version = "0.2.0" }
 windows-agent-sandbox = { path = "backends/windows", version = "0.2.0" }
 linux-agent-sandbox = { path = "backends/linux", version = "0.2.0" }

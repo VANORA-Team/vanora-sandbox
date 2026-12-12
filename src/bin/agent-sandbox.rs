@@ -1,6 +1,8 @@
 use agent_sandbox::{BackendCapabilities, BackendKind, PLATFORM_BACKEND};
 
 fn main() {
+    #[cfg(windows)]
+    agent_sandbox::platform::run_mxc_pty_if_requested();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--print-interface") {
         let value = serde_json::json!({

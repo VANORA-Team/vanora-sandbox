@@ -5,10 +5,6 @@
 use agent_sandbox::{Command, ResourcePolicy, Sandbox, SandboxConfig, SessionId};
 use std::{fs, path::PathBuf, time::Duration};
 
-#[cfg(windows)]
-#[path = "../backends/windows/tests/support/mod.rs"]
-mod mxc_fixture;
-
 struct Tree(PathBuf);
 impl Drop for Tree {
     fn drop(&mut self) {
@@ -73,7 +69,6 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
             assert_eq!(Sandbox::open(granted).unwrap_err(), reason);
             return Ok(());
         }
-        mxc_fixture::stage();
     }
     assert!(Sandbox::probe(&granted)?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;

@@ -1,86 +1,17 @@
-//! End-to-end tests for the signed helper on patched Windows 11 machines.
+//! Exercise the linked MXC SDK on supported Windows 11 clients.
 //! Other Windows releases must reject startup for the documented OS reason.
 
 #![cfg(windows)]
 
-use agent_sandbox_core::{
-    HostErrorStage, NetworkMode, ResourcePolicy, RunOptions, SandboxEvent, SandboxHost,
-    SandboxHostConfig, SessionId, command::shell_argv,
-};
-use std::fs;
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use windows_agent_sandbox::{WindowsHostTransport, check_windows_support};
-
 mod support;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("vanora mxc {}", SessionId::new_v4()));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-    fn host(&self, read_only: bool, resources: &ResourcePolicy) -> Option<SandboxHost> {
-        if let Err(reason) = check_windows_support() {
-            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
-            assert!(
-                reason
-                    .message
-                    .contains("requires a supported Windows 11 client"),
-                "{reason}"
-            );
-            let result = WindowsHostTransport::open(&self.0, read_only, resources);
-            assert_eq!(result.err(), Some(reason));
-            return None;
-        }
-        support::stage();
-        let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
-        transport.probe().unwrap();
-        Some(
-            SandboxHost::connect_with_transport(
-                SandboxHostConfig::in_process("workspace", &self.0).unwrap(),
-                Box::new(transport),
-            )
-            .unwrap(),
-        )
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run(host: &SandboxHost, cwd: &Path, command: &str) -> (u32, String, String) {
-    let mut options = RunOptions::new(cwd);
-    options.timeout = Some(Duration::from_secs(60));
-    options.stdin = Some(b"line\n".to_vec());
-    options.network = Some(NetworkMode::Offline);
-    let mut child = host
-        .run(&shell_argv("powershell", command).unwrap(), options)
-        .unwrap();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    loop {
-        match child.next_event().unwrap() {
-            SandboxEvent::Stdout { bytes, .. } => stdout.extend(bytes),
-            SandboxEvent::Stderr { bytes, .. } => stderr.extend(bytes),
-            SandboxEvent::Exited { code, .. } => {
-                return (
-                    code.unwrap(),
-                    String::from_utf8(stdout).unwrap(),
-                    String::from_utf8(stderr).unwrap(),
-                );
-            }
-            SandboxEvent::Failed { error, .. } => panic!("{error:?}"),
-            _ => {}
-        }
-    }
-}
+use agent_sandbox_core::{
+    Capability, HostErrorStage, NetworkMode, ResourcePolicy, RunOptions, SandboxEvent,
+    command::shell_argv,
+};
+use std::{fs, net::TcpListener, time::Duration};
+use support::{Fixture, run};
+use windows_agent_sandbox::WindowsHostTransport;
 
 #[test]
 fn strict_proxy_is_refused_before_any_command_runs() {
@@ -96,21 +27,33 @@ fn strict_proxy_is_refused_before_any_command_runs() {
 
 #[test]
 fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
-    let (workspace, sdk, build) = (Fixture::new(), Fixture::new(), Fixture::new());
+    let (parent, sdk, build) = (Fixture::new(), Fixture::new(), Fixture::new());
+    let checkout = parent.0.join(r".vanora\tasks\checkout");
+    let workspace = Fixture(checkout.join("src"));
     fs::create_dir_all(workspace.0.join(r"nested\.git")).unwrap();
     fs::write(workspace.0.join(r"nested\.git\config"), "kept").unwrap();
     fs::write(workspace.0.join(".env"), "kept").unwrap();
     fs::write(sdk.0.join("header"), "sdk").unwrap();
     let extra = ResourcePolicy {
+        managed_checkout: Some(checkout.clone()),
         read_roots: vec![sdk.0.clone()],
         write_roots: vec![build.0.clone()],
         deny_read: vec![workspace.0.join("hidden")],
         ..Default::default()
     };
+    let mut expanded = extra.clone();
+    expanded.write_roots.push(checkout);
+    for policy in [&ResourcePolicy::default(), &expanded] {
+        let rejected = WindowsHostTransport::open(&workspace.0, false, policy);
+        assert_eq!(rejected.err().unwrap().stage, HostErrorStage::PolicyDenied);
+    }
     fs::write(workspace.0.join("hidden"), "secret").unwrap();
     let Some(host) = workspace.host(false, &extra) else {
         return;
     };
+    // This host has no terminal entry point. It must still run piped commands.
+    let advertised = host.capabilities().unwrap();
+    assert!(!advertised.capabilities.contains(&Capability::Pseudoconsole));
     let script = format!(
         r#"
         $ErrorActionPreference='Stop'
@@ -154,53 +97,6 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
 }
 
 #[test]
-fn conpty_resizes_interactively_and_cancellation_releases_the_tree() {
-    let workspace = Fixture::new();
-    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
-        return;
-    };
-    let mut options = RunOptions::new(&workspace.0);
-    options.tty = true;
-    options.timeout = Some(Duration::from_secs(60));
-    let mut child = host.run(&shell_argv("powershell", r#"
-        [Console]::WriteLine("ready")
-        $line = [Console]::ReadLine()
-        $ErrorActionPreference='Stop'
-        $child = [Diagnostics.ProcessStartInfo]::new()
-        $child.FileName = "$PSHOME\powershell.exe"
-        $child.UseShellExecute = $false
-        $child.Arguments = '-NoProfile -Command "$file=[IO.File]::Open(''held'', ''CreateNew'', ''ReadWrite'', ''None'');[Console]::WriteLine(''locked'');[Threading.ManualResetEvent]::new($false).WaitOne()"'
-        [Console]::WriteLine("size=" + [Console]::WindowWidth + "," + [Console]::WindowHeight + "," + $line)
-        [Diagnostics.Process]::Start($child).WaitForExit()
-    "#).unwrap(),options).unwrap();
-    let mut output = String::new();
-    let mut sent = false;
-    loop {
-        match child.next_event().unwrap() {
-            SandboxEvent::Stdout { bytes, .. } => {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-                if !sent && output.contains("ready") {
-                    child.resize(31, 108).unwrap();
-                    child.write_stdin(b"input\r").unwrap();
-                    sent = true;
-                }
-                if output.contains("size=108,31,input") && output.contains("locked") {
-                    break;
-                }
-            }
-            SandboxEvent::Failed { .. } | SandboxEvent::Exited { .. } => panic!("{output}"),
-            _ => {}
-        }
-    }
-    let held = workspace.0.join("held");
-    assert_eq!(fs::File::open(&held).unwrap_err().raw_os_error(), Some(32));
-    child.cancel("test").unwrap();
-    child.release().unwrap();
-    fs::remove_file(held).unwrap();
-    assert_eq!(run(&host, &workspace.0, "exit 0").0, 0);
-}
-
-#[test]
 fn host_loopback_stays_closed_even_for_direct_egress() {
     let workspace = Fixture::new();
     let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
@@ -220,9 +116,16 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
         ),
     )
     .unwrap();
-    for mode in [NetworkMode::Offline, NetworkMode::Unrestricted] {
+    // Proxy-only would require a loopback exception, even without a domain grant.
+    let mut proxy = RunOptions::new(&workspace.0);
+    proxy.network = Some(NetworkMode::ProxyOnly);
+    assert_eq!(
+        host.run(&command, proxy).err().unwrap().stage,
+        HostErrorStage::PolicyDenied
+    );
+    for mode in [None, Some(NetworkMode::Unrestricted)] {
         let mut options = RunOptions::new(&workspace.0);
-        options.network = Some(mode);
+        options.network = mode;
         options.timeout = Some(Duration::from_secs(60));
         let mut child = host.run(&command, options).unwrap();
         let events = child.events().collect::<Result<Vec<_>, _>>().unwrap();

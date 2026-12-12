@@ -1,13 +1,14 @@
-//! Host-side pipes, ConPTY and process-tree lifetime for the MXC CLI.
+//! Streaming MXC execution with direct SDK pipes or a private ConPTY.
 
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -15,11 +16,13 @@ use std::{
 };
 
 use agent_sandbox_core::{HostError, HostErrorStage, SandboxEvent, WorkloadId};
+use mxc_sdk::v1::{self, MxcProcess, SpawnExtendedOptions, SpawnStdio, WaitResult};
 use windows_sys::Win32::{
     Foundation::{
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, GetHandleInformation, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
+    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
     System::{
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
@@ -32,11 +35,11 @@ use windows_sys::Win32::{
         },
         Pipes::CreatePipe,
         Threading::{
-            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+            PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOEXW, UpdateProcThreadAttribute,
             WaitForSingleObject,
         },
     },
@@ -45,7 +48,7 @@ use windows_sys::Win32::{
 use crate::{
     command::quote_windows_arg,
     denied,
-    launcher::{Helper, Request, wide},
+    launcher::{Guards, HostPaths, LaunchConfig, Request, check_windows_support, probe, wide},
 };
 
 fn start(error: impl std::fmt::Display) -> HostError {
@@ -110,7 +113,7 @@ impl Job {
         Ok(job)
     }
 
-    // A process handle only tells us the helper exited. Job notifications wake
+    // A process handle only tells us the host exited. Job notifications wake
     // the monitor for child exits too. Accounting remains authoritative even
     // if Windows coalesces or drops one of the notifications.
     fn reap(&self) -> io::Result<()> {
@@ -211,13 +214,13 @@ struct Attributes(Vec<usize>);
 impl Attributes {
     fn new() -> io::Result<Self> {
         let mut size = 0;
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size) };
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut words = vec![0usize; size.div_ceil(size_of::<usize>())];
         checked(unsafe {
-            InitializeProcThreadAttributeList(words.as_mut_ptr().cast(), 2, 0, &mut size)
+            InitializeProcThreadAttributeList(words.as_mut_ptr().cast(), 3, 0, &mut size)
         })?;
         Ok(Self(words))
     }
@@ -242,83 +245,256 @@ impl Drop for Attributes {
     }
 }
 
+// ProcessContainer in MXC 1.2 supports inherited consoles but rejects
+// spawn_with_pty. Only the terminal path needs to re-enter this executable.
+const PTY_ARG: &str = "--__vanora-mxc-pty";
+static PTY_ENTRY: OnceLock<()> = OnceLock::new();
+
+pub(super) fn pty_available() -> bool {
+    PTY_ENTRY.get().is_some()
+}
+
+fn inherited_pipe(arg: OsString) -> io::Result<File> {
+    let raw = arg
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| io::Error::other("missing MXC control pipe"))? as *mut c_void;
+    let mut flags = 0;
+    let mut copy = null_mut();
+    // The argument alone cannot establish ownership. Check for a pipe that
+    // the parent explicitly passed and take ownership only of our own copy.
+    unsafe {
+        checked(GetHandleInformation(raw, &mut flags))?;
+        if flags & HANDLE_FLAG_INHERIT == 0 || GetFileType(raw) != FILE_TYPE_PIPE {
+            return Err(io::Error::other("invalid MXC control pipe"));
+        }
+        checked(SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0))?;
+        let current = GetCurrentProcess();
+        checked(DuplicateHandle(
+            current,
+            raw,
+            current,
+            &mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        ))?;
+        Ok(File::from_raw_handle(copy))
+    }
+}
+
+fn spawn_in_console(input: File) -> Result<MxcProcess, HostError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        return Err(denied("MXC requires a private console"));
+    }
+    let config: LaunchConfig = serde_json::from_reader(BufReader::new(input))
+        .map_err(|_| denied("invalid MXC terminal request"))?;
+    check_windows_support()?;
+    let mut request = config.into_request()?;
+    // The parent times the whole job. A second timer here could turn a
+    // timeout into an ordinary exit code at the process boundary.
+    request.timeout_ms = None;
+    probe(&request)?;
+    let mut options = SpawnExtendedOptions::default();
+    options.stdio = SpawnStdio::Inherit;
+    v1::spawn_with_extended_options(request, options).map_err(start)
+}
+
+fn run_in_console() -> Result<i32, HostError> {
+    let mut args = std::env::args_os().skip(2);
+    let input = inherited_pipe(args.next().unwrap_or_default()).map_err(start)?;
+    let mut report = inherited_pipe(args.next().unwrap_or_default()).map_err(start)?;
+    let child = spawn_in_console(input);
+    // Only acknowledge a real PSEC launch. Neither the request nor the
+    // response is mixed with terminal traffic or passed to the workload.
+    let outcome = child.as_ref().map(|p| p.id()).map_err(ToString::to_string);
+    serde_json::to_writer(&mut report, &outcome).map_err(start)?;
+    report.write_all(b"\n").map_err(start)?;
+    let Ok(mut child) = child else {
+        // The parent already has the error. It has no terminal reader yet.
+        return Ok(1);
+    };
+    match child.wait_detailed().map_err(start)? {
+        WaitResult::Exited(code) => Ok(code),
+        WaitResult::TimedOut => Err(timed_out()),
+    }
+}
+
+/// Call before parsing the application's own arguments. The terminal child
+/// receives a policy through an inherited pipe and can only launch via MXC.
+pub fn run_mxc_pty_if_requested() {
+    if std::env::args_os().nth(1).as_deref() != Some(OsStr::new(PTY_ARG)) {
+        let _ = PTY_ENTRY.set(());
+        return;
+    }
+    let code = run_in_console().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        1
+    });
+    std::process::exit(code)
+}
+
+fn timed_out() -> HostError {
+    HostError::new(HostErrorStage::Timeout, "MXC command timed out")
+}
+
+enum Tree {
+    Piped(Mutex<Option<MxcProcess>>),
+    Terminal(Job),
+}
+
+impl Tree {
+    fn stop(&self) -> io::Result<()> {
+        match self {
+            Self::Piped(child) => child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .map_or(Ok(()), MxcProcess::kill),
+            Self::Terminal(job) => job.stop(),
+        }
+    }
+
+    fn wait(&self, handle: &OwnedHandle, timeout: Option<Duration>) -> Result<u32, HostError> {
+        let wait = timeout.map_or(u32::MAX, |d| {
+            d.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+        });
+        // Wait outside the SDK handle lock so cancellation can still kill
+        // the tree while the foreground process is running.
+        let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), wait) };
+        let result = match status {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(timed_out()),
+            _ => Err(start(io::Error::last_os_error())),
+        };
+        match self {
+            Self::Piped(child) => {
+                // Release the SDK's job and pipes even if a wait fails and
+                // the caller still owns the session.
+                let mut child = child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("the process monitor owns the terminal wait");
+                if result.is_err() {
+                    child.kill().map_err(start)?;
+                }
+                // An SDK wait also kills and reaps descendants. Do this
+                // before joining readers whose pipes they might still hold.
+                let exit = child.wait_detailed().map_err(start)?;
+                result?;
+                match exit {
+                    WaitResult::Exited(code) => Ok(code as u32),
+                    WaitResult::TimedOut => Err(timed_out()),
+                }
+            }
+            Self::Terminal(job) => {
+                job.stop().and_then(|()| job.reap()).map_err(start)?;
+                result?;
+                let mut code = 0;
+                checked(unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut code) })
+                    .map_err(start)?;
+                Ok(code)
+            }
+        }
+    }
+}
+
 struct Child {
-    job: Job,
+    tree: Tree,
     handle: OwnedHandle,
     id: u32,
-    input: File,
-    output: File,
-    error: Option<File>,
+    input: Box<dyn Write + Send>,
+    output: Box<dyn Read + Send>,
+    error: Option<Box<dyn Read + Send>>,
     console: Option<Console>,
 }
 
-fn launch(helper: &Helper, request: &Request, tty: bool) -> io::Result<Child> {
+fn launch_piped(config: LaunchConfig) -> Result<Child, HostError> {
+    let request = config.into_request()?;
+    probe(&request)?;
+    let mut child = v1::spawn(request, Default::default()).map_err(start)?;
+    let id = child.id();
+    // The SDK retains the original process handle, so its PID cannot be
+    // reused between spawn and opening this wait-only handle.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) };
+    if handle.is_null() {
+        return Err(start(io::Error::last_os_error()));
+    }
+    Ok(Child {
+        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+        id,
+        input: child
+            .take_stdin()
+            .ok_or_else(|| start("MXC stdin unavailable"))?,
+        output: child
+            .take_stdout()
+            .ok_or_else(|| start("MXC stdout unavailable"))?,
+        error: Some(
+            child
+                .take_stderr()
+                .ok_or_else(|| start("MXC stderr unavailable"))?,
+        ),
+        console: None,
+        tree: Tree::Piped(Mutex::new(Some(child))),
+    })
+}
+
+fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::Result<Child> {
+    // Re-entering an embedder without the hook could recursively start the
+    // application instead of consuming the request pipe.
+    if !pty_available() {
+        return Err(io::Error::other(
+            "call run_mxc_pty_if_requested() at application startup to enable MXC terminals",
+        ));
+    }
     let (input_read, input) = pipe()?;
     let (output, output_write) = pipe()?;
-    let error = if tty { None } else { Some(pipe()?) };
-    let console = if tty {
-        Some(Console::new(&input_read, &output_write)?)
-    } else {
-        None
-    };
+    let console = Console::new(&input_read, &output_write)?;
+    let (request, sender) = pipe()?;
+    let (report, response) = pipe()?;
     let job = Job::new()?;
     let job_list = [job.0.as_raw_handle()];
-    let handles = [
-        input_read.as_raw_handle(),
-        output_write.as_raw_handle(),
-        error
-            .as_ref()
-            .map_or(null_mut(), |(_, e)| e.as_raw_handle()),
-    ];
+    let handles = [request.as_raw_handle(), response.as_raw_handle()];
     let mut attributes = Attributes::new()?;
     let mut info = STARTUPINFOEXW::default();
     info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-    // Job membership is atomic with creation. The helper cannot spawn a
-    // descendant in the interval before assignment or inherit our job handle.
+    // The only inherited handles are the control pipes. Job assignment is
+    // atomic, before the terminal child can spawn the PSEC workload.
     unsafe {
         attributes.set(
             PROC_THREAD_ATTRIBUTE_JOB_LIST,
             job_list.as_ptr().cast(),
             size_of_val(&job_list),
         )?;
-        if let Some(pty) = &console {
-            attributes.set(
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                pty.0 as *const c_void,
-                size_of::<HPCON>(),
-            )?;
-        } else {
-            for handle in handles {
-                checked(SetHandleInformation(
-                    handle,
-                    HANDLE_FLAG_INHERIT,
-                    HANDLE_FLAG_INHERIT,
-                ))?;
-            }
-            attributes.set(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(&handles),
-            )?;
-            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            [
-                info.StartupInfo.hStdInput,
-                info.StartupInfo.hStdOutput,
-                info.StartupInfo.hStdError,
-            ] = handles;
-            flags |= CREATE_NO_WINDOW;
+        attributes.set(
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            console.0 as *const c_void,
+            size_of::<HPCON>(),
+        )?;
+        for handle in handles {
+            checked(SetHandleInformation(
+                handle,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            ))?;
         }
+        attributes.set(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+        )?;
     }
     info.lpAttributeList = attributes.0.as_mut_ptr().cast();
     let line = format!(
-        "{} --config {}",
-        quote_windows_arg(&helper.executable.to_string_lossy()),
-        quote_windows_arg(&request.path.to_string_lossy())
+        "{} {PTY_ARG} {} {}",
+        quote_windows_arg(&paths.executable.to_string_lossy()),
+        handles[0] as usize,
+        handles[1] as usize,
     );
     let mut line = wide(OsStr::new(&line));
     let mut env = Vec::new();
-    for (key, path) in helper.launcher_env(&request.area.root) {
+    for (key, path) in paths.launcher_env(root) {
         let mut entry = OsString::from(key);
         entry.push("=");
         entry.push(path);
@@ -326,36 +502,45 @@ fn launch(helper: &Helper, request: &Request, tty: bool) -> io::Result<Child> {
     }
     env.push(0);
     let mut process = PROCESS_INFORMATION::default();
-    unsafe {
+    let handle = unsafe {
         checked(CreateProcessW(
-            wide(helper.executable.as_os_str()).as_ptr(),
+            wide(paths.executable.as_os_str()).as_ptr(),
             line.as_mut_ptr(),
             null(),
             null(),
-            i32::from(!tty),
-            flags,
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             env.as_ptr().cast(),
-            wide(request.area.root.as_os_str()).as_ptr(),
+            wide(root.as_os_str()).as_ptr(),
             &info.StartupInfo,
             &mut process,
         ))?;
         drop(OwnedHandle::from_raw_handle(process.hThread));
-        Ok(Child {
-            job,
-            handle: OwnedHandle::from_raw_handle(process.hProcess),
-            id: process.dwProcessId,
-            input,
-            output,
-            error: error.map(|(read, _)| read),
-            console,
-        })
-    }
+        OwnedHandle::from_raw_handle(process.hProcess)
+    };
+    drop((request, response));
+    let mut sender = BufWriter::new(sender);
+    serde_json::to_writer(&mut sender, &config)?;
+    sender.flush()?;
+    drop(sender);
+    let mut line = String::new();
+    BufReader::new(report).read_line(&mut line)?;
+    let outcome: Result<u32, String> = serde_json::from_str(&line)?;
+    Ok(Child {
+        tree: Tree::Terminal(job),
+        handle,
+        id: outcome.map_err(io::Error::other)?,
+        input: Box::new(input),
+        output: Box::new(output),
+        error: None,
+        console: Some(console),
+    })
 }
 
 type Event = Result<SandboxEvent, HostError>;
 
 fn drain(
-    mut stream: File,
+    mut stream: Box<dyn Read + Send>,
     stderr: bool,
     id: WorkloadId,
     tx: SyncSender<Event>,
@@ -393,30 +578,35 @@ fn drain(
 
 pub struct Process {
     pub id: WorkloadId,
-    job: Arc<Job>,
+    tree: Arc<Tree>,
     console: Arc<Mutex<Option<Console>>>,
     events: Option<Receiver<Event>>,
     input: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
-    _request: Request,
+    _guards: Guards,
 }
 
 impl Process {
     pub fn start(
-        helper: &Helper,
+        paths: &HostPaths,
         request: Request,
         tty: bool,
         timeout: Option<Duration>,
     ) -> Result<Self, HostError> {
+        let Request { config, guards } = request;
         let Child {
-            job,
+            tree,
             handle,
             id: pid,
             mut input,
             output,
             error,
             console,
-        } = launch(helper, &request, tty).map_err(start)?;
+        } = if tty {
+            launch_terminal(paths, config, &guards.area.root).map_err(start)?
+        } else {
+            launch_piped(config)?
+        };
         let id = WorkloadId::new_v4();
         let (tx, rx) = mpsc::sync_channel(64);
         let (stdin, writes) = mpsc::sync_channel::<Vec<u8>>(32);
@@ -442,51 +632,32 @@ impl Process {
             .map_err(start)?;
         let console = Arc::new(Mutex::new(console));
         let pty = console.clone();
-        let job = Arc::new(job);
-        let tree = job.clone();
-        let worker =
-            thread::Builder::new()
-                .spawn(move || {
-                    let wait = timeout.map_or(u32::MAX, |d| {
-                        d.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
-                    });
-                    let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), wait) };
-                    let mut code = 0;
-                    let result = match status {
-                        WAIT_OBJECT_0 => checked(unsafe {
-                            GetExitCodeProcess(handle.as_raw_handle(), &mut code)
-                        })
-                        .map_err(start),
-                        WAIT_TIMEOUT => Err(HostError::new(
-                            HostErrorStage::Timeout,
-                            "MXC command timed out",
-                        )),
-                        _ => Err(start(io::Error::last_os_error())),
-                    };
-                    let stopped = tree.stop().and_then(|()| tree.reap());
-                    // The reader must be alive while ConPTY flushes its final bytes.
-                    let terminal = pty.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    drop(terminal);
-                    let _ = stdout.join();
-                    if let Some(handle) = stderr {
-                        let _ = handle.join();
-                    }
-                    let _ = tx.send(result.and(stopped.map_err(start)).map(|()| {
-                        SandboxEvent::Exited {
-                            workload_id: id,
-                            code: Some(code),
-                        }
-                    }));
-                })
-                .map_err(start)?;
+        let tree = Arc::new(tree);
+        let monitor = tree.clone();
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                let result = monitor.wait(&handle, timeout);
+                // The reader must be alive while ConPTY flushes its final bytes.
+                let terminal = pty.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(terminal);
+                let _ = stdout.join();
+                if let Some(handle) = stderr {
+                    let _ = handle.join();
+                }
+                let _ = tx.send(result.map(|code| SandboxEvent::Exited {
+                    workload_id: id,
+                    code: Some(code),
+                }));
+            })
+            .map_err(start)?;
         Ok(Self {
             id,
-            job,
+            tree,
             console,
             events: Some(rx),
             input: Some(stdin),
             worker: Some(worker),
-            _request: request,
+            _guards: guards,
         })
     }
     pub fn next(&self) -> Event {
@@ -520,7 +691,7 @@ impl Process {
             .resize(rows, cols)
     }
     pub fn cancel(&self) -> Result<(), HostError> {
-        self.job.stop().map_err(start)
+        self.tree.stop().map_err(start)
     }
 }
 
@@ -528,7 +699,7 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.events.take();
         self.input.take();
-        let _ = self.job.stop();
+        let _ = self.tree.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

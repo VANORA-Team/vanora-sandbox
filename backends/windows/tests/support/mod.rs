@@ -1,37 +1,78 @@
-//! Offline fixture shared by the backend, portable SDK and Vanora tests.
-//! Cargo's test binary location varies by target, profile and Cargo version.
+//! Both the piped and ConPTY tests exercise the real Windows transport.
 
-use std::{fs, path::Path, sync::Once};
+use agent_sandbox_core::{
+    HostErrorStage, NetworkMode, ResourcePolicy, RunOptions, SandboxEvent, SandboxHost,
+    SandboxHostConfig, SessionId, command::shell_argv,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use windows_agent_sandbox::{WindowsHostTransport, check_windows_support};
 
-pub fn stage() {
-    static STAGE: Once = Once::new();
-    STAGE.call_once(|| {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let sdk = match env!("CARGO_PKG_NAME") {
-            "windows-agent-sandbox" => manifest.join("../.."),
-            "agent-sandbox" => manifest.to_owned(),
-            "vanora" => manifest.join("../vanora-sandbox"),
-            _ => unreachable!("unexpected MXC test package"),
-        };
-        let exe = std::env::current_exe().expect("locate test executable");
-        let dir = exe.parent().unwrap().join("mxc");
-        let helper = dir.join("wxc-exec.exe");
-        if helper.is_file() {
-            // The production loader checks the pin before executing the file.
-            return;
+pub struct Fixture(pub PathBuf);
+impl Fixture {
+    pub fn new() -> Self {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vanora mxc {}", SessionId::new_v4()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+    pub fn host(&self, read_only: bool, resources: &ResourcePolicy) -> Option<SandboxHost> {
+        if let Err(reason) = check_windows_support() {
+            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            assert!(
+                reason
+                    .message
+                    .contains("requires a supported Windows 11 client"),
+                "{reason}"
+            );
+            let result = WindowsHostTransport::open(&self.0, read_only, resources);
+            assert_eq!(result.err(), Some(reason));
+            return None;
         }
-        let source = sdk.join("target/mxc/wxc-exec.exe");
-        assert!(source.is_file(),
-            "Install the native signed helper once from the SDK root with ./backends/windows/scripts/stage-mxc.ps1 -Target {}-pc-windows-msvc -Destination target",
-            std::env::consts::ARCH);
-        fs::create_dir_all(&dir).unwrap();
-        // Distinct Cargo harnesses may share a directory. Publish the copy
-        // atomically so another process can never open a partial executable.
-        let copy = dir.join(format!("wxc-exec-{}.tmp", std::process::id()));
-        fs::copy(&source, &copy).unwrap();
-        if let Err(error) = fs::rename(&copy, &helper) {
-            fs::remove_file(&copy).unwrap();
-            assert!(helper.is_file(), "cannot install MXC for tests: {error}");
+        let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
+        transport.probe().unwrap();
+        Some(
+            SandboxHost::connect_with_transport(
+                SandboxHostConfig::in_process("workspace", &self.0).unwrap(),
+                Box::new(transport),
+            )
+            .unwrap(),
+        )
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn run(host: &SandboxHost, cwd: &Path, command: &str) -> (u32, String, String) {
+    let mut options = RunOptions::new(cwd);
+    options.timeout = Some(Duration::from_secs(60));
+    options.stdin = Some(b"line\n".to_vec());
+    options.network = Some(NetworkMode::Offline);
+    let mut child = host
+        .run(&shell_argv("powershell", command).unwrap(), options)
+        .unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    loop {
+        match child.next_event().unwrap() {
+            SandboxEvent::Stdout { bytes, .. } => stdout.extend(bytes),
+            SandboxEvent::Stderr { bytes, .. } => stderr.extend(bytes),
+            SandboxEvent::Exited { code, .. } => {
+                return (
+                    code.unwrap(),
+                    String::from_utf8(stdout).unwrap(),
+                    String::from_utf8(stderr).unwrap(),
+                );
+            }
+            SandboxEvent::Failed { error, .. } => panic!("{error:?}"),
+            _ => {}
         }
-    });
+    }
 }

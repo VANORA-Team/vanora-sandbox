@@ -6,8 +6,15 @@ rust-version.workspace = true
 description = "Windows ProcessContainer backend using Microsoft MXC"
 license.workspace = true
 
+# The ConPTY test must dispatch the embedded host entry point before parsing arguments.
+[[test]]
+name = "conpty"
+harness = false
+
 [target.'cfg(windows)'.dependencies]
 agent-sandbox-core.workspace = true
+mxc-sdk.workspace = true
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 windows-sys = { version = "0.61", features = [

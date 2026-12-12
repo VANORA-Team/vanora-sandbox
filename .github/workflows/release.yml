@@ -186,8 +186,7 @@ jobs:
           foreach ($bin in ($env:BINARIES -split '\s+')) {
             Copy-Item (Join-Path "target/$env:TARGET/release" "$bin$env:EXE") -Destination $destination
           }
-          ./backends/windows/scripts/stage-mxc.ps1 -Target $env:TARGET -Destination $destination
-          Copy-Item LICENSE, README.md -Destination $destination
+          Copy-Item LICENSE, README.md, backends/windows/MXC-LICENSE.md -Destination $destination
           Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
           Get-Item (Join-Path 'dist' "$name.zip")
 

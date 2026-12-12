@@ -1,4 +1,4 @@
-//! Windows restricted execution through the signed Microsoft MXC ProcessContainer helper.
+//! Windows restricted execution using Microsoft's MXC Rust SDK and ProcessContainer.
 #![cfg(windows)]
 
 mod command;
@@ -16,9 +16,10 @@ use agent_sandbox_core::{
 };
 use command::command_line;
 pub use launcher::check_windows_support;
-use launcher::{Area, Helper};
+use launcher::{Area, HostPaths};
 use policy::Policy;
 use process::Process;
+pub use process::run_mxc_pty_if_requested;
 use sha2::{Digest, Sha256};
 
 fn denied(reason: impl Display) -> HostError {
@@ -31,7 +32,7 @@ fn unavailable(reason: impl Display) -> HostError {
 /// Each command gets a new PSEC instance and private home, including commands
 /// that share a host transport or a network-mode session.
 pub struct WindowsHostTransport {
-    helper: Helper,
+    host: HostPaths,
     policy: Policy,
     sessions: BTreeMap<SessionId, Session>,
     verified: OnceLock<()>,
@@ -49,7 +50,7 @@ impl WindowsHostTransport {
     ) -> Result<Self, HostError> {
         let policy = Policy::new(workspace, read_only, resources)?;
         Ok(Self {
-            helper: Helper::open()?,
+            host: HostPaths::open()?,
             policy,
             sessions: BTreeMap::new(),
             verified: OnceLock::new(),
@@ -63,21 +64,22 @@ impl WindowsHostTransport {
             return Ok(());
         }
         let shell = self
-            .helper
+            .host
             .system
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let argv =
             agent_sandbox_core::command::shell_argv("powershell", "exit 0").map_err(denied)?;
         let baseline = self.policy.request(
-            &self.helper,
+            &self.host,
             command_line(&shell.to_string_lossy(), &argv),
             &self.policy.workspace,
             &BTreeMap::new(),
             NetworkMode::Offline,
             None,
         )?;
-        self.helper.probe(&baseline)?;
-        let area = Area::new(&[])?;
+        launcher::probe(&baseline.config.into_request()?)?;
+        drop(baseline.guards);
+        let area = Area::new([])?;
         fs::create_dir(area.work.join(".git")).map_err(unavailable)?;
         fs::write(area.work.join(r".git\config"), "ok").map_err(unavailable)?;
         fs::write(area.work.join("blocked"), "secret").map_err(unavailable)?;
@@ -103,28 +105,28 @@ impl WindowsHostTransport {
         let args = agent_sandbox_core::command::shell_argv("powershell", script).map_err(denied)?;
         let timeout = Some(Duration::from_secs(30));
         let request = fixture.request(
-            &self.helper,
+            &self.host,
             command_line(&shell.to_string_lossy(), &args),
             &area.work,
             &BTreeMap::new(),
             NetworkMode::Offline,
             timeout,
         )?;
-        self.helper.probe(&request)?;
-        let mut check = Process::start(&self.helper, request, false, timeout)?;
+        let mut check = Process::start(&self.host, request, false, timeout).map_err(unavailable)?;
         check.close_input();
         let mut diagnostics = Vec::new();
         loop {
-            match check.next()? {
+            match check.next().map_err(unavailable)? {
                 SandboxEvent::Stderr { bytes, .. } => diagnostics.extend(bytes),
                 SandboxEvent::Exited { code: Some(0), .. }
                     if fs::read(area.work.join("result")).as_deref().ok() == Some(&b"ok"[..]) =>
                 {
                     break;
                 }
-                SandboxEvent::Failed { .. } | SandboxEvent::Exited { .. } => {
+                SandboxEvent::Failed { error, .. } => return Err(unavailable(error)),
+                SandboxEvent::Exited { code, .. } => {
                     return Err(unavailable(format!(
-                        "Windows PowerShell or MXC failed the protected-path probe: {}",
+                        "Windows PowerShell or MXC failed the protected-path probe ({code:?}): {}",
                         String::from_utf8_lossy(&diagnostics)
                     )));
                 }
@@ -153,8 +155,10 @@ impl HostTransport for WindowsHostTransport {
             Capability::ReadIsolation,
             Capability::NetworkIsolation,
             Capability::ProcessTreeIsolation,
-            Capability::Pseudoconsole,
         ];
+        if process::pty_available() {
+            capabilities.push(Capability::Pseudoconsole);
+        }
         if !self.policy.read_only {
             capabilities.push(Capability::WriteRoots);
         }
@@ -206,7 +210,7 @@ impl HostTransport for WindowsHostTransport {
                 })
                 .collect(),
                 fail_closed_boundaries: vec![
-                    "signed pinned MXC v1.2.0, native ProcessContainer only".into(),
+                    "Microsoft mxc-sdk v1.2.0, native ProcessContainer only".into(),
                 ],
             },
         })
@@ -220,6 +224,8 @@ impl HostTransport for WindowsHostTransport {
             &self.policy.workspace,
             self.policy.read_only,
             &self.policy.resources,
+            // This host-only authorization is skipped by ResourcePolicy serialization.
+            &self.policy.resources.managed_checkout,
         ))
         .map_err(denied)?;
         Ok(ResolvedProfile {
@@ -252,7 +258,7 @@ impl HostTransport for WindowsHostTransport {
             .map(str::to_owned)
             .collect(),
             environment_defaults: BTreeMap::new(),
-            runtime_path: self.policy.paths(&self.helper),
+            runtime_path: self.policy.paths(&self.host),
         })
     }
 
@@ -264,7 +270,7 @@ impl HostTransport for WindowsHostTransport {
         let base = lower.strip_suffix(".exe").unwrap_or(&lower);
         let executable = self
             .policy
-            .paths(&self.helper)
+            .paths(&self.host)
             .into_iter()
             .map(|root| root.join(format!("{base}.exe")))
             .find(|path| path.is_file())
@@ -351,14 +357,13 @@ impl HostTransport for WindowsHostTransport {
             return Err(denied("MXC workload still active"));
         }
         let line = command_line(&tool.absolute_executable.to_string_lossy(), argv);
-        let request =
-            self.policy
-                .request(&self.helper, line, cwd, env, session.network, timeout)?;
-        self.helper.probe(&request)?;
+        let request = self
+            .policy
+            .request(&self.host, line, cwd, env, session.network, timeout)?;
         if cancelled() {
             return Ok(None);
         }
-        let process = Process::start(&self.helper, request, tty, timeout)?;
+        let process = Process::start(&self.host, request, tty, timeout)?;
         let id = process.id;
         session.process = Some(process);
         Ok(Some(id))

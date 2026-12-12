@@ -1,46 +1,46 @@
 # Microsoft MXC ProcessContainer on Windows
 
-The Windows transport runs each command in a new native Process Security
-Environment (PSEC). It requires Windows 11 x64 or ARM64 at one of the builds
-in the [MXC 1.2.0 support matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md).
-A matching build alone is insufficient. The helper must report native
-`base-container` and denied-path support, and a real Windows PowerShell
-probe must read a protected repository, reject protected writes, and write
-an ordinary file in a disposable workspace.
+Cargo links the [Microsoft MXC Rust SDK](https://crates.io/crates/mxc-sdk/1.2.0)
+into the host. Each command runs in a fresh Windows Process Security
+Environment (PSEC). Ship the host executable and the
+[Microsoft license](MXC-LICENSE.md). Keep the executable outside writable
+workspaces. No separate MXC installation, service or executable is required.
+If an earlier release installed a service, use its original uninstaller.
 
-There is no service installation. Older service deployments must be removed
-with their original uninstaller. This backend never changes host ACLs, installs
-firewall rules, creates accounts or retries on the host.
+The backend requires a Windows 11 x64 or ARM64 client listed in the
+[MXC 1.2.0 support matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md).
+Before launch, the SDK must report native `base-container` support for the
+requested policy, including denied paths and no ACL augmentation. A Windows
+PowerShell probe in a disposable workspace verifies that ordinary writes
+succeed, Git metadata stays readable, protected writes fail, and denied
+files stay hidden. Probe failures stop startup. No command retries on the host.
 
-## Packaging
+## Embedding the terminal entry point
 
-Run the following in PowerShell from the SDK root. Change the target to
-`aarch64-pc-windows-msvc` for ARM64.
+Piped commands run directly through `mxc_sdk::v1::spawn` and keep stdout
+and stderr separate. ProcessContainer can inherit a console. For interactive
+commands, the host starts a second instance of itself attached to a ConPTY
+and sends the approved inputs over a private pipe. That instance invokes
+the SDK with `SpawnStdio::Inherit`. The host owns the terminal, including
+input, merged output and resize. The SDK confines the process tree to a job
+and the host also places the terminal instance in a kill-on-close job.
 
-```powershell
-./backends/windows/scripts/stage-mxc.ps1 -Target x86_64-pc-windows-msvc -Destination target/release
+Applications that offer terminal mode must call the following at the start
+of `main`, before parsing arguments or starting other application code.
+Ordinary invocations register the terminal entry point and return immediately.
+Hosts that omit this call expose only piped execution.
+
+```rust
+#[cfg(windows)]
+agent_sandbox::platform::run_mxc_pty_if_requested();
 ```
-
-The script downloads the [official release](https://github.com/microsoft/mxc/releases/tag/v1.2.0)
-or accepts a local copy via `-Archive`. It checks the ZIP and selected executable
-against [pinned SHA-256 digests](mxc.sha256), verifies the Microsoft Authenticode
-signature and copies the [license](MXC-LICENSE.md). Keep the resulting
-`mxc/wxc-exec.exe` next to the host executable in a trusted installation
-outside writable workspaces. The runtime checks the hash again with write and
-delete sharing disabled. It never searches PATH or downloads an executable.
-
-The helper is a separate Microsoft binary with its own TLS implementation.
-[Required MXC diagnostic events](https://github.com/microsoft/mxc/blob/v1.2.0/docs/telemetry.md)
-can be collected on supported systems, even with optional telemetry disabled.
-Offline mode governs the isolated command and its descendants.
 
 ## Policy and process lifetime
 
-The host supplies the workspace, tool roots, additional roots, and deny rules.
-Each launch uses the same locked request file for `--probe` and execution.
-A sibling directory provides disposable HOME, profile, temporary and cache
-paths. Commands inherit a filtered environment. Git receives exact repository
-names for the current invocation only.
+The host supplies the workspace, tool roots, additional roots and deny
+rules. Each command gets private home, profile, temporary and cache paths.
+The SDK receives an explicit filtered environment with default inheritance
+disabled. Git receives exact repository names for the current invocation.
 
 - Read-only grants protect existing metadata. Explicit read denials take
   priority. The writable-tree walk protects `.git`, `.env`, and `.vanora`
@@ -57,25 +57,16 @@ names for the current invocation only.
   requires private ingress, so proxy-only and domain grants fail closed.
 - PowerShell can initialize Win32k. The policy isolates desktop objects,
   blocks clipboard access, input injection and system-control changes.
-  A kill-on-close job contains the helper from creation. It covers nested jobs
-  through cancellation, timeout and exit. Pipes keep stdout and stderr
-  separate. ConPTY combines the streams and supports resizing and input.
-  Preflight diagnostics come from a separate probe. During execution the
-  helper also emits JSON diagnostics on stderr. Command output is untrusted
-  and cannot itself trigger a retry or a policy change.
+
+[Required MXC diagnostic events](https://github.com/microsoft/mxc/blob/v1.2.0/docs/telemetry.md)
+can be collected on supported systems, even with optional telemetry disabled.
+Offline mode governs the isolated command and its descendants.
 
 ## Native validation
 
-On a supported Windows 11 client, stage the signed native helper once from the
-SDK root. Use `aarch64-pc-windows-msvc` on ARM64. An existing release archive
-can be supplied with `-Archive` for offline preparation.
-
-```powershell
-./backends/windows/scripts/stage-mxc.ps1 -Target x86_64-pc-windows-msvc -Destination target
-```
-
-Run `cargo test --locked --workspace` as usual. The tests place the local
-helper next to their executables. The production loader verifies its hash.
-Tests do not download anything. A missing or invalid helper on a supported
-host fails the tests. Windows Server and unsupported Windows client versions
-must reject sandbox creation with the specific OS compatibility error.
+Run `cargo test --locked --workspace` from the SDK root. The tests require
+no staging or manual setup. On supported Windows clients, the suite runs
+the actual SDK and exercises both piped and terminal workloads. The
+`conpty` test target provides its own entry point to exercise terminal
+startup. On Windows Server and unsupported Windows clients, tests verify
+that sandbox creation fails with the specific OS compatibility error.
