@@ -6,7 +6,7 @@
 //! mode and a private `/tmp` with `$HOME` inside it.
 
 use super::namespaces::{RootPins, namespaces_available, probe_network};
-use super::plan::{DenyScan, Roots, plan_mounts};
+use super::plan::{DenyScan, Roots, check_write_aliases, plan_mounts};
 use super::policy::{DEFAULT_PATH, HostContext, LinuxPolicyConfig, PROFILE, ResolvedPolicy};
 use super::proxy_transport::{receive_packet, send_packet, take_listener};
 use super::spec::{
@@ -717,6 +717,7 @@ fn prepare(
     let mounts = plan_mounts(&session.policy, &roots, &deny, session.network)?;
     let session_tmp = std::fs::canonicalize(session.dir.tmp())
         .map_err(|error| format!("session temp folder is not usable: {error}"))?;
+    check_write_aliases(&mounts, &session_tmp)?;
     let mut values: BTreeMap<String, String> = environment
         .iter()
         .filter(|(name, value)| {

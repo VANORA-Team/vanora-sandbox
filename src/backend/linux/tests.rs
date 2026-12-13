@@ -308,6 +308,11 @@ fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dr
     fs::create_dir_all(fixture.workspace.join(".agent-sandbox/plugins")).unwrap();
     fs::write(fixture.workspace.join(".agent-sandbox/mcp.json"), b"{}\n").unwrap();
     fs::create_dir_all(fixture.workspace.join(".git/modules/sub")).unwrap();
+    // Local Git clones can share objects with a repository outside the
+    // writable grants. The object must stay readable and immutable here.
+    let object = fixture.root.join("source-object");
+    fs::write(&object, b"original").unwrap();
+    fs::hard_link(&object, fixture.workspace.join(".git/modules/sub/object")).unwrap();
     fs::create_dir_all(fixture.workspace.join("sub")).unwrap();
     fs::create_dir_all(fixture.workspace.join("target/nested/a/b/c/d/.git")).unwrap();
     fs::write(
@@ -329,6 +334,8 @@ fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dr
         echo '{}' > .agent-sandbox/mcp.json 2>/dev/null || echo host-edit-refused
         touch .agent-sandbox/lsp.json 2>/dev/null || echo host-create-refused
         echo 'gitdir: /tmp' > sub/.git 2>/dev/null || echo subgit-refused
+        test "$(cat .git/modules/sub/object)" = original || exit 1
+        echo changed > .git/modules/sub/object 2>/dev/null || echo object-refused
         touch target/nested/a/b/c/d/.git/config 2>/dev/null || echo nested-refused
         touch metadata/HEAD 2>/dev/null || echo worktree-refused
         touch common/config 2>/dev/null || echo common-refused
@@ -343,6 +350,7 @@ fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dr
         "host-edit-refused",
         "host-create-refused",
         "subgit-refused",
+        "object-refused",
         "nested-refused",
         "worktree-refused",
         "common-refused",
@@ -361,6 +369,7 @@ fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dr
         "{}\n"
     );
     assert!(!fixture.workspace.join(".agent-sandbox/lsp.json").exists());
+    assert_eq!(fs::read(object).unwrap(), b"original");
     assert_eq!(
         fs::read_to_string(fixture.workspace.join("sub/.git")).unwrap(),
         "gitdir: ../.git/modules/sub\n"
@@ -1233,19 +1242,31 @@ fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_sessio
 
 #[test]
 fn aliases_of_protected_files_refuse_the_command() {
-    for symlink in [true, false] {
+    for alias in ["symlink", "workspace", "write-root", "hidden"] {
         let fixture = Fixture::new();
-        if symlink {
-            std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env")).unwrap();
-        } else {
-            fs::hard_link(
-                fixture.workspace.join(".git/HEAD"),
-                fixture.workspace.join("alias"),
-            )
-            .unwrap();
-        }
         let mut engine = fixture.engine();
+        let output = fixture.root.join("output");
+        fs::create_dir(&output).unwrap();
+        fixture.policy(
+            &serde_json::json!({"writeRoots":[output], "denyRead":["private"]}).to_string(),
+        );
+        fs::write(fixture.workspace.join("private"), "hidden").unwrap();
         let session = session(&mut engine, &fixture, NetworkMode::Offline);
+        // Check the final view on launch, including aliases made after approval.
+        let head = fixture.workspace.join(".git/HEAD");
+        match alias {
+            "symlink" => {
+                std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env"))
+            }
+            "workspace" => fs::hard_link(head, fixture.workspace.join("alias")),
+            "write-root" => fs::hard_link(head, output.join("alias")),
+            "hidden" => fs::hard_link(
+                fixture.workspace.join("private"),
+                fixture.workspace.join(".git/alias"),
+            ),
+            _ => unreachable!(),
+        }
+        .unwrap();
         let result = engine.spawn(
             session,
             Path::new("/bin/sh"),
@@ -1260,7 +1281,7 @@ fn aliases_of_protected_files_refuse_the_command() {
         }
         assert!(
             result.is_err() && !fixture.workspace.join("ran").exists(),
-            "{result:?}"
+            "{alias}: {result:?}"
         );
         engine.release_session(session).unwrap();
     }

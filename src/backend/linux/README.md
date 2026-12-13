@@ -266,10 +266,11 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 
 - **Shared host UID**: Isolation relies on namespaces, mounts, capability
   drops, and seccomp rather than a distinct OS account.
-- **Protected aliases** cause startup refusal when protected files, including
-  children of protected directories, have multiple hard links. A mount at or
-  below a directory grant also causes a refusal. Keep trusted
-  tools and grants on filesystems where path identities are stable.
+- **Hard links** to write-protected files are allowed when no alias is writable
+  in the sandbox. Shared Git objects can therefore remain linked to an external
+  clone. The backend checks writable roots and private temporary storage for
+  aliases before launch. Files covered by `denyRead` still require a single
+  link. A mount at or below a directory grant also causes a refusal.
 - **Workspace scanning** visits real directories under each writable root for
   nested repositories and existing protected entries. Very large build caches
   can increase startup cost. For separate read-only grants the backend checks

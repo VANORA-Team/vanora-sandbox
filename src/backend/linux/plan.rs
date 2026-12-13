@@ -10,7 +10,7 @@ use super::spec::MountOp;
 use crate::contract::NetworkMode;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Lexical write roots paired with their canonical form.
@@ -223,9 +223,6 @@ impl DenyScan {
             scan.existing.sort();
             scan.existing.dedup();
         }
-        for path in &scan.existing {
-            reject_protected_aliases(path)?;
-        }
         Ok(scan)
     }
 
@@ -426,7 +423,10 @@ pub fn plan_mounts(
                 ));
             }
             Ok(metadata) => {
-                reject_protected_aliases(&path)?;
+                // A read mask cannot protect aliases in other readable mounts.
+                inspect_protected_links(&path, |file, _| {
+                    Err(format!("protected file {} has hard links", file.display()))
+                })?;
                 plan.push(if metadata.is_dir() {
                     MountOp::Hide { target: path }
                 } else {
@@ -817,10 +817,61 @@ fn walk_writable(
     Ok(())
 }
 
-/// A read-only bind or read mask protects only that path. Refuse to
-/// expose another name for a protected inode through an unguarded root.
-fn reject_protected_aliases(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
+/// A read-only bind only protects that name. Local Git clones often share
+/// objects with a repository outside the sandbox. Check whether another
+/// name for the same inode actually occurs in a writable part of the view.
+pub(super) fn check_write_aliases(mounts: &[MountOp], session_tmp: &Path) -> Result<(), String> {
+    let mut protected = BTreeSet::new();
+    let mut linked = BTreeSet::new();
+    let mut writable = vec![session_tmp];
+    for mount in mounts {
+        match mount {
+            MountOp::ReadOnly { path } => {
+                protected.insert(path.as_path());
+                inspect_protected_links(path, |_, meta| {
+                    linked.insert((meta.dev(), meta.ino()));
+                    Ok(())
+                })?;
+            }
+            MountOp::Bind {
+                path,
+                writable: true,
+            } => writable.push(path),
+            MountOp::Bind {
+                path,
+                writable: false,
+            } => {
+                protected.insert(path.as_path());
+            }
+            _ => {}
+        }
+    }
+    if linked.is_empty() {
+        return Ok(());
+    }
+    for root in writable {
+        walk_writable(root, |entry| {
+            let path = entry.path();
+            if protected.contains(path.as_path()) {
+                return Ok(false);
+            }
+            let meta = entry.metadata()?;
+            if meta.is_file() && linked.contains(&(meta.dev(), meta.ino())) {
+                return Err(io::Error::other(format!(
+                    "writable hard link to a protected file at {}",
+                    path.display()
+                )));
+            }
+            Ok(meta.is_dir())
+        })?;
+    }
+    Ok(())
+}
+
+fn inspect_protected_links(
+    path: &Path,
+    mut on_link: impl FnMut(&Path, &std::fs::Metadata) -> Result<(), String>,
+) -> Result<(), String> {
     super::namespaces::open_path(path)
         .map_err(|error| format!("cannot pin protected path {}: {error}", path.display()))?;
     let mut pending = vec![path.to_path_buf()];
@@ -839,10 +890,7 @@ fn reject_protected_aliases(path: &Path) -> Result<(), String> {
             ));
         }
         if metadata.is_file() && metadata.nlink() > 1 {
-            return Err(format!(
-                "protected file {} has hard links",
-                current.display()
-            ));
+            on_link(&current, &metadata)?;
         }
         if metadata.is_dir() {
             for entry in std::fs::read_dir(&current).map_err(failed)? {
