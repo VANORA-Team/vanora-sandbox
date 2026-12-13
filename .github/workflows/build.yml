@@ -1,0 +1,109 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Verified tag for the CLI archives
+        type: string
+        default: ''
+
+jobs:
+  platform:
+    name: ${{ matrix.platform }} (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            artifact: win32-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - platform: Windows
+            artifact: win32-arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive: zip
+          - platform: macOS
+            artifact: darwin-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - platform: macOS
+            artifact: darwin-x64
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          # musl gives static binaries that do not depend on the host's glibc.
+          - platform: Linux
+            artifact: linux-x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      TARGET: ${{ matrix.target }}
+      ARTIFACT: ${{ matrix.artifact }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux musl build tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends musl-tools binutils
+      - name: Build binary
+        run: cargo build --release --locked --target "$TARGET" --bin agent-sandbox
+
+      - name: Package (Windows)
+        if: inputs.tag != '' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "agent-sandbox-$env:TAG-$env:ARTIFACT"
+          $destination = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force -Path $destination | Out-Null
+          Copy-Item "target/$env:TARGET/release/agent-sandbox.exe" -Destination $destination
+          Copy-Item LICENSE, README.md, src/backend/windows/MXC-LICENSE.md -Destination $destination
+          Compress-Archive -Path $destination -DestinationPath (Join-Path 'dist' "$name.zip") -Force
+          Get-Item (Join-Path 'dist' "$name.zip")
+
+      - name: Package (Linux and macOS)
+        if: inputs.tag != '' && matrix.archive == 'tar.gz'
+        run: |
+          set -euo pipefail
+          name="agent-sandbox-$TAG-$ARTIFACT"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/agent-sandbox" LICENSE README.md "dist/$name/"
+          cd dist
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dynamic=$(readelf -d "$name/agent-sandbox")
+            if [[ "$dynamic" == *NEEDED* ]]; then
+              echo "::error::agent-sandbox is not statically linked"
+              exit 1
+            fi
+          fi
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag != ''
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/agent-sandbox-*.${{ matrix.archive }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
