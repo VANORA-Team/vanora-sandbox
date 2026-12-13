@@ -82,7 +82,6 @@ pub const SENSITIVE_HOME_PATHS: &[&str] = &[
     ".config",
     ".local/share/keyrings",
     ".mozilla",
-    ".vanora",
 ];
 
 /// Programs a command may name first, looked up in [`TOOL_SEARCH_DIRS`]
@@ -96,7 +95,7 @@ pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 pub const PROFILE: &str = "workspace";
 
 fn default_deny_write() -> Vec<String> {
-    vec![".env".into(), ".vanora".into()]
+    vec![".env".into()]
 }
 fn default_hidden_roots() -> Vec<String> {
     DEFAULT_HIDDEN_ROOTS
@@ -156,7 +155,7 @@ where
     deserializer.deserialize_map(Domains)
 }
 
-/// `~/.config/vanora/sandbox/linux-policy.json`. Every field is optional.
+/// `~/.config/agent-sandbox/linux-policy.json`. Every field is optional.
 /// Relative paths are resolved against the workspace; `~/` against the
 /// user's home folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,17 +228,19 @@ impl LinuxPolicyConfig {
 /// Facts about the host the policy is resolved against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostContext {
+    pub layout: crate::HostLayout,
     pub home: PathBuf,
     pub runtime_dir: Option<PathBuf>,
     /// Sandbox state: session folders, journals, quarantine. It must stay
     /// outside the roots a session binds back into view.
     pub state_dir: PathBuf,
-    /// Files whose contents grant authority (the policy and Vanora settings).
+    /// Files whose contents grant authority (the policy and host settings).
     pub protected_files: Vec<PathBuf>,
 }
 
 impl HostContext {
     pub fn from_environment(
+        layout: crate::HostLayout,
         state_dir: PathBuf,
         protected_files: Vec<PathBuf>,
     ) -> Result<Self, String> {
@@ -251,6 +252,7 @@ impl HostContext {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute());
         Ok(Self {
+            layout,
             home: normalize(&home)?,
             runtime_dir: runtime_dir.map(|dir| normalize(&dir)).transpose()?,
             state_dir: normalize(&state_dir)?,
@@ -274,17 +276,13 @@ impl HostContext {
                 .map(|path| (path, Config)),
         );
         for &path in SENSITIVE_HOME_PATHS {
-            let kind = if path == ".vanora" {
-                ApplicationData
-            } else {
-                Credentials
-            };
-            paths.push((self.home.join(path), kind));
+            paths.push((self.home.join(path), Credentials));
         }
+        paths.push((self.home.join(self.layout.project_dir), ApplicationData));
         // A host can also store a checkout inside project-local data. Protect
         // that directory against grants for its siblings and parents.
         if let Some(managed) = managed_workspace
-            && managed.data_dir != self.home.join(".vanora")
+            && managed.data_dir != self.home.join(self.layout.project_dir)
         {
             paths.push((managed.data_dir.clone(), ApplicationData));
         }
@@ -489,12 +487,12 @@ impl ResolvedPolicy {
             if requested != workspace {
                 return Err("managed workspace must name the requested canonical path".into());
             }
-            crate::contract::validate_managed_workspace(checkout, &workspace)?.map(|data_dir| {
-                ManagedWorkspace {
+            crate::contract::validate_managed_workspace(checkout, &workspace, host.layout)?.map(
+                |data_dir| ManagedWorkspace {
                     root: workspace.clone(),
                     data_dir: data_dir.to_owned(),
-                }
-            })
+                },
+            )
         } else {
             None
         };
@@ -516,7 +514,12 @@ impl ResolvedPolicy {
         read_roots.sort();
         read_roots.dedup();
         let deny_read = resolve_list(&config.deny_read)?;
-        let deny_write = resolve_list(&config.deny_write)?;
+        // Include the host's protected directory in the policy identity even
+        // when an explicit deny list replaces the defaults.
+        let mut deny_write = resolve_list(&config.deny_write)?;
+        deny_write.push(workspace.join(host.layout.project_dir));
+        deny_write.sort();
+        deny_write.dedup();
         let mut hidden_roots = resolve_list(&config.hidden_roots)?;
         hidden_roots.push(host.home.clone());
         hidden_roots.extend(host.runtime_dir.clone());
@@ -948,10 +951,11 @@ mod tests {
 
     fn host() -> HostContext {
         HostContext {
+            layout: crate::HostLayout::default(),
             home: "/home/u".into(),
             runtime_dir: Some("/run/user/1000".into()),
-            state_dir: "/home/u/.local/state/vanora/sandbox".into(),
-            protected_files: vec!["/home/u/.config/vanora/sandbox/linux-policy.json".into()],
+            state_dir: "/home/u/.local/state/agent-sandbox".into(),
+            protected_files: vec!["/home/u/.config/agent-sandbox/linux-policy.json".into()],
         }
     }
 
@@ -967,7 +971,7 @@ mod tests {
         assert_eq!(policy.policy.write_roots, vec!["/home/u/proj"]);
         assert_eq!(
             policy.policy.deny_write,
-            vec!["/home/u/proj/.env", "/home/u/proj/.vanora"]
+            vec!["/home/u/proj/.agent-sandbox", "/home/u/proj/.env"]
         );
         assert!(policy.hidden_roots.contains(&PathBuf::from("/home/u")));
         assert!(
@@ -1006,7 +1010,7 @@ mod tests {
         let mut config = LinuxPolicyConfig::default();
         config.write_roots = vec!["~/.local".into()];
         assert!(ResolvedPolicy::resolve(&config, Path::new("/home/u/proj"), &host()).is_err());
-        config.write_roots = vec!["~/.config/vanora".into()];
+        config.write_roots = vec!["~/.config/agent-sandbox".into()];
         assert!(ResolvedPolicy::resolve(&config, Path::new("/home/u/proj"), &host()).is_err());
     }
 
@@ -1049,11 +1053,11 @@ mod tests {
             "~/.config",
             "~/.local",
             "~/.local/share",
-            "~/.vanora",
+            "~/.agent-sandbox",
             "~/.ssh",
             "~/.ssh/profiles",
             "~/.local/state",
-            "~/.local/state/vanora/sandbox/sessions",
+            "~/.local/state/agent-sandbox/sessions",
         ] {
             let mut config = LinuxPolicyConfig::default();
             config.read_roots = vec![root.into()];

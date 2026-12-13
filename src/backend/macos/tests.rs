@@ -105,7 +105,7 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
         if printf changed > alias/input; then exit 11; fi
         if cat hidden; then exit 12; fi
         if printf changed > immutable; then exit 13; fi
-        if mkdir .vanora; then exit 14; fi
+        if mkdir .agent-sandbox; then exit 14; fi
         if touch nested/.GiT/new; then exit 15; fi
         if touch nested/.env; then exit 16; fi
         if mv nested moved; then exit 17; fi
@@ -143,7 +143,7 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     );
     assert!(!output.join("invalid").exists());
 
-    let checkout = f.root.join(".vanora/tasks/checkout");
+    let checkout = f.root.join(".agent-sandbox/tasks/checkout");
     f.workspace = checkout.join("src");
     fs::create_dir_all(&f.workspace)?;
     fs::write(checkout.join("private"), "hidden")?;
@@ -165,7 +165,7 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     collect(
         f.run(
             &host,
-            "if cat ../private || mkdir .vanora; then exit 1; fi; touch result",
+            "if cat ../private || mkdir .agent-sandbox; then exit 1; fi; touch result",
             NetworkMode::Offline,
         )?,
         Some(0),

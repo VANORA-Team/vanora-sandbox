@@ -17,7 +17,7 @@ impl Fixture {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("vanora mxc {}", SessionId::new_v4()));
+            .join(format!("agent sandbox mxc {}", SessionId::new_v4()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }

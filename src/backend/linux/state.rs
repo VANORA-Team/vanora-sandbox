@@ -33,13 +33,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-/// Extended attribute naming the session that created a placeholder, like
-/// the Windows backend's `:vanora-sandbox-sentinel` stream. The journal
-/// identifies a placeholder by inode, but it is not flushed to disk, so after
-/// an OS crash it may be lost; the marker still tells a leftover placeholder
-/// from a user's own empty file. File systems without user extended
-/// attributes fall back to the journal alone.
-const PLACEHOLDER_XATTR: &str = "user.vanora-sandbox-placeholder";
+// Use a host-specific marker so recovery never treats another application's
+// unjournalled placeholder as its own.
+fn placeholder_attribute(layout: crate::HostLayout) -> CString {
+    CString::new(format!(
+        "user.{}-sandbox-placeholder",
+        &layout.project_dir[1..]
+    ))
+    .expect("validated application identifier")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PlaceholderEntry {
@@ -64,12 +66,14 @@ pub struct RecoveryReport {
 #[derive(Debug, Clone)]
 pub struct StateDir {
     root: PathBuf,
+    temp_prefix: String,
+    marker: CString,
 }
 
 impl StateDir {
     /// Opens (creating, mode 0700) the state folder and recovers sessions
     /// whose owner is gone.
-    pub fn open(root: &Path) -> Result<(Self, RecoveryReport), String> {
+    pub fn open(root: &Path, layout: crate::HostLayout) -> Result<(Self, RecoveryReport), String> {
         for dir in [
             root.to_path_buf(),
             root.join("sessions"),
@@ -83,7 +87,11 @@ impl StateDir {
         }
         let root = fs::canonicalize(root)
             .map_err(|error| format!("cannot resolve {}: {error}", root.display()))?;
-        let state = Self { root };
+        let state = Self {
+            root,
+            temp_prefix: format!("{}-placeholder-", layout.project_dir),
+            marker: placeholder_attribute(layout),
+        };
         let report = state.recover()?;
         Ok((state, report))
     }
@@ -197,9 +205,9 @@ impl StateDir {
         !matches!(try_lock(&lock), Ok(true))
     }
 
-    /// Removes leftover placeholders in `dir`: the empty, marked files named
-    /// `name` or `.vanora-placeholder-*` whose session is dead and that no
-    /// journal still holds. Must be called with the placeholder lock held.
+    /// Removes orphaned placeholders with the requested name or a temporary
+    /// name for this host. They must be marked, empty and unclaimed by a live
+    /// session or journal. The caller must hold the placeholder lock.
     /// Returns how many were removed.
     fn remove_orphans(
         &self,
@@ -214,7 +222,7 @@ impl StateDir {
                 entries
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|entry| entry.starts_with(".vanora-placeholder-")),
+                    .filter(|entry| entry.starts_with(&self.temp_prefix)),
             );
         }
         let mut removed = 0;
@@ -231,7 +239,7 @@ impl StateDir {
             {
                 continue;
             }
-            let Some(owner) = placeholder_owner(dir, &candidate) else {
+            let Some(owner) = placeholder_owner(dir, &candidate, &self.marker) else {
                 continue;
             };
             if self.session_alive(&owner) {
@@ -377,7 +385,7 @@ impl SessionDir {
                 }
                 continue;
             }
-            let temp_name = format!(".vanora-placeholder-{}", Uuid::new_v4().simple());
+            let temp_name = format!("{}{}", self.state.temp_prefix, Uuid::new_v4().simple());
             let temp_c = CString::new(temp_name.as_bytes()).expect("no NUL");
             let fd = unsafe {
                 libc::openat(
@@ -401,12 +409,11 @@ impl SessionDir {
             // SAFETY: openat returned a new descriptor.
             let file = unsafe { OwnedFd::from_raw_fd(fd) };
             let owner = self.id.to_string();
-            let attribute = CString::new(PLACEHOLDER_XATTR).expect("no NUL");
             // Without user extended attributes the journal alone identifies it.
             unsafe {
                 libc::fsetxattr(
                     file.as_raw_fd(),
-                    attribute.as_ptr(),
+                    self.state.marker.as_ptr(),
                     owner.as_ptr().cast(),
                     owner.len(),
                     0,
@@ -645,7 +652,7 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, String> {
 }
 
 /// The session named by a file's placeholder marker, if it has one.
-fn placeholder_owner(dir: &OwnedFd, name: &str) -> Option<String> {
+fn placeholder_owner(dir: &OwnedFd, name: &str, attribute: &std::ffi::CStr) -> Option<String> {
     let name = CString::new(name.as_bytes()).ok()?;
     let fd = unsafe {
         libc::openat(
@@ -659,7 +666,6 @@ fn placeholder_owner(dir: &OwnedFd, name: &str) -> Option<String> {
     }
     // SAFETY: openat returned a new descriptor.
     let file = unsafe { OwnedFd::from_raw_fd(fd) };
-    let attribute = CString::new(PLACEHOLDER_XATTR).expect("no NUL");
     let mut value = [0u8; 64];
     let read = unsafe {
         libc::fgetxattr(
@@ -741,7 +747,7 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("vanora-state-{}", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("sandbox-state-{}", Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
             Self(fs::canonicalize(path).unwrap())
         }
@@ -757,7 +763,7 @@ mod tests {
         let temp = Temp::new();
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         let env = workspace.join(".env");
         let mut first = state.create_session(Uuid::new_v4()).unwrap();
         let mut second = state.create_session(Uuid::new_v4()).unwrap();
@@ -779,7 +785,7 @@ mod tests {
         let temp = Temp::new();
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         let env = workspace.join(".env");
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         session
@@ -801,7 +807,7 @@ mod tests {
         let real = temp.0.join("real");
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, temp.0.join("link")).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         assert!(
             session
@@ -817,7 +823,7 @@ mod tests {
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
         let state_root = temp.0.join("state");
-        let (state, _) = StateDir::open(&state_root).unwrap();
+        let (state, _) = StateDir::open(&state_root, Default::default()).unwrap();
         let env = workspace.join(".env");
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         session
@@ -829,7 +835,7 @@ mod tests {
         let lock = session._lock.try_clone().unwrap();
         std::mem::forget(session);
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
-        let (_, report) = StateDir::open(&state_root).unwrap();
+        let (_, report) = StateDir::open(&state_root, Default::default()).unwrap();
         assert_eq!(
             report,
             RecoveryReport {
@@ -843,7 +849,7 @@ mod tests {
 
     fn set_marker(path: &Path, value: &str) {
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
-        let name = CString::new(PLACEHOLDER_XATTR).unwrap();
+        let name = placeholder_attribute(Default::default());
         let result = unsafe {
             libc::setxattr(
                 path.as_ptr(),
@@ -858,7 +864,11 @@ mod tests {
 
     fn marker(path: &Path) -> Option<String> {
         let dir = open_dir_nofollow(path.parent().unwrap()).unwrap();
-        placeholder_owner(&dir, &path.file_name().unwrap().to_string_lossy())
+        placeholder_owner(
+            &dir,
+            &path.file_name().unwrap().to_string_lossy(),
+            &placeholder_attribute(Default::default()),
+        )
     }
 
     /// A crash that loses the session's journal (an OS crash: the journal is
@@ -870,7 +880,7 @@ mod tests {
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
         let state_root = temp.0.join("state");
-        let (state, _) = StateDir::open(&state_root).unwrap();
+        let (state, _) = StateDir::open(&state_root, Default::default()).unwrap();
         let env = workspace.join(".env");
         let mut crashed = state.create_session(Uuid::new_v4()).unwrap();
         crashed
@@ -882,7 +892,7 @@ mod tests {
         let lock = crashed._lock.try_clone().unwrap();
         std::mem::forget(crashed);
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
-        let (state, report) = StateDir::open(&state_root).unwrap();
+        let (state, report) = StateDir::open(&state_root, Default::default()).unwrap();
         assert_eq!(
             report,
             RecoveryReport {
@@ -910,9 +920,9 @@ mod tests {
         let temp = Temp::new();
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         // Created and marked, then the process died before the rename.
-        let stale = workspace.join(".vanora-placeholder-0123456789abcdef");
+        let stale = workspace.join(".agent-sandbox-placeholder-0123456789abcdef");
         fs::write(&stale, b"").unwrap();
         set_marker(&stale, &Uuid::new_v4().to_string());
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
@@ -927,7 +937,7 @@ mod tests {
     #[test]
     fn user_files_are_never_taken_for_placeholders() {
         let temp = Temp::new();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         let live = state.create_session(Uuid::new_v4()).unwrap();
         let dead = Uuid::new_v4().to_string();
         let mut cases = Vec::new();
@@ -950,7 +960,7 @@ mod tests {
         let lookalike = temp
             .0
             .join("unmarked-empty")
-            .join(".vanora-placeholder-user");
+            .join(".agent-sandbox-placeholder-user");
         fs::write(&lookalike, b"").unwrap();
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         for (name, env, content) in &cases {
@@ -970,7 +980,7 @@ mod tests {
         let temp = Temp::new();
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state")).unwrap();
+        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
         let session = state.create_session(Uuid::new_v4()).unwrap();
         assert_eq!(state.recover().unwrap().sessions, 0);
         assert!(session.tmp().join("home").is_dir());

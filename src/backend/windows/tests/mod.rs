@@ -26,7 +26,8 @@ fn strict_proxy_is_refused_before_any_command_runs() {
 #[test]
 fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     let (parent, sdk, build) = (Fixture::new(), Fixture::new(), Fixture::new());
-    let checkout = parent.0.join(r".vanora\tasks\checkout");
+    let layout = crate::HostLayout::new(".demo", "demo/sandbox").unwrap();
+    let checkout = parent.0.join(r".demo\tasks\checkout");
     let workspace = Fixture(checkout.join("src"));
     fs::create_dir_all(workspace.0.join(r"nested\.git")).unwrap();
     fs::write(workspace.0.join(r"nested\.git\config"), "kept").unwrap();
@@ -49,6 +50,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     )
     .unwrap();
     let extra = ResourcePolicy {
+        layout,
         managed_checkout: Some(checkout.clone()),
         read_roots: vec![sdk.0.clone()],
         write_roots: vec![build.0.clone()],
@@ -57,7 +59,11 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     };
     let mut expanded = extra.clone();
     expanded.write_roots.push(checkout);
-    for policy in [&ResourcePolicy::default(), &expanded] {
+    let ungranted = ResourcePolicy {
+        layout,
+        ..Default::default()
+    };
+    for policy in [&ungranted, &expanded] {
         let rejected = WindowsHostTransport::open(&workspace.0, false, policy);
         assert_eq!(rejected.err().unwrap().stage, HostErrorStage::PolicyDenied);
     }
@@ -85,7 +91,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         if ([IO.File]::ReadAllText('{sdk}\header') -ne 'sdk') {{exit 2}}
         try {{ $null = [IO.File]::ReadAllText('hidden'); exit 3 }}
         catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
-        foreach ($p in @('.env','.git','.vanora','nested\.git\config','{sdk}\header')) {{
+        foreach ($p in @('.env','.git','.demo','nested\.git\config','{sdk}\header')) {{
             try {{ [IO.File]::WriteAllText($p,'replaced');exit 4 }} catch [UnauthorizedAccessException] {{}}
         }}
         foreach ($p in @('{build}\metadata\config','{build}\common\config')) {{
@@ -117,6 +123,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         .host(
             true,
             &ResourcePolicy {
+                layout,
                 managed_checkout: extra.managed_checkout.clone(),
                 ..Default::default()
             },

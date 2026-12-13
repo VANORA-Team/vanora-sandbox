@@ -96,6 +96,7 @@ impl WindowsHostTransport {
             &area.work,
             false,
             &ResourcePolicy {
+                layout: self.policy.resources.layout,
                 deny_read: vec![area.work.join("blocked")],
                 ..Default::default()
             },
@@ -106,14 +107,15 @@ impl WindowsHostTransport {
             if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
             try { $null = [IO.File]::ReadAllText('blocked'); exit 3 }
             catch { if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw } }
-            foreach ($path in @('blocked','.git\config','.git\new','.env','.vanora')) {
+            foreach ($path in @('blocked','.git\config','.git\new','.env','__PROJECT_DIR__')) {
                 try { [IO.File]::WriteAllText($path,'unsafe'); exit 4 }
                 catch [UnauthorizedAccessException] {}
             }
             [IO.File]::WriteAllText('result','ok')
             exit 0
         "#;
-        self.run_probe(&fixture, NetworkMode::Offline, script)?;
+        let script = script.replace("__PROJECT_DIR__", self.policy.resources.layout.project_dir);
+        self.run_probe(&fixture, NetworkMode::Offline, &script)?;
         if fs::read(area.work.join("result")).as_deref().ok() != Some(&b"ok"[..]) {
             return Err(unavailable(
                 "MXC protected-path probe did not write its result",
@@ -270,7 +272,8 @@ impl HostTransport for WindowsHostTransport {
             &self.policy.workspace,
             self.policy.read_only,
             &self.policy.resources,
-            // This host-only authorization is skipped by ResourcePolicy serialization.
+            // ResourcePolicy omits both host-only settings from serialization.
+            self.policy.resources.layout.project_dir,
             &self.policy.resources.managed_checkout,
         ))
         .map_err(denied)?;

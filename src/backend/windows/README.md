@@ -37,7 +37,7 @@ The SDK receives an explicit filtered environment with default inheritance
 disabled. Git receives exact repository names for the current invocation.
 
 - Read-only grants protect existing metadata. Explicit read denials take
-  priority. The writable-tree walk protects `.git`, `.env`, and `.vanora`
+  priority. The writable-tree walk protects `.git`, `.env`, and `.agent-sandbox`
   even if the entries are missing in an existing directory. Git metadata
   inside a writable directory stays read-only when a worktree or the top
   level of a read-only grant points to it. Git pointers cannot add read

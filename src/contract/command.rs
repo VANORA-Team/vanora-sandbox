@@ -30,8 +30,8 @@ pub const MAX_GIT_SAFE_DIRECTORIES: usize = 2;
 /// and for text it pipes into programs. Setting the console's encoding throws
 /// in a process without a console, which then keeps the code page, so that
 /// part is tried and the script runs either way. It shares the script's first
-/// line, so error line numbers stay the script's. Vanora's unsandboxed shell
-/// runs the same prefix.
+/// line, so error line numbers stay the script's. Hosts can use the same
+/// prefix when launching their own shell commands.
 pub const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
 
 /// Returns the command line that runs `script` in `shell`.

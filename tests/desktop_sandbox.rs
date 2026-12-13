@@ -37,8 +37,18 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     }
     fs::write(sdk.join("header"), "input")?;
     fs::write(workspace.join(".env"), "keep")?;
+    fs::write(workspace.join(".demo"), "settings")?;
+    let layout = agent_sandbox::HostLayout::new(".demo", "demo/sandbox")?;
+    // Two hosts sharing a policy file must not reuse approvals for different
+    // protected project directories.
+    #[cfg(target_os = "linux")]
+    assert_ne!(
+        layout.policy_version()?,
+        agent_sandbox::HostLayout::new(".other", "demo/sandbox")?.policy_version()?
+    );
     let config = SandboxConfig::new(&workspace);
     let granted = config.clone().resources(ResourcePolicy {
+        layout,
         read_roots: vec![sdk.clone()],
         write_roots: vec![out.clone()],
         ..Default::default()
@@ -66,10 +76,10 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     #[cfg(windows)]
     cancel_interactive_terminal(&sandbox)?;
     #[cfg(unix)]
-    let script =
-        "echo changed > .env; echo changed > ../sdk/header; cat ../sdk/header > ../output/result";
+    let script = "echo changed > .env; echo changed > .demo; echo changed > ../sdk/header; cat ../sdk/header > ../output/result";
     #[cfg(windows)]
     let script = r#"try { [IO.File]::WriteAllText('.env','changed') } catch {}
+        try { [IO.File]::WriteAllText('.demo','changed') } catch {}
         try { [IO.File]::WriteAllText('..\sdk\header','changed') } catch {}
         [IO.File]::Copy('..\sdk\header','..\output\result')
         exit 0"#;
@@ -83,6 +93,7 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     let result = run(&sandbox, script)?;
     assert_eq!(result.code, Some(0), "{result:?}");
     assert_eq!(fs::read(workspace.join(".env"))?, b"keep");
+    assert_eq!(fs::read(workspace.join(".demo"))?, b"settings");
     assert_eq!(fs::read(sdk.join("header"))?, b"input");
     assert_eq!(fs::read(out.join("result"))?, b"input");
     let other = Sandbox::open(config.read_only(true))?;
@@ -103,12 +114,13 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
 
     // A delegated task can see its nested workspace but must not be able to
     // edit the parent checkout through a relative path.
-    let checkout = tree.0.join(".vanora/tasks/run/checkout");
+    let checkout = tree.0.join(".demo/tasks/run/checkout");
     let selected = checkout.join("deps/library");
     fs::create_dir_all(&selected)?;
     fs::write(checkout.join("input.txt"), "original")?;
     fs::write(selected.join("result.txt"), "approved")?;
     let task = Sandbox::open(SandboxConfig::new(&selected).resources(ResourcePolicy {
+        layout,
         managed_checkout: Some(checkout.clone()),
         ..Default::default()
     }))?;

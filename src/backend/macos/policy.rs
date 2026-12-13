@@ -77,7 +77,7 @@ impl Private {
     pub fn create() -> Result<Self> {
         let parent = fs::canonicalize("/tmp").map_err(unavailable)?;
         let unique = || uuid::Uuid::new_v4().simple().to_string();
-        let root = parent.join(format!("vanora-seatbelt-{}", unique()));
+        let root = parent.join(format!("agent-sandbox-seatbelt-{}", unique()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&root)
@@ -170,7 +170,8 @@ impl Policy {
             if resolved != workspace || canonical(checkout)? != *checkout {
                 return Err(denied("managed checkout paths must not use aliases"));
             }
-            crate::contract::validate_managed_workspace(checkout, workspace).map_err(denied)?
+            crate::contract::validate_managed_workspace(checkout, workspace, requested.layout)
+                .map_err(denied)?
         } else {
             None
         };
@@ -195,7 +196,10 @@ impl Policy {
                 )
                 || home.as_ref().is_some_and(|home| home.starts_with(&path))
                 || path.components().any(|part| {
-                    if part.as_os_str().eq_ignore_ascii_case(".vanora") {
+                    if part
+                        .as_os_str()
+                        .eq_ignore_ascii_case(requested.layout.project_dir)
+                    {
                         return !is_workspace || managed_data.is_none();
                     }
                     matches!(
@@ -460,7 +464,13 @@ impl Policy {
         boundaries.extend(self.resources.deny_read.iter().cloned());
         let mut metadata = GitMetadata::default();
         for path in self.roots.keys() {
-            inspect_tree(path, &boundaries, &mut anchors, &mut metadata)?;
+            inspect_tree(
+                path,
+                self.resources.layout.project_dir,
+                &boundaries,
+                &mut anchors,
+                &mut metadata,
+            )?;
         }
         for ancestor in ancestors {
             profile.rule("allow file-read-metadata", "literal", &ancestor)?;
@@ -487,8 +497,18 @@ impl Policy {
                 profile.protect(path, "deny file-write*", self.writable(), &mut anchors)?;
             }
         }
+        // HostLayout admits only ASCII identifiers. Encode letters as
+        // case-insensitive classes and keep all filesystem paths in parameters.
+        let mut settings = String::from("[.]");
+        for ch in self.resources.layout.project_dir[1..].chars() {
+            if ch.is_ascii_lowercase() {
+                settings.push_str(&format!("[{ch}{}]", ch.to_ascii_uppercase()));
+            } else {
+                settings.push(ch);
+            }
+        }
         for path in self.writable() {
-            // Host checkouts may already live under a .vanora directory.
+            // Host checkouts may already live under the settings directory.
             // Match only configuration below the authorized root, without
             // ever embedding a user path in a regular expression.
             let key = format!("W{}", profile.source.len());
@@ -497,7 +517,7 @@ impl Policy {
             profile.source.push_str(&format!(
                 r#"
 (deny file-write* (require-all (subpath (param "{key}"))
-    (regex #"^{prefix}(/[^/]+)*/[.][vV][aA][nN][oO][rR][aA](/|$)")))
+    (regex #"^{prefix}(/[^/]+)*/{settings}(/|$)")))
 "#
             ));
         }
@@ -530,6 +550,7 @@ impl Policy {
 // read-only or hidden subtree cannot safely be granted.
 fn inspect_tree(
     root: &Path,
+    project_dir: &str,
     boundaries: &[PathBuf],
     anchors: &mut BTreeSet<PathBuf>,
     git: &mut GitMetadata,
@@ -546,17 +567,16 @@ fn inspect_tree(
             if meta.dev() != device {
                 return Err(denied("Seatbelt cannot safely include a nested volume"));
             }
-            if matches!(name.as_str(), ".git" | ".vanora" | ".env") && meta.is_symlink() {
+            let protected = matches!(name.as_str(), ".git" | ".env") || name == project_dir;
+            if protected && meta.is_symlink() {
                 return Err(denied("protected entries must not be symbolic links"));
             }
             if name == ".git" && meta.is_file() {
                 git.inspect(&path)?;
             }
             if boundaries.contains(&path)
-                || matches!(
-                    name.as_str(),
-                    ".git" | ".env" | ".vanora" | ".aws" | ".ssh" | ".gnupg" | ".kube"
-                )
+                || protected
+                || matches!(name.as_str(), ".aws" | ".ssh" | ".gnupg" | ".kube")
                 || name.starts_with(".env.")
             {
                 anchors.extend(

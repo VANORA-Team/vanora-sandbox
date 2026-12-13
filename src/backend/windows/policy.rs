@@ -125,7 +125,8 @@ impl Policy {
         let mut guards = Vec::new();
         let managed_data = if let Some(checkout) = &mut resources.managed_checkout {
             *checkout = canonical(checkout)?;
-            crate::contract::validate_managed_workspace(checkout, &workspace).map_err(denied)?
+            crate::contract::validate_managed_workspace(checkout, &workspace, resources.layout)
+                .map_err(denied)?
         } else {
             None
         };
@@ -180,7 +181,7 @@ impl Policy {
                 .any(|blocked| within(path, blocked))
                 || (managed_data.is_none() || path != &workspace)
                     && path.components().any(|part| {
-                        PROTECTED
+                        [".git", ".env", resources.layout.project_dir]
                             .iter()
                             .any(|entry| part.as_os_str().eq_ignore_ascii_case(entry))
                     })
@@ -276,7 +277,7 @@ impl Policy {
         let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
         let mut guards = vec![lock_directory(&cwd)?];
         for root in &write {
-            scan(root, &mut protected, &mut guards)?;
+            scan(root, r.layout.project_dir, &mut protected, &mut guards)?;
         }
         // A read-only checkout may keep its metadata in a writable grant.
         // Check just the root entry without walking SDK or tool directories.
@@ -437,18 +438,18 @@ fn unicode_path(path: PathBuf) -> Result<String, HostError> {
         .map_err(|_| denied("MXC paths must be Unicode"))
 }
 
-const PROTECTED: [&str; 3] = [".git", ".env", ".vanora"];
-
 /// Walk all existing subdirectories. A depth or time cutoff here would
 /// silently make nested repositories writable. Do not follow reparse points.
 fn scan(
     root: &Path,
+    project_dir: &str,
     protected: &mut BTreeSet<PathBuf>,
     guards: &mut Vec<File>,
 ) -> Result<(), HostError> {
+    let names = [".git", ".env", project_dir];
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
-        protected.extend(PROTECTED.map(|name| dir.join(name)));
+        protected.extend(names.map(|name| dir.join(name)));
         for entry in fs::read_dir(&dir).map_err(denied)? {
             let entry = entry.map_err(denied)?;
             let path = entry.path();
@@ -459,7 +460,7 @@ fn scan(
                     path.display()
                 )));
             }
-            if PROTECTED
+            if names
                 .iter()
                 .any(|name| entry.file_name().eq_ignore_ascii_case(name))
             {

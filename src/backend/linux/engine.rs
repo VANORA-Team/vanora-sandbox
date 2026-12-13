@@ -48,6 +48,7 @@ const RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// Where the engine finds its runner, state and configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSandboxConfig {
+    pub layout: crate::HostLayout,
     /// Trusted host executable; it must be outside the sandbox's writable roots.
     pub runner: PathBuf,
     pub state_dir: PathBuf,
@@ -58,7 +59,7 @@ pub struct LinuxSandboxConfig {
 impl LinuxSandboxConfig {
     /// The host executable contains the launcher. Only policy and state
     /// locations come from the user's environment.
-    pub fn from_environment() -> Result<Self, String> {
+    pub fn from_environment(layout: crate::HostLayout) -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
@@ -73,13 +74,20 @@ impl LinuxSandboxConfig {
             .map_err(|error| format!("cannot locate the current executable: {error}"))?;
         Ok(Self {
             runner,
-            state_dir: xdg("XDG_STATE_HOME", ".local/state").join("vanora/sandbox"),
-            policy_file: xdg("XDG_CONFIG_HOME", ".config").join("vanora/sandbox/linux-policy.json"),
+            layout,
+            state_dir: xdg("XDG_STATE_HOME", ".local/state").join(layout.xdg_dir),
+            policy_file: xdg("XDG_CONFIG_HOME", ".config")
+                .join(layout.xdg_dir)
+                .join("linux-policy.json"),
         })
     }
 
     fn host(&self) -> Result<HostContext, String> {
-        HostContext::from_environment(self.state_dir.clone(), vec![self.policy_file.clone()])
+        HostContext::from_environment(
+            self.layout,
+            self.state_dir.clone(),
+            vec![self.policy_file.clone()],
+        )
     }
 
     /// Resolve the same roots as the actual transport without opening state.
@@ -244,7 +252,7 @@ impl LinuxSandbox {
         let host = config
             .host()
             .map_err(|message| sandbox_error(ErrorStage::Configuration, message))?;
-        let (state, _report) = StateDir::open(&config.state_dir)
+        let (state, _report) = StateDir::open(&config.state_dir, config.layout)
             .map_err(|message| sandbox_error(ErrorStage::Recovery, message))?;
         Ok(Self {
             config,
@@ -1428,7 +1436,7 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
         events.push(SandboxEvent::Stderr {
             workload_id: id,
             bytes: format!(
-                "vanora-sandbox: moved to quarantine because the policy denies writing them: {names}\n"
+                "agent-sandbox: moved to quarantine because the policy denies writing them: {names}\n"
             )
             .into_bytes(),
         });
@@ -1470,7 +1478,7 @@ fn finish(session: &mut LiveSession, outcome: Outcome) -> Vec<SandboxEvent> {
         events.push(SandboxEvent::Stderr {
             workload_id: id,
             bytes: format!(
-                "vanora-sandbox: cleanup failed: {}\n",
+                "agent-sandbox: cleanup failed: {}\n",
                 cleanup_errors.join("; ")
             )
             .into_bytes(),
@@ -1843,7 +1851,7 @@ mod tests {
     #[test]
     fn trusted_runner_must_be_outside_resolved_write_roots() {
         let temp =
-            Temp(std::env::temp_dir().join(format!("vanora-runner-{}", uuid::Uuid::new_v4())));
+            Temp(std::env::temp_dir().join(format!("sandbox-runner-{}", uuid::Uuid::new_v4())));
         fs::create_dir(&temp.0).unwrap();
         let root = fs::canonicalize(&temp.0).unwrap();
         let package = root.join("package");
@@ -1861,6 +1869,7 @@ mod tests {
         let package_alias = root.join("linked-package");
         symlink(&package, &package_alias).unwrap();
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home,
             runtime_dir: None,
             state_dir: state,
@@ -1907,7 +1916,7 @@ mod tests {
     #[test]
     fn rebase_workspace_environment_rewrites_symlinked_toolchain_and_git_paths() {
         let temp =
-            Temp(std::env::temp_dir().join(format!("vanora-rebase-env-{}", uuid::Uuid::new_v4())));
+            Temp(std::env::temp_dir().join(format!("sandbox-rebase-env-{}", uuid::Uuid::new_v4())));
         fs::create_dir(&temp.0).unwrap();
         let root = fs::canonicalize(&temp.0).unwrap();
         let real_workspace = root.join("real-project");
@@ -1920,6 +1929,7 @@ mod tests {
         symlink(&real_workspace, &link_workspace).unwrap();
 
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home,
             runtime_dir: None,
             state_dir: state,
@@ -1981,7 +1991,7 @@ mod tests {
     fn rebase_workspace_environment_rewrites_symlinked_extra_write_root_when_workspace_is_canonical()
      {
         let temp = Temp(
-            std::env::temp_dir().join(format!("vanora-rebase-extra-{}", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("sandbox-rebase-extra-{}", uuid::Uuid::new_v4())),
         );
         fs::create_dir(&temp.0).unwrap();
         let root = fs::canonicalize(&temp.0).unwrap();
@@ -1996,6 +2006,7 @@ mod tests {
         symlink(&real_extra, &link_extra).unwrap();
 
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home,
             runtime_dir: None,
             state_dir: state,

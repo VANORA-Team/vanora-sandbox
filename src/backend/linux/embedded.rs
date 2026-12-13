@@ -67,10 +67,12 @@ pub fn registered() -> bool {
 }
 
 /// Policy identity is independent of the process-local readiness cache.
-/// Replacing the file or changing its XDG location invalidates approval.
-pub fn policy_version() -> Result<String, HostError> {
-    let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+/// Changing the protected directory, policy path or policy contents invalidates approval.
+pub fn policy_version(layout: crate::HostLayout) -> Result<String, HostError> {
+    let config = LinuxSandboxConfig::from_environment(layout).map_err(HostError::configuration)?;
     let mut hash = Sha256::new();
+    hash.update(layout.project_dir.as_bytes());
+    hash.update([0]);
     hash.update(config.policy_file.as_os_str().as_encoded_bytes());
     hash.update([0]);
     match std::fs::read(&config.policy_file) {
@@ -93,7 +95,8 @@ pub fn probe_builtin(
     resources: &ResourcePolicy,
 ) -> Result<(), HostError> {
     let exe = current_executable()?;
-    let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+    let config =
+        LinuxSandboxConfig::from_environment(resources.layout).map_err(HostError::configuration)?;
     let (_, roots) = config.policy_and_roots(workspace, read_only, resources)?;
     if exe_in_write_roots(&exe, &roots)? {
         probe_state_prefix(&config.state_dir).map_err(HostError::configuration)?;
@@ -112,7 +115,8 @@ pub fn network_limits(
     limit: Option<NetworkMode>,
     requested: NetworkMode,
 ) -> Result<crate::NetworkLimits, HostError> {
-    let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+    let config =
+        LinuxSandboxConfig::from_environment(resources.layout).map_err(HostError::configuration)?;
     config.network_limits(workspace, read_only, resources, limit, requested)
 }
 
@@ -123,7 +127,8 @@ pub fn builtin_runner(
     resources: &ResourcePolicy,
 ) -> Result<PathBuf, HostError> {
     let exe = current_executable()?;
-    let config = LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+    let config =
+        LinuxSandboxConfig::from_environment(resources.layout).map_err(HostError::configuration)?;
     let (_, roots) = config.policy_and_roots(workspace, read_only, resources)?;
     check_executable_file(&exe)?;
     if !exe_in_write_roots(&exe, &roots)? {
@@ -503,7 +508,7 @@ mod tests {
     #[test]
     fn stages_reuses_and_repairs_runner_copy_without_following_links() {
         let (_dir, root) = private_temp();
-        let exe = root.join("vanora");
+        let exe = root.join("host");
         let bytes = b"#!/bin/sh\nexit 0\n";
         fs::write(&exe, bytes).unwrap();
         fs::set_permissions(&exe, Permissions::from_mode(0o700)).unwrap();

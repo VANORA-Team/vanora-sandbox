@@ -702,9 +702,8 @@ impl WorkloadHandle {
         }
     }
 
-    /// Writes `bytes` to the workload's stdin, in writes of at most
-    /// [`STDIN_CHUNK`] bytes. The host is locked for one write at a time, so
-    /// a thread reading events can drain output between them.
+    /// Writes `bytes` to the workload's stdin in bounded chunks. The host is
+    /// locked for one write at a time so a reader can drain output between them.
     pub fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), HostError> {
         // Writing nothing still fails for a workload that ended.
         if bytes.is_empty() {

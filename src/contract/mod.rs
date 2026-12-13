@@ -170,6 +170,9 @@ pub struct NetworkTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ResourcePolicy {
+    /// Only the embedding host can select where trusted settings live.
+    #[serde(skip)]
+    pub layout: crate::HostLayout,
     /// The trusted host may place a checkout below its own protected data
     /// directory. Only the selected workspace inside that checkout may be
     /// exposed to commands. This field never grants the checkout itself.
@@ -189,6 +192,7 @@ pub struct ResourcePolicy {
 pub fn validate_managed_workspace<'a>(
     checkout: &std::path::Path,
     workspace: &'a std::path::Path,
+    layout: crate::HostLayout,
 ) -> Result<Option<&'a std::path::Path>, String> {
     if !checkout.is_absolute() || checkout.parent().is_none() || !workspace.starts_with(checkout) {
         return Err("workspace must be inside the host-managed checkout".into());
@@ -201,7 +205,7 @@ pub fn validate_managed_workspace<'a>(
         if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".env") {
             return Err("managed workspace overlaps protected project metadata".into());
         }
-        if name.eq_ignore_ascii_case(".vanora") {
+        if name.eq_ignore_ascii_case(layout.project_dir) {
             if data_dir.is_some() || path.starts_with(checkout) {
                 return Err("managed workspace overlaps protected project settings".into());
             }

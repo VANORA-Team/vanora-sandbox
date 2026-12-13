@@ -1,8 +1,7 @@
-# Vanora Sandbox
+# Agent Sandbox
 
 `agent-sandbox` runs commands under a filesystem, process and network policy
-selected by the trusted host. [Vanora](https://github.com/VANORA-Team/vanora)
-uses the Rust library in process. A failed platform probe or a grant the
+selected by the trusted host. A failed platform probe or a grant the
 backend cannot enforce is an error. The library never retries a restricted
 command on the bare host.
 
@@ -26,7 +25,14 @@ and [security model](SECURITY.md).
 
 ## Embedding as a Rust library
 
-Use Rust edition 2024 and depend on `agent-sandbox`. Call `agent_sandbox::init()`
+Use the Git release in your application's `Cargo.toml` and commit the lockfile.
+
+```toml
+[dependencies]
+agent-sandbox = { git = "https://github.com/VANORA-Team/vanora-sandbox.git", tag = "v0.3.0", version = "=0.3.0" }
+```
+
+Call `agent_sandbox::init()`
 at the beginning of `main`, before argument parsing and thread creation.
 The library handles platform-specific startup and selects the backend for
 the build target. This example grants read access to an SDK directory and
@@ -73,11 +79,16 @@ failure. Never return it to an ordinary session pool.
 
 ## Deployment
 
-Vanora resolves application settings, including `toolRoots`, before opening
-the SDK. Run `vanora sandbox status` or `/sandbox status` to check the host.
-On Linux, the trusted policy lives at
-`$XDG_CONFIG_HOME/vanora/sandbox/linux-policy.json`, with `~/.config` as the
-default configuration directory. See the [policy fields](src/backend/linux/README.md#configuration).
+The default layout protects `.agent-sandbox` in writable roots. On Linux the
+SDK reads `$XDG_CONFIG_HOME/agent-sandbox/linux-policy.json` and keeps state in
+`$XDG_STATE_HOME/agent-sandbox`. The defaults for the XDG roots are `~/.config`
+and `~/.local/state`. See the [policy fields](src/backend/linux/README.md#configuration).
+
+Set `ResourcePolicy::layout` to `HostLayout::new(".editor", "editor/sandbox")?`
+to protect your application's `.editor` directory and use `editor/sandbox`
+under both XDG roots. Use the same layout for probing, opening and calling
+`layout.policy_version()`. When upgrading an existing host, supply its previous
+directory names to keep its policy, recovery journal and protections in use.
 
 On Linux, Bubblewrap runs the host executable as PID 1 inside the sandbox.
 If the executable is inside a writable root, the backend stages a verified

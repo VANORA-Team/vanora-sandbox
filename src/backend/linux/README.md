@@ -14,7 +14,7 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
 | --- | --- |
 | Create, edit, rename, or delete files inside the workspace | Allowed in workspace-write mode. Read-only mode mounts the workspace and policy `writeRoots` read-only. |
 | Write through an existing `.git` entry or its linked Git metadata | Refused for protected repositories and worktrees (see [Known limits](#known-limits)) |
-| Write through `.env`, `.git` or `.vanora` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
+| Write through `.env`, `.git` or `.agent-sandbox` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
 | Read your home directory (`~/.ssh`, `~/.aws`, browser profiles, credentials) | Refused: hidden behind an empty read-only `tmpfs` mount |
@@ -59,7 +59,7 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
 
 Each open `Sandbox` can reuse an idle session for the same
 `(policy_hash, network)` across commands. A session owns a private `0700`
-directory under `~/.local/state/vanora/sandbox/sessions/` (`$XDG_STATE_HOME` is
+directory under `~/.local/state/agent-sandbox/sessions/` (`$XDG_STATE_HOME` is
 honored) mounted as `/tmp` and `/var/tmp` with `HOME=/tmp/home`, so sequential
 commands within a session share `/tmp` and `$HOME` while staying isolated from
 other sessions.
@@ -98,8 +98,11 @@ isolation.
 
 ## Configuration
 
+These paths and the protected `.agent-sandbox` name assume the default
+[host layout](../../../README.md#deployment).
+
 Host-enforced Linux policy lives at
-`~/.config/vanora/sandbox/linux-policy.json` (`$XDG_CONFIG_HOME` is honored).
+`~/.config/agent-sandbox/linux-policy.json` (`$XDG_CONFIG_HOME` is honored).
 All fields are optional, unknown fields are rejected, relative paths resolve
 against `workspace`, and `~/` expands against `$HOME`. The file is re-read when
 a new session is created.
@@ -110,7 +113,7 @@ a new session is created.
   "writeRoots": [],
   "hiddenRoots": ["/home", "/root", "/run", "/mnt", "/media"],
   "denyRead": [],
-  "denyWrite": [".env", ".vanora", "certs/*.pem"],
+  "denyWrite": [".env", ".agent-sandbox", "certs/*.pem"],
   "network": "offline",
   "maxProcesses": 4096,
   "maxOutputBytes": 67108864,
@@ -124,11 +127,11 @@ a new session is created.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `workspace` | from `SandboxConfig` | Pins the workspace path. Must be absolute or `~/...` if specified. |
-| `readRoots` | `[]` | Read-only directories exposed inside the sandbox (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.vanora`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
+| `readRoots` | `[]` | Read-only directories exposed inside the sandbox (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.agent-sandbox`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
 | `writeRoots` | `[]` | Additional writable directories alongside `workspace`. Subject to the same forbidden-path checks as `readRoots`. |
 | `hiddenRoots` | `["/home", "/root", "/run", "/mnt", "/media"]` | Directories replaced with empty read-only `tmpfs` mounts. `$HOME` and `$XDG_RUNTIME_DIR` are always appended. `/` is rejected. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox (globs `*`/`?` are rejected; symlinks fail closed). |
-| `denyWrite` | `[".env", ".vanora"]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git`, `.env` and `.vanora`, including when this list is empty. |
+| `denyWrite` | `[".env"]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git`, `.env` and `.agent-sandbox`, including when this list is empty. |
 | `network` | `"offline"` | Host-trusted network policy: `"offline"`, `"proxy-only"`, or `"unrestricted"`. A caller may always request `"offline"`, or the exact mode configured here (`"proxy-only"` requires `"network": "proxy-only"` with `proxyDomains`; `"unrestricted"` does not grant `"proxy-only"`, and `"proxy-only"` cannot request direct networking). |
 | `proxyDomains` | `{}` | Destination rules for `"proxy-only"` (must be empty in other modes; duplicate keys are rejected). Empty means no egress. |
 | `allowLocalBinding` | `false` | In `"proxy-only"`, permits proxied connections to host loopback only when the destination also has an exact `"allow"` rule in `proxyDomains`. Does not permit other private networks. |
@@ -140,7 +143,7 @@ a new session is created.
 
 ### Tool roots and write restrictions
 
-- Vanora resolves `toolRoots` and supplies them through
+- The host resolves `toolRoots` and supplies them through
   `ResourcePolicy::tool_roots`. The backend mounts these directories
   read-only. Tool and read grants cannot overlap writable directories.
   Additional grants apply to the entire `Sandbox` instance. Close a
@@ -154,7 +157,7 @@ a new session is created.
   such as `certs/*.pem` so the walk skips unrelated directories like
   `node_modules` and `target`.
 - Files quarantined after a command are stored in
-  `~/.local/state/vanora/sandbox/quarantine/<session>/` with original paths
+  `~/.local/state/agent-sandbox/quarantine/<session>/` with original paths
   recorded in `manifest.tsv`. Across filesystems (`EXDEV`), regular files are
   copied and unlinked while directories are removed.
 
@@ -242,10 +245,10 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 (session directories and exact-path placeholders) is recovered automatically:
 
 - Each session holds an exclusive `flock` on its directory under
-  `~/.local/state/vanora/sandbox/sessions/`. On startup, any session whose lock
+  `~/.local/state/agent-sandbox/sessions/`. On startup, any session whose lock
   is free has its journalled placeholders released and its directory deleted.
-- Placeholders are created under temporary names (`.vanora-placeholder-<uuid>`),
-  tagged with the extended attribute `user.vanora-sandbox-placeholder`
+- Placeholders are created under temporary names (`.agent-sandbox-placeholder-<uuid>`),
+  tagged with the extended attribute `user.agent-sandbox-sandbox-placeholder`
   identifying their session, recorded in `journal.json`, and renamed into place
   with `RENAME_NOREPLACE`.
 - If an operating system crash loses an unflushed journal, a subsequent command
@@ -273,7 +276,7 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   only the root's own `.git` entry. It follows `gitdir` and `commondir` pointers
   to protect metadata inside writable roots.
 - **Missing names** get automatic placeholders for `.git`, `.env` and
-  `.vanora` at each writable root. A non-repository can temporarily contain
+  `.agent-sandbox` at each writable root. A non-repository can temporarily contain
   an empty `.git` file, which may affect Git's discovery of parent repositories.
   Commands can create these names in subdirectories where they were absent at
   launch unless the policy lists those exact paths.

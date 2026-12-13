@@ -1,10 +1,14 @@
 [package]
 name = "agent-sandbox"
-version = "0.2.0"
+version = "0.3.0"
+publish = false
+repository = "https://github.com/VANORA-Team/vanora-sandbox"
 edition = "2024"
 rust-version = "1.85"
 description = "Cross-platform sandbox for coding agents"
 license = "GPL-3.0-or-later"
+
+[workspace]
 
 # The SDK tests run as an integration target so Cargo provides the host executable.
 [lib]

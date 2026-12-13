@@ -250,7 +250,7 @@ impl Drop for Attributes {
 
 // ProcessContainer in MXC 1.2 supports inherited consoles but rejects
 // spawn_with_pty. Only the terminal path needs to re-enter this executable.
-const PTY_ARG: &str = "--__vanora-mxc-pty";
+const PTY_ARG: &str = "--__agent-sandbox-mxc-pty";
 static PTY_ENTRY: OnceLock<()> = OnceLock::new();
 
 pub(super) fn pty_available() -> bool {

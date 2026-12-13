@@ -39,7 +39,7 @@ impl Roots {
                 && managed_workspace.is_none_or(|managed| managed.root != root)
                 && canonical
                     .iter()
-                    .any(|name| name == ".git" || name == ".vanora" || name == ".env")
+                    .any(|name| name == ".git" || name == host.layout.project_dir || name == ".env")
             {
                 return Err(format!(
                     "write root {} is inside a protected path",
@@ -162,7 +162,9 @@ impl DenyScan {
         let mut exact: Vec<_> = roots
             .write
             .iter()
-            .flat_map(|(_, root)| [".git", ".env", ".vanora"].map(|name| root.join(name)))
+            .flat_map(|(_, root)| {
+                [".git", ".env", roots.host.layout.project_dir].map(|name| root.join(name))
+            })
             .collect();
         // A missing denyRead target also needs a stable mount point for
         // the read mask. Otherwise the command could create it after launch.
@@ -503,7 +505,12 @@ fn collect_git_paths(policy: &ResolvedPolicy, roots: &Roots) -> Result<Vec<PathB
     let mut found = Vec::new();
     for root in &write_roots {
         collect_gitmodules_entries(root, &write_roots, &mut found)?;
-        collect_nested_git_entries(root, &write_roots, &mut found)?;
+        collect_nested_git_entries(
+            root,
+            &write_roots,
+            roots.host.layout.project_dir,
+            &mut found,
+        )?;
     }
     // A separately granted checkout can keep its Git metadata in a
     // writable root even when the checkout itself is mounted read-only.
@@ -769,6 +776,7 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
 fn collect_nested_git_entries(
     root: &Path,
     write_roots: &[PathBuf],
+    project_dir: &str,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let mut pending = vec![root.to_path_buf()];
@@ -779,7 +787,7 @@ fn collect_nested_git_entries(
             let name = entry.file_name();
             if name == ".git" {
                 inspect_git_entry(&entry.path(), write_roots, found)?;
-            } else if name == ".env" || name == ".vanora" {
+            } else if name == ".env" || name == project_dir {
                 found.push(entry.path());
             } else if entry.file_type().map_err(failed)?.is_dir() {
                 pending.push(entry.path());
@@ -864,7 +872,7 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("vanora-plan-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("sandbox-plan-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
             Self(fs::canonicalize(path).unwrap())
         }
@@ -882,10 +890,11 @@ mod tests {
         fs::create_dir_all(workspace.join(".git")).unwrap();
         fs::create_dir_all(home.join(".cargo/bin")).unwrap();
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home: home.clone(),
             runtime_dir: None,
-            state_dir: home.join(".local/state/vanora/sandbox"),
-            protected_files: vec![home.join(".config/vanora/sandbox/linux-policy.json")],
+            state_dir: home.join(".local/state/agent-sandbox"),
+            protected_files: vec![home.join(".config/agent-sandbox/linux-policy.json")],
         };
         let mut config = config;
         config.hidden_roots = vec![temp.0.join("home").to_string_lossy().into_owned()];
@@ -908,9 +917,9 @@ mod tests {
         assert_eq!(
             deny.placeable,
             vec![
+                workspace.join(".agent-sandbox"),
                 workspace.join(".env"),
-                workspace.join(".git"),
-                workspace.join(".vanora")
+                workspace.join(".git")
             ]
         );
 
@@ -985,6 +994,7 @@ mod tests {
         fs::write(&settings_file, b"{}").unwrap();
         symlink(&settings_file, config_dir.join("sandbox.json")).unwrap();
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home,
             runtime_dir: None,
             state_dir: temp.0.join("state"),
@@ -1028,6 +1038,7 @@ mod tests {
         fs::create_dir(&home).unwrap();
         symlink(&home, &home_alias).unwrap();
         let host = HostContext {
+            layout: crate::HostLayout::default(),
             home: home_alias.clone(),
             runtime_dir: None,
             state_dir: home_alias.join("state"),
@@ -1059,10 +1070,10 @@ mod tests {
 
         let (_temp, _, roots) = setup(LinuxPolicyConfig::default());
         let host = &roots.host;
-        let data = host.home.join(".vanora");
+        let data = host.home.join(".agent-sandbox");
         let checkout = data.join("tasks/run/checkout");
         let workspace = checkout.join("src");
-        fs::create_dir_all(workspace.join(".vanora")).unwrap();
+        fs::create_dir_all(workspace.join(".agent-sandbox")).unwrap();
         let resources = ResourcePolicy {
             managed_checkout: Some(checkout.clone()),
             ..Default::default()
@@ -1091,13 +1102,13 @@ mod tests {
             assert_eq!(visible, [(&workspace, !read_only)]);
             if !read_only {
                 assert!(mounts.contains(&MountOp::ReadOnly {
-                    path: workspace.join(".vanora"),
+                    path: workspace.join(".agent-sandbox"),
                 }));
             }
         }
         let alias = checkout.join("link");
         symlink(&workspace, &alias).unwrap();
-        for root in [data, workspace.join(".vanora"), alias] {
+        for root in [data, workspace.join(".agent-sandbox"), alias] {
             assert!(
                 plan(&root, false, &resources).is_err(),
                 "{}",
@@ -1200,7 +1211,7 @@ mod tests {
     #[test]
     fn read_roots_below_tmp_are_bound_read_only_over_private_tmp() {
         let external_tmp =
-            Temp(PathBuf::from("/tmp").join(format!("vanora-plan-ro-{}", uuid::Uuid::new_v4())));
+            Temp(PathBuf::from("/tmp").join(format!("sandbox-plan-ro-{}", uuid::Uuid::new_v4())));
         fs::create_dir_all(&external_tmp.0).unwrap();
         let canonical_ro = fs::canonicalize(&external_tmp.0).unwrap();
 

@@ -154,7 +154,7 @@ impl Area {
                 "the MXC control directory would be inside a granted root",
             ));
         }
-        let root = parent.join(format!("vanora-mxc-{}", SessionId::new_v4()));
+        let root = parent.join(format!("agent-sandbox-mxc-{}", SessionId::new_v4()));
         fs::create_dir(&root).map_err(unavailable)?;
         let area = Self {
             work: root.join("work"),

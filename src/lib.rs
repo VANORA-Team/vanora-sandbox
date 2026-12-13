@@ -71,16 +71,69 @@ pub fn runtime_builtin() -> bool {
     }
 }
 
-/// Fingerprint any independent backend policy that can invalidate host approvals.
+/// Files owned by the embedding application. The SDK protects the project
+/// directory under writable roots and uses the same layout for every probe,
+/// policy fingerprint and launch of a sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLayout {
+    project_dir: &'static str,
+    xdg_dir: &'static str,
+}
+
+impl Default for HostLayout {
+    fn default() -> Self {
+        Self {
+            project_dir: ".agent-sandbox",
+            xdg_dir: "agent-sandbox",
+        }
+    }
+}
+
+impl HostLayout {
+    /// Select a protected dot-directory and the relative directory below the
+    /// Linux XDG config and state roots, for example `".editor"` and `"editor/sandbox"`.
+    /// Use fixed application identifiers, never values from a workspace.
+    pub fn new(project_dir: &'static str, xdg_dir: &'static str) -> Result<Self, HostError> {
+        // A project name must be one literal component on every platform.
+        // Backends also use it in case-insensitive policy patterns.
+        let valid = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
+                })
+        };
+        if !project_dir.strip_prefix('.').is_some_and(valid)
+            || matches!(
+                project_dir,
+                ".git" | ".env" | ".ssh" | ".aws" | ".gnupg" | ".kube"
+            )
+            || !xdg_dir.split('/').all(valid)
+        {
+            return Err(HostError::configuration("invalid sandbox host layout"));
+        }
+        Ok(Self {
+            project_dir,
+            xdg_dir,
+        })
+    }
+
+    /// Fingerprint the backend policy used by this application.
+    pub fn policy_version(self) -> Result<Option<String>, HostError> {
+        #[cfg(target_os = "linux")]
+        {
+            platform::embedded::policy_version(self).map(Some)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
+}
+
+/// Fingerprint the backend policy for the default layout.
 pub fn policy_version() -> Result<Option<String>, HostError> {
-    #[cfg(target_os = "linux")]
-    {
-        platform::embedded::policy_version().map(Some)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(None)
-    }
+    HostLayout::default().policy_version()
 }
 
 /// The backend this build links.
@@ -734,8 +787,8 @@ fn open_platform(config: &SandboxConfig) -> Result<(SandboxHost, PathBuf), HostE
 
 #[cfg(target_os = "linux")]
 fn linux_locations(config: &SandboxConfig) -> Result<platform::LinuxSandboxConfig, HostError> {
-    let mut locations =
-        platform::LinuxSandboxConfig::from_environment().map_err(HostError::configuration)?;
+    let mut locations = platform::LinuxSandboxConfig::from_environment(config.resources.layout)
+        .map_err(HostError::configuration)?;
     locations.runner =
         platform::embedded::builtin_runner(&config.workspace, config.read_only, &config.resources)?;
     Ok(locations)

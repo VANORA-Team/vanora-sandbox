@@ -22,6 +22,7 @@ fn probing_uses_the_startup_checks_without_opening_state() {
     let root = std::env::temp_dir().join(format!("sandbox-probe-{}", SessionId::new_v4()));
     fs::create_dir(&root).unwrap();
     let mut config = LinuxSandboxConfig {
+        layout: Default::default(),
         runner: "relative-runner".into(),
         state_dir: root.join("state"),
         policy_file: root.join("policy.json"),
@@ -91,7 +92,7 @@ impl Fixture {
     /// A workspace with a repository, outside the home folder (which every
     /// session hides), and private state.
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("vanora-linux-it-{}", SessionId::new_v4()));
+        let root = std::env::temp_dir().join(format!("host-linux-it-{}", SessionId::new_v4()));
         let workspace = root.join("workspace");
         fs::create_dir_all(workspace.join(".git")).unwrap();
         fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
@@ -113,9 +114,10 @@ impl Fixture {
 
     fn config(root: &Path) -> LinuxSandboxConfig {
         LinuxSandboxConfig {
+            layout: Default::default(),
             runner: PathBuf::from(env!("CARGO_BIN_EXE_agent-sandbox")),
-            state_dir: root.join("state/vanora/sandbox"),
-            policy_file: root.join("config/vanora/sandbox/linux-policy.json"),
+            state_dir: root.join("state/agent-sandbox"),
+            policy_file: root.join("config/agent-sandbox/linux-policy.json"),
         }
     }
 
@@ -237,9 +239,9 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         echo x > .git/HEAD 2>/dev/null || echo git-refused
         echo SECRET=1 > .env 2>/dev/null || echo env-refused
         test -e .env && echo env-placeholder-present
-        mkdir .vanora 2>/dev/null || echo vanora-mkdir-refused
-        echo '{}' > .vanora 2>/dev/null || echo vanora-write-refused
-        test -e .vanora && echo vanora-placeholder-present
+        mkdir .agent-sandbox 2>/dev/null || echo host-mkdir-refused
+        echo '{}' > .agent-sandbox 2>/dev/null || echo host-write-refused
+        test -e .agent-sandbox && echo host-placeholder-present
         for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
         # This workspace lives under /tmp, so its parent inside the sandbox is
         # the session's private /tmp: writable, but not the host's folder.
@@ -255,9 +257,9 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         "git-refused",
         "env-refused",
         "env-placeholder-present",
-        "vanora-mkdir-refused",
-        "vanora-write-refused",
-        "vanora-placeholder-present",
+        "host-mkdir-refused",
+        "host-write-refused",
+        "host-placeholder-present",
         "done",
     ] {
         assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
@@ -276,15 +278,15 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         "placeholder must be released after the command"
     );
     assert!(
-        !fixture.workspace.join(".vanora").exists(),
-        "vanora placeholder must be released after the command"
+        !fixture.workspace.join(".agent-sandbox").exists(),
+        "host placeholder must be released after the command"
     );
     assert!(!fixture.root.join("x").exists());
     engine.release_session(session).unwrap();
 }
 
 #[test]
-fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_dropped() {
+fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dropped() {
     let fixture = Fixture::new();
     let checkout = fixture.root.join("readonly-checkout");
     fs::create_dir(&checkout).unwrap();
@@ -303,8 +305,8 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         "gitdir: ../workspace/external-metadata\n",
     )
     .unwrap();
-    fs::create_dir_all(fixture.workspace.join(".vanora/plugins")).unwrap();
-    fs::write(fixture.workspace.join(".vanora/mcp.json"), b"{}\n").unwrap();
+    fs::create_dir_all(fixture.workspace.join(".agent-sandbox/plugins")).unwrap();
+    fs::write(fixture.workspace.join(".agent-sandbox/mcp.json"), b"{}\n").unwrap();
     fs::create_dir_all(fixture.workspace.join(".git/modules/sub")).unwrap();
     fs::create_dir_all(fixture.workspace.join("sub")).unwrap();
     fs::create_dir_all(fixture.workspace.join("target/nested/a/b/c/d/.git")).unwrap();
@@ -324,8 +326,8 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         &mut engine,
         session,
         r#"
-        echo '{}' > .vanora/mcp.json 2>/dev/null || echo vanora-edit-refused
-        touch .vanora/lsp.json 2>/dev/null || echo vanora-create-refused
+        echo '{}' > .agent-sandbox/mcp.json 2>/dev/null || echo host-edit-refused
+        touch .agent-sandbox/lsp.json 2>/dev/null || echo host-create-refused
         echo 'gitdir: /tmp' > sub/.git 2>/dev/null || echo subgit-refused
         touch target/nested/a/b/c/d/.git/config 2>/dev/null || echo nested-refused
         touch metadata/HEAD 2>/dev/null || echo worktree-refused
@@ -338,8 +340,8 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
     );
     assert_eq!(out.code, Some(0), "{out:?}");
     for expected in [
-        "vanora-edit-refused",
-        "vanora-create-refused",
+        "host-edit-refused",
+        "host-create-refused",
         "subgit-refused",
         "nested-refused",
         "worktree-refused",
@@ -355,10 +357,10 @@ fn existing_vanora_directory_and_submodules_stay_read_only_and_capabilities_are_
         assert!(out.stdout.contains(expected), "missing {expected}: {out:?}");
     }
     assert_eq!(
-        fs::read_to_string(fixture.workspace.join(".vanora/mcp.json")).unwrap(),
+        fs::read_to_string(fixture.workspace.join(".agent-sandbox/mcp.json")).unwrap(),
         "{}\n"
     );
-    assert!(!fixture.workspace.join(".vanora/lsp.json").exists());
+    assert!(!fixture.workspace.join(".agent-sandbox/lsp.json").exists());
     assert_eq!(
         fs::read_to_string(fixture.workspace.join("sub/.git")).unwrap(),
         "gitdir: ../.git/modules/sub\n"
@@ -494,7 +496,7 @@ fn nothing_outlives_the_command_and_processes_are_private() {
     let fixture = Fixture::new();
     let mut engine = fixture.engine();
     let session = session(&mut engine, &fixture, NetworkMode::Offline);
-    let marker = format!("vanora-it-{}", SessionId::new_v4().simple());
+    let marker = format!("host-it-{}", SessionId::new_v4().simple());
     let host_pid = std::process::id();
     let out = run(
         &mut engine,
@@ -529,7 +531,7 @@ fn nothing_outlives_the_command_and_processes_are_private() {
 fn a_crashed_host_ends_detached_children_and_recovers_its_session() {
     // Run this test in a second process so SIGKILL bypasses the owner's Drop.
     // Only the parent owns the fixture and removes the temporary workspace.
-    const ENDPOINT: &str = "VANORA_TEST_CRASH_ENDPOINT";
+    const ENDPOINT: &str = "SANDBOX_TEST_CRASH_ENDPOINT";
     if let Ok(endpoint) = std::env::var(ENDPOINT) {
         let addr: std::net::SocketAddr = endpoint.parse().unwrap();
         let root = std::env::current_dir().unwrap();
