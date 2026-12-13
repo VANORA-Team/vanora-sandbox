@@ -9,7 +9,7 @@ use super::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize}
 use super::spec::MountOp;
 use crate::contract::NetworkMode;
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -505,12 +505,18 @@ fn collect_git_paths(policy: &ResolvedPolicy, roots: &Roots) -> Result<Vec<PathB
     let mut found = Vec::new();
     for root in &write_roots {
         collect_gitmodules_entries(root, &write_roots, &mut found)?;
-        collect_nested_git_entries(
-            root,
-            &write_roots,
-            roots.host.layout.project_dir,
-            &mut found,
-        )?;
+        walk_writable(root, |entry| {
+            let name = entry.file_name();
+            if name == ".git" {
+                inspect_git_entry(&entry.path(), &write_roots, &mut found)
+                    .map_err(io::Error::other)?;
+            } else if name == ".env" || name == roots.host.layout.project_dir {
+                found.push(entry.path());
+            } else {
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
     }
     // A separately granted checkout can keep its Git metadata in a
     // writable root even when the checkout itself is mounted read-only.
@@ -773,24 +779,38 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
     (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
-fn collect_nested_git_entries(
+/// Visit entries outside protected subtrees. The visitor returns whether to
+/// descend and can see an entry twice if a concurrent rename causes a rescan.
+fn walk_writable(
     root: &Path,
-    write_roots: &[PathBuf],
-    project_dir: &str,
-    found: &mut Vec<PathBuf>,
+    mut visit: impl FnMut(&std::fs::DirEntry) -> io::Result<bool>,
 ) -> Result<(), String> {
     let mut pending = vec![root.to_path_buf()];
+    let mut restarted = false;
     while let Some(dir) = pending.pop() {
-        let failed = |error| format!("cannot inspect writable folder {}: {error}", dir.display());
-        for entry in std::fs::read_dir(&dir).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            let name = entry.file_name();
-            if name == ".git" {
-                inspect_git_entry(&entry.path(), write_roots, found)?;
-            } else if name == ".env" || name == project_dir {
-                found.push(entry.path());
-            } else if entry.file_type().map_err(failed)?.is_dir() {
-                pending.push(entry.path());
+        let mut scan = || -> io::Result<()> {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if visit(&entry)? && entry.file_type()?.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+            Ok(())
+        };
+        match scan() {
+            Ok(()) => {}
+            // A build or worktree cleanup may have moved a queued directory.
+            // Rescan from the root to find a renamed subtree at its new path.
+            Err(error) if !restarted && error.kind() == ErrorKind::NotFound => {
+                restarted = true;
+                pending.clear();
+                pending.push(root.to_path_buf());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect writable folder {}: {error}",
+                    dir.display()
+                ));
             }
         }
     }
