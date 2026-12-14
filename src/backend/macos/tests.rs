@@ -107,7 +107,7 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
         if printf changed > immutable; then exit 13; fi
         if mkdir .agent-sandbox; then exit 14; fi
         if touch nested/.GiT/new; then exit 15; fi
-        if touch nested/.env; then exit 16; fi
+        printf env > nested/.env
         if mv nested moved; then exit 17; fi
         if touch metadata/new; then exit 21; fi
         if touch common/new; then exit 22; fi

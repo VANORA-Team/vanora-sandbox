@@ -212,7 +212,7 @@ impl Policy {
                             .to_str()
                             .map(str::to_ascii_lowercase)
                             .as_deref(),
-                        Some(".git" | ".env" | ".ssh" | ".aws" | ".gnupg" | ".kube" | "keychains")
+                        Some(".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | "keychains")
                     )
                 })
             {
@@ -581,7 +581,7 @@ fn inspect_tree(
             if meta.dev() != device {
                 return Err(denied("Seatbelt cannot safely include a nested volume"));
             }
-            let protected = matches!(name.as_str(), ".git" | ".env") || name == project_dir;
+            let protected = name == ".git" || name == project_dir;
             if protected && meta.is_symlink() {
                 return Err(denied("protected entries must not be symbolic links"));
             }
@@ -591,7 +591,6 @@ fn inspect_tree(
             if boundaries.contains(&path)
                 || protected
                 || matches!(name.as_str(), ".aws" | ".ssh" | ".gnupg" | ".kube")
-                || name.starts_with(".env.")
             {
                 anchors.extend(
                     dir.ancestors()

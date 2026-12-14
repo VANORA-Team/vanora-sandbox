@@ -14,7 +14,7 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
 | --- | --- |
 | Create, edit, rename, or delete files inside the workspace | Allowed in workspace-write mode. Read-only mode mounts the workspace and policy `writeRoots` read-only. |
 | Write through an existing `.git` entry or its linked Git metadata | Refused for protected repositories and worktrees (see [Known limits](#known-limits)) |
-| Write through `.env`, `.git` or `.agent-sandbox` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
+| Write through `.git` or `.agent-sandbox` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
 | Read your home directory (`~/.ssh`, `~/.aws`, browser profiles, credentials) | Refused: hidden behind an empty read-only `tmpfs` mount |
@@ -131,7 +131,7 @@ a new session is created.
 | `writeRoots` | `[]` | Additional writable directories alongside `workspace`. Subject to the same forbidden-path checks as `readRoots`. |
 | `hiddenRoots` | `["/home", "/root", "/run", "/mnt", "/media"]` | Directories replaced with empty read-only `tmpfs` mounts. `$HOME` and `$XDG_RUNTIME_DIR` are always appended. `/` is rejected. |
 | `denyRead` | `[]` | Exact paths masked inside the sandbox (globs `*`/`?` are rejected; symlinks fail closed). |
-| `denyWrite` | `[".env"]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git`, `.env` and `.agent-sandbox`, including when this list is empty. |
+| `denyWrite` | `[]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git` and `.agent-sandbox`, including when this list is empty. |
 | `network` | `"offline"` | Host-trusted network policy: `"offline"`, `"proxy-only"`, or `"unrestricted"`. A caller may always request `"offline"`, or the exact mode configured here (`"proxy-only"` requires `"network": "proxy-only"` with `proxyDomains`; `"unrestricted"` does not grant `"proxy-only"`, and `"proxy-only"` cannot request direct networking). |
 | `proxyDomains` | `{}` | Destination rules for `"proxy-only"` (must be empty in other modes; duplicate keys are rejected). Empty means no egress. |
 | `allowLocalBinding` | `false` | In `"proxy-only"`, permits proxied connections to host loopback only when the destination also has an exact `"allow"` rule in `proxyDomains`. Does not permit other private networks. |
@@ -280,7 +280,7 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   can increase startup cost. For separate read-only grants the backend checks
   only the root's own `.git` entry. It follows `gitdir` and `commondir` pointers
   to protect metadata inside writable roots.
-- **Missing names** get automatic placeholders for `.git`, `.env` and
+- **Missing names** get automatic placeholders for `.git` and
   `.agent-sandbox` at each writable root. A non-repository can temporarily contain
   an empty `.git` file, which may affect Git's discovery of parent repositories.
   Commands can create these names in subdirectories where they were absent at

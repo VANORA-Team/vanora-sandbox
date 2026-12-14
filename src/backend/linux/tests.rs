@@ -236,7 +236,7 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         echo made > made.txt && echo workspace-ok
         echo x > .git/HEAD 2>/dev/null || echo git-refused
         echo SECRET=1 > .env 2>/dev/null || echo env-refused
-        test -e .env && echo env-placeholder-present
+        test -e .env && echo env-written
         mkdir .agent-sandbox 2>/dev/null || echo host-mkdir-refused
         echo '{}' > .agent-sandbox 2>/dev/null || echo host-write-refused
         test -e .agent-sandbox && echo host-placeholder-present
@@ -253,8 +253,7 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
     for expected in [
         "workspace-ok",
         "git-refused",
-        "env-refused",
-        "env-placeholder-present",
+        "env-written",
         "host-mkdir-refused",
         "host-write-refused",
         "host-placeholder-present",
@@ -271,9 +270,10 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         fs::read_to_string(fixture.workspace.join(".git/HEAD")).unwrap(),
         "ref: refs/heads/main\n"
     );
-    assert!(
-        !fixture.workspace.join(".env").exists(),
-        "placeholder must be released after the command"
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        "SECRET=1\n",
+        "a writable root keeps ordinary dotfiles writable"
     );
     assert!(
         !fixture.workspace.join(".agent-sandbox").exists(),
@@ -396,7 +396,7 @@ fn a_read_only_session_reads_the_workspace_and_writes_only_its_tmp() {
         mkdir sub 2>/dev/null || echo mkdir-refused
         echo x > .git/HEAD 2>/dev/null || echo git-refused
         echo SECRET=1 > .env 2>/dev/null || echo env-refused
-        test -e .env || echo no-env-placeholder
+        test -e .env || echo no-env-file
         touch "{cache}/x" 2>/dev/null || echo write-root-refused
         for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
         echo scratch > /tmp/scratch && cat /tmp/scratch
@@ -414,7 +414,7 @@ fn a_read_only_session_reads_the_workspace_and_writes_only_its_tmp() {
         "mkdir-refused",
         "git-refused",
         "env-refused",
-        "no-env-placeholder",
+        "no-env-file",
         "write-root-refused",
         "scratch",
         "done",
@@ -578,7 +578,7 @@ fn a_crashed_host_ends_detached_children_and_recovers_its_session() {
     host.wait().unwrap();
     assert_eq!(child.read(&mut [0]).unwrap(), 0);
 
-    let placeholder = fixture.workspace.join(".env");
+    let placeholder = fixture.workspace.join(".agent-sandbox");
     let sessions = fixture.config.state_dir.join("sessions");
     assert!(placeholder.exists());
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
@@ -866,7 +866,7 @@ fn scoped_roots_expose_only_the_approved_data_for_one_instance() {
         set -eu
         cat "$SDK/input" > "$BUILD/output"
         if touch "$SDK/bad" || cat "$SDK/secret" || echo changed > "$BUILD/locked" ||
-            mkdir "$BUILD/.git" || rm -f "$BUILD/.env"; then exit 1; fi
+            mkdir "$BUILD/.git"; then exit 1; fi
         test -f "$BUILD/output"
     "#,
     );
@@ -875,7 +875,7 @@ fn scoped_roots_expose_only_the_approved_data_for_one_instance() {
         fs::read_to_string(build.join("locked")).unwrap(),
         "protected"
     );
-    assert!(!build.join(".git").exists() && !build.join(".env").exists());
+    assert!(!build.join(".git").exists());
     run(
         open(),
         r#"test ! -e "$SDK/input" && test ! -e "$BUILD/output""#,
@@ -1269,9 +1269,10 @@ fn aliases_of_protected_files_refuse_the_command() {
         // Check the final view on launch, including aliases made after approval.
         let head = fixture.workspace.join(".git/HEAD");
         match alias {
-            "symlink" => {
-                std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env"))
-            }
+            "symlink" => std::os::unix::fs::symlink(
+                "/etc/hostname",
+                fixture.workspace.join(".agent-sandbox"),
+            ),
             "read-root" => {
                 fs::write(sdk.join("input"), "readonly").unwrap();
                 fs::hard_link(sdk.join("input"), output.join("alias"))

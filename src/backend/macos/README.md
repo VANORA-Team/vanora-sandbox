@@ -24,8 +24,8 @@ changes are required.
   use Bash without the host's startup files.
 - Hidden paths deny access even under a broader grant. The policy protects
   nested Git metadata, including paths referenced by Git worktree files,
-  and denies writes to workspace `.agent-sandbox` entries. It hides `.env` files
-  and common credential directories. The preflight checks existing links and
+  and denies writes to workspace `.agent-sandbox` entries. It hides common
+  credential directories. The preflight checks existing links and
   rejects nested volumes, unsupported protected symlinks and hard links
   crossing access boundaries. New hard links are disabled.
 - Offline is the default. Direct connections and system DNS lookups require

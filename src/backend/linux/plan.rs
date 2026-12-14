@@ -40,7 +40,7 @@ impl Roots {
                 && managed_workspace.is_none_or(|managed| managed.root != root)
                 && canonical
                     .iter()
-                    .any(|name| name == ".git" || name == host.layout.project_dir || name == ".env")
+                    .any(|name| name == ".git" || name == host.layout.project_dir)
             {
                 return Err(format!(
                     "write root {} is inside a protected path",
@@ -209,7 +209,7 @@ impl DenyScan {
             .write
             .iter()
             .flat_map(|(_, root)| {
-                [".git", ".env", roots.host.layout.project_dir].map(|name| root.join(name))
+                [".git", roots.host.layout.project_dir].map(|name| root.join(name))
             })
             .collect();
         // A missing denyRead target also needs a stable mount point for
@@ -550,7 +550,7 @@ fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
             if name == ".git" {
                 inspect_git_entry(&entry.path(), &write_roots, &mut found)
                     .map_err(io::Error::other)?;
-            } else if name == ".env" || name == roots.host.layout.project_dir {
+            } else if name == roots.host.layout.project_dir {
                 found.push(entry.path());
             } else {
                 return Ok(true);

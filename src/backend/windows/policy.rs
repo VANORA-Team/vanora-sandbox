@@ -186,7 +186,7 @@ impl Policy {
                     .any(|blocked| within(path, blocked))
                 || (managed_data.is_none() || path != &workspace)
                     && path.components().any(|part| {
-                        [".git", ".env", resources.layout.project_dir]
+                        [".git", resources.layout.project_dir]
                             .iter()
                             .any(|entry| part.as_os_str().eq_ignore_ascii_case(entry))
                     })
@@ -456,7 +456,7 @@ fn scan(
     protected: &mut BTreeSet<PathBuf>,
     guards: &mut Vec<File>,
 ) -> Result<(), HostError> {
-    let names = [".git", ".env", project_dir];
+    let names = [".git", project_dir];
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         protected.extend(names.map(|name| dir.join(name)));

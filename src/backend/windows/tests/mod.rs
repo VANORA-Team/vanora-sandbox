@@ -31,7 +31,6 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     let workspace = Fixture(checkout.join("src"));
     fs::create_dir_all(workspace.0.join(r"nested\.git")).unwrap();
     fs::write(workspace.0.join(r"nested\.git\config"), "kept").unwrap();
-    fs::write(workspace.0.join(".env"), "kept").unwrap();
     fs::write(sdk.0.join("header"), "sdk").unwrap();
     // Both checkouts store Git metadata inside the writable build tree.
     for name in ["metadata", "common"] {
@@ -91,7 +90,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         if ([IO.File]::ReadAllText('{sdk}\header') -ne 'sdk') {{exit 2}}
         try {{ $null = [IO.File]::ReadAllText('hidden'); exit 3 }}
         catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
-        foreach ($p in @('.env','.git','.demo','nested\.git\config','{sdk}\header')) {{
+        foreach ($p in @('.git','.demo','nested\.git\config','{sdk}\header')) {{
             try {{ [IO.File]::WriteAllText($p,'replaced');exit 4 }} catch [UnauthorizedAccessException] {{}}
         }}
         foreach ($p in @('{build}\metadata\config','{build}\common\config')) {{

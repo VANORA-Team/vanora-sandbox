@@ -202,7 +202,7 @@ pub fn validate_managed_workspace<'a>(
         let Some(name) = path.file_name() else {
             continue;
         };
-        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".env") {
+        if name.eq_ignore_ascii_case(".git") {
             return Err("managed workspace overlaps protected project metadata".into());
         }
         if name.eq_ignore_ascii_case(layout.project_dir) {
