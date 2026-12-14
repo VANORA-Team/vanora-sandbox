@@ -53,9 +53,7 @@ fn probing_uses_the_startup_checks_without_opening_state() {
 fn workspace_probe_checks_runner_placement_without_creating_a_session() {
     let fixture = Fixture::new();
     let install = fixture.config.runner.parent().unwrap();
-    fixture.policy(
-        &serde_json::json!({ "readRoots": [&install], "writeRoots": [&install] }).to_string(),
-    );
+    fixture.policy(&serde_json::json!({ "writeRoots": [&install] }).to_string());
 
     let engine = fixture.engine();
     let policy = fixture
@@ -893,6 +891,19 @@ fn scoped_roots_expose_only_the_approved_data_for_one_instance() {
     let mut overlap = resources.clone();
     overlap.tool_roots.push(build.clone());
     assert_eq!(validate(&overlap, false), HostErrorStage::PolicyDenied);
+    // An explicit Linux read root still limits a dynamic write, even when
+    // its configured name is an alias or the same as the workspace.
+    let alias = fixture.root.join("host-sdk");
+    std::os::unix::fs::symlink(&build, &alias).unwrap();
+    for (read, write) in [(&alias, &build), (&fixture.workspace, &fixture.workspace)] {
+        fixture.policy(&serde_json::json!({ "readRoots": [read] }).to_string());
+        let requested = ResourcePolicy {
+            write_roots: vec![write.clone()],
+            ..Default::default()
+        };
+        assert_eq!(validate(&requested, false), HostErrorStage::PolicyDenied);
+    }
+    fixture.policy("{}");
     let mut denied = resources;
     denied.domains.push(NetworkTarget {
         host: "denied.invalid".into(),
@@ -1242,13 +1253,16 @@ fn a_start_cancelled_once_the_sandbox_is_built_runs_nothing_and_keeps_the_sessio
 
 #[test]
 fn aliases_of_protected_files_refuse_the_command() {
-    for alias in ["symlink", "workspace", "write-root", "hidden"] {
+    for alias in ["symlink", "workspace", "write-root", "hidden", "read-root"] {
         let fixture = Fixture::new();
         let mut engine = fixture.engine();
         let output = fixture.root.join("output");
         fs::create_dir(&output).unwrap();
+        let sdk = fixture.workspace.join("sdk");
+        fs::create_dir(&sdk).unwrap();
         fixture.policy(
-            &serde_json::json!({"writeRoots":[output], "denyRead":["private"]}).to_string(),
+            &serde_json::json!({"writeRoots":[output], "readRoots":[sdk], "denyRead":["private"]})
+                .to_string(),
         );
         fs::write(fixture.workspace.join("private"), "hidden").unwrap();
         let session = session(&mut engine, &fixture, NetworkMode::Offline);
@@ -1257,6 +1271,10 @@ fn aliases_of_protected_files_refuse_the_command() {
         match alias {
             "symlink" => {
                 std::os::unix::fs::symlink("/etc/hostname", fixture.workspace.join(".env"))
+            }
+            "read-root" => {
+                fs::write(sdk.join("input"), "readonly").unwrap();
+                fs::hard_link(sdk.join("input"), output.join("alias"))
             }
             "workspace" => fs::hard_link(head, fixture.workspace.join("alias")),
             "write-root" => fs::hard_link(head, output.join("alias")),

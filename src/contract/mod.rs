@@ -186,14 +186,13 @@ pub struct ResourcePolicy {
     pub domains: Vec<NetworkTarget>,
 }
 
-/// Validate canonical checkout and workspace paths and return the protected
-/// host data directory above them, if present. Git metadata, environment files
-/// and nested project settings stay protected inside a managed workspace.
+/// Return the boundary around a managed workspace. Protect its enclosing
+/// application data when present, and at least the checkout in every layout.
 pub fn validate_managed_workspace<'a>(
-    checkout: &std::path::Path,
+    checkout: &'a std::path::Path,
     workspace: &'a std::path::Path,
     layout: crate::HostLayout,
-) -> Result<Option<&'a std::path::Path>, String> {
+) -> Result<&'a std::path::Path, String> {
     if !checkout.is_absolute() || checkout.parent().is_none() || !workspace.starts_with(checkout) {
         return Err("workspace must be inside the host-managed checkout".into());
     }
@@ -212,7 +211,7 @@ pub fn validate_managed_workspace<'a>(
             data_dir = Some(path);
         }
     }
-    Ok(data_dir)
+    Ok(data_dir.unwrap_or(checkout))
 }
 
 #[cfg(target_os = "linux")]

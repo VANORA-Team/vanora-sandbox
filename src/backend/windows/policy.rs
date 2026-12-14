@@ -125,8 +125,10 @@ impl Policy {
         let mut guards = Vec::new();
         let managed_data = if let Some(checkout) = &mut resources.managed_checkout {
             *checkout = canonical(checkout)?;
-            crate::contract::validate_managed_workspace(checkout, &workspace, resources.layout)
-                .map_err(denied)?
+            Some(
+                crate::contract::validate_managed_workspace(checkout, &workspace, resources.layout)
+                    .map_err(denied)?,
+            )
         } else {
             None
         };
@@ -174,11 +176,14 @@ impl Policy {
             .chain((!read_only).then_some(&workspace))
         {
             if resources
-                .deny_write
+                .read_roots
                 .iter()
-                .chain(&resources.read_roots)
-                .chain(&resources.tool_roots)
-                .any(|blocked| within(path, blocked))
+                .any(|read| within(path, read) && within(read, path))
+                || resources
+                    .deny_write
+                    .iter()
+                    .chain(&resources.tool_roots)
+                    .any(|blocked| within(path, blocked))
                 || (managed_data.is_none() || path != &workspace)
                     && path.components().any(|part| {
                         [".git", ".env", resources.layout.project_dir]
@@ -276,8 +281,13 @@ impl Policy {
         let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
         let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
         let mut guards = vec![lock_directory(&cwd)?];
-        for root in &write {
-            scan(root, r.layout.project_dir, &mut protected, &mut guards)?;
+        // Scan each writable tree only once. MXC still receives every grant
+        // so a read-only subtree can have a more specific write exception.
+        write.sort_by_key(|root| root.components().count());
+        for (index, root) in write.iter().enumerate() {
+            if !write[..index].iter().any(|parent| within(root, parent)) {
+                scan(root, r.layout.project_dir, &mut protected, &mut guards)?;
+            }
         }
         // A read-only checkout may keep its metadata in a writable grant.
         // Check just the root entry without walking SDK or tool directories.

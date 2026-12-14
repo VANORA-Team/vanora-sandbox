@@ -13,11 +13,12 @@ use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-/// Lexical write roots paired with their canonical form.
+/// Lexical roots paired with their canonical form for one filesystem view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roots {
     /// Empty in a read-only session.
     pub write: Vec<(PathBuf, PathBuf)>,
+    read: Vec<(PathBuf, PathBuf)>,
     /// The canonical workspace. A write root, except in a read-only session.
     pub workspace: PathBuf,
     pub(crate) workspace_lexical: PathBuf,
@@ -75,20 +76,62 @@ impl Roots {
             // folder like a write root, so the same checks apply.
             None => canonical_root(&workspace_lexical, "workspace")?,
         };
-        Ok(Self {
+        let mut read = Vec::new();
+        for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
+            if let Some(canonical) = canonical_existing(&root)? {
+                if write.iter().any(|(_, path)| *path == canonical) {
+                    return Err(format!(
+                        "conflicting read and write roots at {}",
+                        canonical.display()
+                    ));
+                }
+                read.push((root, canonical));
+            }
+        }
+        let roots = Self {
             write,
+            read,
             workspace,
             workspace_lexical,
             host: host.clone(),
-        })
+        };
+        for path in ResolvedPolicy::paths(&policy.policy.deny_write) {
+            let deny = roots.rebase(&path);
+            if roots.write.iter().any(|(_, root)| {
+                root.ancestors().any(|ancestor| {
+                    if is_glob(&deny) {
+                        glob_match(&deny.to_string_lossy(), &ancestor.to_string_lossy())
+                    } else {
+                        ancestor == deny
+                    }
+                })
+            }) {
+                return Err(format!(
+                    "write root conflicts with denyWrite {}",
+                    deny.display()
+                ));
+            }
+        }
+        for path in ResolvedPolicy::paths(&policy.policy.deny_read) {
+            let deny = roots.rebase(&path);
+            if roots
+                .write
+                .iter()
+                .chain(&roots.read)
+                .any(|(_, root)| root.starts_with(&deny))
+            {
+                return Err(format!("grant conflicts with denyRead {}", deny.display()));
+            }
+        }
+        Ok(roots)
     }
 
-    /// Moves a lexical path below a write root or the workspace onto the
-    /// root's canonical path. Other paths are returned unchanged.
+    /// Rebase a lexical denial using the most specific root.
     pub fn rebase(&self, path: &Path) -> PathBuf {
         let workspace = (self.workspace_lexical.clone(), self.workspace.clone());
         self.write
             .iter()
+            .chain(&self.read)
             .chain(std::iter::once(&workspace))
             .filter(|(lexical, _)| path.starts_with(lexical))
             .max_by_key(|(lexical, _)| lexical.components().count())
@@ -103,12 +146,18 @@ impl Roots {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
+    fn writable(&self, path: &Path) -> bool {
+        self.write.iter().any(|(_, write)| {
+            path.starts_with(write)
+                && !self
+                    .read
+                    .iter()
+                    .any(|(_, read)| read.starts_with(write) && path.starts_with(read))
+        })
+    }
+
     /// A path a command may set as its working directory, in canonical form.
-    pub fn working_directory(
-        &self,
-        policy: &ResolvedPolicy,
-        cwd: &Path,
-    ) -> Result<PathBuf, String> {
+    pub fn working_directory(&self, cwd: &Path) -> Result<PathBuf, String> {
         let canonical = std::fs::canonicalize(cwd)
             .map_err(|error| format!("cwd {} is not usable: {error}", cwd.display()))?;
         if !canonical.is_dir() {
@@ -117,11 +166,8 @@ impl Roots {
         let visible = self
             .write
             .iter()
-            .any(|(_, root)| canonical.starts_with(root))
-            || ResolvedPolicy::paths(&policy.policy.read_roots)
-                .iter()
-                .filter_map(|root| std::fs::canonicalize(root).ok())
-                .any(|root| canonical.starts_with(root));
+            .chain(&self.read)
+            .any(|(_, root)| canonical.starts_with(root));
         if !visible {
             return Err(format!(
                 "cwd {} is outside the workspace and the policy's roots",
@@ -156,7 +202,7 @@ impl DenyScan {
         if roots.write.is_empty() {
             return Ok(scan);
         }
-        let git_existing = collect_git_paths(policy, roots)?;
+        let git_existing = collect_git_paths(roots)?;
         // An empty user deny list cannot turn off the mandatory protections.
         // Guard absent names at every writable root for the command lifetime.
         let mut exact: Vec<_> = roots
@@ -177,7 +223,7 @@ impl DenyScan {
                     .push(roots.rebase(&deny).to_string_lossy().into_owned());
             } else {
                 let path = roots.rebase(&deny);
-                if roots.write.iter().any(|(_, root)| path.starts_with(root)) {
+                if roots.writable(&path) {
                     exact.push(path);
                 }
             }
@@ -280,7 +326,7 @@ impl DenyScan {
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
-                if file_type.is_symlink() {
+                if file_type.is_symlink() || !roots.writable(&path) {
                     continue;
                 }
                 let text = path.to_string_lossy();
@@ -363,28 +409,20 @@ pub fn plan_mounts(
         boundaries.check_resolved(&roots.workspace_lexical, &roots.workspace, "workspace")?;
         binds.push((roots.workspace.clone(), false));
     }
-    let mut add_read_bind = |root: &Path, kind: &str| -> Result<(), String> {
-        if let Some(path) = canonical_existing(root)? {
-            boundaries.check_resolved(root, &path, kind)?;
-            // An empty root has no implicit host paths. Read-only binds
-            // nested in writable directories must also remain read-only.
-            let covered = binds
-                .iter()
-                .any(|(root, writable)| path == *root || (!writable && path.starts_with(root)));
-            if !covered {
-                binds.push((path, false));
-            }
-        }
-        Ok(())
-    };
-    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
-        add_read_bind(&root, "read root")?;
+    // Every grant needs its own pin. A read-only ancestor may have a
+    // writable child with another read-only grant below it.
+    for (lexical, path) in &roots.read {
+        boundaries.check_resolved(lexical, path, "read root")?;
+        binds.push((path.clone(), false));
     }
     if network == NetworkMode::Unrestricted {
         // Name resolution needs the resolver configuration, which on many
         // systems is a link into /run.
         for file in ["/etc/resolv.conf", "/etc/hosts"] {
-            add_read_bind(Path::new(file), "resolver configuration")?;
+            if let Some(path) = canonical_existing(Path::new(file))? {
+                boundaries.check_resolved(Path::new(file), &path, "resolver configuration")?;
+                binds.push((path, false));
+            }
         }
     }
     binds.sort_by(|a, b| {
@@ -424,9 +462,11 @@ pub fn plan_mounts(
             }
             Ok(metadata) => {
                 // A read mask cannot protect aliases in other readable mounts.
-                inspect_protected_links(&path, |file, _| {
-                    Err(format!("protected file {} has hard links", file.display()))
-                })?;
+                inspect_protected_links(
+                    &path,
+                    |_| false,
+                    |file, _| Err(format!("protected file {} has hard links", file.display())),
+                )?;
                 plan.push(if metadata.is_dir() {
                     MountOp::Hide { target: path }
                 } else {
@@ -496,7 +536,7 @@ const MAX_GITMODULES_ENTRIES: usize = 512;
 /// Every real directory below a writable root must be considered, including
 /// build caches and undeclared submodules. A time or depth cutoff would make
 /// the ability to modify metadata depend on unrelated files in the checkout.
-fn collect_git_paths(policy: &ResolvedPolicy, roots: &Roots) -> Result<Vec<PathBuf>, String> {
+fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
     let write_roots: Vec<PathBuf> = roots
         .write
         .iter()
@@ -520,11 +560,8 @@ fn collect_git_paths(policy: &ResolvedPolicy, roots: &Roots) -> Result<Vec<PathB
     }
     // A separately granted checkout can keep its Git metadata in a
     // writable root even when the checkout itself is mounted read-only.
-    for root in ResolvedPolicy::paths(&policy.policy.read_roots) {
-        if let Some(path) = canonical_existing(&root)?
-            && path.is_dir()
-            && !write_roots.iter().any(|root| path.starts_with(root))
-        {
+    for (_, path) in &roots.read {
+        if path.is_dir() && !write_roots.iter().any(|root| path.starts_with(root)) {
             inspect_git_entry(&path.join(".git"), &write_roots, &mut found)?;
         }
     }
@@ -821,30 +858,39 @@ fn walk_writable(
 /// objects with a repository outside the sandbox. Check whether another
 /// name for the same inode actually occurs in a writable part of the view.
 pub(super) fn check_write_aliases(mounts: &[MountOp], session_tmp: &Path) -> Result<(), String> {
-    let mut protected = BTreeSet::new();
-    let mut linked = BTreeSet::new();
-    let mut writable = vec![session_tmp];
-    for mount in mounts {
-        match mount {
-            MountOp::ReadOnly { path } => {
-                protected.insert(path.as_path());
-                inspect_protected_links(path, |_, meta| {
-                    linked.insert((meta.dev(), meta.ino()));
-                    Ok(())
-                })?;
-            }
+    let writable: BTreeSet<&Path> = mounts
+        .iter()
+        .filter_map(|mount| match mount {
             MountOp::Bind {
                 path,
                 writable: true,
-            } => writable.push(path),
+            } => Some(path.as_path()),
+            _ => None,
+        })
+        .chain([session_tmp])
+        .collect();
+    let mut protected = BTreeSet::new();
+    let mut linked = BTreeSet::new();
+    for mount in mounts {
+        let (path, grant) = match mount {
+            MountOp::ReadOnly { path } => (path, false),
             MountOp::Bind {
                 path,
                 writable: false,
-            } => {
-                protected.insert(path.as_path());
-            }
-            _ => {}
-        }
+            } => (path, true),
+            _ => continue,
+        };
+        protected.insert(path.as_path());
+        // A nested write bind carves out an ordinary read grant, but never
+        // a mandatory protection. Inspect each writable region separately.
+        inspect_protected_links(
+            path,
+            |p| grant && writable.contains(p),
+            |_, meta| {
+                linked.insert((meta.dev(), meta.ino()));
+                Ok(())
+            },
+        )?;
     }
     if linked.is_empty() {
         return Ok(());
@@ -870,6 +916,7 @@ pub(super) fn check_write_aliases(mounts: &[MountOp], session_tmp: &Path) -> Res
 
 fn inspect_protected_links(
     path: &Path,
+    skip: impl Fn(&Path) -> bool,
     mut on_link: impl FnMut(&Path, &std::fs::Metadata) -> Result<(), String>,
 ) -> Result<(), String> {
     super::namespaces::open_path(path)
@@ -894,7 +941,10 @@ fn inspect_protected_links(
         }
         if metadata.is_dir() {
             for entry in std::fs::read_dir(&current).map_err(failed)? {
-                pending.push(entry.map_err(failed)?.path());
+                let path = entry.map_err(failed)?.path();
+                if !skip(&path) {
+                    pending.push(path);
+                }
             }
         }
     }
@@ -1190,6 +1240,19 @@ mod tests {
         let decoded = serde_json::from_value::<ResourcePolicy>(untrusted).unwrap_or_default();
         assert!(plan(&workspace, true, &decoded).is_err());
 
+        // A checkout can also live outside the application's data directory.
+        // The grant for its selected workspace must not expose the whole checkout.
+        let external = host.home.join("tasks/checkout");
+        let selected = external.join("src");
+        fs::create_dir_all(&selected).unwrap();
+        let mut delegated = ResourcePolicy {
+            managed_checkout: Some(external.clone()),
+            ..Default::default()
+        };
+        plan(&selected, false, &delegated).unwrap();
+        delegated.read_roots.push(external);
+        assert!(plan(&selected, false, &delegated).is_err());
+
         // A credential alias introduced after approval still takes priority.
         symlink(&workspace, host.home.join(".ssh")).unwrap();
         assert!(plan(&workspace, false, &resources).is_err());
@@ -1263,17 +1326,10 @@ mod tests {
 
     #[test]
     fn working_directory_must_be_visible() {
-        let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
+        let (temp, _, roots) = setup(LinuxPolicyConfig::default());
         let workspace = temp.0.join("home/u/proj");
-        assert_eq!(
-            roots.working_directory(&policy, &workspace).unwrap(),
-            workspace
-        );
-        assert!(
-            roots
-                .working_directory(&policy, &temp.0.join("home/u"))
-                .is_err()
-        );
+        assert_eq!(roots.working_directory(&workspace).unwrap(), workspace);
+        assert!(roots.working_directory(&temp.0.join("home/u")).is_err());
     }
 
     #[test]

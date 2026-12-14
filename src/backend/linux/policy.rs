@@ -487,12 +487,12 @@ impl ResolvedPolicy {
             if requested != workspace {
                 return Err("managed workspace must name the requested canonical path".into());
             }
-            crate::contract::validate_managed_workspace(checkout, &workspace, host.layout)?.map(
-                |data_dir| ManagedWorkspace {
-                    root: workspace.clone(),
-                    data_dir: data_dir.to_owned(),
-                },
-            )
+            let data_dir =
+                crate::contract::validate_managed_workspace(checkout, &workspace, host.layout)?;
+            Some(ManagedWorkspace {
+                root: workspace.clone(),
+                data_dir: data_dir.to_owned(),
+            })
         } else {
             None
         };
@@ -509,10 +509,9 @@ impl ResolvedPolicy {
         write_roots.push(workspace.clone());
         write_roots.sort();
         write_roots.dedup();
-        let mut read_roots = resolve_list(&config.read_roots)?;
-        read_roots.push(workspace.clone());
-        read_roots.sort();
-        read_roots.dedup();
+        // A write bind already makes the workspace readable. Only read-only
+        // sessions move it to the read list, along with the other write roots.
+        let read_roots = resolve_list(&config.read_roots)?;
         let deny_read = resolve_list(&config.deny_read)?;
         // Include the host's protected directory in the policy identity even
         // when an explicit deny list replaces the defaults.
@@ -694,11 +693,37 @@ impl ResolvedPolicy {
             }
             exact(root)
         }
-        for root in resources.tool_roots.iter().chain(&resources.read_roots) {
-            config.read_roots.push(directory(root)?);
-        }
         for root in &resources.write_roots {
             config.write_roots.push(directory(root)?);
+        }
+        // Check the host's own read-only policy before merging the ordinary
+        // grants. Protect missing configured names and aliases too.
+        if !read_only && !config.read_roots.is_empty() {
+            let base = match &config.workspace {
+                Some(path) => expand(path, None, &host.home)?,
+                None => normalize(workspace)?,
+            };
+            let mut writes = vec![canonical_boundary(&base)?];
+            for root in &config.write_roots {
+                writes.push(canonical_boundary(&expand(root, Some(&base), &host.home)?)?);
+            }
+            for root in &config.read_roots {
+                let read = canonical_boundary(&expand(root, Some(&base), &host.home)?)?;
+                if writes.iter().any(|write| write.starts_with(&read))
+                    || resources
+                        .write_roots
+                        .iter()
+                        .any(|write| read.starts_with(write))
+                {
+                    return Err(format!(
+                        "write access conflicts with Linux read root {}",
+                        read.display()
+                    ));
+                }
+            }
+        }
+        for root in resources.tool_roots.iter().chain(&resources.read_roots) {
+            config.read_roots.push(directory(root)?);
         }
         for path in &resources.deny_read {
             config.deny_read.push(exact(path)?);

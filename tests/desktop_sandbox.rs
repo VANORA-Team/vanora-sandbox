@@ -96,7 +96,7 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(fs::read(workspace.join(".demo"))?, b"settings");
     assert_eq!(fs::read(sdk.join("header"))?, b"input");
     assert_eq!(fs::read(out.join("result"))?, b"input");
-    let other = Sandbox::open(config.read_only(true))?;
+    let other = Sandbox::open(config.clone().read_only(true))?;
     #[cfg(unix)]
     let script = "echo changed > ../output/result; echo changed > local; echo ok";
     #[cfg(windows)]
@@ -111,6 +111,93 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     );
     assert!(!workspace.join("local").exists());
     assert_eq!(fs::read(out.join("result"))?, b"input");
+
+    // Reading the parent exposes siblings without taking writes away from the workspace.
+    let parent = Sandbox::open(config.clone().resources(ResourcePolicy {
+        layout,
+        read_roots: vec![tree.0.clone()],
+        ..Default::default()
+    }))?;
+    #[cfg(unix)]
+    let script = r#"
+        cat ../sdk/header > local || exit 1
+        if printf changed > ../sdk/header; then exit 2; fi
+    "#;
+    #[cfg(windows)]
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        [IO.File]::Copy('..\sdk\header','local')
+        try { [IO.File]::WriteAllText('..\sdk\header','changed'); exit 2 }
+        catch [UnauthorizedAccessException] {}
+        exit 0"#;
+    let result = run(&parent, script)?;
+    assert_eq!(result.code, Some(0), "{result:?}");
+    assert_eq!(fs::read(workspace.join("local"))?, b"input");
+    assert_eq!(fs::read(sdk.join("header"))?, b"input");
+
+    // A writable parent contains a read-only SDK, writable build output and
+    // another read-only directory below that output. Each boundary matters.
+    let build = sdk.join("build");
+    let frozen = build.join("frozen");
+    fs::create_dir_all(&frozen)?;
+    let nested = ResourcePolicy {
+        layout,
+        read_roots: vec![frozen.clone(), sdk.clone()],
+        write_roots: vec![build.clone(), tree.0.clone()],
+        ..Default::default()
+    };
+    let expanded = Sandbox::open(config.clone().resources(nested.clone()))?;
+    #[cfg(unix)]
+    let script = r#"
+        set -e
+        printf workspace > local
+        printf sibling > ../output/result
+        cat ../sdk/header > ../sdk/build/result
+        if touch ../sdk/bad || touch ../sdk/build/frozen/bad || printf bad > .demo; then exit 1; fi
+    "#;
+    #[cfg(windows)]
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        [IO.File]::WriteAllText('local','workspace')
+        [IO.File]::WriteAllText('..\output\result','sibling')
+        [IO.File]::Copy('..\sdk\header','..\sdk\build\result')
+        foreach ($file in @('..\sdk\bad','..\sdk\build\frozen\bad','.demo')) {
+            try { [IO.File]::WriteAllText($file,'bad'); exit 1 }
+            catch [UnauthorizedAccessException] {}
+        }
+        exit 0"#;
+    let result = run(&expanded, script)?;
+    assert_eq!(result.code, Some(0), "{result:?}");
+    assert_eq!(fs::read(workspace.join("local"))?, b"workspace");
+    assert_eq!(fs::read(out.join("result"))?, b"sibling");
+    assert_eq!(fs::read(build.join("result"))?, b"input");
+    assert_eq!(fs::read(workspace.join(".demo"))?, b"settings");
+
+    for conflict in [
+        ResourcePolicy {
+            read_roots: vec![build.clone()],
+            ..nested.clone()
+        },
+        ResourcePolicy {
+            tool_roots: vec![sdk.clone()],
+            ..nested.clone()
+        },
+        ResourcePolicy {
+            deny_write: vec![sdk.clone()],
+            ..nested.clone()
+        },
+        ResourcePolicy {
+            deny_read: vec![sdk.clone()],
+            ..nested
+        },
+    ] {
+        assert_eq!(
+            Sandbox::probe(&config.clone().resources(conflict))
+                .unwrap_err()
+                .stage,
+            agent_sandbox::HostErrorStage::PolicyDenied
+        );
+    }
 
     // A delegated task can see its nested workspace but must not be able to
     // edit the parent checkout through a relative path.

@@ -170,15 +170,20 @@ impl Policy {
             if resolved != workspace || canonical(checkout)? != *checkout {
                 return Err(denied("managed checkout paths must not use aliases"));
             }
-            crate::contract::validate_managed_workspace(checkout, workspace, requested.layout)
-                .map_err(denied)?
+            Some(
+                crate::contract::validate_managed_workspace(checkout, workspace, requested.layout)
+                    .map_err(denied)?,
+            )
         } else {
             None
         };
         let mut bind = |path: PathBuf, is_workspace: bool| -> Result<PathBuf> {
             // A managed checkout only authorizes the selected workspace.
             // Extra grants cannot expose its surrounding application data.
-            if !is_workspace && managed_data.is_some_and(|data| data.starts_with(&path)) {
+            if !is_workspace
+                && managed_data
+                    .is_some_and(|data| data.starts_with(&path) || path.starts_with(data))
+            {
                 return Err(denied("additional grant covers managed checkout data"));
             }
             if !path.is_dir()
@@ -296,13 +301,12 @@ impl Policy {
             }
         }
         for root in self.writable() {
-            if self
-                .resources
-                .read_roots
-                .iter()
-                .chain(&self.tools)
-                .chain(&self.resources.deny_write)
-                .any(|r| root.starts_with(r))
+            if self.resources.read_roots.contains(root)
+                || self
+                    .tools
+                    .iter()
+                    .chain(&self.resources.deny_write)
+                    .any(|r| root.starts_with(r))
                 || SYSTEM.iter().any(|s| root.starts_with(s))
             {
                 return Err(denied("write access conflicts with a protected root"));
@@ -446,12 +450,8 @@ impl Policy {
         let mut ancestors = BTreeSet::new();
         let mut readonly = self.tools.clone();
         readonly.extend(SYSTEM.iter().map(PathBuf::from));
-        readonly.extend(self.resources.read_roots.iter().cloned());
         let mut anchors = BTreeSet::new();
-        for path in std::iter::once(&self.workspace)
-            .chain(&readonly)
-            .chain(&self.resources.write_roots)
-        {
+        for path in self.roots.keys().chain(&readonly) {
             profile.rule(
                 "allow file-read* file-map-executable process-exec",
                 "subpath",
@@ -459,7 +459,10 @@ impl Policy {
             )?;
             ancestors.extend(path.ancestors().skip(1).map(Path::to_path_buf));
         }
+        // Inspect each grant separately so a hard link across an access
+        // boundary cannot be counted twice as part of the enclosing grant.
         let mut boundaries = readonly.clone();
+        boundaries.extend(self.roots.keys().cloned());
         boundaries.extend(self.resources.deny_write.iter().cloned());
         boundaries.extend(self.resources.deny_read.iter().cloned());
         let mut metadata = GitMetadata::default();
@@ -482,11 +485,22 @@ impl Policy {
                 &private.root.join(name),
             )?;
         }
-        for path in self.writable() {
-            profile.rule("allow file-write*", "subpath", path)?;
-            anchors.insert(path.clone());
+        // Seatbelt applies later matching rules first. Order ordinary grants
+        // from parent to child and leave all mandatory denials until last.
+        let mut grants: Vec<_> = self
+            .writable()
+            .map(|root| (root, true))
+            .chain(self.resources.read_roots.iter().map(|root| (root, false)))
+            .collect();
+        grants.sort_by_key(|(root, _)| root.components().count());
+        for (path, writable) in grants {
+            if writable {
+                profile.rule("allow file-write*", "subpath", path)?;
+                anchors.insert(path.clone());
+            } else {
+                profile.protect(path, "deny file-write*", self.writable(), &mut anchors)?;
+            }
         }
-        // Denials must follow the write grants they narrow.
         for path in &metadata.directories {
             if self.writable().any(|r| r.starts_with(path))
                 || metadata.linked_files.iter().any(|p| p.starts_with(path))

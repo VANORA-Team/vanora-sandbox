@@ -163,7 +163,7 @@ impl LinuxSandboxConfig {
                 "workspace differs from the trusted Linux policy".into(),
             ));
         }
-        for root in resources.tool_roots.iter().chain(&resources.read_roots) {
+        for root in &resources.tool_roots {
             if roots
                 .write
                 .iter()
@@ -172,21 +172,6 @@ impl LinuxSandboxConfig {
                 return Err(denied(format!(
                     "read-only grant {} overlaps a write root",
                     root.display()
-                )));
-            }
-        }
-        // A dynamic write grant cannot turn an existing Linux read root
-        // into a writable directory by selecting it or one of its ancestors.
-        for read in ResolvedPolicy::paths(&policy.policy.read_roots) {
-            if let Ok(read) = std::fs::canonicalize(&read)
-                && resources
-                    .write_roots
-                    .iter()
-                    .any(|write| read.starts_with(write) || write.starts_with(&read))
-            {
-                return Err(denied(format!(
-                    "write grant overlaps Linux read root {}",
-                    read.display()
                 )));
             }
         }
@@ -696,7 +681,7 @@ fn prepare(
         return Err("the executable must be an absolute path".into());
     }
     let roots = Roots::resolve(&session.policy, host)?;
-    let cwd = roots.working_directory(&session.policy, cwd)?;
+    let cwd = roots.working_directory(cwd)?;
     session.pins.verify(&plan_mounts(
         &session.policy,
         &roots,

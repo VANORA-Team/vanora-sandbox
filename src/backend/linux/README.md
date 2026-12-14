@@ -143,11 +143,14 @@ a new session is created.
 
 ### Tool roots and write restrictions
 
-- The host resolves `toolRoots` and supplies them through
-  `ResourcePolicy::tool_roots`. The backend mounts these directories
-  read-only. Tool and read grants cannot overlap writable directories.
-  Additional grants apply to the entire `Sandbox` instance. Close a
-  one-shot instance as soon as its command ends.
+- Tool roots supplied through `ResourcePolicy::tool_roots` stay read-only
+  and cannot overlap writable directories. An additional write grant also
+  cannot overlap a `readRoots` entry from `linux-policy.json`.
+- Ordinary `ResourcePolicy` read and write grants can nest. The most specific
+  grant applies, including the workspace. For example, a read grant on a
+  directory containing the workspace leaves the workspace writable in
+  workspace-write mode. All grants apply to the entire `Sandbox` instance.
+  Close a one-shot instance as soon as its command ends.
 - Exact `denyRead` and `denyWrite` paths under writable roots are protected
   before launch. A missing entry gets a temporary placeholder for the read
   mask or read-only mount. If its parent directory is missing, the backend
@@ -268,8 +271,9 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   drops, and seccomp rather than a distinct OS account.
 - **Hard links** to write-protected files are allowed when no alias is writable
   in the sandbox. Shared Git objects can therefore remain linked to an external
-  clone. The backend checks writable roots and private temporary storage for
-  aliases before launch. Files covered by `denyRead` still require a single
+  clone. Before launch the backend checks read-only grants for hard links
+  and searches writable roots and private temporary storage for aliases.
+  Files covered by `denyRead` still require a single
   link. A mount at or below a directory grant also causes a refusal.
 - **Workspace scanning** visits real directories under each writable root for
   nested repositories and existing protected entries. Very large build caches

@@ -68,6 +68,12 @@ Resources apply to every command of that `Sandbox`. Create a separate
 instance for a one-command grant and discard it on exit, cancellation or
 failure. Never return it to an ordinary session pool.
 
+- Ordinary `read_roots` and `write_roots` can nest. The most specific
+  directory determines access, including the workspace itself. For example,
+  granting read access to the parent of a writable workspace leaves siblings
+  read-only and the workspace writable. Conflicting grants for the same
+  directory are rejected. Tool roots, protected files, host restrictions and
+  explicit denials still take priority.
 - `SandboxConfig::read_only(true)` keeps the workspace readable and permits
   private scratch space. It rejects additional writable roots.
 - `Command::shell` runs the platform shell. `Command::shell_with` selects a

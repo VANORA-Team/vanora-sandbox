@@ -107,29 +107,36 @@ fn probe(network: RunnerNetwork) -> Result<(), String> {
 
 /// Retain directory handles across commands so replacing a grant, even
 /// with another directory of the same name, cannot transfer its authority.
-pub(crate) struct RootPins(BTreeMap<PathBuf, File>);
+pub(crate) struct RootPins(BTreeMap<PathBuf, (File, bool)>);
 
 impl RootPins {
     pub(crate) fn capture(plan: &[MountOp]) -> Result<Self, String> {
         let mut pins = BTreeMap::new();
         for op in plan {
-            if let MountOp::Bind { path, .. } = op {
+            if let MountOp::Bind { path, writable } = op {
                 let file = open_path(path).map_err(|error| {
                     format!("cannot pin sandbox root {}: {error}", path.display())
                 })?;
-                pins.insert(path.clone(), file);
+                pins.insert(path.clone(), (file, *writable));
             }
         }
         Ok(Self(pins))
     }
 
     pub(crate) fn verify(&self, plan: &[MountOp]) -> Result<(), String> {
+        // Omitting a read bind can expose the writable mount underneath it.
+        // A changed mode on an existing path also needs a fresh approval.
+        let mut count = 0;
         for op in plan {
-            if let MountOp::Bind { path, .. } = op {
-                self.get(path)?;
+            if let MountOp::Bind { path, writable } = op {
+                self.get(path, *writable)?;
+                count += 1;
             }
         }
-        for (path, file) in &self.0 {
+        if count != self.0.len() {
+            return Err("sandbox root set changed since approval".into());
+        }
+        for (path, (file, _)) in &self.0 {
             let original = file.metadata().map_err(|error| error.to_string())?;
             let current = open_path(path).and_then(|f| f.metadata());
             if !current.is_ok_and(|st| (st.dev(), st.ino()) == (original.dev(), original.ino())) {
@@ -142,9 +149,11 @@ impl RootPins {
         Ok(())
     }
 
-    fn get(&self, path: &Path) -> Result<&File, String> {
+    fn get(&self, path: &Path, writable: bool) -> Result<&File, String> {
         self.0
             .get(path)
+            .filter(|(_, approved)| *approved == writable)
+            .map(|(file, _)| file)
             .ok_or_else(|| format!("sandbox root {} was not approved", path.display()))
     }
 }
@@ -182,7 +191,7 @@ pub(crate) fn launcher(
             }
             MountOp::Bind { path, writable } => {
                 let handle = roots
-                    .get(path)?
+                    .get(path, *writable)?
                     .try_clone()
                     .map_err(|error| error.to_string())?;
                 sandbox.bind_file(handle, path, *writable)?;

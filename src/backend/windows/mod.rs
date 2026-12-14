@@ -92,15 +92,29 @@ impl WindowsHostTransport {
         fs::create_dir(area.work.join(".git")).map_err(unavailable)?;
         fs::write(area.work.join(r".git\config"), "ok").map_err(unavailable)?;
         fs::write(area.work.join("blocked"), "secret").map_err(unavailable)?;
-        let fixture = Policy::new(
-            &area.work,
-            false,
-            &ResourcePolicy {
-                layout: self.policy.resources.layout,
-                deny_read: vec![area.work.join("blocked")],
-                ..Default::default()
-            },
-        )?;
+        let mut resources = ResourcePolicy {
+            layout: self.policy.resources.layout,
+            deny_read: vec![area.work.join("blocked")],
+            ..Default::default()
+        };
+        // The Windows policy API takes separate lists. Verify read/write
+        // precedence on this host before relying on a nested write grant.
+        let nested = !self.policy.read_only
+            && self.policy.resources.read_roots.iter().any(|read| {
+                std::iter::once(&self.policy.workspace)
+                    .chain(&self.policy.resources.write_roots)
+                    .any(|write| policy::within(write, read))
+            });
+        if nested {
+            let sdk = area.work.join("sdk");
+            let build = sdk.join("build");
+            let frozen = build.join("frozen");
+            fs::create_dir_all(&frozen).map_err(unavailable)?;
+            fs::write(sdk.join("input"), "ok").map_err(unavailable)?;
+            resources.read_roots = vec![sdk, frozen];
+            resources.write_roots = vec![build];
+        }
+        let fixture = Policy::new(&area.work, false, &resources)?;
         // Windows can return a file's attributes without allowing its contents
         // to be read. Require E_ACCESSDENIED from an actual read of the canary.
         let script = r#"
@@ -112,9 +126,21 @@ impl WindowsHostTransport {
                 catch [UnauthorizedAccessException] {}
             }
             [IO.File]::WriteAllText('result','ok')
-            exit 0
         "#;
-        let script = script.replace("__PROJECT_DIR__", self.policy.resources.layout.project_dir);
+        let mut script =
+            script.replace("__PROJECT_DIR__", self.policy.resources.layout.project_dir);
+        if nested {
+            script.push_str(
+                r#"
+                [IO.File]::Copy('sdk\input','sdk\build\result')
+                foreach ($path in @('sdk\input','sdk\build\frozen\new')) {
+                    try { [IO.File]::WriteAllText($path,'unsafe'); exit 5 }
+                    catch [UnauthorizedAccessException] {}
+                }
+            "#,
+            );
+        }
+        script.push_str("\nexit 0");
         self.run_probe(&fixture, NetworkMode::Offline, &script)?;
         if fs::read(area.work.join("result")).as_deref().ok() != Some(&b"ok"[..]) {
             return Err(unavailable(
