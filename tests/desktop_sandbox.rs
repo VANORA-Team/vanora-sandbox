@@ -97,6 +97,13 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(fs::read(sdk.join("header"))?, b"input");
     assert_eq!(fs::read(out.join("result"))?, b"input");
     let other = Sandbox::open(config.clone().read_only(true))?;
+    // Support is a property of the host even when this policy forbids writes.
+    assert!(
+        other
+            .capabilities()?
+            .capabilities
+            .contains(&agent_sandbox::Capability::WriteRoots)
+    );
     #[cfg(unix)]
     let script = "echo changed > ../output/result; echo changed > local; echo ok";
     #[cfg(windows)]

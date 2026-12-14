@@ -511,6 +511,28 @@ impl Sandbox {
         probe_platform(config)
     }
 
+    /// Report the same independent backend probes as an open sandbox without
+    /// staging a runner or creating persistent session state.
+    pub fn probe_capabilities(config: &SandboxConfig) -> Result<BackendCapabilities, HostError> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::probe(config)?;
+            Ok(platform::engine::linux_capabilities())
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            use crate::contract::HostTransport;
+            config.validate_workspace()?;
+            NativeTransport::open(&config.workspace, config.read_only, &config.resources)?
+                .capabilities()
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = config;
+            Err(unavailable_backend())
+        }
+    }
+
     /// Opens a sandbox through the build target's backend.
     ///
     pub fn open(config: SandboxConfig) -> Result<Self, HostError> {

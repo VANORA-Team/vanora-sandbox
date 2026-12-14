@@ -226,6 +226,7 @@ impl HostTransport for WindowsHostTransport {
         self.probe()?;
         let mut capabilities = vec![
             Capability::ReadRoots,
+            Capability::WriteRoots,
             Capability::FilesystemWriteIsolation,
             Capability::ReadIsolation,
             Capability::NetworkIsolation,
@@ -236,9 +237,6 @@ impl HostTransport for WindowsHostTransport {
         }
         if process::pty_available() {
             capabilities.push(Capability::Pseudoconsole);
-        }
-        if !self.policy.read_only {
-            capabilities.push(Capability::WriteRoots);
         }
         Ok(BackendCapabilities {
             backend: BackendKind::Windows,

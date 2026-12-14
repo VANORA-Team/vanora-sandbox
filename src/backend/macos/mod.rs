@@ -154,13 +154,11 @@ impl HostTransport for MacosHostTransport {
             FilesystemWriteIsolation,
             ReadIsolation,
             ReadRoots,
+            WriteRoots,
             NetworkIsolation,
             ProcessTreeIsolation,
             Pseudoconsole,
         ];
-        if !self.policy.read_only {
-            capabilities.push(WriteRoots);
-        }
         if self.probe_network(NetworkMode::ProxyOnly).is_ok() {
             capabilities.push(ProxyDomains);
         }

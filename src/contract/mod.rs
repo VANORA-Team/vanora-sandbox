@@ -45,6 +45,7 @@ pub enum Enforcement {
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
     ReadRoots,
+    /// The backend can confine writable roots. Read-only policies still reject them.
     WriteRoots,
     ProxyDomains,
     DirectNetwork,
