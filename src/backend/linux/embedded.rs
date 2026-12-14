@@ -66,6 +66,26 @@ pub fn registered() -> bool {
     BUILTIN_LINUX_RUNNER.load(Ordering::Relaxed)
 }
 
+pub fn requires_file_confinement(layout: crate::HostLayout) -> Result<bool, HostError> {
+    let config = LinuxSandboxConfig::from_environment(layout).map_err(HostError::configuration)?;
+    let bytes = match std::fs::read(config.policy_file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(HostError::configuration(error.to_string())),
+    };
+    // LinuxPolicyConfig fills in built-in denyWrite entries even if the
+    // administrator never configured any. Inspect only explicit entries here.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct ExplicitDenials {
+        deny_read: Vec<String>,
+        deny_write: Vec<String>,
+    }
+    let policy: ExplicitDenials = serde_json::from_slice(&bytes)
+        .map_err(|error| HostError::configuration(error.to_string()))?;
+    Ok(!policy.deny_read.is_empty() || !policy.deny_write.is_empty())
+}
+
 /// Policy identity is independent of the process-local readiness cache.
 /// Changing the protected directory, policy path or policy contents invalidates approval.
 pub fn policy_version(layout: crate::HostLayout) -> Result<String, HostError> {

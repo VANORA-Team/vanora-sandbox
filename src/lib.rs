@@ -118,6 +118,19 @@ impl HostLayout {
         })
     }
 
+    /// Whether an explicit backend file denial requires a confined executor.
+    /// Built-in sandbox defaults alone do not forbid opting out.
+    pub fn requires_file_confinement(self) -> Result<bool, HostError> {
+        #[cfg(target_os = "linux")]
+        {
+            platform::embedded::requires_file_confinement(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
+    }
+
     /// Fingerprint the backend policy used by this application.
     pub fn policy_version(self) -> Result<Option<String>, HostError> {
         #[cfg(target_os = "linux")]
