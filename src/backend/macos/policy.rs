@@ -549,11 +549,13 @@ impl Policy {
         for anchor in anchors {
             profile.rule("deny file-write-unlink", "literal", &anchor)?;
         }
-        profile.source.push_str(r#"
+        profile.source.push_str(
+            r#"
 (deny file-write* (regex #"/[.][gG][iI][tT](/|$)"))
 (deny file-read* file-write* file-map-executable process-exec
-    (regex #"/[.]([eE][nN][vV]([.][^/]*)?|[sS][sS][hH]|[aA][wW][sS]|[gG][nN][uU][pP][gG]|[kK][uU][bB][eE])(/|$)"))
-"#);
+    (regex #"/[.]([sS][sS][hH]|[aA][wW][sS]|[gG][nN][uU][pP][gG]|[kK][uU][bB][eE])(/|$)"))
+"#,
+        );
         profile.command.arg("-p").arg(profile.source);
         Ok(profile.command)
     }
