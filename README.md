@@ -11,7 +11,7 @@ command on the bare host.
 | --- | --- | --- |
 | Linux | Bubblewrap, PID namespaces and native seccomp BPF | System `/usr/bin/bwrap` with fd-based bind mounts, unprivileged user namespaces and a supported Linux ABI |
 | macOS | Seatbelt profile per workload | `/usr/bin/sandbox-exec` and a successful runtime probe |
-| Windows | Microsoft MXC ProcessContainer | Compatible Windows 11 build and the linked Microsoft Rust SDK |
+| Windows | Microsoft MXC ProcessContainer | Native ProcessContainer with denied paths and a successful runtime probe |
 
 Use `Sandbox::probe` on the actual execution host. After opening an instance,
 check `Sandbox::capabilities` and its limitations. Network modes are distinct.

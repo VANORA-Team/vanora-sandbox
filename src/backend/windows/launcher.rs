@@ -3,10 +3,8 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    ptr::null_mut,
 };
 
 use crate::contract::{HostError, NetworkMode, SessionId};
@@ -15,73 +13,13 @@ use mxc_sdk::v1::{
     NetworkIngressPolicy, NetworkPolicy, UiPolicy,
 };
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::System::{
-    Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
-    SystemInformation::GetSystemWindowsDirectoryW,
-};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 use super::policy::{canonical, lock_directory, within};
 use super::{denied, unavailable};
 
 pub fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
-}
-
-fn version_field(name: &str, number: bool) -> Result<String, HostError> {
-    let mut data = [0_u16; 64];
-    let mut bytes = size_of_val(&data) as u32;
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            windows_sys::core::w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
-            wide(OsStr::new(name)).as_ptr(),
-            if number {
-                RRF_RT_REG_DWORD
-            } else {
-                RRF_RT_REG_SZ
-            },
-            null_mut(),
-            data.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    if result != 0 {
-        return Err(unavailable(format!(
-            "cannot read Windows {name}: {}",
-            io::Error::from_raw_os_error(result as i32)
-        )));
-    }
-    if number {
-        Ok((u32::from(data[0]) | u32::from(data[1]) << 16).to_string())
-    } else {
-        Ok(String::from_utf16_lossy(
-            &data[..(bytes as usize / 2).saturating_sub(1)],
-        ))
-    }
-}
-
-/// Check the Windows release and servicing level before invoking the SDK.
-/// A supported release still needs a successful per-policy PSEC probe.
-pub fn check_windows_support() -> Result<(), HostError> {
-    let build = version_field("CurrentBuildNumber", false)?;
-    let revision = version_field("UBR", true)?
-        .parse::<u32>()
-        .map_err(unavailable)?;
-    let supported = match build.as_str() {
-        "26100" | "26200" => revision >= 9278,
-        "26300" => revision >= 9550,
-        "28000" => revision >= 2804,
-        _ => false,
-    };
-    if !supported
-        || !matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
-        || version_field("InstallationType", false)? != "Client"
-    {
-        return Err(unavailable(format!(
-            "MXC v1.2.0 requires a supported Windows 11 client (x64 or ARM64) and security updates (found {build}.{revision}). See https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md"
-        )));
-    }
-    Ok(())
 }
 
 /// ConPTY launches re-enter this host executable with an isolated environment.
@@ -92,7 +30,6 @@ pub struct HostPaths {
 
 impl HostPaths {
     pub fn open() -> Result<Self, HostError> {
-        check_windows_support()?;
         let mut buffer = [0u16; 32768];
         let size = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
             as usize;
@@ -198,7 +135,7 @@ pub struct Guards {
 
 /// The SDK request is not serializable. The ConPTY child receives only these
 /// approved inputs and builds the same typed request as a piped launch.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchConfig {
     pub command: String,

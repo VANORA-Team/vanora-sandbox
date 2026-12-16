@@ -1,9 +1,10 @@
 //! ProcessContainer tests exercise the real Windows transport.
 
-use super::super::{WindowsHostTransport, launcher::check_windows_support};
+use super::super::WindowsHostTransport;
 use crate::contract::{
     HostErrorStage, NetworkMode, ResourcePolicy, RunOptions, SandboxEvent, SandboxHost,
-    SandboxHostConfig, SessionId, command::shell_argv,
+    SandboxHostConfig, SessionId,
+    command::{git_safe_directory_environment, shell_argv},
 };
 use std::{
     fs,
@@ -22,20 +23,16 @@ impl Fixture {
         Self(root)
     }
     pub(super) fn host(&self, read_only: bool, resources: &ResourcePolicy) -> Option<SandboxHost> {
-        if let Err(reason) = check_windows_support() {
+        let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
+        if let Err(reason) = transport.probe() {
             assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            let native = mxc_sdk::v1::probe(None).unwrap().probes;
             assert!(
-                reason
-                    .message
-                    .contains("requires a supported Windows 11 client"),
+                !native.base_container_api_present || !native.base_container_supports_deny_paths,
                 "{reason}"
             );
-            let result = WindowsHostTransport::open(&self.0, read_only, resources);
-            assert_eq!(result.err(), Some(reason));
             return None;
         }
-        let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
-        transport.probe().unwrap();
         Some(
             SandboxHost::connect_with_transport(
                 SandboxHostConfig::in_process("workspace", &self.0).unwrap(),
@@ -51,8 +48,16 @@ impl Drop for Fixture {
     }
 }
 
-pub(super) fn run(host: &SandboxHost, cwd: &Path, command: &str) -> (u32, String, String) {
+pub(super) fn run_options(cwd: &Path) -> RunOptions {
+    // Match the public Sandbox API so Git settings from the test runner
+    // cannot cause an unrelated policy denial before the command starts.
     let mut options = RunOptions::new(cwd);
+    options.environment = git_safe_directory_environment(&[]).unwrap();
+    options
+}
+
+pub(super) fn run(host: &SandboxHost, cwd: &Path, command: &str) -> (u32, String, String) {
+    let mut options = run_options(cwd);
     options.timeout = Some(Duration::from_secs(60));
     options.stdin = Some(b"line\n".to_vec());
     options.network = Some(NetworkMode::Offline);

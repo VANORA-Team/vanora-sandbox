@@ -6,13 +6,21 @@ Environment (PSEC). Ship the host executable and the
 [Microsoft license](MXC-LICENSE.md). Keep the executable outside writable
 workspaces. No separate MXC installation, service or executable is required.
 
-The backend requires a Windows 11 x64 or ARM64 client listed in the
+The backend checks MXC capabilities even on builds outside the
 [MXC 1.2.0 support matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md).
 Before launch, the SDK must report native `base-container` support for the
 requested policy, including denied paths and no ACL augmentation. A Windows
 PowerShell probe in a disposable workspace verifies that ordinary writes
 succeed, Git metadata stays readable, protected writes fail, and denied
-files stay hidden. Probe failures stop startup. No command retries on the host.
+files stay hidden. Required probe failures stop startup. No command retries on the host.
+
+The host caches only successful disposable workloads in the current user's
+local registry. Offline checks are specific to the protected project directory
+name and whether writes under read-only grants need validation. Direct egress
+has a separate check. A named mutex coordinates concurrent first use. Changing
+the Windows build, revision, branch, architecture, sandbox version, MXC version
+or probe revision invalidates the result. Missing or unreadable cache data
+causes a fresh check. The host always checks the actual grants and SDK request.
 
 ## Embedding the terminal entry point
 
@@ -61,8 +69,8 @@ Offline mode governs the isolated command and its descendants.
 ## Native validation
 
 Run `cargo test --locked` from the SDK root. The tests require
-no staging or manual setup. On supported Windows clients, the suite runs
-the actual SDK and exercises both piped and terminal workloads. The ConPTY
+no staging or manual setup. On hosts with native ProcessContainer and denied
+paths, the suite exercises both piped and terminal workloads. The ConPTY
 test calls `agent_sandbox::init()` before launching the terminal workload.
-On Windows Server and unsupported Windows clients, tests verify
-that sandbox creation fails with the specific OS compatibility error.
+On hosts missing either capability, tests verify that sandbox creation fails
+with `BackendUnavailable`.

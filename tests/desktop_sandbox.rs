@@ -5,6 +5,10 @@
 // SDK's private child entry point before any test threads are started.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     agent_sandbox::init();
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--warm-probe")) {
+        return warm_probe_starts_no_children();
+    }
     #[cfg(target_os = "macos")]
     proxy_requires_approved_destinations_at_preflight()?;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -54,22 +58,35 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     });
     let support = Sandbox::probe(&granted);
     #[cfg(windows)]
-    if let Err(reason) = &support {
+    let native = mxc_sdk::v1::probe(None)?.probes;
+    #[cfg(windows)]
+    if !native.base_container_api_present || !native.base_container_supports_deny_paths {
+        let reason = support.unwrap_err();
         assert_eq!(
             reason.stage,
             agent_sandbox::HostErrorStage::BackendUnavailable
         );
-        assert!(
-            reason
-                .message
-                .contains("requires a supported Windows 11 client"),
-            "{reason}"
-        );
-        assert_eq!(&Sandbox::open(granted).unwrap_err(), reason);
+        assert_eq!(Sandbox::open(granted).unwrap_err(), reason);
         return Ok(());
     }
     assert!(support?.supports_read_only());
     let sandbox = Sandbox::open(granted)?;
+    #[cfg(windows)]
+    if sandbox
+        .capabilities()?
+        .capabilities
+        .contains(&agent_sandbox::Capability::DirectNetwork)
+    {
+        // A clean process cannot reuse a connection or any in-memory state.
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--warm-probe")
+            .arg(&workspace)
+            .status()?;
+        assert!(
+            status.success(),
+            "warm MXC capability check failed: {status}"
+        );
+    }
     // The piped command below must still succeed on this same sandbox
     // after cancelling and releasing a terminal and its descendants.
     #[cfg(windows)]
@@ -235,6 +252,61 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     assert_eq!(result.code, Some(0), "{result:?}");
     assert_eq!(fs::read(selected.join("task.txt"))?, b"confined");
     assert_eq!(fs::read(checkout.join("input.txt"))?, b"original");
+    Ok(())
+}
+
+// Job accounting observes all descendants, including short-lived PowerShell
+// processes that have already exited by the time the probe returns.
+#[cfg(windows)]
+fn warm_probe_starts_no_children() -> Result<(), Box<dyn std::error::Error>> {
+    use agent_sandbox::{Capability, HostLayout, ResourcePolicy, Sandbox, SandboxConfig};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+        },
+        Threading::GetCurrentProcess,
+    };
+    let config =
+        SandboxConfig::new(std::env::args_os().nth(2).unwrap()).resources(ResourcePolicy {
+            layout: HostLayout::new(".demo", "demo/sandbox")?,
+            ..Default::default()
+        });
+    // SAFETY: The anonymous job has a single owner and remains open for both calls.
+    let job = unsafe {
+        let handle = CreateJobObjectW(null(), null());
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let job = OwnedHandle::from_raw_handle(handle);
+        if AssignProcessToJobObject(handle, GetCurrentProcess()) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        job
+    };
+    let capabilities = Sandbox::probe_capabilities(&config)?;
+    assert!(
+        capabilities
+            .capabilities
+            .contains(&Capability::DirectNetwork)
+    );
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: The buffer and length match the requested accounting class.
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    assert_eq!(info.TotalProcesses, 1, "a warm probe launched children");
     Ok(())
 }
 

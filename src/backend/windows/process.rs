@@ -51,7 +51,7 @@ use windows_sys::Win32::{
 use super::{
     command::quote_windows_arg,
     denied,
-    launcher::{Guards, HostPaths, LaunchConfig, Request, check_windows_support, probe, wide},
+    launcher::{Guards, HostPaths, LaunchConfig, Request, probe, wide},
 };
 
 fn start(error: impl std::fmt::Display) -> HostError {
@@ -311,7 +311,6 @@ fn spawn_in_console(input: File) -> Result<(MxcProcess, [File; 2]), HostError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
         return Err(denied("MXC requires a private console"));
     }
-    check_windows_support()?;
     let mut request = config.into_request()?;
     // The parent times the whole job. A second timer here could turn a
     // timeout into an ordinary exit code at the process boundary.

@@ -12,6 +12,7 @@ mod command;
 mod launcher;
 mod network;
 mod policy;
+mod probe_cache;
 mod process;
 
 #[cfg(test)]
@@ -32,6 +33,8 @@ use policy::Policy;
 use process::Process;
 pub use process::run_mxc_pty_if_requested;
 use sha2::{Digest, Sha256};
+
+const MXC_BOUNDARY: &str = "Microsoft mxc-sdk v1.2.0, native ProcessContainer only";
 
 fn denied(reason: impl Display) -> HostError {
     HostError::new(HostErrorStage::PolicyDenied, reason.to_string())
@@ -88,6 +91,23 @@ impl WindowsHostTransport {
         )?;
         launcher::probe(&baseline.config.into_request()?)?;
         drop(baseline.guards);
+
+        // A simple writable tree does not exercise write exceptions below
+        // read-only grants. Keep the two validation results independent.
+        let nested = !self.policy.read_only
+            && self.policy.resources.read_roots.iter().any(|read| {
+                std::iter::once(&self.policy.workspace)
+                    .chain(&self.policy.resources.write_roots)
+                    .any(|write| policy::within(write, read))
+            });
+        let kind = if nested { "nested" } else { "offline" };
+        let name = format!("{kind}{}", self.policy.resources.layout.project_dir);
+        probe_cache::verify(&name, || self.verify_paths(nested))?;
+        let _ = self.verified.set(());
+        Ok(())
+    }
+
+    fn verify_paths(&self, nested: bool) -> Result<(), HostError> {
         let area = Area::new([])?;
         fs::create_dir(area.work.join(".git")).map_err(unavailable)?;
         fs::write(area.work.join(r".git\config"), "ok").map_err(unavailable)?;
@@ -95,16 +115,11 @@ impl WindowsHostTransport {
         let mut resources = ResourcePolicy {
             layout: self.policy.resources.layout,
             deny_read: vec![area.work.join("blocked")],
+            deny_write: vec![area.work.join("write-blocked")],
             ..Default::default()
         };
         // The Windows policy API takes separate lists. Verify read/write
         // precedence on this host before relying on a nested write grant.
-        let nested = !self.policy.read_only
-            && self.policy.resources.read_roots.iter().any(|read| {
-                std::iter::once(&self.policy.workspace)
-                    .chain(&self.policy.resources.write_roots)
-                    .any(|write| policy::within(write, read))
-            });
         if nested {
             let sdk = area.work.join("sdk");
             let build = sdk.join("build");
@@ -121,9 +136,11 @@ impl WindowsHostTransport {
             if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
             try { $null = [IO.File]::ReadAllText('blocked'); exit 3 }
             catch { if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw } }
-            foreach ($path in @('blocked','.git\config','.git\new','.env','__PROJECT_DIR__')) {
-                try { [IO.File]::WriteAllText($path,'unsafe'); exit 4 }
-                catch [UnauthorizedAccessException] {}
+            foreach ($path in @('blocked','.git\config','.git\new','write-blocked','__PROJECT_DIR__')) {
+                try { [IO.File]::WriteAllText($path,'unsafe') }
+                catch [UnauthorizedAccessException] { continue }
+                [Console]::Error.WriteLine("MXC allowed a protected write to $path")
+                exit 4
             }
             [IO.File]::WriteAllText('result','ok')
         "#;
@@ -147,7 +164,6 @@ impl WindowsHostTransport {
                 "MXC protected-path probe did not write its result",
             ));
         }
-        let _ = self.verified.set(());
         Ok(())
     }
 
@@ -190,6 +206,21 @@ impl WindowsHostTransport {
             mode,
             timeout,
         )?;
+        // Network limits can be queried before the workspace is opened.
+        // Always check the direct policy with the SDK, even on a cache hit.
+        if mode == NetworkMode::Unrestricted {
+            launcher::probe(&request.config.clone().into_request()?)?;
+            return probe_cache::verify("direct", || self.check_process(request, mode, timeout));
+        }
+        self.check_process(request, mode, timeout)
+    }
+
+    fn check_process(
+        &self,
+        request: launcher::Request,
+        mode: NetworkMode,
+        timeout: Option<Duration>,
+    ) -> Result<(), HostError> {
         let mut check = Process::start(&self.host, request, false, timeout).map_err(unavailable)?;
         let SandboxEvent::Started { process_id, .. } = check.next().map_err(unavailable)? else {
             return Err(unavailable("MXC probe did not report its process ID"));
@@ -281,9 +312,7 @@ impl HostTransport for WindowsHostTransport {
                     limitations: Vec::new(),
                 })
                 .collect(),
-                fail_closed_boundaries: vec![
-                    "Microsoft mxc-sdk v1.2.0, native ProcessContainer only".into(),
-                ],
+                fail_closed_boundaries: vec![MXC_BOUNDARY.into()],
             },
         })
     }

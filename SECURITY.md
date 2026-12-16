@@ -81,8 +81,11 @@ workloads require separate validation on the target machine.
 
 ### Windows
 
-The Windows backend uses Microsoft MXC ProcessContainer and requires a supported
-Windows release with the necessary security updates. Existing Windows
+The Windows backend checks Microsoft MXC ProcessContainer capabilities at
+runtime. Keep Windows security updates current. The probe cannot establish
+patch status. The trusted host stores successful isolation checks in the
+user's local registry outside workspace grants. A cached result never grants
+access to files or the network. Existing Windows
 access controls still apply. The host must decline unsupported filesystem
 rules and unverified network modes. Strict proxy-only domain grants are
 unavailable. Do not replace them with unrestricted networking. See the

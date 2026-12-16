@@ -1,15 +1,13 @@
-//! Exercise the linked MXC SDK on supported Windows 11 clients.
-//! Other Windows releases must reject startup for the documented OS reason.
+//! Exercise the linked MXC SDK when native ProcessContainer isolation is available.
 
 mod support;
 
 use super::WindowsHostTransport;
 use crate::contract::{
-    Capability, HostErrorStage, NetworkMode, ResourcePolicy, RunOptions, SandboxEvent,
-    command::shell_argv,
+    Capability, HostErrorStage, NetworkMode, ResourcePolicy, SandboxEvent, command::shell_argv,
 };
 use std::{fs, net::TcpListener, time::Duration};
-use support::{Fixture, run};
+use support::{Fixture, run, run_options};
 
 #[test]
 fn strict_proxy_is_refused_before_any_command_runs() {
@@ -80,7 +78,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         (r".\npm", HostErrorStage::PolicyDenied),
         ("npm;Write-Output bad", HostErrorStage::ToolNotFound),
     ] {
-        let result = host.run(&[name.into()], RunOptions::new(&workspace.0));
+        let result = host.run(&[name.into()], run_options(&workspace.0));
         assert_eq!(result.err().unwrap().stage, stage, "{name}");
     }
     let script = format!(
@@ -153,7 +151,7 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
     let config = crate::SandboxConfig::new(&workspace.0);
     let direct = NetworkMode::Unrestricted;
     let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
-        // A Windows Server build must never advertise direct networking.
+        // Hosts without native isolation must never advertise direct networking.
         assert_eq!(
             config
                 .network_limits(Some(direct), &[], direct)
@@ -197,14 +195,14 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
     )
     .unwrap();
     // Proxy-only would require a loopback exception, even without a domain grant.
-    let mut proxy = RunOptions::new(&workspace.0);
+    let mut proxy = run_options(&workspace.0);
     proxy.network = Some(NetworkMode::ProxyOnly);
     assert_eq!(
         host.run(&command, proxy).err().unwrap().stage,
         HostErrorStage::PolicyDenied
     );
     for mode in [None, Some(direct)] {
-        let mut options = RunOptions::new(&workspace.0);
+        let mut options = run_options(&workspace.0);
         options.network = mode;
         options.timeout = Some(Duration::from_secs(60));
         let mut child = host.run(&command, options).unwrap();
@@ -236,9 +234,16 @@ fn a_new_hard_link_cannot_reuse_a_previously_valid_workspace() {
     let original = external.0.join("private");
     fs::write(&original, b"kept").unwrap();
     fs::hard_link(&original, workspace.0.join("alias")).unwrap();
+    // A previous host check must never stand in for a new workspace policy check.
+    assert_eq!(
+        crate::Sandbox::probe(&crate::SandboxConfig::new(&workspace.0))
+            .unwrap_err()
+            .stage,
+        HostErrorStage::PolicyDenied
+    );
     let command = shell_argv("powershell", "[IO.File]::WriteAllText('alias','changed')").unwrap();
     assert_eq!(
-        host.run(&command, RunOptions::new(&workspace.0))
+        host.run(&command, run_options(&workspace.0))
             .err()
             .unwrap()
             .stage,
