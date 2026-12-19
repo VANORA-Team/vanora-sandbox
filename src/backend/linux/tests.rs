@@ -225,8 +225,6 @@ fn collect(mut next: impl FnMut() -> SandboxEvent) -> Output {
 #[test]
 fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
     let fixture = Fixture::new();
-    // Mandatory protections survive a host policy with no user deny rules.
-    fixture.policy(r#"{"denyWrite":[]}"#);
     let mut engine = fixture.engine();
     let session = session(&mut engine, &fixture, NetworkMode::Offline);
     let out = run(
@@ -235,8 +233,7 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         r#"
         echo made > made.txt && echo workspace-ok
         echo x > .git/HEAD 2>/dev/null || echo git-refused
-        echo SECRET=1 > .env 2>/dev/null || echo env-refused
-        test -e .env && echo env-written
+        echo APP_MODE=test > .env && echo env-written
         mkdir .agent-sandbox 2>/dev/null || echo host-mkdir-refused
         echo '{}' > .agent-sandbox 2>/dev/null || echo host-write-refused
         test -e .agent-sandbox && echo host-placeholder-present
@@ -272,7 +269,7 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
     );
     assert_eq!(
         fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
-        "SECRET=1\n",
+        "APP_MODE=test\n",
         "a writable root keeps ordinary dotfiles writable"
     );
     assert!(

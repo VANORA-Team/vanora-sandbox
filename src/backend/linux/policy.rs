@@ -94,9 +94,6 @@ pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bi
 /// The name of the only profile.
 pub const PROFILE: &str = "workspace";
 
-fn default_deny_write() -> Vec<String> {
-    vec![".env".into()]
-}
 fn default_hidden_roots() -> Vec<String> {
     DEFAULT_HIDDEN_ROOTS
         .iter()
@@ -175,7 +172,7 @@ pub struct LinuxPolicyConfig {
     pub hidden_roots: Vec<String>,
     #[serde(default)]
     pub deny_read: Vec<String>,
-    #[serde(default = "default_deny_write")]
+    #[serde(default)]
     pub deny_write: Vec<String>,
     #[serde(default)]
     pub network: ConfigNetwork,
@@ -985,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_cover_workspace_home_and_env() {
+    fn defaults_cover_workspace_and_home() {
         let policy = ResolvedPolicy::resolve(
             &LinuxPolicyConfig::default(),
             Path::new("/home/u/proj"),
@@ -996,7 +993,7 @@ mod tests {
         assert_eq!(policy.policy.write_roots, vec!["/home/u/proj"]);
         assert_eq!(
             policy.policy.deny_write,
-            vec!["/home/u/proj/.agent-sandbox", "/home/u/proj/.env"]
+            vec!["/home/u/proj/.agent-sandbox"]
         );
         assert!(policy.hidden_roots.contains(&PathBuf::from("/home/u")));
         assert!(

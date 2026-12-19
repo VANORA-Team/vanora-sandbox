@@ -73,8 +73,8 @@ pub fn requires_file_confinement(layout: crate::HostLayout) -> Result<bool, Host
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(HostError::configuration(error.to_string())),
     };
-    // LinuxPolicyConfig fills in built-in denyWrite entries even if the
-    // administrator never configured any. Inspect only explicit entries here.
+    // Check only configured denials. Metadata protection is added later by
+    // the confined executor and does not require the host to select it.
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct ExplicitDenials {
