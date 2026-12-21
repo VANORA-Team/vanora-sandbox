@@ -70,6 +70,12 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     let workspace = Fixture(checkout.join("src"));
     fs::create_dir_all(workspace.0.join(r"nested\.git")).unwrap();
     fs::write(workspace.0.join(r"nested\.git\config"), "kept").unwrap();
+    for folder in [r"target\build", r"target\incremental"] {
+        fs::create_dir_all(workspace.0.join(folder)).unwrap();
+    }
+    let artifact = workspace.0.join(r"target\build\artifact");
+    fs::write(&artifact, "original").unwrap();
+    fs::hard_link(&artifact, workspace.0.join(r"target\incremental\artifact")).unwrap();
     fs::write(sdk.0.join("header"), "sdk").unwrap();
     // Both checkouts store Git metadata inside the writable build tree.
     for name in ["metadata", "common"] {
@@ -138,6 +144,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         }}
         [IO.File]::WriteAllText('result','ok')
         [IO.File]::WriteAllText('{build}\out','ok')
+        [IO.File]::WriteAllText('target\incremental\artifact','rebuilt')
         [Console]::Write([Console]::ReadLine())
         [Console]::Error.Write('error')
         exit 17
@@ -156,6 +163,7 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
     assert_eq!(result, (17, "line".into(), "error".into()));
     assert_eq!(fs::read(workspace.0.join("result")).unwrap(), b"ok");
     assert_eq!(fs::read(build.0.join("out")).unwrap(), b"ok");
+    assert_eq!(fs::read(artifact).unwrap(), b"rebuilt");
     host.close().unwrap();
     let limited = workspace
         .host(
@@ -268,27 +276,34 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
 #[test]
 fn a_new_hard_link_cannot_reuse_a_previously_valid_workspace() {
     let workspace = Fixture::new();
-    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+    let read_only = workspace.0.join("read-only");
+    fs::create_dir(&read_only).unwrap();
+    let policy = ResourcePolicy {
+        read_roots: vec![read_only.clone()],
+        ..Default::default()
+    };
+    let Some(host) = workspace.host(false, &policy) else {
         return;
     };
     let external = Fixture::new();
-    let original = external.0.join("private");
-    fs::write(&original, b"kept").unwrap();
-    fs::hard_link(&original, workspace.0.join("alias")).unwrap();
-    // A previous host check must never stand in for a new workspace policy check.
-    assert_eq!(
-        crate::Sandbox::probe(&crate::SandboxConfig::new(&workspace.0))
-            .unwrap_err()
-            .stage,
-        HostErrorStage::PolicyDenied
-    );
-    let command = shell_argv("powershell", "[IO.File]::WriteAllText('alias','changed')").unwrap();
-    assert_eq!(
-        host.run(&command, run_options(&workspace.0))
-            .err()
-            .unwrap()
-            .stage,
-        HostErrorStage::PolicyDenied
-    );
-    assert_eq!(fs::read(original).unwrap(), b"kept");
+    let alias = workspace.0.join("alias");
+    let config = crate::SandboxConfig::new(&workspace.0).resources(policy);
+    let command = shell_argv("powershell", "exit 0").unwrap();
+    for original in [external.0.join("private"), read_only.join("protected")] {
+        fs::write(&original, b"kept").unwrap();
+        fs::hard_link(&original, &alias).unwrap();
+        // A previous host check must never stand in for a new workspace policy check.
+        assert_eq!(
+            crate::Sandbox::probe(&config).unwrap_err().stage,
+            HostErrorStage::PolicyDenied
+        );
+        assert_eq!(
+            host.run(&command, run_options(&workspace.0))
+                .err()
+                .unwrap()
+                .stage,
+            HostErrorStage::PolicyDenied
+        );
+        fs::remove_file(&alias).unwrap();
+    }
 }

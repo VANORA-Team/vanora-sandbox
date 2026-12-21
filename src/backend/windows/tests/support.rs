@@ -25,7 +25,7 @@ impl Fixture {
     pub(super) fn host(&self, read_only: bool, resources: &ResourcePolicy) -> Option<SandboxHost> {
         let transport = WindowsHostTransport::open(&self.0, read_only, resources).unwrap();
         if let Err(reason) = transport.probe() {
-            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable, "{reason}");
             let native = mxc_sdk::v1::probe(None).unwrap().probes;
             assert!(
                 !native.base_container_api_present || !native.base_container_supports_deny_paths,

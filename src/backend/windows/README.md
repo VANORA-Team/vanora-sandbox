@@ -51,8 +51,9 @@ disabled. Git receives exact repository names for the current invocation.
   even if the entries are missing in an existing directory. Git metadata
   inside a writable directory stays read-only when a worktree or the top
   level of a read-only grant points to it. Git pointers cannot add read
-  grants outside approved roots. Ambiguous paths, junctions
-  in writable trees, and hard-linked writable files are refused.
+  grants outside approved roots. The backend refuses ambiguous paths and
+  junctions in writable trees. A hard-linked file is accepted when every
+  link is found in a writable part of the sandbox.
 - MXC accepts exact paths. A directory created after launch has no generated
   rules for new nested names until the next launch. Native Windows package
   ACLs can also expose platform resources. See Microsoft's

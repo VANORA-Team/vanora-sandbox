@@ -15,8 +15,9 @@ use std::{
 use crate::contract::{HostError, NetworkMode, ResourcePolicy, environment::private_session_paths};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
 };
 
 use super::{
@@ -58,19 +59,20 @@ pub fn canonical(path: &Path) -> Result<PathBuf, HostError> {
     Ok(resolved)
 }
 
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', r"\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
 pub fn within(path: &Path, root: &Path) -> bool {
-    let key = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', r"\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    let a = key(path);
-    let b = key(root);
+    let a = path_key(path);
+    let b = path_key(root);
     a == b || a.starts_with(&format!(r"{b}\"))
 }
 
-fn inspect(path: &Path, hold: bool) -> Result<File, HostError> {
+fn open_entry(path: &Path, hold: bool) -> Result<(File, u32), HostError> {
     let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | if hold { 0 } else { FILE_SHARE_DELETE };
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -82,9 +84,20 @@ fn inspect(path: &Path, hold: bool) -> Result<File, HostError> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(denied(io::Error::last_os_error()));
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks > 1 {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied(format!(
-            "MXC cannot isolate a reparse point or hard-link alias: {}",
+            "cannot secure a reparse point: {}",
+            path.display()
+        )));
+    }
+    Ok((file, info.nNumberOfLinks))
+}
+
+fn pin_entry(path: &Path) -> Result<File, HostError> {
+    let (file, links) = open_entry(path, true)?;
+    if links > 1 {
+        return Err(denied(format!(
+            "MXC cannot isolate a hard-link alias of a protected path: {}",
             path.display()
         )));
     }
@@ -92,7 +105,7 @@ fn inspect(path: &Path, hold: bool) -> Result<File, HostError> {
 }
 
 pub fn lock_directory(path: &Path) -> Result<File, HostError> {
-    let file = inspect(&canonical(path)?, true)?;
+    let file = pin_entry(&canonical(path)?)?;
     if !file.metadata().map_err(denied)?.is_dir() {
         return Err(denied("expected a directory"));
     }
@@ -283,12 +296,19 @@ impl Policy {
         // writes to the workspace containing it.
         protected.insert(host.executable.clone());
         let mut guards = vec![lock_directory(&cwd)?];
+        let mut hard_links = HardLinks::default();
         // Scan each writable tree only once. MXC still receives every grant
         // so a read-only subtree can have a more specific write exception.
         write.sort_by_key(|root| root.components().count());
         for (index, root) in write.iter().enumerate() {
             if !write[..index].iter().any(|parent| within(root, parent)) {
-                scan(root, r.layout.project_dir, &mut protected, &mut guards)?;
+                scan(
+                    root,
+                    r.layout.project_dir,
+                    &mut protected,
+                    &mut guards,
+                    &mut hard_links,
+                )?;
             }
         }
         // A read-only checkout may keep its metadata in a writable grant.
@@ -303,6 +323,7 @@ impl Policy {
                 }
             }
         }
+        hard_links.check(&write, &read, blocked.iter().chain(&protected))?;
         for path in protected {
             if write.iter().any(|root| within(root, &path)) {
                 return Err(denied("a nested grant overrides a protected entry"));
@@ -315,7 +336,7 @@ impl Policy {
             match fs::symlink_metadata(&path) {
                 Ok(_) => {
                     let path = canonical(&path)?;
-                    guards.push(inspect(&path, true)?);
+                    guards.push(pin_entry(&path)?);
                     read.push(path);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -326,7 +347,7 @@ impl Policy {
         }
         for path in &blocked {
             if path.try_exists().map_err(denied)? {
-                guards.push(inspect(&canonical(path)?, true)?);
+                guards.push(pin_entry(&canonical(path)?)?);
             }
         }
         let area = Area::new(read.iter().chain(&write))?;
@@ -450,6 +471,86 @@ fn unicode_path(path: PathBuf) -> Result<String, HostError> {
         .map_err(|_| denied("MXC paths must be Unicode"))
 }
 
+#[derive(Default)]
+struct HardLinks(BTreeMap<(u64, [u8; 16]), LinkGroup>);
+
+struct LinkGroup {
+    total: u32,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl HardLinks {
+    fn record(&mut self, path: PathBuf, file: &File, total: u32) -> Result<(), HostError> {
+        // The full file ID identifies an object on NTFS and ReFS.
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: The file handle is live and the buffer matches FileIdInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(denied(format!(
+                "cannot identify hard link {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        let group = self
+            .0
+            .entry((info.VolumeSerialNumber, info.FileId.Identifier))
+            .or_insert_with(|| LinkGroup {
+                total,
+                paths: BTreeSet::new(),
+            });
+        if group.total != total {
+            return Err(denied(format!(
+                "hard links changed during MXC preflight: {}",
+                path.display()
+            )));
+        }
+        group.paths.insert(path);
+        Ok(())
+    }
+
+    fn check<'a>(
+        self,
+        write: &[PathBuf],
+        read: &[PathBuf],
+        protected: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<(), HostError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let protected: BTreeSet<_> = protected.map(|path| path_key(path)).collect();
+        // MXC permissions apply to names. Require every name of the file to
+        // be accounted for and writable under the effective policy.
+        for group in self.0.into_values() {
+            if group.paths.len() != group.total as usize
+                || group.paths.iter().any(|path| {
+                    path.ancestors()
+                        .any(|parent| protected.contains(&path_key(parent)))
+                        || read.iter().filter(|root| within(path, root)).any(|root| {
+                            !write.iter().any(|grant| {
+                                within(path, grant) && within(grant, root) && !within(root, grant)
+                            })
+                        })
+                })
+            {
+                let path = group.paths.first().expect("observed hard link");
+                return Err(denied(format!(
+                    "MXC cannot account for every hard link within writable paths: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Walk all existing subdirectories. A depth or time cutoff here would
 /// silently make nested repositories writable. Do not follow reparse points.
 fn scan(
@@ -457,6 +558,7 @@ fn scan(
     project_dir: &str,
     protected: &mut BTreeSet<PathBuf>,
     guards: &mut Vec<File>,
+    hard_links: &mut HardLinks,
 ) -> Result<(), HostError> {
     let names = [".git", project_dir];
     let mut pending = vec![root.to_owned()];
@@ -483,7 +585,10 @@ fn scan(
             } else if metadata.is_dir() {
                 pending.push(path);
             } else {
-                inspect(&path, false)?;
+                let (file, total) = open_entry(&path, false)?;
+                if total > 1 {
+                    hard_links.record(path, &file, total)?;
+                }
             }
         }
     }
@@ -495,7 +600,7 @@ fn protect_git_metadata(
     protected: &mut BTreeSet<PathBuf>,
     guards: &mut Vec<File>,
 ) -> Result<(), HostError> {
-    let guard = inspect(entry, true)?;
+    let guard = pin_entry(entry)?;
     let directory = if guard.metadata().map_err(denied)?.is_dir() {
         entry.to_owned()
     } else {
@@ -510,7 +615,7 @@ fn protect_git_metadata(
     let common = directory.join("commondir");
     match fs::symlink_metadata(&common) {
         Ok(_) => {
-            let guard = inspect(&common, true)?;
+            let guard = pin_entry(&common)?;
             if let Some(target) = pointer(&common, "", &guard)? {
                 protected.insert(target);
             }
