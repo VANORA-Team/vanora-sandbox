@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
 };
 
 use crate::contract::{HostError, NetworkMode, SessionId};
@@ -37,7 +37,12 @@ impl HostPaths {
             return Err(unavailable("Windows system directory unavailable"));
         }
         let system = canonical(Path::new(&OsString::from_wide(&buffer[..size])))?;
-        let executable = canonical(&std::env::current_exe().map_err(unavailable)?)?;
+        // Windows can retain `..` from the application path passed at launch.
+        // Resolve that spelling before checking the executable for filesystem aliases.
+        let executable = std::env::current_exe()
+            .and_then(absolute)
+            .map_err(unavailable)?;
+        let executable = canonical(&executable)?;
         Ok(Self { executable, system })
     }
 

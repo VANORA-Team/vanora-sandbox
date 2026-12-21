@@ -78,7 +78,15 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
         .contains(&agent_sandbox::Capability::DirectNetwork)
     {
         // A clean process cannot reuse a connection or any in-memory state.
-        let status = std::process::Command::new(std::env::current_exe()?)
+        // Windows preserves `..` in the path reported by current_exe when
+        // the launcher supplies it in the application path.
+        let exe = std::env::current_exe()?;
+        let folder = exe.parent().expect("test executable directory");
+        let launch_path = folder
+            .join("..")
+            .join(folder.file_name().expect("test executable directory name"))
+            .join(exe.file_name().expect("test executable name"));
+        let status = std::process::Command::new(launch_path)
             .arg("--warm-probe")
             .arg(&workspace)
             .status()?;
