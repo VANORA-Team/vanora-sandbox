@@ -269,17 +269,19 @@ impl Policy {
         } else {
             write.push(self.workspace.clone());
         }
-        if write.iter().any(|root| {
-            within(&host.executable, root)
-                || within(root, &host.system)
-                || within(&host.system, root)
-        }) {
+        if write
+            .iter()
+            .any(|root| within(root, &host.system) || within(&host.system, root))
+        {
             return Err(denied(
-                "the host executable and Windows directory must be outside writable roots",
+                "the Windows directory must be outside writable roots",
             ));
         }
         let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
         let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
+        // ConPTY re-enters the host image. Protect the file without refusing
+        // writes to the workspace containing it.
+        protected.insert(host.executable.clone());
         let mut guards = vec![lock_directory(&cwd)?];
         // Scan each writable tree only once. MXC still receives every grant
         // so a read-only subtree can have a more specific write exception.

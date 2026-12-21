@@ -2,12 +2,53 @@
 
 mod support;
 
-use super::WindowsHostTransport;
+use super::{
+    WindowsHostTransport,
+    launcher::HostPaths,
+    policy::{Policy, canonical},
+};
 use crate::contract::{
     Capability, HostErrorStage, NetworkMode, ResourcePolicy, SandboxEvent, command::shell_argv,
 };
-use std::{fs, net::TcpListener, time::Duration};
+use std::{collections::BTreeMap, fs, net::TcpListener, time::Duration};
 use support::{Fixture, run, run_options};
+
+#[test]
+fn host_executable_does_not_block_a_writable_workspace() {
+    let workspace = Fixture::new();
+    let executable = workspace.0.join("host.exe");
+    fs::write(&executable, b"host image").unwrap();
+    let host = HostPaths {
+        executable: canonical(&executable).unwrap(),
+        ..HostPaths::open().unwrap()
+    };
+    let policy = Policy::new(&workspace.0, false, &ResourcePolicy::default()).unwrap();
+
+    let request = policy
+        .request(
+            &host,
+            "cmd.exe /c exit 0".into(),
+            &workspace.0,
+            &BTreeMap::new(),
+            NetworkMode::Offline,
+            None,
+        )
+        .unwrap()
+        .config
+        .into_request()
+        .unwrap();
+    let filesystem = request.filesystem.unwrap();
+    assert!(
+        filesystem
+            .readwrite_paths
+            .contains(&policy.workspace.display().to_string())
+    );
+    assert!(
+        filesystem
+            .readonly_paths
+            .contains(&host.executable.display().to_string())
+    );
+}
 
 #[test]
 fn strict_proxy_is_refused_before_any_command_runs() {

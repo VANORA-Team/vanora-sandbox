@@ -3,8 +3,10 @@
 Cargo links the [Microsoft MXC Rust SDK](https://crates.io/crates/mxc-sdk/1.2.0)
 into the host. Each command runs in a fresh Windows Process Security
 Environment (PSEC). Ship the host executable and the
-[Microsoft license](MXC-LICENSE.md). Keep the executable outside writable
-workspaces. No separate MXC installation, service or executable is required.
+[Microsoft license](MXC-LICENSE.md). The host executable is read-only within
+writable roots. Keep installed executables and their dependencies in a trusted
+location outside writable workspaces. No separate MXC installation, service
+or executable is required.
 
 The backend checks MXC capabilities even on builds outside the
 [MXC 1.2.0 support matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md).
