@@ -78,7 +78,8 @@ failure. Never return it to an ordinary session pool.
   private scratch space. It rejects additional writable roots.
 - `Command::shell` runs the platform shell. `Command::shell_with` selects a
   specific shell. `Command::new` takes a registered program name and arguments.
-- `Sandbox::output` collects both streams and closes unused stdin. For
+- `Sandbox::output` collects both streams and closes unused stdin. It ends a
+  command that writes more than 64 MiB. For
   interactive execution use `Sandbox::run` or `run_unless`, then the workload
   handle's `events`, `write_stdin`, `close_stdin`, `resize` and `cancel` methods.
   A terminal typically merges the two output streams.

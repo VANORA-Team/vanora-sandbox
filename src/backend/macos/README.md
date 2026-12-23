@@ -22,12 +22,18 @@ changes are required.
   directories listed in [policy.rs](policy.rs). The backend clears the
   inherited environment and accepts a bounded set of names. Shell commands
   use Bash without the host's startup files.
+- Commands can create and use named POSIX semaphores, which Python's
+  `multiprocessing` needs for its locks. macOS shares these names between all
+  processes, inside and outside the sandbox.
 - Hidden paths deny access even under a broader grant. The policy protects
   nested Git metadata, including paths referenced by Git worktree files,
   and denies writes to workspace `.agent-sandbox` entries. It hides common
   credential directories. The preflight checks existing links and
   rejects nested volumes, unsupported protected symlinks and hard links
-  crossing access boundaries. New hard links are disabled.
+  crossing access boundaries. New hard links are disabled. A worktree whose
+  metadata directory does not exist is accepted unless a command could create
+  that directory. The preflight skips directories of another user that you can
+  neither list nor enter.
 - Offline is the default. Direct connections and system DNS lookups require
   `unrestricted` mode. In `proxy-only` mode the host resolves approved
   destinations. Each grant specifies an exact host and port. A command can

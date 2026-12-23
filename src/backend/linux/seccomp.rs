@@ -21,7 +21,6 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
-#[cfg(target_arch = "x86_64")]
 const BPF_JSET: u16 = 0x40;
 const BPF_AND: u16 = 0x50;
 const BPF_K: u16 = 0x00;
@@ -110,7 +109,8 @@ fn arg_offset(index: usize) -> u32 {
 /// expose another process's state, including the runner's descriptors. Mount,
 /// chroot, and namespace syscalls are blocked as defense in depth so a command
 /// (including one mapped as container uid 0) cannot unmount, remount, or
-/// rearrange read-only binds or create new namespaces.
+/// rearrange read-only binds or create new namespaces. [`NAMESPACE_FLAGS`]
+/// covers `clone`, which ordinary commands need for processes and threads.
 const UNCONDITIONAL_DENIALS: &[libc::c_long] = &[
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
@@ -135,11 +135,22 @@ const UNCONDITIONAL_DENIALS: &[libc::c_long] = &[
     libc::SYS_mount_setattr,
 ];
 
+/// The flags that make `clone` create a namespace. `CLONE_NEWTIME` is not
+/// among them: `clone` reads that bit as part of the exit signal.
+const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWNS
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET) as u32;
+
 /// Syscalls denied when the sandbox runs offline.
 ///
 /// `recvfrom` and `recvmsg` are left out on purpose: reading cannot leave the
 /// sandbox, and some tools (`cargo clippy` among them) manage children over a
-/// socketpair.
+/// socketpair. `shutdown` only closes such a pair, and `sendto` depends on its
+/// address argument (see [`program`]).
 const OFFLINE_DENIALS: &[libc::c_long] = &[
     libc::SYS_connect,
     libc::SYS_accept,
@@ -148,8 +159,6 @@ const OFFLINE_DENIALS: &[libc::c_long] = &[
     libc::SYS_listen,
     libc::SYS_getpeername,
     libc::SYS_getsockname,
-    libc::SYS_shutdown,
-    libc::SYS_sendto,
     libc::SYS_sendmsg,
     libc::SYS_sendmmsg,
     libc::SYS_recvmmsg,
@@ -231,7 +240,7 @@ const fn skip_next_if_equal(k: u32) -> SockFilter {
 /// where seccomp itself is unavailable.
 ///
 /// The architecture check leaves `arch` in the accumulator; the syscall
-/// chain reloads `nr`. Matching socket blocks then load their arguments.
+/// chain reloads `nr`. Matching argument blocks then load their arguments.
 fn program(mode: FilterMode) -> Vec<SockFilter> {
     // 1. Refuse every ABI but the one this program was built for.
     //
@@ -264,7 +273,7 @@ fn program(mode: FilterMode) -> Vec<SockFilter> {
     //    Each entry is a single `if (A == syscall) refuse`: a match falls into
     //    the refusal, a miss skips it and reads the next comparison. `A` still
     //    holds the syscall number throughout, because nothing below reloads
-    //    it until the socket blocks.
+    //    it until the argument blocks.
     let mut denied = UNCONDITIONAL_DENIALS.to_vec();
     if mode == FilterMode::Offline {
         denied.extend_from_slice(OFFLINE_DENIALS);
@@ -274,21 +283,54 @@ fn program(mode: FilterMode) -> Vec<SockFilter> {
         program.push(refuse());
     }
 
-    // 4. Both socket syscalls take the address family in argument zero.
+    // 4. Refuse new namespaces but keep processes and threads. `clone3` passes
+    //    its flags in memory, which a filter cannot read. An answer of ENOSYS
+    //    makes libc use `clone` instead, whose flags are argument zero on
+    //    every architecture supported here.
+    program.push(skip_next_if_not_equal(libc::SYS_clone3 as u32));
+    program.push(ret(SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    argument_block(&mut program, libc::SYS_clone, |body| {
+        body.push(load(arg_offset(0)));
+        body.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: NAMESPACE_FLAGS,
+        });
+        body.push(accept());
+    });
+
+    // 5. `send` is `sendto` without an address. Offline it reaches only the
+    //    other end of a socketpair, which event loops such as Python's
+    //    asyncio write to in order to wake up. With an address, a datagram
+    //    socket could reach a host service, so both words must be zero.
+    if mode == FilterMode::Offline {
+        argument_block(&mut program, libc::SYS_sendto, |body| {
+            let address = (std::mem::offset_of!(libc::seccomp_data, args) + 4 * 8) as u32;
+            body.push(load(address));
+            body.push(skip_next_if_equal(0));
+            body.push(refuse());
+            body.push(load(address + 4));
+            body.push(skip_next_if_not_equal(0));
+            body.push(accept());
+        });
+    }
+
+    // 6. Both socket syscalls take the address family in argument zero.
     if mode != FilterMode::Unrestricted {
         let families: &[libc::c_int] = match mode {
             FilterMode::Offline => &[libc::AF_UNIX],
             FilterMode::ProxyRouted => &[libc::AF_INET, libc::AF_INET6],
             FilterMode::Unrestricted => unreachable!(),
         };
-        socket_block(&mut program, libc::SYS_socket, |body| {
+        argument_block(&mut program, libc::SYS_socket, |body| {
             body.push(load(arg_offset(0)));
             for &family in families {
                 body.push(skip_next_if_not_equal(family as u32));
                 body.push(accept());
             }
         });
-        socket_block(&mut program, libc::SYS_socketpair, |body| {
+        argument_block(&mut program, libc::SYS_socketpair, |body| {
             body.push(load(arg_offset(0)));
             if mode == FilterMode::Offline {
                 body.push(skip_next_if_not_equal(libc::AF_UNIX as u32));
@@ -316,7 +358,7 @@ fn program(mode: FilterMode) -> Vec<SockFilter> {
     program
 }
 
-fn socket_block(
+fn argument_block(
     program: &mut Vec<SockFilter>,
     syscall: libc::c_long,
     emit: impl FnOnce(&mut Vec<SockFilter>),
@@ -329,7 +371,7 @@ fn socket_block(
     program.push(refuse());
     program[index].jf = (program.len() - index - 1)
         .try_into()
-        .expect("a socket block fits in a jump offset");
+        .expect("an argument block fits in a jump offset");
 }
 
 /// Bubblewrap expects a native array of sock_filter instructions, without
@@ -367,6 +409,28 @@ fn install_program(instructions: &[SockFilter]) -> Result<(), libc::c_int> {
         return Err(unsafe { *libc::__errno_location() });
     }
     Ok(())
+}
+
+/// Makes `renameat2` fail for this thread as it does on a file system that
+/// knows none of its flags.
+#[cfg(test)]
+pub(super) fn refuse_rename_flags() {
+    let instructions = [
+        load(syscall_offset()),
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 3,
+            k: libc::SYS_renameat2 as u32,
+        },
+        load(arg_offset(4)),
+        skip_next_if_equal(0),
+        ret(SECCOMP_RET_ERRNO | libc::EINVAL as u32),
+        accept(),
+    ];
+    let locked = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    assert_eq!(locked, 0, "{}", std::io::Error::last_os_error());
+    install_program(&instructions).unwrap();
 }
 
 #[cfg(test)]
@@ -423,6 +487,55 @@ mod tests {
                         || *libc::__errno_location() != libc::EPERM
                     {
                         libc::_exit(6);
+                    }
+                    // Were this `clone` allowed, the process it creates would
+                    // continue here as well and take the same exit.
+                    let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_long;
+                    let none = 0 as libc::c_long;
+                    let child = libc::syscall(libc::SYS_clone, flags, none, none, none, none);
+                    if child != -1 || *libc::__errno_location() != libc::EPERM {
+                        libc::_exit(7);
+                    }
+                    if libc::syscall(libc::SYS_clone3, none, none) != -1
+                        || *libc::__errno_location() != libc::ENOSYS
+                    {
+                        libc::_exit(8);
+                    }
+                    let child = libc::fork();
+                    if child == 0 {
+                        libc::_exit(0);
+                    }
+                    let mut status = 1;
+                    if child < 0 || libc::waitpid(child, &mut status, 0) != child || status != 0 {
+                        libc::_exit(9);
+                    }
+                    let mut byte = 0u8;
+                    if libc::send(pair[0], c"x".as_ptr().cast(), 1, 0) != 1
+                        || libc::read(pair[1], (&raw mut byte).cast(), 1) != 1
+                    {
+                        libc::_exit(10);
+                    }
+                    if mode == FilterMode::Offline {
+                        // Either half of the address is enough to refuse it.
+                        for address in [1u64, 1 << 32] {
+                            let sent = libc::syscall(
+                                libc::SYS_sendto,
+                                pair[0],
+                                c"x".as_ptr(),
+                                1usize,
+                                0,
+                                address,
+                                16,
+                            );
+                            if sent != -1 || *libc::__errno_location() != libc::EPERM {
+                                libc::_exit(11);
+                            }
+                        }
+                    }
+                    if libc::shutdown(pair[0], libc::SHUT_WR) != 0
+                        || libc::read(pair[1], (&raw mut byte).cast(), 1) != 0
+                    {
+                        libc::_exit(12);
                     }
                     libc::_exit(0);
                 }

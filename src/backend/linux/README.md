@@ -42,7 +42,8 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
    passes descriptors using `--bind-fd` and `--ro-bind-fd`.
 3. Bubblewrap mounts the host executable read-only at the internal path
    `/linux-sandbox-runner`. If a writable root contains the executable,
-   the backend first stages a verified copy in private state. Bubblewrap
+   the backend first stages a verified copy in private state and removes
+   copies of other builds that no process uses. Bubblewrap
    starts that executable as PID 1. The embedded launcher verifies the
    mount paths, exchanges messages with the host through a private socket
    on fd 3 and hands over any proxy listener.
@@ -86,7 +87,8 @@ Run `Sandbox::probe(&config)` under the user account, AppArmor profile and
 container restrictions that will apply to real commands. The probe validates
 the workspace, resource grants and launcher location. It also runs a shell
 under Bubblewrap with the native offline seccomp filter. It does not create
-a session or stage the executable.
+a session or stage the executable. A process remembers a check that passed.
+One that failed runs again, so the host can be repaired without a restart.
 
 Open the same configuration with `Sandbox::open(config)` and check
 `Sandbox::capabilities` before dispatch. Direct networking and managed
@@ -116,8 +118,6 @@ a new session is created.
   "denyWrite": [".env", ".agent-sandbox", "certs/*.pem"],
   "network": "offline",
   "maxProcesses": 4096,
-  "maxOutputBytes": 67108864,
-  "timeoutMs": 1800000,
   "tools": {
     "pwsh": "/opt/microsoft/powershell/7/pwsh"
   }
@@ -130,16 +130,19 @@ a new session is created.
 | `readRoots` | `[]` | Read-only directories exposed inside the sandbox (such as user-installed toolchains). Cannot be `/`, contain `$HOME`, or overlap the state directory, policy files, or sensitive credential paths (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.cargo/credentials*`, `.agent-sandbox`, etc.): list `~/.cargo/bin`, not `~/.cargo`. |
 | `writeRoots` | `[]` | Additional writable directories alongside `workspace`. Subject to the same forbidden-path checks as `readRoots`. |
 | `hiddenRoots` | `["/home", "/root", "/run", "/mnt", "/media"]` | Directories replaced with empty read-only `tmpfs` mounts. `$HOME` and `$XDG_RUNTIME_DIR` are always appended. `/` is rejected. |
-| `denyRead` | `[]` | Exact paths masked inside the sandbox (globs `*`/`?` are rejected; symlinks fail closed). |
+| `denyRead` | `[]` | Exact paths masked inside the sandbox (globs `*`/`?` are rejected; symlinks inside a writable root fail closed). |
 | `denyWrite` | `[]` | Exact paths or case-sensitive `*`/`?` patterns (`*` also matches `/`). Every write root protects `.git` and `.agent-sandbox`, including when this list is empty. |
 | `network` | `"offline"` | Host-trusted network policy: `"offline"`, `"proxy-only"`, or `"unrestricted"`. A caller may always request `"offline"`, or the exact mode configured here (`"proxy-only"` requires `"network": "proxy-only"` with `proxyDomains`; `"unrestricted"` does not grant `"proxy-only"`, and `"proxy-only"` cannot request direct networking). |
 | `proxyDomains` | `{}` | Destination rules for `"proxy-only"` (must be empty in other modes; duplicate keys are rejected). Empty means no egress. |
 | `allowLocalBinding` | `false` | In `"proxy-only"`, permits proxied connections to host loopback only when the destination also has an exact `"allow"` rule in `proxyDomains`. Does not permit other private networks. |
 | `maxProcesses` | `4096` | `RLIMIT_NPROC` ceiling inside the sandbox (Linux counts threads). |
-| `maxOutputBytes` | `67108864` (64 MiB) | Combined stdout/stderr byte limit per command. |
-| `timeoutMs` | `1800000` (30 min) | Maximum command wall-clock duration. |
+| `maxOutputBytes` | no limit | Ends a command whose stdout and stderr together exceed this many bytes. |
+| `timeoutMs` | no limit | Ends a command after this wall-clock duration, even if the caller set a longer timeout or none. |
 | `environmentAllow` | built-in allowlist | Replaces the default list of environment variable names a command may receive. |
 | `tools` | `bash`, `sh`, `dash`, `zsh`, `git`, `node`, `python3` (from `/usr/local/bin`, `/usr/bin`, `/bin`) | Maps registered command names to absolute executable paths; entries add to or override defaults. |
+
+At most 64 MiB of output wait in memory for the host. A command that is
+further ahead pauses until the host reads.
 
 ### Tool roots and write restrictions
 
@@ -155,6 +158,11 @@ a new session is created.
   before launch. A missing entry gets a temporary placeholder for the read
   mask or read-only mount. If its parent directory is missing, the backend
   refuses the command. Create the parent before requesting that policy.
+- A denied path applies to the file it names, also when it leads there
+  through symbolic links outside the writable roots or through another mount.
+  In a pattern this covers the directories before the first wildcard. An exact
+  path through a link inside a writable root is refused, since a command could
+  replace the link. Name the file itself instead.
 - `denyWrite` glob patterns walk writable roots before and after each
   command. Use a literal directory prefix
   such as `certs/*.pem` so the walk skips unrelated directories like
@@ -211,7 +219,8 @@ How `proxy-only` works:
   `3xx` responses back to the client so any redirected target is checked
   against `proxyDomains`). Forwarded headers are restricted to a small
   allowlist (`accept`, `accept-encoding`, `accept-language`, `authorization`,
-  `cookie`, `if-modified-since`, `if-none-match`, `range`, `user-agent`).
+  `cookie`, `if-match`, `if-modified-since`, `if-none-match`, `if-range`,
+  `if-unmodified-since`, `range`, `user-agent`).
 - **DNS and IP validation**: The host resolves names with a trailing dot (no
   search-suffix expansion) and rejects the entire answer if **any** returned
   address is non-public (blocking loopback, RFC 1918, CGNAT `100.64.0.0/10`,
@@ -253,11 +262,13 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 - Placeholders are created under temporary names (`.agent-sandbox-placeholder-<uuid>`),
   tagged with the extended attribute `user.agent-sandbox-sandbox-placeholder`
   identifying their session, recorded in `journal.json`, and renamed into place
-  with `RENAME_NOREPLACE`.
+  with `RENAME_NOREPLACE`. On filesystems without that flag, such as NFS, a
+  hard link takes its place, which cannot replace an existing file either.
 - If an operating system crash loses an unflushed journal, a subsequent command
-  needing the path identifies and removes the orphan only when the file is a
-  regular zero-byte file bearing a valid placeholder xattr whose owning session
-  lock is free and which no other session holds. User files are never removed.
+  needing the path identifies and removes the orphan only when it is a
+  zero-byte file or an empty directory bearing a valid placeholder xattr whose
+  owning session lock is free and which no other session holds. User files are
+  never removed.
 
 | Event | Outcome |
 | --- | --- |
@@ -277,14 +288,32 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   link. A mount at or below a directory grant also causes a refusal.
 - **Workspace scanning** visits real directories under each writable root for
   nested repositories and existing protected entries. Very large build caches
-  can increase startup cost. For separate read-only grants the backend checks
+  can increase startup cost. The scan starts over while directories vanish, as
+  when another program deletes `node_modules`. If that lasts longer than about
+  five seconds, the command is refused. For separate read-only grants the
+  backend checks
   only the root's own `.git` entry. It follows `gitdir` and `commondir` pointers
-  to protect metadata inside writable roots.
+  to protect metadata inside writable roots. If a pointer names a directory that
+  does not exist, as in a worktree created on another system, the pointer itself
+  stays protected. A placeholder takes the first missing name on the way to the
+  directory if a command could otherwise create it.
+- **Unreadable directories** of another user, such as a database directory a
+  container created, are not searched if a command cannot enter them either.
+  Below a writable root, one that can be entered refuses the command, and so
+  does any unreadable directory that you own.
 - **Missing names** get automatic placeholders for `.git` and
   `.agent-sandbox` at each writable root. A non-repository can temporarily contain
   an empty `.git` file, which may affect Git's discovery of parent repositories.
+  The placeholder for `.agent-sandbox` is an empty directory, or a file on
+  filesystems without `RENAME_NOREPLACE`.
   Commands can create these names in subdirectories where they were absent at
   launch unless the policy lists those exact paths.
+- **Windows drives in WSL**, such as `/mnt/c`, and other shared drives that ignore
+  letter case find a protected entry in other spellings too. A mount protects
+  only one of them, so a command can still reach `.git` as `.GIT` or `GIT~1`. The
+  backend refuses commands there while `.git` or `.agent-sandbox` is missing.
+  Keep projects on a case-sensitive filesystem, in WSL below your Linux home
+  directory.
 - **Runtime visibility** includes system configuration under `/etc` and the
   installed runtime under `/usr`. Avoid keeping credentials in these locations.
 - **`unrestricted` networking exposes host Unix sockets**: When host policy

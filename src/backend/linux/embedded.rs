@@ -48,6 +48,10 @@ struct CachedExeDigest {
 
 static EXE_DIGEST_CACHE: Mutex<Option<CachedExeDigest>> = Mutex::new(None);
 
+/// The folder of the staged copy this process uses, locked for as long as it
+/// runs, so that another process does not remove the copy as an old one.
+static STAGED_VERSION: Mutex<Option<File>> = Mutex::new(None);
+
 /// Call before starting any threads. Bubblewrap invokes the embedded runner
 /// as PID 1, which needs to fork from a single-threaded process.
 pub fn init() {
@@ -292,14 +296,22 @@ fn hex_digest(digest: &[u8; 32]) -> String {
 fn stage_executable(exe: &Path, state: &Path) -> Result<PathBuf, String> {
     let image = digest_executable(exe)?;
     let runtime = open_runtime(state, true)?.expect("create mode opens or errors");
-    let version_path = state.join("runtime").join(&image.hex);
+    let runtime_path = state.join("runtime");
+    let version_path = runtime_path.join(&image.hex);
+    let target_path = version_path.join(RUNNER_NAME);
+    let failed = |error: io::Error| {
+        format!(
+            "cannot prepare sandbox runner {}: {error}",
+            target_path.display()
+        )
+    };
+    // Lock the directory of all copies so that concurrent first launches and
+    // removals serialize without creating a separate lockfile that could be
+    // pre-seeded.
+    lock_dir(&runtime, FlockOperation::LockExclusive).map_err(failed)?;
     let version =
         child_dir(&runtime, &version_path, true, true)?.expect("create mode opens or errors");
-    let target_path = version_path.join(RUNNER_NAME);
     let result = (|| -> io::Result<()> {
-        // Lock the per-digest directory so concurrent first launches serialize
-        // without creating a separate lockfile that could be pre-seeded.
-        lock_dir(&version)?;
         if !staged_matches(&version, &image)? {
             publish_copy(exe, &version, &image)?;
         }
@@ -308,16 +320,39 @@ fn stage_executable(exe: &Path, state: &Path) -> Result<PathBuf, String> {
             RUNNER_NAME,
             Access::EXEC_OK,
             AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(io::Error::from)
+        )?;
+        lock_dir(&version, FlockOperation::LockShared)
     })();
-    result.map_err(|error| {
-        format!(
-            "cannot prepare sandbox runner {}: {error}",
-            target_path.display()
-        )
-    })?;
+    result.map_err(failed)?;
+    *STAGED_VERSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+    remove_unused_copies(&runtime, &runtime_path, &image.hex);
     Ok(target_path)
+}
+
+/// Every build of the host has its own digest, so without this each one would
+/// leave a full copy behind. A copy whose folder another process has locked is
+/// in use. Failures only cost space, and the next staging tries again.
+fn remove_unused_copies(runtime: &File, runtime_path: &Path, current: &str) {
+    let Ok(entries) = std::fs::read_dir(runtime_path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| {
+            *name != current && name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        }) else {
+            continue;
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let Ok(version) = open_at(runtime, name, flags, Mode::empty()) else {
+            continue;
+        };
+        if lock_dir(&version, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn staged_matches(dir: &File, image: &CachedExeDigest) -> io::Result<bool> {
@@ -498,9 +533,9 @@ fn open_at(parent: &File, name: &str, flags: OFlags, mode: Mode) -> io::Result<F
     .map_err(io::Error::from)
 }
 
-fn lock_dir(dir: &File) -> io::Result<()> {
+fn lock_dir(dir: &File, operation: FlockOperation) -> io::Result<()> {
     loop {
-        match flock(dir.as_fd(), FlockOperation::LockExclusive) {
+        match flock(dir.as_fd(), operation) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 let error = io::Error::from(error);
@@ -557,6 +592,30 @@ mod tests {
         let repaired = stage_executable(&exe, &state).unwrap();
         assert_ne!(fs::metadata(&repaired).unwrap().ino(), meta.ino());
         assert_eq!(fs::read(&repaired).unwrap(), bytes);
+
+        // Another build gets its own copy. The old one goes, unless another
+        // process still uses it.
+        let end_process = || {
+            // Unlocking also covers copies of the descriptor that a test
+            // running beside this one has passed to a new child.
+            let version = STAGED_VERSION.lock().unwrap().take().unwrap();
+            lock_dir(&version, FlockOperation::Unlock).unwrap();
+        };
+        let rebuild = |bytes: &[u8]| {
+            fs::write(&exe, bytes).unwrap();
+            stage_executable(&exe, &state).unwrap()
+        };
+        end_process();
+        let second_build = rebuild(b"#!/bin/sh\nexit 10\n");
+        assert!(second_build.exists() && !staged.exists());
+        let user = File::open(second_build.parent().unwrap()).unwrap();
+        lock_dir(&user, FlockOperation::LockShared).unwrap();
+        end_process();
+        rebuild(b"#!/bin/sh\nexit 100\n");
+        assert!(second_build.exists());
+        lock_dir(&user, FlockOperation::Unlock).unwrap();
+        rebuild(b"#!/bin/sh\nexit 1000\n");
+        assert!(!second_build.exists());
 
         // Symlinked runtime directory is refused without creating anything outside.
         let outside = root.join("outside");

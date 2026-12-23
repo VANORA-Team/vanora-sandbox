@@ -105,12 +105,6 @@ fn default_hidden_roots() -> Vec<String> {
 fn default_max_processes() -> u32 {
     4096
 }
-fn default_max_output_bytes() -> u64 {
-    64 * 1024 * 1024
-}
-fn default_timeout_ms() -> u64 {
-    30 * 60 * 1000
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -185,10 +179,14 @@ pub struct LinuxPolicyConfig {
     pub allow_local_binding: bool,
     #[serde(default = "default_max_processes")]
     pub max_processes: u32,
-    #[serde(default = "default_max_output_bytes")]
-    pub max_output_bytes: u64,
-    #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u64,
+    /// Ends a command that writes more. A dev server or a watcher may write
+    /// for hours, so there is no limit unless the file sets one.
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
+    /// Ends a command that runs longer, whatever timeout its caller asked for.
+    /// Without it only the caller's own timeout applies.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     /// Replaces [`DEFAULT_ENVIRONMENT_ALLOW`] when present.
     #[serde(default)]
     pub environment_allow: Option<Vec<String>>,
@@ -564,7 +562,10 @@ impl ResolvedPolicy {
                 ));
             }
         }
-        if config.max_processes == 0 || config.max_output_bytes == 0 || config.timeout_ms == 0 {
+        if config.max_processes == 0
+            || config.max_output_bytes == Some(0)
+            || config.timeout_ms == Some(0)
+        {
             return Err("maxProcesses, maxOutputBytes and timeoutMs must be non-zero".into());
         }
 

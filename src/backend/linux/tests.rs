@@ -17,6 +17,49 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// Runs the calling test again in a process of its own. Returns whether this
+/// is that process.
+fn in_own_process(marker: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return true;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().expect("test name"))
+        .env(marker, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+// The user can repair the host while the embedding process keeps running.
+#[test]
+fn a_probe_that_failed_runs_again() {
+    // Other tests of this process may have probed already.
+    if !in_own_process("SANDBOX_TEST_PROBE") {
+        return;
+    }
+    let config = Fixture::config(Path::new("/nonexistent"));
+    let mut files: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) },
+        0
+    );
+    let exhausted = libc::rlimit {
+        rlim_cur: 0,
+        ..files
+    };
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted) },
+        0
+    );
+    let error = LinuxHostTransport::probe(&config).unwrap_err();
+    assert_eq!(error.stage, HostErrorStage::BackendUnavailable);
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) }, 0);
+    LinuxHostTransport::probe(&config).unwrap();
+}
+
 #[test]
 fn probing_uses_the_startup_checks_without_opening_state() {
     let root = std::env::temp_dir().join(format!("sandbox-probe-{}", SessionId::new_v4()));
@@ -235,8 +278,8 @@ fn writes_reach_only_the_workspace_and_protected_paths_stay_read_only() {
         echo x > .git/HEAD 2>/dev/null || echo git-refused
         echo APP_MODE=test > .env && echo env-written
         mkdir .agent-sandbox 2>/dev/null || echo host-mkdir-refused
-        echo '{}' > .agent-sandbox 2>/dev/null || echo host-write-refused
-        test -e .agent-sandbox && echo host-placeholder-present
+        echo '{}' > .agent-sandbox/settings.json 2>/dev/null || echo host-write-refused
+        test -d .agent-sandbox && echo host-placeholder-present
         for target in /etc/x /usr/x; do touch "$target" 2>/dev/null && echo "wrote $target"; done
         # This workspace lives under /tmp, so its parent inside the sandbox is
         # the session's private /tmp: writable, but not the host's folder.
@@ -591,6 +634,41 @@ fn a_crashed_host_ends_detached_children_and_recovers_its_session() {
         None,
     );
     assert_eq!(out.stdout, "recovered\n", "{out:?}");
+    engine.release_session(session).unwrap();
+}
+
+/// Python's event loop wakes itself with `send` on a socketpair, and threads
+/// and children start with the `clone` that the syscall filter inspects.
+#[test]
+fn event_loops_threads_and_children_work_offline() {
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("skipping: there is no /usr/bin/python3");
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        r#"exec /usr/bin/python3 - <<'PY'
+import asyncio
+
+async def main():
+    print(await asyncio.to_thread(lambda: "thread"))
+    child = await asyncio.create_subprocess_exec("echo", "child")
+    assert await child.wait() == 0
+
+asyncio.run(main())
+PY"#,
+        &fixture.workspace,
+        Some(Duration::from_secs(30)),
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(
+        out.stdout.contains("thread") && out.stdout.contains("child"),
+        "{out:?}"
+    );
     engine.release_session(session).unwrap();
 }
 
@@ -1089,6 +1167,42 @@ fn a_proxy_session_can_restart_after_a_command_fails_to_exec() {
         None,
     );
     assert_eq!(out.code, Some(0), "{out:?}");
+    engine.release_session(session).unwrap();
+}
+
+/// Without a limit in the policy file, a command may write more than the host
+/// keeps in memory at a time, and none of it is lost.
+#[test]
+fn output_is_not_limited_by_default() {
+    const BYTES: usize = 80 * 1024 * 1024;
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    engine
+        .spawn(
+            session,
+            Path::new("/bin/sh"),
+            &[
+                "sh".into(),
+                "-c".into(),
+                format!("head -c {BYTES} /dev/zero"),
+            ],
+            &fixture.workspace,
+            &BTreeMap::new(),
+            false,
+            None,
+        )
+        .unwrap();
+    let mut read = 0;
+    let code = loop {
+        match engine.poll_event(session).unwrap() {
+            SandboxEvent::Stdout { bytes, .. } => read += bytes.len(),
+            SandboxEvent::Exited { code, .. } => break code,
+            SandboxEvent::Started { .. } | SandboxEvent::NoEvent => {}
+            event => panic!("unexpected event: {event:?}"),
+        }
+    };
+    assert_eq!((code, read), (Some(0), BYTES));
     engine.release_session(session).unwrap();
 }
 

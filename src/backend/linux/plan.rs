@@ -9,9 +9,11 @@ use super::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize}
 use super::spec::MountOp;
 use crate::contract::NetworkMode;
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// Lexical roots paired with their canonical form for one filesystem view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +98,10 @@ impl Roots {
             host: host.clone(),
         };
         for path in ResolvedPolicy::paths(&policy.policy.deny_write) {
-            let deny = roots.rebase(&path);
+            let deny = roots.denial(&path, is_glob(&path))?;
             if roots.write.iter().any(|(_, root)| {
                 root.ancestors().any(|ancestor| {
-                    if is_glob(&deny) {
+                    if is_glob(&path) {
                         glob_match(&deny.to_string_lossy(), &ancestor.to_string_lossy())
                     } else {
                         ancestor == deny
@@ -113,7 +115,7 @@ impl Roots {
             }
         }
         for path in ResolvedPolicy::paths(&policy.policy.deny_read) {
-            let deny = roots.rebase(&path);
+            let deny = roots.denial(&path, false)?;
             if roots
                 .write
                 .iter()
@@ -126,7 +128,104 @@ impl Roots {
         Ok(roots)
     }
 
-    /// Rebase a lexical denial using the most specific root.
+    /// Where a denied path is now. A policy can spell it through a symbolic
+    /// link, another mount of the same folder, or another letter case on a
+    /// drive that ignores it. The mounts need the spelling of the grants, or
+    /// the denial would silently protect nothing.
+    ///
+    /// A command can replace a link inside a writable root. Such a link stays
+    /// in the result, which makes the mounts refuse an exact path, unless
+    /// `follow_all` asks what it leads to now. A pattern is text from its
+    /// first wildcard on.
+    fn denial(&self, path: &Path, follow_all: bool) -> Result<PathBuf, String> {
+        let failed =
+            |reason: String| format!("cannot resolve denied path {}: {reason}", path.display());
+        let mut parts: VecDeque<OsString> = path.iter().skip(1).map(OsString::from).collect();
+        let mut current = PathBuf::from("/");
+        // The kernel follows at most 40 links, too.
+        let mut links = 0;
+        while let Some(part) = parts.pop_front() {
+            if is_glob(Path::new(&part)) {
+                parts.push_front(part);
+                break;
+            }
+            if part == ".." && !current.is_symlink() {
+                current.pop();
+                continue;
+            }
+            current.push(part);
+            let target = match std::fs::read_link(&current) {
+                Ok(target) => target,
+                // Not a link, not there yet, or behind a folder that this
+                // user, and so a command, cannot enter.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::InvalidInput
+                            | ErrorKind::NotFound
+                            | ErrorKind::NotADirectory
+                            | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(failed(error.to_string())),
+            };
+            if !follow_all && self.writable(&self.spelled_as_granted(current.clone())) {
+                continue;
+            }
+            links += 1;
+            if links > 40 {
+                return Err(failed("too many symbolic links".into()));
+            }
+            current.pop();
+            for part in target.components().rev() {
+                match part {
+                    Component::RootDir => current = PathBuf::from("/"),
+                    Component::CurDir => {}
+                    part => parts.push_front(part.as_os_str().to_owned()),
+                }
+            }
+        }
+        let mut denied = self.spelled_as_granted(current);
+        denied.extend(parts);
+        Ok(denied)
+    }
+
+    /// `path` as the grants spell it, when one of its parents is a granted
+    /// folder, or holds one, under another name.
+    fn spelled_as_granted(&self, path: PathBuf) -> PathBuf {
+        let roots = || {
+            self.write
+                .iter()
+                .chain(&self.read)
+                .map(|(_, root)| root.as_path())
+        };
+        if roots().any(|root| path.starts_with(root)) {
+            return path;
+        }
+        let identity = |folder: &Path| {
+            std::fs::metadata(folder)
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+        };
+        let granted: Vec<_> = roots()
+            .flat_map(Path::ancestors)
+            .filter_map(|folder| Some((identity(folder)?, folder)))
+            .collect();
+        for folder in path.ancestors() {
+            let same = identity(folder)
+                .and_then(|identity| granted.iter().find(|(known, _)| *known == identity));
+            if let Some((_, granted)) = same {
+                let rest = path.strip_prefix(folder).expect("ancestor");
+                return granted.components().chain(rest.components()).collect();
+            }
+        }
+        path
+    }
+
+    /// Rebase a path that names a root as the caller spelled it, using the
+    /// most specific root.
     pub fn rebase(&self, path: &Path) -> PathBuf {
         let workspace = (self.workspace_lexical.clone(), self.workspace.clone());
         self.write
@@ -202,7 +301,7 @@ impl DenyScan {
         if roots.write.is_empty() {
             return Ok(scan);
         }
-        let git_existing = collect_git_paths(roots)?;
+        let git = collect_git_paths(roots)?;
         // An empty user deny list cannot turn off the mandatory protections.
         // Guard absent names at every writable root for the command lifetime.
         let mut exact: Vec<_> = roots
@@ -214,20 +313,35 @@ impl DenyScan {
             .collect();
         // A missing denyRead target also needs a stable mount point for
         // the read mask. Otherwise the command could create it after launch.
-        for deny in ResolvedPolicy::paths(&policy.policy.deny_write)
+        for path in ResolvedPolicy::paths(&policy.policy.deny_write)
             .into_iter()
             .chain(ResolvedPolicy::paths(&policy.policy.deny_read))
         {
-            if is_glob(&deny) {
-                scan.patterns
-                    .push(roots.rebase(&deny).to_string_lossy().into_owned());
-            } else {
-                let path = roots.rebase(&deny);
-                if roots.writable(&path) {
-                    exact.push(path);
+            let deny = roots.denial(&path, false)?;
+            if is_glob(&path) {
+                // A link on the way counts as a name of its own, which a
+                // command could turn into a folder, and as what it leads to.
+                for deny in [deny, roots.denial(&path, true)?] {
+                    scan.patterns.push(deny.to_string_lossy().into_owned());
                 }
+            } else if roots.writable(&deny) {
+                exact.push(deny);
             }
         }
+        scan.patterns.dedup();
+        // Nothing changes inside a folder that is read-only as a whole.
+        let covered = |path: &Path| {
+            git.existing
+                .iter()
+                .chain(&exact)
+                .any(|dir| path.starts_with(dir))
+        };
+        let dead_ends: Vec<_> = git
+            .dead_ends
+            .into_iter()
+            .filter(|path| roots.writable(path) && !covered(path))
+            .collect();
+        exact.extend(dead_ends);
         exact.sort();
         exact.dedup();
         for path in exact {
@@ -260,7 +374,7 @@ impl DenyScan {
                 }
             }
         }
-        scan.existing.extend(git_existing);
+        scan.existing.extend(git.existing);
         scan.existing.sort();
         scan.existing.dedup();
         if !scan.patterns.is_empty() {
@@ -320,8 +434,12 @@ impl DenyScan {
                 Err(error) => return Err(format!("cannot list {}: {error}", dir.display())),
             };
             for entry in entries {
-                let entry =
-                    entry.map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    // The folder was deleted while it was being read.
+                    Err(error) if error.kind() == ErrorKind::NotFound => break,
+                    Err(error) => return Err(format!("cannot list {}: {error}", dir.display())),
+                };
                 let path = entry.path();
                 let Ok(file_type) = entry.file_type() else {
                     continue;
@@ -452,7 +570,7 @@ pub fn plan_mounts(
             .map(|path| MountOp::ReadOnly { path: path.clone() }),
     );
     for path in ResolvedPolicy::paths(&policy.policy.deny_read) {
-        let path = roots.rebase(&path);
+        let path = roots.denial(&path, false)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
@@ -464,6 +582,7 @@ pub fn plan_mounts(
                 // A read mask cannot protect aliases in other readable mounts.
                 inspect_protected_links(
                     &path,
+                    true,
                     |_| false,
                     |file, _| Err(format!("protected file {} has hard links", file.display())),
                 )?;
@@ -533,30 +652,42 @@ const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_GITMODULES_BYTES: u64 = 256 * 1024;
 const MAX_GITMODULES_DEPTH: usize = 4;
 const MAX_GITMODULES_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct GitPaths {
+    /// Repositories, their metadata and settings folders below write roots.
+    existing: Vec<PathBuf>,
+    /// Where the paths of Git pointers without a target end. A command that
+    /// created the rest would choose the configuration that Git runs with
+    /// outside the sandbox.
+    dead_ends: Vec<PathBuf>,
+}
+
 /// Every real directory below a writable root must be considered, including
 /// build caches and undeclared submodules. A time or depth cutoff would make
 /// the ability to modify metadata depend on unrelated files in the checkout.
-fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
+fn collect_git_paths(roots: &Roots) -> Result<GitPaths, String> {
     let write_roots: Vec<PathBuf> = roots
         .write
         .iter()
         .map(|(_, canonical)| canonical.clone())
         .collect();
-    let mut found = Vec::new();
+    let mut found = GitPaths::default();
     for root in &write_roots {
         collect_gitmodules_entries(root, &write_roots, &mut found)?;
-        walk_writable(root, |entry| {
+        let walked = walk_writable(root, |entry, found: &mut GitPaths| {
             let name = entry.file_name();
             if name == ".git" {
-                inspect_git_entry(&entry.path(), &write_roots, &mut found)
-                    .map_err(io::Error::other)?;
+                inspect_git_entry(&entry.path(), &write_roots, found).map_err(io::Error::other)?;
             } else if name == roots.host.layout.project_dir {
-                found.push(entry.path());
+                found.existing.push(entry.path());
             } else {
                 return Ok(true);
             }
             Ok(false)
         })?;
+        found.existing.extend(walked.existing);
+        found.dead_ends.extend(walked.dead_ends);
     }
     // A separately granted checkout can keep its Git metadata in a
     // writable root even when the checkout itself is mounted read-only.
@@ -565,17 +696,23 @@ fn collect_git_paths(roots: &Roots) -> Result<Vec<PathBuf>, String> {
             inspect_git_entry(&path.join(".git"), &write_roots, &mut found)?;
         }
     }
-    Ok(without_covered_git_paths(found))
+    found.existing = without_covered_git_paths(found.existing);
+    Ok(found)
 }
 
 fn inspect_git_entry(
     dot_git: &Path,
     write_roots: &[PathBuf],
-    found: &mut Vec<PathBuf>,
+    found: &mut GitPaths,
 ) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(dot_git) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error)
+            if error.kind() == ErrorKind::PermissionDenied && closed_by_another_user(dot_git) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(format!("cannot inspect {}: {error}", dot_git.display())),
     };
     if metadata.file_type().is_symlink() {
@@ -585,12 +722,12 @@ fn inspect_git_entry(
         ));
     }
     if write_roots.iter().any(|root| dot_git.starts_with(root)) {
-        found.push(dot_git.to_path_buf());
+        found.existing.push(dot_git.to_path_buf());
     }
     let directory = if metadata.is_dir() {
         dot_git.to_path_buf()
     } else if metadata.is_file() {
-        let Some(target) = git_pointer(dot_git, "gitdir: ")? else {
+        let Some(target) = git_pointer(dot_git, "gitdir: ", &mut found.dead_ends)? else {
             return Ok(());
         };
         target
@@ -599,7 +736,7 @@ fn inspect_git_entry(
     };
     // Resolve the common directory even when the per-worktree directory
     // is outside the writable grants. The two can be on different mounts.
-    let common = git_pointer(&directory.join("commondir"), "")?;
+    let common = git_pointer(&directory.join("commondir"), "", &mut found.dead_ends)?;
     for target in std::iter::once(directory).chain(common) {
         if write_roots.iter().any(|root| root.starts_with(&target)) {
             return Err(format!(
@@ -608,13 +745,20 @@ fn inspect_git_entry(
             ));
         }
         if target != dot_git && write_roots.iter().any(|root| target.starts_with(root)) {
-            found.push(target);
+            found.existing.push(target);
         }
     }
     Ok(())
 }
 
-fn git_pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, String> {
+/// The folder that a Git pointer names. A worktree that was moved, or created
+/// on another system, can name one that does not exist here. There is nothing
+/// to protect then, but where its path ends is recorded.
+fn git_pointer(
+    file: &Path,
+    prefix: &str,
+    dead_ends: &mut Vec<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
     let failed = |error| format!("cannot inspect Git pointer {}: {error}", file.display());
     let handle = match std::fs::OpenOptions::new()
         .read(true)
@@ -646,17 +790,43 @@ fn git_pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>, String> {
     let path = file.parent().expect("Git pointer parent").join(target);
     // Check the original traversal before folding '..' so a symlink cannot
     // redirect it to a different directory than the one we protect.
-    let directory = super::namespaces::open_path(&path).map_err(failed)?;
+    let directory = match super::namespaces::open_path(&path) {
+        Ok(directory) => directory,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            dead_ends.push(dead_end(&path).ok_or_else(|| failed(error))?);
+            return Ok(None);
+        }
+        Err(error) => return Err(failed(error)),
+    };
     if !directory.metadata().map_err(failed)?.is_dir() {
         return Err(format!("invalid Git metadata directory {}", path.display()));
     }
     Ok(Some(normalize(&path)?))
 }
 
+/// The first part of `path` that is missing, or is a file where the path needs
+/// a folder. As long as it stays that way, nothing can appear at `path`.
+fn dead_end(path: &Path) -> Option<PathBuf> {
+    let mut current = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let folder = super::namespaces::open_path(&current)
+            .and_then(|folder| folder.metadata())
+            .is_ok_and(|metadata| metadata.is_dir());
+        if !folder {
+            // A later '..' would leave the part again, once it exists.
+            let leaves = parts.any(|part| part == Component::ParentDir);
+            return (!leaves).then(|| normalize(&current).ok()).flatten();
+        }
+    }
+    None
+}
+
 fn collect_gitmodules_entries(
     root: &Path,
     write_roots: &[PathBuf],
-    found: &mut Vec<PathBuf>,
+    found: &mut GitPaths,
 ) -> Result<(), String> {
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     let mut visited = BTreeSet::from([root.to_path_buf()]);
@@ -816,42 +986,76 @@ fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
     (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
-/// Visit entries outside protected subtrees. The visitor returns whether to
-/// descend and can see an entry twice if a concurrent rename causes a rescan.
-fn walk_writable(
+/// How often a tree is walked while directories in it vanish. The growing
+/// pauses between the walks give a deletion about five seconds to finish.
+const MAX_WALKS: u32 = 10;
+
+/// Visit entries outside protected subtrees and return what the visitor
+/// found. The visitor returns whether to descend.
+///
+/// A build or worktree cleanup may move a queued directory to a place that
+/// was visited before. Only a walk that lost nothing can have seen every
+/// directory, so any other is repeated from the root with an empty result.
+fn walk_writable<T: Default>(
     root: &Path,
-    mut visit: impl FnMut(&std::fs::DirEntry) -> io::Result<bool>,
-) -> Result<(), String> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut restarted = false;
-    while let Some(dir) = pending.pop() {
-        let mut scan = || -> io::Result<()> {
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                if visit(&entry)? && entry.file_type()?.is_dir() {
-                    pending.push(entry.path());
+    mut visit: impl FnMut(&std::fs::DirEntry, &mut T) -> io::Result<bool>,
+) -> Result<T, String> {
+    let mut walks = 0;
+    loop {
+        walks += 1;
+        let mut found = T::default();
+        let mut lost = None;
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let mut scan = || -> io::Result<()> {
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    if visit(&entry, &mut found)? && entry.file_type()?.is_dir() {
+                        pending.push(entry.path());
+                    }
                 }
-            }
-            Ok(())
-        };
-        match scan() {
-            Ok(()) => {}
-            // A build or worktree cleanup may have moved a queued directory.
-            // Rescan from the root to find a renamed subtree at its new path.
-            Err(error) if !restarted && error.kind() == ErrorKind::NotFound => {
-                restarted = true;
-                pending.clear();
-                pending.push(root.to_path_buf());
-            }
-            Err(error) => {
-                return Err(format!(
-                    "cannot inspect writable folder {}: {error}",
-                    dir.display()
-                ));
+                Ok(())
+            };
+            let failed =
+                |error| format!("cannot inspect writable folder {}: {error}", dir.display());
+            match scan() {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound && dir != root => {
+                    lost = Some(failed(error));
+                }
+                Err(error) if error.kind() == ErrorKind::PermissionDenied && out_of_reach(&dir) => {
+                }
+                Err(error) => return Err(failed(error)),
             }
         }
+        match lost {
+            None => return Ok(found),
+            Some(error) if walks == MAX_WALKS => return Err(error),
+            Some(_) => std::thread::sleep(Duration::from_millis(5 << walks)),
+        }
     }
-    Ok(())
+}
+
+/// Whether another user closed `dir` so that no command can get at anything
+/// below it. A folder that can be entered but not listed does not count: a
+/// command may know a name in there.
+fn out_of_reach(dir: &Path) -> bool {
+    let entered = std::fs::symlink_metadata(dir.join("."));
+    closed_by_another_user(dir)
+        && entered.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+}
+
+/// Whether `path`, to which this user has no access, or the folder that denies
+/// it belongs to another user. A folder of the user's own does not count: a
+/// command runs as the same user and could open it up.
+fn closed_by_another_user(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.uid() != rustix::process::geteuid().as_raw(),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            path.parent().is_some_and(closed_by_another_user)
+        }
+        Err(_) => false,
+    }
 }
 
 /// A read-only bind only protects that name. Local Git clones often share
@@ -885,6 +1089,7 @@ pub(super) fn check_write_aliases(mounts: &[MountOp], session_tmp: &Path) -> Res
         // a mandatory protection. Inspect each writable region separately.
         inspect_protected_links(
             path,
+            false,
             |p| grant && writable.contains(p),
             |_, meta| {
                 linked.insert((meta.dev(), meta.ino()));
@@ -896,26 +1101,44 @@ pub(super) fn check_write_aliases(mounts: &[MountOp], session_tmp: &Path) -> Res
         return Ok(());
     }
     for root in writable {
-        walk_writable(root, |entry| {
+        walk_writable(root, |entry, _: &mut ()| {
             let path = entry.path();
             if protected.contains(path.as_path()) {
                 return Ok(false);
             }
-            let meta = entry.metadata()?;
+            if entry.file_type()?.is_dir() {
+                return Ok(true);
+            }
+            let meta = match entry.metadata() {
+                // Builds delete temporary files all the time. Only a linked
+                // file could have moved to a folder that was visited before.
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && linked.iter().all(|(_, ino)| *ino != entry.ino()) =>
+                {
+                    return Ok(false);
+                }
+                meta => meta?,
+            };
             if meta.is_file() && linked.contains(&(meta.dev(), meta.ino())) {
                 return Err(io::Error::other(format!(
                     "writable hard link to a protected file at {}",
                     path.display()
                 )));
             }
-            Ok(meta.is_dir())
+            Ok(false)
         })?;
     }
     Ok(())
 }
 
+/// Reports the files below `path` that have other names. A folder that another
+/// user closed cannot be checked. That is accepted for write protection, since
+/// its owner would have to put a second name where commands can write. A
+/// `masked` path must not be readable by any name, so there it is an error.
 fn inspect_protected_links(
     path: &Path,
+    masked: bool,
     skip: impl Fn(&Path) -> bool,
     mut on_link: impl FnMut(&Path, &std::fs::Metadata) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -929,7 +1152,17 @@ fn inspect_protected_links(
                 current.display()
             )
         };
-        let metadata = std::fs::symlink_metadata(&current).map_err(failed)?;
+        // Other processes delete files meanwhile, such as Git's lock files,
+        // and a file that is gone needs no protection.
+        let harmless = |error: &io::Error| match error.kind() {
+            ErrorKind::NotFound => current != path,
+            ErrorKind::PermissionDenied => !masked && closed_by_another_user(&current),
+            _ => false,
+        };
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Err(error) if harmless(&error) => continue,
+            metadata => metadata.map_err(failed)?,
+        };
         if current == path && metadata.file_type().is_symlink() {
             return Err(format!(
                 "protected path {} is a symbolic link",
@@ -940,8 +1173,15 @@ fn inspect_protected_links(
             on_link(&current, &metadata)?;
         }
         if metadata.is_dir() {
-            for entry in std::fs::read_dir(&current).map_err(failed)? {
-                let path = entry.map_err(failed)?.path();
+            let entries = match std::fs::read_dir(&current) {
+                Err(error) if harmless(&error) => continue,
+                entries => entries.map_err(failed)?,
+            };
+            for entry in entries {
+                let path = match entry {
+                    Err(error) if harmless(&error) => break,
+                    entry => entry.map_err(failed)?.path(),
+                };
                 if !skip(&path) {
                     pending.push(path);
                 }
@@ -1093,6 +1333,164 @@ mod tests {
                 .unwrap_err()
                 .contains("symbolic link")
         );
+    }
+
+    // A worktree from Windows, a moved repository or a copied submodule must
+    // not stop commands, nor let one supply the metadata that is missing.
+    #[test]
+    fn git_pointers_without_a_target_are_guarded_where_a_command_could_create_it() {
+        let (temp, policy, roots) = setup(LinuxPolicyConfig::default());
+        let workspace = temp.0.join("home/u/proj");
+        let point = |folder: &str, target: &str| {
+            let folder = workspace.join(folder);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(".git"), format!("gitdir: {target}\n")).unwrap();
+        };
+        point("copied", "../.git/modules/copied");
+        point("moved", "/nonexistent/repo/.git/worktrees/moved");
+        point("shared", "../metadata");
+        point("windows", "C:/repo/.git/worktrees/windows");
+        fs::create_dir(workspace.join("metadata")).unwrap();
+        fs::write(workspace.join("metadata/commondir"), "../gone/.git\n").unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        for folder in ["copied", "moved", "shared", "windows"] {
+            assert!(deny.existing.contains(&workspace.join(folder).join(".git")));
+        }
+        assert_eq!(
+            deny.placeable,
+            [".agent-sandbox", "gone", "windows/C:"].map(|path| workspace.join(path))
+        );
+
+        // Another session's placeholder is a file where the path needs a folder.
+        let taken = workspace.join("windows/C:");
+        fs::write(&taken, b"").unwrap();
+        let deny = DenyScan::scan(&policy, &roots).unwrap();
+        assert!(deny.existing_exact.contains(&taken));
+
+        // No single name guards a path that leaves its missing part again.
+        point("detour", "../missing/../elsewhere");
+        assert!(DenyScan::scan(&policy, &roots).is_err());
+    }
+
+    // A policy names files as its author sees them. The workspace is opened by
+    // its real path, and the denials have to apply there all the same.
+    #[test]
+    fn denials_apply_however_their_path_is_spelled() {
+        let (temp, _, roots) = setup(LinuxPolicyConfig::default());
+        let workspace = temp.0.join("home/u/proj");
+        for dir in ["certs", "real"] {
+            fs::create_dir(workspace.join(dir)).unwrap();
+        }
+        let files = ["release", "secret", "certs/a.pem", "real/b.key"];
+        for file in files {
+            fs::write(workspace.join(file), b"x").unwrap();
+        }
+        symlink("real", workspace.join("linked")).unwrap();
+        let alias = temp.0.join("alias");
+        symlink(temp.0.join("home/u"), &alias).unwrap();
+        // A command could create what this one leads to.
+        let dangling = temp.0.join("dangling");
+        symlink(alias.join("proj/later"), &dangling).unwrap();
+
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let mut config = LinuxPolicyConfig::default();
+        config.deny_read = vec![text(alias.join("proj/secret"))];
+        config.deny_write = vec![
+            text(alias.join("proj/release")),
+            text(alias.join("proj/certs/*.pem")),
+            text(dangling),
+            "linked/*.key".into(),
+        ];
+        let resolve = |config: &LinuxPolicyConfig| {
+            let policy = ResolvedPolicy::resolve(config, &workspace, &roots.host)?;
+            Roots::resolve(&policy, &roots.host).map(|roots| (policy, roots))
+        };
+        let (policy, granted) = resolve(&config).unwrap();
+        let deny = DenyScan::scan(&policy, &granted).unwrap();
+        for file in files {
+            assert!(
+                deny.existing.contains(&workspace.join(file)),
+                "{file}: {deny:?}"
+            );
+        }
+        assert!(
+            deny.placeable.contains(&workspace.join("later")),
+            "{deny:?}"
+        );
+        let plan = plan_mounts(&policy, &granted, &deny, NetworkMode::Offline).unwrap();
+        assert!(plan.contains(&MountOp::HideFile {
+            target: workspace.join("secret"),
+        }));
+
+        // Denying a folder that holds the workspace is a conflict by any name.
+        config.deny_write = vec![text(alias)];
+        assert!(
+            resolve(&config)
+                .unwrap_err()
+                .contains("conflicts with denyWrite")
+        );
+    }
+
+    #[test]
+    fn files_and_folders_that_vanish_during_a_scan_do_not_stop_it() {
+        let temp = Temp::new();
+        for name in ["a", "b", "c", "d"] {
+            fs::create_dir(temp.0.join(name)).unwrap();
+            fs::write(temp.0.join(name).join("file"), b"").unwrap();
+        }
+        // Every walk loses a folder that it has already listed, until one finds
+        // none. What the others found does not count.
+        let found = walk_writable(&temp.0, |entry, found: &mut Vec<PathBuf>| {
+            let path = entry.path();
+            if path.is_file() {
+                return Ok(false);
+            }
+            if found.is_empty() {
+                fs::remove_dir_all(&path)?;
+            }
+            found.push(path);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(found.is_empty(), "{found:?}");
+
+        for name in ["a", "b"] {
+            fs::write(temp.0.join(name), b"").unwrap();
+        }
+        let vanishing = |path: &Path| fs::remove_file(path).is_err();
+        inspect_protected_links(&temp.0, false, vanishing, |_, _| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn only_closed_folders_of_other_users_are_skipped() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: no folder is closed to root");
+            return;
+        }
+        let inspect =
+            |path: &Path, masked| inspect_protected_links(path, masked, |_| false, |_, _| Ok(()));
+        // Tests cannot create a folder of another user, but this one is there.
+        let closed = Path::new("/root");
+        walk_writable(Path::new("/"), |entry, _: &mut ()| {
+            Ok(entry.path() == closed)
+        })
+        .unwrap();
+        inspect(closed, false).unwrap();
+        // Nobody can tell whether a file to hide has another name.
+        assert!(inspect(closed, true).is_err());
+
+        let temp = Temp::new();
+        let own = temp.0.join("own");
+        fs::create_dir(&own).unwrap();
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0);
+        let walked = walk_writable(&temp.0, |_, _: &mut ()| Ok(true));
+        let inspected = inspect(&temp.0, false);
+        set_mode(0o700);
+        assert!(walked.is_err() && inspected.is_err());
     }
 
     #[test]

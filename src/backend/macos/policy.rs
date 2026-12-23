@@ -8,10 +8,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -40,6 +41,10 @@ const SYSTEM: &[&str] = &[
     "/usr/local/Cellar",
     "/usr/local/lib",
     "/opt/homebrew/lib",
+    // Homebrew programs load their libraries through the links in here,
+    // which lead into the Cellar.
+    "/opt/homebrew/opt",
+    "/usr/local/opt",
 ];
 pub const ENVIRONMENT: &[&str] = &[
     "LANG",
@@ -501,6 +506,18 @@ impl Policy {
                 profile.protect(path, "deny file-write*", self.writable(), &mut anchors)?;
             }
         }
+        for path in &metadata.missing {
+            // The rules below deny every `.git` name, so a command cannot
+            // create a target with one in its path.
+            if self.writable().any(|r| path.starts_with(r))
+                && !path.iter().any(|name| name.eq_ignore_ascii_case(".git"))
+            {
+                return Err(denied(format!(
+                    "a Git worktree names {} as its metadata, which does not exist and could be created by a command; repair or remove its .git file",
+                    path.display()
+                )));
+            }
+        }
         for path in &metadata.directories {
             if self.writable().any(|r| r.starts_with(path))
                 || metadata.linked_files.iter().any(|p| p.starts_with(path))
@@ -561,9 +578,10 @@ impl Policy {
     }
 }
 
-// Hard links must all belong to the same grant. Cargo, for example, commonly
-// links target/debug/foo to target/debug/deps/foo-<hash>. An alias across a
-// read-only or hidden subtree cannot safely be granted.
+/// How often a grant is inspected while something in it vanishes. The growing
+/// pauses in between give a build or a deletion about five seconds to finish.
+const MAX_INSPECTIONS: u32 = 10;
+
 fn inspect_tree(
     root: &Path,
     project_dir: &str,
@@ -571,13 +589,76 @@ fn inspect_tree(
     anchors: &mut BTreeSet<PathBuf>,
     git: &mut GitMetadata,
 ) -> Result<()> {
+    // What is gone may have moved to a folder that was inspected before, so
+    // only an inspection that has seen everything counts.
+    for attempt in 0..MAX_INSPECTIONS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(5 << attempt));
+        }
+        let mut found = GitMetadata::default();
+        if inspect_tree_once(root, project_dir, boundaries, anchors, &mut found)? {
+            git.directories.extend(found.directories);
+            git.missing.extend(found.missing);
+            git.linked_files.extend(found.linked_files);
+            return Ok(());
+        }
+    }
+    Err(unavailable(format!(
+        "{} keeps changing during Seatbelt preflight",
+        root.display()
+    )))
+}
+
+// Hard links must all belong to the same grant. Cargo, for example, commonly
+// links target/debug/foo to target/debug/deps/foo-<hash>. An alias across a
+// read-only or hidden subtree cannot safely be granted.
+//
+// Returns false when a file or folder vanished before it could be inspected.
+fn inspect_tree_once(
+    root: &Path,
+    project_dir: &str,
+    boundaries: &[PathBuf],
+    anchors: &mut BTreeSet<PathBuf>,
+    git: &mut GitMetadata,
+) -> Result<bool> {
     let device = root.metadata().map_err(unavailable)?.dev();
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
     let mut links = BTreeMap::new();
+    let mut complete = true;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).map_err(unavailable)? {
-            let entry = entry.map_err(unavailable)?;
-            let meta = entry.metadata().map_err(unavailable)?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                complete = false;
+                continue;
+            }
+            // Another user closed it. A command runs as this user, so it can
+            // neither open it up nor enter it, which the lookup of "." shows.
+            Err(e)
+                if e.kind() == ErrorKind::PermissionDenied
+                    && dir.symlink_metadata().is_ok_and(|meta| meta.uid() != uid)
+                    && dir.join(".").symlink_metadata().is_err() =>
+            {
+                continue;
+            }
+            Err(e) => {
+                return Err(unavailable(format!(
+                    "cannot inspect {}: {e}",
+                    dir.display()
+                )));
+            }
+        };
+        for entry in entries {
+            let (meta, entry) = match entry.and_then(|entry| Ok((entry.metadata()?, entry))) {
+                Ok(found) => found,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    complete = false;
+                    continue;
+                }
+                Err(e) => return Err(unavailable(e)),
+            };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if meta.dev() != device {
@@ -611,17 +692,19 @@ fn inspect_tree(
             }
         }
     }
-    if links.values().any(|(count, total)| count != total) {
+    if complete && links.values().any(|(count, total)| count != total) {
         return Err(denied(
             "Seatbelt cannot isolate a hard link across resource boundaries",
         ));
     }
-    Ok(())
+    Ok(complete)
 }
 
 #[derive(Default)]
 struct GitMetadata {
     directories: BTreeSet<PathBuf>,
+    /// Targets of pointer files that do not exist.
+    missing: Vec<PathBuf>,
     linked_files: Vec<PathBuf>,
 }
 
@@ -629,8 +712,8 @@ impl GitMetadata {
     // A worktree or submodule may put its metadata in an ordinary directory
     // with no ".git" component. Protect the common directory as well.
     fn inspect(&mut self, file: &Path) -> Result<()> {
-        if let Some(target) = Self::pointer(file, "gitdir:")? {
-            if let Some(common) = Self::pointer(&target.join("commondir"), "")? {
+        if let Some(target) = self.pointer(file, "gitdir:")? {
+            if let Some(common) = self.pointer(&target.join("commondir"), "")? {
                 self.directories.insert(common);
             }
             self.directories.insert(target);
@@ -638,7 +721,7 @@ impl GitMetadata {
         Ok(())
     }
 
-    fn pointer(file: &Path, prefix: &str) -> Result<Option<PathBuf>> {
+    fn pointer(&mut self, file: &Path, prefix: &str) -> Result<Option<PathBuf>> {
         let handle = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -667,17 +750,50 @@ impl GitMetadata {
         if target.is_empty() || target.contains(['\0', '\r', '\n']) {
             return Err(denied("invalid Git pointer target"));
         }
-        let path = file
-            .parent()
-            .expect("Git file parent")
-            .join(target)
-            .canonicalize()
-            .map_err(unavailable)?;
+        let path = file.parent().expect("Git file parent").join(target);
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            // A worktree that was moved, or created on another system, can
+            // name a folder that does not exist here.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                self.missing.push(missing_path(&path)?);
+                return Ok(None);
+            }
+            Err(e) => return Err(unavailable(e)),
+        };
         if !path.is_dir() {
             return Err(denied("invalid Git metadata directory"));
         }
         Ok(Some(path))
     }
+}
+
+/// Where a missing `path` would be created: the part that exists is resolved,
+/// and the rest must be plain names, not a link without a target.
+fn missing_path(path: &Path) -> Result<PathBuf> {
+    let mut existing = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        let next = existing.join(part);
+        match next.canonicalize() {
+            Ok(next) => existing = next,
+            Err(_)
+                if next.symlink_metadata().is_err()
+                    && parts.clone().all(|p| matches!(p, Component::Normal(_))) =>
+            {
+                return Ok(next.join(parts.as_path()));
+            }
+            Err(e) => {
+                return Err(unavailable(format!(
+                    "cannot resolve the Git pointer target {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(unavailable(
+        "a Git pointer changed during Seatbelt preflight",
+    ))
 }
 
 struct Profile {

@@ -454,6 +454,9 @@ impl Command {
     }
 }
 
+/// How much of a command's output [`Sandbox::output`] holds in memory.
+const MAX_COLLECTED_OUTPUT: usize = 64 * 1024 * 1024;
+
 /// What a finished command wrote and how it ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -651,7 +654,9 @@ impl Sandbox {
     ///
     /// A command that runs past its timeout fails with
     /// [`HostErrorStage::Timeout`], whether the host or the backend noticed
-    /// first.
+    /// first. One that writes more than 64 MiB is ended and fails too, because
+    /// all of its output is held in memory. [`run`](Self::run) has no such
+    /// limit.
     pub fn output(&self, command: &Command) -> Result<Output, HostError> {
         let (argv, mut options) = self.prepare(command)?;
         options.stdin.get_or_insert_with(Vec::new);
@@ -679,6 +684,13 @@ impl Sandbox {
                     return Err(failure);
                 }
                 SandboxEvent::Started { .. } | SandboxEvent::NoEvent => {}
+            }
+            // Dropping the handle ends the command.
+            if output.stdout.len() + output.stderr.len() > MAX_COLLECTED_OUTPUT {
+                return Err(HostError::new(
+                    HostErrorStage::WorkloadStartFailed,
+                    "the command wrote more output than can be collected (64 MiB)",
+                ));
             }
         }
     }
@@ -1094,6 +1106,17 @@ pub(crate) mod tests {
         assert_eq!(seen.network, Some(NetworkMode::Offline));
         // Inherited git configuration is always reset.
         assert_eq!(seen.environment["GIT_CONFIG_COUNT"], "0");
+    }
+
+    #[test]
+    fn output_ends_a_command_that_writes_too_much_to_collect() {
+        let chunk = |size| SandboxEvent::Stdout {
+            workload_id: WorkloadId::nil(),
+            bytes: vec![0; size],
+        };
+        let (sandbox, seen) = sandbox([chunk(MAX_COLLECTED_OUTPUT), chunk(1), exited(0)]);
+        assert!(sandbox.output(&Command::new(["tool"])).is_err());
+        assert_eq!(seen.lock().unwrap().terminated, 1);
     }
 
     #[test]

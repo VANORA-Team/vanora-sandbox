@@ -77,11 +77,14 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     fs::create_dir(&sdk)?;
     fs::create_dir(&output)?;
     fs::create_dir_all(f.workspace.join("nested/.git"))?;
-    for directory in ["worktree", "metadata", "common"] {
+    for directory in ["worktree", "metadata", "common", "copied"] {
         fs::create_dir(f.workspace.join(directory))?;
     }
     fs::write(f.workspace.join("worktree/.git"), "gitdir: ../metadata\n")?;
     fs::write(f.workspace.join("metadata/commondir"), "../common\n")?;
+    // A copied submodule names metadata that only its old place had.
+    let stale = f.workspace.join("copied/.git");
+    fs::write(&stale, "gitdir: ../.git/modules/copied\n")?;
     fs::write(sdk.join("input"), "data")?;
     fs::write(f.workspace.join("hidden"), "private")?;
     fs::write(f.workspace.join("immutable"), "frozen")?;
@@ -113,6 +116,7 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
         if touch common/new; then exit 22; fi
         if ln immutable link && printf changed > link; then exit 23; fi
         if ln hidden another && cat another; then exit 24; fi
+        if mkdir -p .git/modules/copied; then exit 25; fi
         test -z "${SSH_AUTH_SOCK-}${GITHUB_TOKEN-}"
         printf ready
         read -r done
@@ -135,6 +139,12 @@ fn macos_seatbelt_resource_scope_is_bound_to_each_command() -> Result<()> {
     fs::hard_link(f.workspace.join("hidden"), f.workspace.join("public"))?;
     assert!(f.run(&granted, "cat public", NetworkMode::Offline).is_err());
     fs::remove_file(f.workspace.join("public"))?;
+    fs::write(&stale, "gitdir: ../elsewhere\n")?;
+    assert!(
+        f.run(&granted, "mkdir elsewhere", NetworkMode::Offline)
+            .is_err()
+    );
+    fs::remove_file(&stale)?;
     fs::rename(&output, f.root.join("old-output"))?;
     fs::create_dir(&output)?;
     assert!(
@@ -182,6 +192,17 @@ fn macos_seatbelt_read_only_preserves_private_storage_pipes_and_pty() -> Result<
         set -eu
         if touch write-test 2>/dev/null; then exit 10; fi
         touch "$HOME/one" "$TMPDIR/two" "$XDG_CACHE_HOME/three"
+        printf message > /dev/stderr
+        printf message | tee /dev/stderr > /dev/null
+        # sem_open and sem_unlink, as Python's multiprocessing calls them. A
+        # Perl that was built without syscall() cannot check this.
+        /usr/bin/perl -e '
+            my $name = "/seatbelt-$$";
+            my $opened = eval { syscall(268, $name, 0x200, 0600, 1) };
+            exit 0 unless defined $opened;
+            $opened != -1 or die "sem_open: $!";
+            syscall(270, $name) != -1 or die "sem_unlink: $!";
+        '
         printf '%s' "$HOME"
     "#;
     let private = collect(f.run(&host, script, NetworkMode::Offline)?, Some(0))?;

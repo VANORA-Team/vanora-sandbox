@@ -17,11 +17,14 @@
     (sysctl-name "kern.version")
     (sysctl-name "vm.loadavg"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+; Python's multiprocessing creates every lock as a named POSIX semaphore.
+(allow ipc-posix-sem)
 (allow file-read-metadata (literal "/") (literal "/private") (literal "/usr")
     (literal "/dev") (literal "/private/var") (literal "/private/tmp"))
 (allow file-read*
     (literal "/dev/null") (literal "/dev/zero")
     (literal "/dev/random") (literal "/dev/urandom")
+    (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr")
     (literal "/etc") (literal "/var") (literal "/tmp")
     (literal "/private/etc/localtime")
     (literal "/private/etc/passwd")
@@ -30,6 +33,12 @@
     (subpath "/private/var/db/timezone")
     (subpath "/private/etc/ssl")
     (subpath "/dev/fd"))
-(allow file-write-data (literal "/dev/null"))
+; Homebrew's Node exits when it cannot read the configuration of its OpenSSL.
+(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/openssl@[0-9.]+/openssl[.]cnf$"))
+; These names reach only descriptors that the process already has open.
+(allow file-write-data
+    (literal "/dev/null")
+    (literal "/dev/stdout") (literal "/dev/stderr")
+    (subpath "/dev/fd"))
 (allow file-read* (literal (param "CONTROL")) (literal (param "GATE")))
 (deny file-read* file-write* (literal (param "BLOCKED")))

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long one `poll_event` waits for something to happen.
@@ -44,6 +44,9 @@ const START_WAIT: Duration = Duration::from_secs(30);
 const DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// How long releasing a session waits for a killed sandbox to end.
 const RELEASE_WAIT: Duration = Duration::from_secs(10);
+/// How much output waits in memory for a host that does not read it. Past
+/// this the command waits too, as with any reader that is slower than it.
+const MAX_UNREAD_OUTPUT: usize = 64 * 1024 * 1024;
 
 /// Where the engine finds its runner, state and configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,8 +360,17 @@ impl LinuxSandbox {
             let _ = session.dir.release_placeholders();
             return Ok(None);
         }
-        let policy_timeout = Duration::from_millis(session.policy.policy.process.timeout_ms);
-        let limit = timeout.map_or(policy_timeout, |requested| requested.min(policy_timeout));
+        let limits = &session.policy.policy.process;
+        // The policy can shorten the caller's timeout, never extend it.
+        let limits = WorkloadLimits {
+            timeout: limits
+                .timeout_ms
+                .map(Duration::from_millis)
+                .into_iter()
+                .chain(timeout)
+                .min(),
+            output_bytes: limits.max_output_bytes,
+        };
         let proxy = (session.network == NetworkMode::ProxyOnly).then(|| ProxyPolicy {
             domains: session.policy.proxy_domains.clone(),
             allow_local_binding: session.policy.policy.network.allow_local_binding,
@@ -369,19 +381,8 @@ impl LinuxSandbox {
         let started =
             trusted_runner_path(&runner, &roots, &session_storage, Some(&spec.session_tmp))
                 .and_then(|runner| {
-                    start_runner(
-                        &runner,
-                        &spec,
-                        &session.pins,
-                        proxy,
-                        workload,
-                        WorkloadLimits {
-                            timeout: limit,
-                            output_bytes: session.policy.policy.process.max_output_bytes,
-                        },
-                        tty,
-                    )
-                    .map_err(|message| sandbox_error(ErrorStage::Workload, message))
+                    start_runner(&runner, &spec, &session.pins, proxy, workload, limits, tty)
+                        .map_err(|message| sandbox_error(ErrorStage::Workload, message))
                 });
         match started {
             Ok(mut active) => {
@@ -409,7 +410,7 @@ impl LinuxSandbox {
         if workload.finished {
             return Ok(SandboxEvent::NoEvent);
         }
-        match workload.events.recv_timeout(POLL_WAIT) {
+        match workload.events.wait(POLL_WAIT) {
             Ok(Internal::Event(event)) => Ok(event),
             Ok(Internal::Finished(outcome)) => {
                 let events = finish(session, outcome);
@@ -527,7 +528,7 @@ impl LinuxSandbox {
                 loop {
                     match workload
                         .events
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .wait(deadline.saturating_duration_since(Instant::now()))
                     {
                         Ok(Internal::Finished(_)) | Err(RecvTimeoutError::Disconnected) => break,
                         Ok(Internal::Event(_)) => {}
@@ -807,6 +808,81 @@ enum Internal {
     Finished(Outcome),
 }
 
+/// What an output event takes in memory. Other events are few and small.
+fn output_size(event: &SandboxEvent) -> usize {
+    match event {
+        SandboxEvent::Stdout { bytes, .. } | SandboxEvent::Stderr { bytes, .. } => {
+            size_of::<Internal>() + bytes.len()
+        }
+        _ => 0,
+    }
+}
+
+/// Bounds the output that waits in a workload's event queue, since a command
+/// can write faster than its host reads.
+#[derive(Default)]
+struct Backlog {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    bytes: usize,
+    /// Nobody has to wait for room any more.
+    closed: bool,
+}
+
+impl Backlog {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts output that is about to be queued, once there is room for it.
+    fn add(&self, bytes: usize) {
+        let mut waiting = self
+            .changed
+            .wait_while(self.lock(), |waiting| {
+                !waiting.closed && waiting.bytes >= MAX_UNREAD_OUTPUT
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.bytes += bytes;
+    }
+
+    fn remove(&self, bytes: usize) {
+        self.lock().bytes -= bytes;
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// The host's end of a workload's event queue.
+struct Events {
+    receiver: Receiver<Internal>,
+    backlog: Arc<Backlog>,
+}
+
+impl Events {
+    fn wait(&self, timeout: Duration) -> Result<Internal, RecvTimeoutError> {
+        let next = self.receiver.recv_timeout(timeout)?;
+        if let Internal::Event(event) = &next {
+            self.backlog.remove(output_size(event));
+        }
+        Ok(next)
+    }
+}
+
+impl Drop for Events {
+    /// A reader that waits for room has to notice that the queue is gone.
+    fn drop(&mut self) {
+        self.backlog.close();
+    }
+}
+
 /// What the runner reported before its control socket closed.
 struct Outcome {
     message: Option<RunnerMessage>,
@@ -848,7 +924,7 @@ impl Killer {
 struct ActiveWorkload {
     id: WorkloadId,
     process_id: u32,
-    events: Receiver<Internal>,
+    events: Events,
     pending: VecDeque<SandboxEvent>,
     stdin: Option<Sender<Vec<u8>>>,
     pty: Option<File>,
@@ -957,8 +1033,8 @@ impl Drop for ProxyService {
 }
 
 struct WorkloadLimits {
-    timeout: Duration,
-    output_bytes: u64,
+    timeout: Option<Duration>,
+    output_bytes: Option<u64>,
 }
 
 fn start_runner(
@@ -1145,8 +1221,15 @@ fn start_runner(
 
     // A host can leave the event stream idle. The control socket waiter
     // enforces the shorter of the policy and command limits independently.
-    let mut deadline = Some(Instant::now() + limits.timeout);
-    let (sender, events) = mpsc::channel();
+    let mut deadline = limits
+        .timeout
+        .and_then(|timeout| Instant::now().checked_add(timeout));
+    let (sender, receiver) = mpsc::channel();
+    let backlog = Arc::new(Backlog::default());
+    let events = Events {
+        receiver,
+        backlog: Arc::clone(&backlog),
+    };
     let _ = sender.send(Internal::Event(SandboxEvent::Started {
         workload_id: workload,
         process_id: child.id(),
@@ -1178,6 +1261,7 @@ fn start_runner(
         let sender = sender.clone();
         let drained = drained_sender.clone();
         let output_bytes = Arc::clone(&output_bytes);
+        let backlog = Arc::clone(&backlog);
         let killer = Arc::clone(&killer);
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; 64 * 1024];
@@ -1189,7 +1273,7 @@ fn start_runner(
                     Err(_) => break,
                 };
                 let total = output_bytes.fetch_add(read as u64, Ordering::SeqCst) + read as u64;
-                if total > limits.output_bytes {
+                if limits.output_bytes.is_some_and(|limit| total > limit) {
                     let _ = killer.ended_by.set(EndReason::OutputLimit);
                     killer.kill();
                     // Keep draining so the sandbox is not blocked on a full pipe.
@@ -1207,6 +1291,7 @@ fn start_runner(
                         bytes,
                     }
                 };
+                backlog.add(output_size(&event));
                 if sender.send(Internal::Event(event)).is_err() {
                     break;
                 }
@@ -1297,7 +1382,9 @@ fn start_runner(
             }
         }
         // The socket closes when init dies, and the namespace dies with it;
-        // output still in the pipes is read before the end is reported.
+        // output still in the pipes is read before the end is reported. That
+        // is little, so it need not wait for the host to make room.
+        backlog.close();
         let deadline = Instant::now() + DRAIN_WAIT;
         for _ in 0..readers {
             if drained

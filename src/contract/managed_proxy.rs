@@ -27,7 +27,6 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ADDRESS_TIMEOUT: Duration = Duration::from_millis(750);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const RELAY_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Default)]
 pub struct ProxyPolicy {
@@ -366,8 +365,20 @@ fn parse_request(head: &[u8]) -> Option<Request<'_>> {
             }
             // No forwarding/proxy metadata or unrecognized upstream routing
             // headers. Regenerate the one authoritative Host from the target.
-            "accept" | "accept-encoding" | "accept-language" | "authorization" | "cookie"
-            | "if-modified-since" | "if-none-match" | "range" | "user-agent"
+            // The conditions that can accompany a range stay with it: without
+            // them a resumed download could continue with another file's bytes.
+            "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "authorization"
+            | "cookie"
+            | "if-match"
+            | "if-modified-since"
+            | "if-none-match"
+            | "if-range"
+            | "if-unmodified-since"
+            | "range"
+            | "user-agent"
                 if path.is_some() =>
             {
                 headers.push_str(&name);
@@ -457,20 +468,26 @@ static RESOLVERS: AtomicUsize = AtomicUsize::new(0);
 struct ResolverSlot;
 
 impl ResolverSlot {
-    fn acquire() -> io::Result<Self> {
-        let mut active = RESOLVERS.load(Ordering::Relaxed);
-        while active < MAX_RESOLVERS {
-            match RESOLVERS.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(Self),
-                Err(current) => active = current,
+    /// Waits for a free slot as long as one lookup may take: a package manager
+    /// opens more connections at once than there are slots.
+    fn acquire(shutdown: &AtomicBool) -> io::Result<Self> {
+        let deadline = Instant::now() + DNS_TIMEOUT;
+        loop {
+            check_deadline(shutdown, deadline)?;
+            let mut active = RESOLVERS.load(Ordering::Relaxed);
+            while active < MAX_RESOLVERS {
+                match RESOLVERS.compare_exchange_weak(
+                    active,
+                    active + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Ok(Self),
+                    Err(current) => active = current,
+                }
             }
+            thread::sleep(TICK);
         }
-        Err(io::ErrorKind::WouldBlock.into())
     }
 }
 
@@ -490,11 +507,10 @@ fn resolve(authority: &Authority, shutdown: &AtomicBool) -> io::Result<Vec<Socke
             SocketAddr::new(Ipv6Addr::LOCALHOST.into(), authority.port),
         ]);
     }
-    let deadline = Instant::now() + DNS_TIMEOUT;
-    check_deadline(shutdown, deadline)?;
     let name = format!("{}.", authority.host); // absolute DNS name; no search suffix expansion
     let port = authority.port;
-    let slot = ResolverSlot::acquire()?;
+    let slot = ResolverSlot::acquire(shutdown)?;
+    let deadline = Instant::now() + DNS_TIMEOUT;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("managed-proxy-dns".into())
@@ -640,12 +656,13 @@ fn relay(
     tunnel: Option<&[u8]>,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + RELAY_TIMEOUT;
+    // A large download can take any time while data flows. Only silence ends
+    // it, or the shutdown signal when the workload is over.
     let mut idle = Instant::now() + IDLE_TIMEOUT;
     let mut outgoing = Pipe::new(tunnel.unwrap_or_default(), tunnel.is_none());
     let mut incoming = Pipe::new(&[], false);
     while !incoming.eof || !outgoing.eof {
-        check_deadline(shutdown, deadline.min(idle))?;
+        check_deadline(shutdown, idle)?;
         let read = incoming.step(upstream, client)?;
         let wrote = outgoing.step(client, upstream)?;
         if read || wrote {
@@ -1013,10 +1030,10 @@ mod tests {
         let addr = origin.local_addr().unwrap();
         let proxy = Fixture::start(policy(&[("127.0.0.1", "allow")], true));
         let mut client = proxy.dial();
-        write!(client, "GET http://{addr}/fixture?q=1 HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: fixture\r\nProxy-Authorization: Basic fixture\r\n\r\n").unwrap();
+        write!(client, "GET http://{addr}/fixture?q=1 HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: fixture\r\nRange: bytes=4-\r\nIf-Range: \"v1\"\r\nProxy-Authorization: Basic fixture\r\n\r\n").unwrap();
         let mut upstream = fixture_accept(&origin);
         let expected = format!(
-            "GET /fixture?q=1 HTTP/1.1\r\nHost: {addr}\r\nuser-agent: fixture\r\nConnection: close\r\n\r\n"
+            "GET /fixture?q=1 HTTP/1.1\r\nHost: {addr}\r\nuser-agent: fixture\r\nrange: bytes=4-\r\nif-range: \"v1\"\r\nConnection: close\r\n\r\n"
         );
         let mut request = vec![0; expected.len()];
         upstream.read_exact(&mut request).unwrap();

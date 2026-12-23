@@ -235,8 +235,10 @@ pub enum NetworkMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessLimits {
     pub max_processes: u32,
-    pub max_output_bytes: u64,
-    pub timeout_ms: u64,
+    /// `None` leaves the amount of output to the command.
+    pub max_output_bytes: Option<u64>,
+    /// `None` leaves the running time to the command and its caller.
+    pub timeout_ms: Option<u64>,
     pub tty: bool,
 }
 

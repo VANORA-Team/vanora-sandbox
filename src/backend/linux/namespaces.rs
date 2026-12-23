@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 const LAUNCHER: &str = "/linux-sandbox-runner";
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -23,18 +23,27 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// architecture-specific BPF program. In particular it exercises AppArmor's
 /// rules for the real bwrap executable, independent of the embedding process.
 pub fn namespaces_available() -> Result<(), String> {
-    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
-    PROBE.get_or_init(|| probe(RunnerNetwork::Offline)).clone()
+    probe_network(RunnerNetwork::Offline)
 }
 
 pub(crate) fn probe_network(network: RunnerNetwork) -> Result<(), String> {
-    static PROXY: OnceLock<Result<(), String>> = OnceLock::new();
-    static DIRECT: OnceLock<Result<(), String>> = OnceLock::new();
-    match network {
-        RunnerNetwork::Offline => namespaces_available(),
-        RunnerNetwork::ProxyOnly => PROXY.get_or_init(|| probe(network)).clone(),
-        RunnerNetwork::Unrestricted => DIRECT.get_or_init(|| probe(network)).clone(),
+    static OFFLINE: Mutex<bool> = Mutex::new(false);
+    static PROXY: Mutex<bool> = Mutex::new(false);
+    static DIRECT: Mutex<bool> = Mutex::new(false);
+    let passed = match network {
+        RunnerNetwork::Offline => &OFFLINE,
+        RunnerNetwork::ProxyOnly => &PROXY,
+        RunnerNetwork::Unrestricted => &DIRECT,
+    };
+    // Only success is remembered. The user can install Bubblewrap or change
+    // the host's restrictions while the embedding process keeps running, so
+    // a failed probe runs again. Concurrent callers wait for one probe.
+    let mut passed = passed.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*passed {
+        probe(network)?;
+        *passed = true;
     }
+    Ok(())
 }
 
 fn probe(network: RunnerNetwork) -> Result<(), String> {
