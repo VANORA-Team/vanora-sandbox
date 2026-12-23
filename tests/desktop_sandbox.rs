@@ -6,8 +6,10 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     agent_sandbox::init();
     #[cfg(windows)]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--warm-probe")) {
-        return warm_probe_starts_no_children();
+    match std::env::args().nth(1).as_deref() {
+        Some("--warm-probe") => return warm_probe_starts_no_children(),
+        Some("--host-in-workspace") => return terminal_loads_no_planted_library(),
+        _ => {}
     }
     #[cfg(target_os = "macos")]
     proxy_requires_approved_destinations_at_preflight()?;
@@ -98,7 +100,24 @@ fn confined_workload_has_only_its_own_write_grant() -> Result<(), Box<dyn std::e
     // The piped command below must still succeed on this same sandbox
     // after cancelling and releasing a terminal and its descendants.
     #[cfg(windows)]
-    cancel_interactive_terminal(&sandbox)?;
+    {
+        cancel_interactive_terminal(&sandbox)?;
+        // Run a copy of this program as a host inside its own workspace.
+        let workspace = tree.0.join("host");
+        fs::create_dir(&workspace)?;
+        let name = format!("{}.exe", SessionId::new_v4());
+        let program = workspace.join(&name);
+        fs::copy(std::env::current_exe()?, &program)?;
+        let status = std::process::Command::new(&program)
+            .arg("--host-in-workspace")
+            .arg(&workspace)
+            .status()?;
+        assert!(status.success(), "host in its workspace: {status}");
+        let copies = fs::read_dir(std::env::temp_dir())?
+            .flatten()
+            .filter(|area| area.path().join("work").join(&name).exists());
+        assert_eq!(copies.count(), 0, "the host left its private copy behind");
+    }
     #[cfg(unix)]
     let script =
         "echo changed > .demo; echo changed > ../sdk/header; cat ../sdk/header > ../output/result";
@@ -315,6 +334,39 @@ fn warm_probe_starts_no_children() -> Result<(), Box<dyn std::error::Error>> {
         return Err(std::io::Error::last_os_error().into());
     }
     assert_eq!(info.TotalProcesses, 1, "a warm probe launched children");
+    Ok(())
+}
+
+// Windows prefers a library in the folder of a program to the one of the
+// system. A command can create such a file next to a host in its workspace.
+#[cfg(windows)]
+fn terminal_loads_no_planted_library() -> Result<(), Box<dyn std::error::Error>> {
+    use agent_sandbox::{Command, Sandbox, SandboxConfig, SandboxEvent};
+    use std::time::Duration;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    // SAFETY: This only selects how Windows reports errors. The terminal
+    // inherits it and fails instead of waiting for an answer to a dialog.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let workspace = std::env::args_os().nth(2).unwrap();
+    let sandbox = Sandbox::open(SandboxConfig::new(workspace))?;
+    let command = |script: &str| Command::shell(script).timeout(Duration::from_secs(60));
+    let script = "[IO.File]::WriteAllText('userenv.dll','planted'); exit 0";
+    let planted = sandbox.output(&command(script))?;
+    assert_eq!(planted.code, Some(0), "{planted:?}");
+    for _ in 0..2 {
+        let mut terminal = sandbox.run(&command("exit 7").tty(true))?;
+        let end = terminal.events().last();
+        assert!(
+            matches!(end, Some(Ok(SandboxEvent::Exited { code: Some(7), .. }))),
+            "{end:?}"
+        );
+    }
+    sandbox.close()?;
     Ok(())
 }
 

@@ -9,6 +9,7 @@ pub const LIMITATIONS: &[&str] = &[
 ];
 
 mod command;
+mod image;
 mod launcher;
 mod network;
 mod policy;
@@ -18,7 +19,15 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, fmt::Display, fs, path::Path, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::Display,
+    fs,
+    path::Path,
+    sync::{Once, OnceLock},
+    thread,
+    time::Duration,
+};
 
 use crate::contract::{
     BackendCapabilities, BackendKind, Capability, Enforcement, HostError, HostErrorStage,
@@ -42,6 +51,23 @@ fn denied(reason: impl Display) -> HostError {
 fn unavailable(reason: impl Display) -> HostError {
     HostError::new(HostErrorStage::BackendUnavailable, reason.to_string())
 }
+/// Other programs can change the files between the walk and the launch. The
+/// command has not started at that point, so [`settle`] can look again.
+fn transient(mut error: HostError) -> HostError {
+    error.retryable = true;
+    error
+}
+fn settle<T>(mut attempt: impl FnMut() -> Result<T, HostError>) -> Result<T, HostError> {
+    let mut seen = None;
+    for _ in 0..2 {
+        match attempt() {
+            // The same obstacle twice is not a passing change.
+            Err(error) if error.retryable && seen.as_ref() != Some(&error) => seen = Some(error),
+            result => return result,
+        }
+    }
+    attempt()
+}
 
 /// Each command gets a new PSEC instance and private home, including commands
 /// that share a host transport or a network-mode session.
@@ -64,6 +90,11 @@ impl WindowsHostTransport {
         resources: &ResourcePolicy,
     ) -> Result<Self, HostError> {
         let policy = Policy::new(workspace, read_only, resources)?;
+        // The caches of a killed host can be large. Do not wait for them.
+        static CLEANUP: Once = Once::new();
+        CLEANUP.call_once(|| {
+            let _ = thread::Builder::new().spawn(launcher::remove_abandoned_areas);
+        });
         Ok(Self {
             host: HostPaths::open()?,
             policy,
@@ -81,14 +112,16 @@ impl WindowsHostTransport {
         }
         let shell = windows_command_shell_in(&self.host.system);
         let argv = shell_argv("powershell", "exit 0").map_err(denied)?;
-        let baseline = self.policy.request(
-            &self.host,
-            command_line(&shell.to_string_lossy(), &argv),
-            &self.policy.workspace,
-            &BTreeMap::new(),
-            NetworkMode::Offline,
-            None,
-        )?;
+        let baseline = settle(|| {
+            self.policy.request(
+                &self.host,
+                command_line(&shell.to_string_lossy(), &argv),
+                &self.policy.workspace,
+                &BTreeMap::new(),
+                NetworkMode::Offline,
+                None,
+            )
+        })?;
         launcher::probe(&baseline.config.into_request()?)?;
         drop(baseline.guards);
 
@@ -448,13 +481,23 @@ impl HostTransport for WindowsHostTransport {
             return Err(denied("MXC workload still active"));
         }
         let line = command_line(&tool.absolute_executable.to_string_lossy(), argv);
-        let request = self
-            .policy
-            .request(&self.host, line, cwd, env, session.network, timeout)?;
-        if cancelled() {
+        let process = settle(|| {
+            let request = self.policy.request(
+                &self.host,
+                line.clone(),
+                cwd,
+                env,
+                session.network,
+                timeout,
+            )?;
+            if cancelled() {
+                return Ok(None);
+            }
+            Process::start(&self.host, request, tty, timeout).map(Some)
+        })?;
+        let Some(process) = process else {
             return Ok(None);
-        }
-        let process = Process::start(&self.host, request, tty, timeout)?;
+        };
         let id = process.id;
         session.process = Some(process);
         Ok(Some(id))

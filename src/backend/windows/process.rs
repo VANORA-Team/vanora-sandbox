@@ -51,7 +51,9 @@ use windows_sys::Win32::{
 use super::{
     command::quote_windows_arg,
     denied,
+    image::{self, Image},
     launcher::{Guards, HostPaths, LaunchConfig, Request, probe, wide},
+    transient,
 };
 
 fn start(error: impl std::fmt::Display) -> HostError {
@@ -59,6 +61,19 @@ fn start(error: impl std::fmt::Display) -> HostError {
         HostErrorStage::WorkloadStartFailed,
         format!("MXC launch: {error}"),
     )
+}
+
+/// MXC creates the environment before the process. It refuses a denied name
+/// whose folder is missing, as when another program has just deleted it.
+fn refused(error: v1::Error) -> HostError {
+    const PATH_NOT_FOUND: &str = "0x80070003";
+    let folder_missing = error.operation.as_deref() == Some("CreateProcessSecurityEnvironment")
+        && error.native_code.as_deref() == Some(PATH_NOT_FOUND);
+    if folder_missing {
+        transient(start(error))
+    } else {
+        start(error)
+    }
 }
 
 fn checked(ok: i32) -> io::Result<()> {
@@ -318,9 +333,13 @@ fn spawn_in_console(input: File) -> Result<(MxcProcess, [File; 2]), HostError> {
     probe(&request)?;
     let mut options = SpawnExtendedOptions::default();
     options.stdio = SpawnStdio::Inherit;
-    let child = v1::spawn_with_extended_options(request, options).map_err(start)?;
+    let child = v1::spawn_with_extended_options(request, options).map_err(refused)?;
     Ok((child, stdio))
 }
+
+/// The process ID of the workload, or why it did not start and whether
+/// another attempt can help.
+type Report = Result<u32, (String, bool)>;
 
 fn run_in_console() -> Result<i32, HostError> {
     let mut args = std::env::args_os().skip(2);
@@ -329,10 +348,10 @@ fn run_in_console() -> Result<i32, HostError> {
     let child = spawn_in_console(input);
     // Only acknowledge a real PSEC launch. Neither the request nor the
     // response is mixed with terminal traffic or passed to the workload.
-    let outcome = child
+    let outcome: Report = child
         .as_ref()
         .map(|(p, _)| p.id())
-        .map_err(ToString::to_string);
+        .map_err(|error| (error.to_string(), error.retryable));
     serde_json::to_writer(&mut report, &outcome).map_err(start)?;
     report.write_all(b"\n").map_err(start)?;
     let Ok((mut child, _stdio)) = child else {
@@ -349,6 +368,7 @@ fn run_in_console() -> Result<i32, HostError> {
 /// receives a policy through an inherited pipe and can only launch via MXC.
 pub fn run_mxc_pty_if_requested() {
     if std::env::args_os().nth(1).as_deref() != Some(OsStr::new(PTY_ARG)) {
+        image::register();
         let _ = PTY_ENTRY.set(());
         return;
     }
@@ -438,7 +458,7 @@ struct Child {
 fn launch_piped(config: LaunchConfig) -> Result<Child, HostError> {
     let request = config.into_request()?;
     probe(&request)?;
-    let mut child = v1::spawn(request, Default::default()).map_err(start)?;
+    let mut child = v1::spawn(request, Default::default()).map_err(refused)?;
     let id = child.id();
     // The SDK retains the original process handle, so its PID cannot be
     // reused between spawn and opening this wait-only handle.
@@ -465,7 +485,11 @@ fn launch_piped(config: LaunchConfig) -> Result<Child, HostError> {
     })
 }
 
-fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::Result<Child> {
+fn launch_terminal(
+    paths: &HostPaths,
+    config: LaunchConfig,
+    root: &Path,
+) -> io::Result<Result<Child, HostError>> {
     // Re-entering an embedder without the hook could recursively start the
     // application instead of consuming the request pipe.
     if !pty_available() {
@@ -473,6 +497,7 @@ fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::
             "call agent_sandbox::init() at application startup to enable MXC terminals",
         ));
     }
+    let program = paths.terminal_program()?;
     let (input_read, input) = pipe()?;
     let (output, output_write) = pipe()?;
     let console = Console::new(&input_read, &output_write)?;
@@ -513,7 +538,7 @@ fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::
     info.lpAttributeList = attributes.0.as_mut_ptr().cast();
     let line = format!(
         "{} {PTY_ARG} {} {}",
-        quote_windows_arg(&paths.executable.to_string_lossy()),
+        quote_windows_arg(&program.to_string_lossy()),
         handles[0] as usize,
         handles[1] as usize,
     );
@@ -529,7 +554,7 @@ fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::
     let mut process = PROCESS_INFORMATION::default();
     let handle = unsafe {
         checked(CreateProcessW(
-            wide(paths.executable.as_os_str()).as_ptr(),
+            wide(program.as_os_str()).as_ptr(),
             line.as_mut_ptr(),
             null(),
             null(),
@@ -544,21 +569,31 @@ fn launch_terminal(paths: &HostPaths, config: LaunchConfig, root: &Path) -> io::
         OwnedHandle::from_raw_handle(process.hProcess)
     };
     drop((request, response));
-    let mut sender = BufWriter::new(sender);
-    serde_json::to_writer(&mut sender, &config)?;
-    sender.flush()?;
-    drop(sender);
-    let mut line = String::new();
-    BufReader::new(report).read_line(&mut line)?;
-    let outcome: Result<u32, String> = serde_json::from_str(&line)?;
-    Ok(Child {
-        tree: Tree::Terminal(job),
-        handle,
-        id: outcome.map_err(io::Error::other)?,
-        input: Box::new(input),
-        output: Box::new(output),
-        error: None,
-        console: Some(console),
+    let exchange = || -> io::Result<Report> {
+        let mut sender = BufWriter::new(sender);
+        serde_json::to_writer(&mut sender, &config)?;
+        sender.flush()?;
+        drop(sender);
+        let mut line = String::new();
+        BufReader::new(report).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    // The pipes close without an answer if Windows cannot load the program.
+    let outcome = exchange().map_err(|error| {
+        io::Error::other(format!("no answer from {}: {error}", program.display()))
+    })?;
+    Ok(match outcome {
+        Ok(id) => Ok(Child {
+            tree: Tree::Terminal(job),
+            handle,
+            id,
+            input: Box::new(input),
+            output: Box::new(output),
+            error: None,
+            console: Some(console),
+        }),
+        Err((message, true)) => Err(transient(start(message))),
+        Err((message, false)) => Err(start(message)),
     })
 }
 
@@ -609,6 +644,8 @@ pub struct Process {
     input: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
     _guards: Guards,
+    /// Windows cannot remove the copy while the terminal runs from it.
+    _image: Option<Arc<Image>>,
 }
 
 impl Process {
@@ -628,7 +665,7 @@ impl Process {
             error,
             console,
         } = if tty {
-            launch_terminal(paths, config, &guards.area.root).map_err(start)?
+            launch_terminal(paths, config, &guards.area.root).map_err(start)??
         } else {
             launch_piped(config)?
         };
@@ -683,6 +720,7 @@ impl Process {
             input: Some(stdin),
             worker: Some(worker),
             _guards: guards,
+            _image: paths.image.get().cloned(),
         })
     }
     pub fn next(&self) -> Event {

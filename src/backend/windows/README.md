@@ -39,10 +39,19 @@ or creating threads, as in the [Rust example](../../../README.md#embedding-as-a-
 Ordinary invocations register the terminal entry point and return immediately.
 Hosts that omit this call expose only piped execution.
 
+Windows loads libraries from the folder of a program before the system folders.
+If the workspace or a writable root contains the host executable, a command
+could place such a library beside it. Terminals then run a verified copy of the
+executable from a private temporary folder. The copy finds only system
+libraries, so a host that needs others from its own folder offers terminals
+only when it lies outside writable roots.
+
 ## Policy and process lifetime
 
 The host supplies the workspace, tool roots, additional roots and deny
 rules. Each command gets private home, profile, temporary and cache paths.
+They are removed when the command ends. After a crash or power loss the next
+host that opens a sandbox removes the ones no longer in use.
 The SDK receives an explicit filtered environment with default inheritance
 disabled. Git receives exact repository names for the current invocation.
 
@@ -50,10 +59,15 @@ disabled. Git receives exact repository names for the current invocation.
   priority. The writable-tree walk protects `.git` and `.agent-sandbox`
   even if the entries are missing in an existing directory. Git metadata
   inside a writable directory stays read-only when a worktree or the top
-  level of a read-only grant points to it. Git pointers cannot add read
-  grants outside approved roots. The backend refuses ambiguous paths and
-  junctions in writable trees. A hard-linked file is accepted when every
-  link is found in a writable part of the sandbox.
+  level of a read-only grant points to it. If the target of a Git pointer
+  does not exist, the pointer stays read-only and commands cannot create the
+  target. Git pointers cannot add read grants outside approved roots. The
+  backend refuses ambiguous paths and junctions in writable trees. A
+  hard-linked file is accepted when every link is found in a writable part
+  of the sandbox.
+- Other programs can change the tree during the walk. Deleted entries need
+  no rule. If a new hard link or a missing folder prevents the launch, the
+  backend looks again up to two times before it refuses the command.
 - MXC accepts exact paths. A directory created after launch has no generated
   rules for new nested names until the next launch. Native Windows package
   ACLs can also expose platform resources. See Microsoft's

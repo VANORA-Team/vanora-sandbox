@@ -13,17 +13,39 @@ use std::{
 };
 
 use crate::contract::{HostError, NetworkMode, ResourcePolicy, environment::private_session_paths};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx,
+use windows_sys::Win32::{
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, NTSTATUS, STATUS_DELETE_PENDING},
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    },
 };
 
 use super::{
-    denied,
+    denied, image,
     launcher::{Area, HostPaths, LaunchConfig, Request},
+    transient,
 };
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlGetLastNtStatus() -> NTSTATUS;
+}
+
+/// Whether a lookup failed because the entry no longer exists. This must
+/// directly follow the failed call.
+///
+/// A deleted entry stays listed until its last handle closes. Until then
+/// Windows answers `ERROR_ACCESS_DENIED`, as for a real denial. Only the
+/// native status of the call tells the two apart.
+fn vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            // SAFETY: The function only reads the status of the calling thread.
+            && unsafe { RtlGetLastNtStatus() } == STATUS_DELETE_PENDING
+}
 
 fn local(path: &Path) -> Result<PathBuf, HostError> {
     let text = path
@@ -48,15 +70,28 @@ fn local(path: &Path) -> Result<PathBuf, HostError> {
 }
 
 pub fn canonical(path: &Path) -> Result<PathBuf, HostError> {
+    resolve(path)?.ok_or_else(|| missing(path))
+}
+
+fn missing(path: &Path) -> HostError {
+    denied(format!("{} does not exist", path.display()))
+}
+
+/// The canonical path, or `None` if nothing exists there.
+fn resolve(path: &Path) -> Result<Option<PathBuf>, HostError> {
     let path = local(path)?;
-    let resolved = local(&fs::canonicalize(&path).map_err(denied)?)?;
+    let resolved = match fs::canonicalize(&path) {
+        Ok(resolved) => local(&resolved)?,
+        Err(error) if vanished(&error) => return Ok(None),
+        Err(error) => return Err(denied(error)),
+    };
     if !within(&path, &resolved) || !within(&resolved, &path) {
         return Err(denied(format!(
             "MXC path resolves through a junction or alias: {}",
             path.display()
         )));
     }
-    Ok(resolved)
+    Ok(Some(resolved))
 }
 
 fn path_key(path: &Path) -> String {
@@ -72,14 +107,21 @@ pub fn within(path: &Path, root: &Path) -> bool {
     a == b || a.starts_with(&format!(r"{b}\"))
 }
 
-fn open_entry(path: &Path, hold: bool) -> Result<(File, u32), HostError> {
+/// `None` means that the entry no longer exists.
+fn open_entry(path: &Path, hold: bool) -> Result<Option<(File, u32)>, HostError> {
     let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | if hold { 0 } else { FILE_SHARE_DELETE };
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(sharing)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|err| denied(format!("cannot bind {}: {err}", path.display())))?;
+    {
+        Ok(file) => file,
+        Err(error) if vanished(&error) => return Ok(None),
+        Err(error) => {
+            return Err(denied(format!("cannot bind {}: {error}", path.display())));
+        }
+    };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(denied(io::Error::last_os_error()));
@@ -90,26 +132,37 @@ fn open_entry(path: &Path, hold: bool) -> Result<(File, u32), HostError> {
             path.display()
         )));
     }
-    Ok((file, info.nNumberOfLinks))
+    Ok(Some((file, info.nNumberOfLinks)))
 }
 
-fn pin_entry(path: &Path) -> Result<File, HostError> {
-    let (file, links) = open_entry(path, true)?;
+fn pin_entry(path: &Path) -> Result<Option<File>, HostError> {
+    let Some((file, links)) = open_entry(path, true)? else {
+        return Ok(None);
+    };
     if links > 1 {
         return Err(denied(format!(
             "MXC cannot isolate a hard-link alias of a protected path: {}",
             path.display()
         )));
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
-pub fn lock_directory(path: &Path) -> Result<File, HostError> {
-    let file = pin_entry(&canonical(path)?)?;
+fn pin_directory(path: &Path) -> Result<Option<File>, HostError> {
+    let Some(path) = resolve(path)? else {
+        return Ok(None);
+    };
+    let Some(file) = pin_entry(&path)? else {
+        return Ok(None);
+    };
     if !file.metadata().map_err(denied)?.is_dir() {
         return Err(denied("expected a directory"));
     }
-    Ok(file)
+    Ok(Some(file))
+}
+
+pub fn lock_directory(path: &Path) -> Result<File, HostError> {
+    pin_directory(path)?.ok_or_else(|| missing(path))
 }
 
 pub struct Policy {
@@ -293,8 +346,16 @@ impl Policy {
         let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
         let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
         // ConPTY re-enters the host image. Protect the file without refusing
-        // writes to the workspace containing it.
+        // writes to the workspace containing it. Terminals then start a copy,
+        // also from a read-only workspace that commands could write to before.
         protected.insert(host.executable.clone());
+        if write
+            .iter()
+            .chain([&self.workspace])
+            .any(|root| within(&host.executable, root))
+        {
+            image::expose();
+        }
         let mut guards = vec![lock_directory(&cwd)?];
         let mut hard_links = HardLinks::default();
         // Scan each writable tree only once. MXC still receives every grant
@@ -315,39 +376,58 @@ impl Policy {
         // Check just the root entry without walking SDK or tool directories.
         if !write.is_empty() {
             for root in &read {
-                let entry = root.join(".git");
-                match fs::symlink_metadata(&entry) {
-                    Ok(_) => protect_git_metadata(&entry, &mut protected, &mut guards)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(denied(error)),
-                }
+                protect_git_metadata(&root.join(".git"), &mut protected, &mut guards)?;
             }
         }
         hard_links.check(&write, &read, blocked.iter().chain(&protected))?;
+        // There are two names for each folder, so look up parents by key
+        // instead of comparing every pair.
+        let mut hidden: BTreeSet<_> = blocked.iter().map(|path| path_key(path)).collect();
+        // The walk generates these names. A host can also configure them.
+        let generated = |path: &PathBuf| {
+            !r.deny_write.contains(path)
+                && path.file_name().is_some_and(|name| {
+                    [".git", r.layout.project_dir]
+                        .iter()
+                        .any(|entry| name.eq_ignore_ascii_case(entry))
+                })
+        };
         for path in protected {
             if write.iter().any(|root| within(root, &path)) {
                 return Err(denied("a nested grant overrides a protected entry"));
             }
             if !write.iter().any(|root| within(&path, root))
-                || blocked.iter().any(|root| within(&path, root))
+                || path
+                    .ancestors()
+                    .any(|parent| hidden.contains(&path_key(parent)))
             {
                 continue;
             }
             match fs::symlink_metadata(&path) {
                 Ok(_) => {
-                    let path = canonical(&path)?;
-                    guards.push(pin_entry(&path)?);
-                    read.push(path);
+                    if let Some((guard, path)) = pin_entry(&path)?.zip(resolve(&path)?) {
+                        guards.push(guard);
+                        read.push(path);
+                        continue;
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    blocked.insert(path);
+                Err(error) if vanished(&error) => {
+                    // Any other code means that the folder has gone since the
+                    // walk. MXC refuses names in a missing folder. That must
+                    // still stop the command for a configured denial.
+                    let folder_exists = error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32);
+                    if !folder_exists && generated(&path) {
+                        continue;
+                    }
                 }
                 Err(error) => return Err(denied(error)),
             }
+            hidden.insert(path_key(&path));
+            blocked.insert(path);
         }
         for path in &blocked {
-            if path.try_exists().map_err(denied)? {
-                guards.push(pin_entry(&canonical(path)?)?);
+            if let Some(path) = resolve(path)? {
+                guards.extend(pin_entry(&path)?);
             }
         }
         let area = Area::new(read.iter().chain(&write))?;
@@ -471,47 +551,88 @@ fn unicode_path(path: PathBuf) -> Result<String, HostError> {
         .map_err(|_| denied("MXC paths must be Unicode"))
 }
 
+/// The full file ID identifies an object on NTFS and ReFS.
+pub type FileId = (u64, [u8; 16]);
+
+pub fn file_id(file: &File) -> io::Result<FileId> {
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The file handle is live and the buffer matches FileIdInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+fn link_id(path: &Path, file: &File) -> Result<FileId, HostError> {
+    file_id(file).map_err(|error| {
+        denied(format!(
+            "cannot identify hard link {}: {error}",
+            path.display()
+        ))
+    })
+}
+
 #[derive(Default)]
-struct HardLinks(BTreeMap<(u64, [u8; 16]), LinkGroup>);
+struct HardLinks(BTreeMap<FileId, LinkGroup>);
 
 struct LinkGroup {
-    total: u32,
+    /// `None` if the walk has seen different numbers.
+    total: Option<usize>,
     paths: BTreeSet<PathBuf>,
+}
+
+impl LinkGroup {
+    fn complete(&self) -> bool {
+        self.total == Some(self.paths.len())
+    }
+
+    /// Look at the recorded names again. Files can be deleted or replaced
+    /// during the walk, so its numbers can come from different moments.
+    fn recount(&mut self, id: FileId) -> Result<(), HostError> {
+        let mut total = 0;
+        for path in std::mem::take(&mut self.paths) {
+            let Some((file, links)) = open_entry(&path, false)? else {
+                continue;
+            };
+            if link_id(&path, &file)? == id {
+                total = links as usize;
+                self.paths.insert(path);
+            } else if links > 1 {
+                return Err(transient(denied(format!(
+                    "hard links changed during MXC preflight: {}",
+                    path.display()
+                ))));
+            }
+        }
+        // A file with a single name is not an alias.
+        if total == 1 {
+            total = 0;
+            self.paths.clear();
+        }
+        self.total = Some(total);
+        Ok(())
+    }
 }
 
 impl HardLinks {
     fn record(&mut self, path: PathBuf, file: &File, total: u32) -> Result<(), HostError> {
-        // The full file ID identifies an object on NTFS and ReFS.
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: The file handle is live and the buffer matches FileIdInfo.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(denied(format!(
-                "cannot identify hard link {}: {}",
-                path.display(),
-                io::Error::last_os_error()
-            )));
-        }
+        let total = total as usize;
         let group = self
             .0
-            .entry((info.VolumeSerialNumber, info.FileId.Identifier))
+            .entry(link_id(&path, file)?)
             .or_insert_with(|| LinkGroup {
-                total,
+                total: Some(total),
                 paths: BTreeSet::new(),
             });
-        if group.total != total {
-            return Err(denied(format!(
-                "hard links changed during MXC preflight: {}",
-                path.display()
-            )));
-        }
+        group.total = group.total.filter(|known| *known == total);
         group.paths.insert(path);
         Ok(())
     }
@@ -528,8 +649,11 @@ impl HardLinks {
         let protected: BTreeSet<_> = protected.map(|path| path_key(path)).collect();
         // MXC permissions apply to names. Require every name of the file to
         // be accounted for and writable under the effective policy.
-        for group in self.0.into_values() {
-            if group.paths.len() != group.total as usize
+        for (id, mut group) in self.0 {
+            if !group.complete() {
+                group.recount(id)?;
+            }
+            if !group.complete()
                 || group.paths.iter().any(|path| {
                     path.ancestors()
                         .any(|parent| protected.contains(&path_key(parent)))
@@ -541,10 +665,16 @@ impl HardLinks {
                 })
             {
                 let path = group.paths.first().expect("observed hard link");
-                return Err(denied(format!(
+                let error = denied(format!(
                     "MXC cannot account for every hard link within writable paths: {}",
                     path.display()
-                )));
+                ));
+                // A build can add a name to a folder that the walk has left.
+                return Err(if group.complete() {
+                    error
+                } else {
+                    transient(error)
+                });
             }
         }
         Ok(())
@@ -553,6 +683,7 @@ impl HardLinks {
 
 /// Walk all existing subdirectories. A depth or time cutoff here would
 /// silently make nested repositories writable. Do not follow reparse points.
+/// Other programs can delete entries meanwhile. What has gone needs no rule.
 fn scan(
     root: &Path,
     project_dir: &str,
@@ -564,7 +695,12 @@ fn scan(
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         protected.extend(names.map(|name| dir.join(name)));
-        for entry in fs::read_dir(&dir).map_err(denied)? {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if vanished(&error) && dir != root => continue,
+            Err(error) => return Err(denied(error)),
+        };
+        for entry in entries {
             let entry = entry.map_err(denied)?;
             let path = entry.path();
             let metadata = entry.metadata().map_err(denied)?;
@@ -578,14 +714,13 @@ fn scan(
                 .iter()
                 .any(|name| entry.file_name().eq_ignore_ascii_case(name))
             {
-                guards.push(lock_directory(&dir)?);
+                guards.extend(pin_directory(&dir)?);
                 if entry.file_name().eq_ignore_ascii_case(".git") {
                     protect_git_metadata(&path, protected, guards)?;
                 }
             } else if metadata.is_dir() {
                 pending.push(path);
-            } else {
-                let (file, total) = open_entry(&path, false)?;
+            } else if let Some((file, total)) = open_entry(&path, false)? {
                 if total > 1 {
                     hard_links.record(path, &file, total)?;
                 }
@@ -600,7 +735,9 @@ fn protect_git_metadata(
     protected: &mut BTreeSet<PathBuf>,
     guards: &mut Vec<File>,
 ) -> Result<(), HostError> {
-    let guard = pin_entry(entry)?;
+    let Some(guard) = pin_entry(entry)? else {
+        return Ok(());
+    };
     let directory = if guard.metadata().map_err(denied)?.is_dir() {
         entry.to_owned()
     } else {
@@ -613,25 +750,25 @@ fn protect_git_metadata(
     guards.push(guard);
     // Both a real .git directory and a linked gitdir can share metadata.
     let common = directory.join("commondir");
-    match fs::symlink_metadata(&common) {
-        Ok(_) => {
-            let guard = pin_entry(&common)?;
-            if let Some(target) = pointer(&common, "", &guard)? {
-                protected.insert(target);
-            }
-            guards.push(guard);
+    if let Some(guard) = pin_entry(&common)? {
+        if let Some(target) = pointer(&common, "", &guard)? {
+            protected.insert(target);
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(denied(error)),
+        guards.push(guard);
     }
     Ok(())
 }
 
+/// The directory to protect because Git finds metadata through `file`.
 fn pointer(file: &Path, prefix: &str, guard: &File) -> Result<Option<PathBuf>, HostError> {
     if guard.metadata().map_err(denied)?.len() > 65536 {
         return Err(denied("oversized Git pointer"));
     }
-    let text = fs::read_to_string(file).map_err(denied)?;
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if vanished(&error) => return Ok(None),
+        Err(error) => return Err(denied(error)),
+    };
     let Some(target) = text
         .trim()
         .strip_prefix(prefix)
@@ -644,9 +781,34 @@ fn pointer(file: &Path, prefix: &str, guard: &File) -> Result<Option<PathBuf>, H
     // touching the target and never perform an ambient network lookup.
     let path =
         std::path::absolute(file.parent().expect("Git entry").join(target)).map_err(denied)?;
-    let resolved = canonical(&path)?;
+    let Some(resolved) = resolve(&path)? else {
+        return first_missing(&path).map(Some);
+    };
     if !resolved.is_dir() {
         return Err(denied("invalid Git metadata directory"));
     }
     Ok(Some(resolved))
+}
+
+/// A worktree or submodule can point to a repository that was moved, deleted
+/// or left on another machine. A command must not create the repository in its
+/// place, because Git on the host would then trust its configuration. MXC can
+/// only block a name in an existing folder, so block the first one missing.
+fn first_missing(path: &Path) -> Result<PathBuf, HostError> {
+    let mut missing = path;
+    while let (Some(parent), Some(name)) = (missing.parent(), missing.file_name()) {
+        match fs::canonicalize(parent) {
+            Ok(mut existing) => {
+                // A file in this place must not make room for a folder.
+                if existing.is_dir() {
+                    existing.push(name);
+                }
+                // A folder on a network drive is outside every grant.
+                return Ok(local(&existing).unwrap_or_else(|_| path.to_owned()));
+            }
+            Err(error) if vanished(&error) => missing = parent,
+            Err(error) => return Err(denied(error)),
+        }
+    }
+    Ok(missing.to_owned())
 }

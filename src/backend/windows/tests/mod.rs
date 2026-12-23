@@ -4,14 +4,24 @@ mod support;
 
 use super::{
     WindowsHostTransport,
-    launcher::HostPaths,
+    launcher::{Area, HostPaths, remove_abandoned_areas},
     policy::{Policy, canonical},
 };
 use crate::contract::{
-    Capability, HostErrorStage, NetworkMode, ResourcePolicy, SandboxEvent, command::shell_argv,
+    Capability, HostErrorStage, NetworkMode, ResourcePolicy, SandboxEvent, SessionId,
+    command::shell_argv,
 };
-use std::{collections::BTreeMap, fs, net::TcpListener, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    net::TcpListener,
+    os::windows::fs::OpenOptionsExt,
+    time::Duration,
+};
 use support::{Fixture, run, run_options};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_READ_ATTRIBUTES,
+};
 
 #[test]
 fn host_executable_does_not_block_a_writable_workspace() {
@@ -93,6 +103,18 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         format!("{}\n", build.0.join("common").display()),
     )
     .unwrap();
+    // The repositories of these worktrees no longer exist.
+    for (name, target) in [
+        ("moved", build.0.join(r"gone\worktree")),
+        ("wsl", "/repo".into()),
+    ] {
+        fs::create_dir(workspace.0.join(name)).unwrap();
+        fs::write(
+            workspace.0.join(name).join(".git"),
+            format!("gitdir: {}\n", target.display()),
+        )
+        .unwrap();
+    }
     let extra = ResourcePolicy {
         layout,
         managed_checkout: Some(checkout.clone()),
@@ -135,9 +157,10 @@ fn command_scope_enforces_protected_paths_and_extra_directory_grants() {
         if ([IO.File]::ReadAllText('{sdk}\header') -ne 'sdk') {{exit 2}}
         try {{ $null = [IO.File]::ReadAllText('hidden'); exit 3 }}
         catch {{ if ($_.Exception.GetBaseException().HResult -ne -2147024891) {{ throw }} }}
-        foreach ($p in @('.git','.demo','nested\.git\config','{sdk}\header')) {{
+        foreach ($p in @('.git','.demo','nested\.git\config','moved\.git','wsl\.git','{sdk}\header')) {{
             try {{ [IO.File]::WriteAllText($p,'replaced');exit 4 }} catch [UnauthorizedAccessException] {{}}
         }}
+        try {{ $null = [IO.Directory]::CreateDirectory('{build}\gone\worktree');exit 6 }} catch [UnauthorizedAccessException] {{}}
         foreach ($p in @('{build}\metadata\config','{build}\common\config')) {{
             if ([IO.File]::ReadAllText($p) -ne 'kept') {{exit 5}}
             try {{ [IO.File]::WriteAllText($p,'replaced') }} catch [UnauthorizedAccessException] {{}}
@@ -271,6 +294,57 @@ fn host_loopback_stays_closed_even_for_direct_egress() {
             "{mode:?}: {events:?}"
         );
     }
+}
+
+#[test]
+fn entries_that_another_program_is_deleting_do_not_stop_a_command() {
+    let workspace = Fixture::new();
+    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        return;
+    };
+    fs::write(workspace.0.join("file"), "").unwrap();
+    fs::create_dir(workspace.0.join("folder")).unwrap();
+    let held = ["file", "folder"].map(|name| {
+        let open = |access, flags| {
+            OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+                .open(workspace.0.join(name))
+                .unwrap()
+        };
+        // Windows keeps the entry in its folder and refuses to open it until
+        // the first of these handles closes.
+        let held = open(FILE_READ_ATTRIBUTES, 0);
+        drop(open(DELETE, FILE_FLAG_DELETE_ON_CLOSE));
+        held
+    });
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+    let result = run(&host, &workspace.0, "exit 0");
+    assert_eq!(result.0, 0, "{result:?}");
+    drop(held);
+}
+
+#[test]
+fn only_the_private_folders_of_ended_hosts_are_removed() {
+    let running = Area::new([]).unwrap();
+    // What a killed host leaves behind, and the folder of an older version
+    // that does not tell whether its host still runs.
+    let [ended, unknown] = [(); 2].map(|()| {
+        let name = format!("agent-sandbox-mxc-{}", SessionId::new_v4());
+        let area = Fixture(std::env::temp_dir().join(name));
+        fs::create_dir_all(area.0.join(r"work\home")).unwrap();
+        fs::write(area.0.join(r"work\home\cache"), "data").unwrap();
+        area
+    });
+    fs::write(ended.0.join("lock"), "").unwrap();
+    // The host of another test can be removing the same folder right now.
+    let removed = (0..1000).any(|_| {
+        remove_abandoned_areas();
+        !ended.0.exists()
+    });
+    assert!(removed);
+    assert!(unknown.0.join(r"work\home\cache").exists());
+    assert!(running.work.join("tmp").exists());
 }
 
 #[test]

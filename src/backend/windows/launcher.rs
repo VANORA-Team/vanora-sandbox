@@ -2,9 +2,14 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    fs::{self, File, OpenOptions},
+    io,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf, absolute},
+    sync::{Arc, OnceLock},
 };
 
 use crate::contract::{HostError, NetworkMode, SessionId};
@@ -15,6 +20,7 @@ use mxc_sdk::v1::{
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
+use super::image::Image;
 use super::policy::{canonical, lock_directory, within};
 use super::{denied, unavailable};
 
@@ -26,6 +32,8 @@ pub fn wide(text: &OsStr) -> Vec<u16> {
 pub struct HostPaths {
     pub executable: PathBuf,
     pub system: PathBuf,
+    /// Kept for the next terminal of this sandbox.
+    pub image: OnceLock<Arc<Image>>,
 }
 
 impl HostPaths {
@@ -43,7 +51,22 @@ impl HostPaths {
             .and_then(absolute)
             .map_err(unavailable)?;
         let executable = canonical(&executable)?;
-        Ok(Self { executable, system })
+        Ok(Self {
+            executable,
+            system,
+            image: OnceLock::new(),
+        })
+    }
+
+    /// The program for a terminal: the host executable or its private copy.
+    pub fn terminal_program(&self) -> io::Result<&Path> {
+        if self.image.get().is_none() {
+            let Some(image) = Image::for_terminal(&self.executable)? else {
+                return Ok(&self.executable);
+            };
+            let _ = self.image.set(image);
+        }
+        Ok(&self.image.get().expect("private copy").path)
     }
 
     pub fn launcher_env(&self, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -81,27 +104,80 @@ pub fn probe(request: &ContainerRequest) -> Result<(), HostError> {
     Ok(())
 }
 
+const AREA_PREFIX: &str = "agent-sandbox-mxc-";
+
+fn area_parent() -> Result<PathBuf, HostError> {
+    // Windows may abbreviate a user name in TEMP to its 8.3 alias.
+    canonical(&std::env::temp_dir().canonicalize().map_err(unavailable)?)
+}
+
+/// Marks an area as in use. Only one process can have the file open, and
+/// Windows closes it when that process ends for any reason.
+fn lock_area(root: &Path, create: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(create)
+        .share_mode(0)
+        .open(root.join("lock"))
+}
+
+/// Keep the marker until everything else is gone. If a program still uses one
+/// of the files, a later start can then find the area and try again.
+fn remove_area(root: &Path, lock: Option<File>) {
+    // remove_dir_all on Windows removes junctions without following them.
+    match fs::remove_dir_all(root.join("work")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+        _ => {
+            drop(lock);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+}
+
+/// Remove the areas of hosts that were killed. An area without the marker can
+/// belong to a running host of an older version, so it stays.
+pub fn remove_abandoned_areas() {
+    let Ok(parent) = area_parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(AREA_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let root = entry.path();
+            if let Ok(lock) = lock_area(&root, false) {
+                remove_area(&root, Some(lock));
+            }
+        }
+    }
+}
+
 /// Only the work directory is granted to the workload.
 pub struct Area {
     pub root: PathBuf,
     pub work: PathBuf,
+    lock: Option<File>,
 }
 
 impl Area {
     pub fn new<'a>(roots: impl IntoIterator<Item = &'a PathBuf>) -> Result<Self, HostError> {
-        // Windows may abbreviate a user name in TEMP to its 8.3 alias.
-        let parent = canonical(&std::env::temp_dir().canonicalize().map_err(unavailable)?)?;
+        let parent = area_parent()?;
         if roots.into_iter().any(|p| within(&parent, p)) {
             return Err(denied(
                 "the MXC control directory would be inside a granted root",
             ));
         }
-        let root = parent.join(format!("agent-sandbox-mxc-{}", SessionId::new_v4()));
+        let root = parent.join(format!("{AREA_PREFIX}{}", SessionId::new_v4()));
         fs::create_dir(&root).map_err(unavailable)?;
-        let area = Self {
+        let mut area = Self {
             work: root.join("work"),
             root,
+            lock: None,
         };
+        area.lock = Some(lock_area(&area.root, true).map_err(unavailable)?);
         for subdir in [r"home\AppData\Local", r"home\AppData\Roaming", "tmp"] {
             fs::create_dir_all(area.work.join(subdir)).map_err(unavailable)?;
         }
@@ -121,8 +197,7 @@ impl Area {
 }
 impl Drop for Area {
     fn drop(&mut self) {
-        // remove_dir_all on Windows removes junctions without following them.
-        let _ = fs::remove_dir_all(&self.root);
+        remove_area(&self.root, self.lock.take());
     }
 }
 
