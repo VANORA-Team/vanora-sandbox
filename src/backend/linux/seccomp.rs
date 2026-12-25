@@ -411,28 +411,6 @@ fn install_program(instructions: &[SockFilter]) -> Result<(), libc::c_int> {
     Ok(())
 }
 
-/// Makes `renameat2` fail for this thread as it does on a file system that
-/// knows none of its flags.
-#[cfg(test)]
-pub(super) fn refuse_rename_flags() {
-    let instructions = [
-        load(syscall_offset()),
-        SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 0,
-            jf: 3,
-            k: libc::SYS_renameat2 as u32,
-        },
-        load(arg_offset(4)),
-        skip_next_if_equal(0),
-        ret(SECCOMP_RET_ERRNO | libc::EINVAL as u32),
-        accept(),
-    ];
-    let locked = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    assert_eq!(locked, 0, "{}", std::io::Error::last_os_error());
-    install_program(&instructions).unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

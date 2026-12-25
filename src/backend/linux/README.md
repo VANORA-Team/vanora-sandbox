@@ -15,6 +15,8 @@ uses the same executable for the host and the sandbox's PID 1 launcher.
 | Create, edit, rename, or delete files inside the workspace | Allowed in workspace-write mode. Read-only mode mounts the workspace and policy `writeRoots` read-only. |
 | Write through an existing `.git` entry or its linked Git metadata | Refused for protected repositories and worktrees (see [Known limits](#known-limits)) |
 | Write through `.git` or `.agent-sandbox` at a writable root | Refused: mounted read-only, or guarded by a command-scoped placeholder when absent |
+| Create a repository in the directory of a submodule | Refused: the directory is mounted read-only until it has a repository |
+| Rename or remove a directory that contains a protected entry | Refused: the directory is a mount point (see [Known limits](#known-limits)) |
 | Create a file matching a `denyWrite` glob pattern (e.g., `*.pem`) | Moved to quarantine when the command exits |
 | Write outside the workspace, `writeRoots`, and private `/tmp` | Refused: the rest of the filesystem is mounted read-only (`nosuid`, `nodev`) |
 | Read your home directory (`~/.ssh`, `~/.aws`, browser profiles, credentials) | Refused: hidden behind an empty read-only `tmpfs` mount |
@@ -259,12 +261,11 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 - Each session holds an exclusive `flock` on its directory under
   `~/.local/state/agent-sandbox/sessions/`. On startup, any session whose lock
   is free has its journalled placeholders released and its directory deleted.
-- Placeholders are created under temporary names (`.agent-sandbox-placeholder-<uuid>`),
-  tagged with the extended attribute `user.agent-sandbox-sandbox-placeholder`
-  identifying their session, recorded in `journal.json`, and renamed into place
-  with `RENAME_NOREPLACE`. On filesystems without that flag, such as NFS, a
-  hard link takes its place, which cannot replace an existing file either.
-- If an operating system crash loses an unflushed journal, a subsequent command
+- Placeholders are created with `mkdirat` or `O_EXCL`, which never replace an
+  existing entry on any filesystem. They are tagged with the extended attribute
+  `user.agent-sandbox-sandbox-placeholder` identifying their session and
+  recorded in `journal.json`.
+- If a crash leaves a placeholder that no journal names, a subsequent command
   needing the path identifies and removes the orphan only when it is a
   zero-byte file or an empty directory bearing a valid placeholder xattr whose
   owning session lock is free and which no other session holds. User files are
@@ -302,18 +303,27 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
   Below a writable root, one that can be entered refuses the command, and so
   does any unreadable directory that you own.
 - **Missing names** get automatic placeholders for `.git` and
-  `.agent-sandbox` at each writable root. A non-repository can temporarily contain
-  an empty `.git` file, which may affect Git's discovery of parent repositories.
-  The placeholder for `.agent-sandbox` is an empty directory, or a file on
-  filesystems without `RENAME_NOREPLACE`.
+  `.agent-sandbox` at each writable root. They are empty directories, which Git
+  and other host programs can use as if they were missing. A missing path that
+  only the policy names gets an empty file.
   Commands can create these names in subdirectories where they were absent at
   launch unless the policy lists those exact paths.
+- **Submodules** are read from the Git index of the repository that contains the
+  writable root, at any depth. An index in a format that the backend does not
+  know refuses the command.
+- **Directories above protected entries** are mounted over themselves, so that a
+  command cannot put others in their place. Hard links and `rename` do not work
+  across their borders (`EXDEV`). `mv` copies instead. For repositories that
+  are not submodules, this covers up to 256 directories, those closest to the
+  writable root first.
+- **Changes by the host** while a command runs can end the protection of an
+  entry. If you delete or replace a protected entry, its mount goes with it.
 - **Windows drives in WSL**, such as `/mnt/c`, and other shared drives that ignore
-  letter case find a protected entry in other spellings too. A mount protects
-  only one of them, so a command can still reach `.git` as `.GIT` or `GIT~1`. The
-  backend refuses commands there while `.git` or `.agent-sandbox` is missing.
-  Keep projects on a case-sensitive filesystem, in WSL below your Linux home
-  directory.
+  letter case find a protected entry by other names too, such as `.GIT` or
+  `GIT~1`. A mount protects only one of them, so the backend refuses writable
+  roots there. `finds_other_spellings` tells the host, which can open the
+  workspace read-only. Keep projects on a case-sensitive filesystem, in WSL
+  below your Linux home directory.
 - **Runtime visibility** includes system configuration under `/etc` and the
   installed runtime under `/usr`. Avoid keeping credentials in these locations.
 - **`unrestricted` networking exposes host Unix sockets**: When host policy
@@ -326,7 +336,7 @@ Kernel namespaces clean up automatically when processes exit. On-disk state
 - **Post-command quarantine**: Newly created `denyWrite` glob matches exist
   until the command exits; across filesystems (`EXDEV`), quarantined
   directories are removed rather than copied.
-- **User xattrs for OS-crash orphans**: Filesystems without `user.*` extended
+- **User xattrs for crash orphans**: Filesystems without `user.*` extended
   attributes fall back to journal-only placeholder tracking.
 - **Tools under hidden folders**: Executables reached via symlinks inside
   hidden folders require their link target's directory to be listed in

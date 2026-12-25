@@ -6,14 +6,17 @@
 //! mode and a private `/tmp` with `$HOME` inside it.
 
 use super::namespaces::{RootPins, namespaces_available, probe_network};
-use super::plan::{DenyScan, Roots, check_write_aliases, plan_mounts};
+use super::plan::{
+    DenyScan, Roots, check_write_aliases, finds_other_spellings, has_other_spelling,
+    other_spellings_error, plan_mounts,
+};
 use super::policy::{DEFAULT_PATH, HostContext, LinuxPolicyConfig, PROFILE, ResolvedPolicy};
 use super::proxy_transport::{receive_packet, send_packet, take_listener};
 use super::spec::{
     MAX_SPEC_BYTES, ProxyAck, RUNNER_CONTROL_FD, RUNNER_PROTOCOL_VERSION, RunnerMessage,
     RunnerNetwork, RunnerSpec,
 };
-use super::state::{SessionDir, StateDir};
+use super::state::{Placeholder, SessionDir, StateDir};
 use crate::contract::managed_proxy::{ProxyPolicy, serve};
 use crate::contract::{
     BackendCapabilities, BackendKind, Capability, Enforcement, ErrorStage, HostError,
@@ -159,6 +162,13 @@ impl LinuxSandboxConfig {
         let policy = ResolvedPolicy::for_host(config, workspace, host, read_only, resources)
             .map_err(denied)?;
         let roots = Roots::resolve(&policy, host).map_err(denied)?;
+        if let Some((_, root)) = roots
+            .write
+            .iter()
+            .find(|(_, root)| finds_other_spellings(root))
+        {
+            return Err(denied(other_spellings_error(root)));
+        }
         let expected = std::fs::canonicalize(workspace)
             .map_err(|error| HostError::configuration(format!("invalid workspace: {error}")))?;
         if expected != roots.workspace {
@@ -693,13 +703,25 @@ fn prepare(
     // Existing exact paths go through the same step: a placeholder another
     // session placed is adopted (or replaced, if that session removed it in
     // the meantime), so it cannot vanish under this command's mount.
-    let placeholders: Vec<PathBuf> = deny
+    let placeholders: Vec<_> = deny
         .placeable
         .iter()
         .chain(deny.existing_exact.iter())
-        .cloned()
+        .map(|path| Placeholder {
+            path: path.clone(),
+            folder: !deny.files.contains(path),
+        })
         .collect();
     session.dir.take_placeholders(&placeholders)?;
+    // The root of a grant can hold a folder with other rules for names.
+    if let Some(path) = deny
+        .existing
+        .iter()
+        .chain(&deny.placeable)
+        .find(|path| has_other_spelling(path))
+    {
+        return Err(other_spellings_error(path));
+    }
     let mounts = plan_mounts(&session.policy, &roots, &deny, session.network)?;
     let session_tmp = std::fs::canonicalize(session.dir.tmp())
         .map_err(|error| format!("session temp folder is not usable: {error}"))?;

@@ -8,7 +8,8 @@
 use super::policy::{HostContext, ResolvedPolicy, glob_match, is_glob, normalize};
 use super::spec::MountOp;
 use crate::contract::NetworkMode;
-use std::collections::{BTreeSet, VecDeque};
+use crate::contract::git_index::{Entrance, entrance, submodule_folders};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt};
@@ -289,6 +290,14 @@ pub struct DenyScan {
     /// placeholder, which that session removes when its command ends; the
     /// placeholder step adopts it so it stays while this command runs.
     pub existing_exact: Vec<PathBuf>,
+    /// Exact paths that only the policy names. Nobody knows whether they are
+    /// files or folders, so their placeholder is an empty file. Any other
+    /// placeholder is a folder, which Git and the application's own tools can
+    /// use while it is there.
+    pub files: BTreeSet<PathBuf>,
+    /// Protected entries whose parent folders must keep their names. For any
+    /// other entry [`plan_mounts`] sees to that only up to a limit.
+    pub in_place: BTreeSet<PathBuf>,
     /// Canonical patterns, matched against canonical paths.
     pub patterns: Vec<String>,
 }
@@ -325,6 +334,9 @@ impl DenyScan {
                     scan.patterns.push(deny.to_string_lossy().into_owned());
                 }
             } else if roots.writable(&deny) {
+                if !exact.contains(&deny) {
+                    scan.files.insert(deny.clone());
+                }
                 exact.push(deny);
             }
         }
@@ -344,6 +356,7 @@ impl DenyScan {
         exact.extend(dead_ends);
         exact.sort();
         exact.dedup();
+        scan.in_place = exact.iter().cloned().chain(git.declared).collect();
         for path in exact {
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -377,6 +390,11 @@ impl DenyScan {
         scan.existing.extend(git.existing);
         scan.existing.sort();
         scan.existing.dedup();
+        scan.in_place.retain(|path| {
+            [&scan.existing, &scan.placeable]
+                .iter()
+                .any(|list| list.binary_search(path).is_ok())
+        });
         if !scan.patterns.is_empty() {
             let matches = scan.pattern_matches(roots, &scan.existing)?;
             scan.existing.extend(matches);
@@ -482,6 +500,12 @@ impl DenyScan {
     }
 }
 
+/// How many folders are kept in place for entries that are not in
+/// [`DenyScan::in_place`], such as repositories in build output. Bubblewrap
+/// takes longer for each mount the more there are, and every mount needs a
+/// file descriptor.
+const MAX_OPTIONAL_PARENTS: usize = 256;
+
 /// The mount plan for one command, in the order the runner applies it:
 /// hidden folders, binds (parents first), read-only protections, then
 /// `denyRead` masks, which win over everything before them.
@@ -543,32 +567,12 @@ pub fn plan_mounts(
             }
         }
     }
-    binds.sort_by(|a, b| {
-        a.0.components()
-            .count()
-            .cmp(&b.0.components().count())
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    let depth = |path: &Path| path.components().count();
+    binds.sort_by(|a, b| depth(&a.0).cmp(&depth(&b.0)).then_with(|| a.0.cmp(&b.0)));
     binds.dedup_by(|a, b| a.0 == b.0);
     reject_mount_aliases(&binds)?;
 
-    let mut plan: Vec<MountOp> = outer_hidden
-        .iter()
-        .map(|target| MountOp::Hide {
-            target: target.clone(),
-        })
-        .collect();
-    plan.extend(
-        binds
-            .into_iter()
-            .map(|(path, writable)| MountOp::Bind { path, writable }),
-    );
-    plan.extend(
-        deny.existing
-            .iter()
-            .chain(deny.placeable.iter())
-            .map(|path| MountOp::ReadOnly { path: path.clone() }),
-    );
+    let mut masks = Vec::new();
     for path in ResolvedPolicy::paths(&policy.policy.deny_read) {
         let path = roots.denial(&path, false)?;
         match std::fs::symlink_metadata(&path) {
@@ -586,7 +590,7 @@ pub fn plan_mounts(
                     |_| false,
                     |file, _| Err(format!("protected file {} has hard links", file.display())),
                 )?;
-                plan.push(if metadata.is_dir() {
+                masks.push(if metadata.is_dir() {
                     MountOp::Hide { target: path }
                 } else {
                     MountOp::HideFile { target: path }
@@ -596,7 +600,122 @@ pub fn plan_mounts(
             Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
         }
     }
+
+    // A mount follows its folder when a parent gets another name. A command
+    // could then put a folder of its own in the old place.
+    let grants: BTreeMap<_, _> = binds.iter().cloned().collect();
+    let parents_of = |target: &Path| -> Vec<PathBuf> {
+        let mut parents = Vec::new();
+        for folder in target.ancestors().skip(1) {
+            match grants.get(folder) {
+                Some(true) => return parents,
+                Some(false) => break,
+                None => parents.push(folder.to_path_buf()),
+            }
+        }
+        Vec::new()
+    };
+    let masked = masks.iter().map(|op| match op {
+        MountOp::Hide { target } | MountOp::HideFile { target } => target,
+        _ => unreachable!("masks only hide"),
+    });
+    let mut parents: BTreeSet<_> = binds
+        .iter()
+        .map(|(path, _)| path)
+        .chain(&deny.in_place)
+        .chain(masked)
+        .flat_map(|target| parents_of(target))
+        .collect();
+    let limit = parents.len() + MAX_OPTIONAL_PARENTS;
+    let mut others: Vec<_> = deny
+        .existing
+        .iter()
+        .filter(|path| !deny.in_place.contains(*path))
+        .collect();
+    others.sort_by_key(|path| depth(path));
+    for target in others {
+        let more = parents_of(target);
+        let new = more.iter().filter(|path| !parents.contains(*path)).count();
+        if parents.len() + new > limit {
+            break;
+        }
+        parents.extend(more);
+    }
+    // Each mount covers those below it, so parents come first.
+    let mut views: Vec<_> = binds
+        .into_iter()
+        .map(|(path, writable)| MountOp::Bind { path, writable })
+        .chain(
+            parents
+                .into_iter()
+                .map(|path| MountOp::KeepInPlace { path }),
+        )
+        .collect();
+    views.sort_by_key(|op| depth(op.target()));
+
+    let mut plan: Vec<MountOp> = outer_hidden
+        .iter()
+        .map(|target| MountOp::Hide {
+            target: target.clone(),
+        })
+        .collect();
+    plan.extend(views);
+    plan.extend(
+        deny.existing
+            .iter()
+            .chain(deny.placeable.iter())
+            .map(|path| MountOp::ReadOnly { path: path.clone() }),
+    );
+    plan.extend(masks);
     Ok(plan)
+}
+
+/// Whether the drive finds the entry at `path` by another name too: in another
+/// letter case, or by the short name that Windows gives every file. A
+/// read-only mount covers only the name it was made with.
+pub fn has_other_spelling(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let Ok(entry) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    // A user can give a file a second name.
+    if entry.is_file() && entry.nlink() > 1 {
+        return false;
+    }
+    let name = name.to_string_lossy();
+    let upper = name.to_ascii_uppercase();
+    let short: String = upper.trim_start_matches('.').chars().take(6).collect();
+    [upper, name.to_ascii_lowercase(), format!("{short}~1")]
+        .iter()
+        .filter(|other| **other != name)
+        .filter_map(|other| std::fs::symlink_metadata(parent.join(other)).ok())
+        .any(|other| (other.dev(), other.ino()) == (entry.dev(), entry.ino()))
+}
+
+/// Whether entries in `folder` can be found by other names. Drives differ, and
+/// on some also single folders, so this looks at what is there.
+pub fn finds_other_spellings(folder: &Path) -> bool {
+    let entries = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(8)
+        .map(|entry| entry.path());
+    std::iter::once(folder.join(".git"))
+        .chain(entries)
+        .chain([folder.to_path_buf()])
+        .any(|path| has_other_spelling(&path))
+}
+
+pub fn other_spellings_error(path: &Path) -> String {
+    format!(
+        "{} is on a drive that also finds it by other names, such as another letter case, and \
+         the sandbox can protect only one of them. Move the project to a case-sensitive file \
+         system (in WSL, below your Linux home folder) or run commands in read-only mode",
+        path.display()
+    )
 }
 
 /// Bubblewrap binds recursively. An existing mount at or below an
@@ -661,6 +780,8 @@ struct GitPaths {
     /// created the rest would choose the configuration that Git runs with
     /// outside the sandbox.
     dead_ends: Vec<PathBuf>,
+    /// The entries among them that Git reaches from the user's repository.
+    declared: Vec<PathBuf>,
 }
 
 /// Every real directory below a writable root must be considered, including
@@ -688,6 +809,14 @@ fn collect_git_paths(roots: &Roots) -> Result<GitPaths, String> {
         })?;
         found.existing.extend(walked.existing);
         found.dead_ends.extend(walked.dead_ends);
+        found.declared.extend(walked.declared);
+        for folder in submodule_folders(root)? {
+            // A root in there has a protected `.git` of its own.
+            if roots.writable(&folder) && !write_roots.iter().any(|root| root.starts_with(&folder))
+            {
+                protect_submodule(root, &folder, &mut found)?;
+            }
+        }
     }
     // A separately granted checkout can keep its Git metadata in a
     // writable root even when the checkout itself is mounted read-only.
@@ -745,8 +874,26 @@ fn inspect_git_entry(
             ));
         }
         if target != dot_git && write_roots.iter().any(|root| target.starts_with(root)) {
+            found.declared.push(target.clone());
             found.existing.push(target);
         }
+    }
+    Ok(())
+}
+
+fn protect_submodule(root: &Path, folder: &Path, found: &mut GitPaths) -> Result<(), String> {
+    match entrance(root, folder) {
+        // The walk has found the repository itself.
+        Ok(Some(Entrance::Repository(dot_git))) => found.declared.push(dot_git),
+        Ok(Some(Entrance::Entry(path))) => {
+            found.declared.push(path.clone());
+            found.existing.push(path);
+        }
+        Ok(Some(Entrance::Missing(path))) => found.dead_ends.push(path),
+        Ok(None) => {}
+        Err((path, error))
+            if error.kind() == ErrorKind::PermissionDenied && closed_by_another_user(&path) => {}
+        Err((path, error)) => return Err(format!("cannot inspect {}: {error}", path.display())),
     }
     Ok(())
 }

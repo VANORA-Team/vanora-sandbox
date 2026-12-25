@@ -415,6 +415,106 @@ fn existing_host_directory_and_submodules_stay_read_only_and_capabilities_are_dr
     engine.release_session(session).unwrap();
 }
 
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(folder)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+// `git status` at the root runs Git in the folder of a submodule, with the
+// configuration of the repository there. A repository that the user works in
+// must not be exchanged for another one either.
+#[test]
+fn a_command_cannot_put_a_repository_where_git_on_the_host_expects_one() {
+    let fixture = Fixture::new();
+    git(&fixture.workspace, &["init", "-q"]);
+    for path in ["deps/engine", "gone/lib"] {
+        let entry = format!("160000,{},{path}", "1".repeat(40));
+        git(
+            &fixture.workspace,
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+    }
+    for folder in ["deps/engine", "packages/lib/.git", "src"] {
+        fs::create_dir_all(fixture.workspace.join(folder)).unwrap();
+    }
+    let status = || git(&fixture.workspace, &["status", "--porcelain"]);
+    let before = status();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let out = run(
+        &mut engine,
+        session,
+        r#"
+        try() { if eval "$2" 2>/dev/null; then echo "$1 allowed"; else echo "$1 refused"; fi; }
+        try submodule 'mkdir deps/engine/.git'
+        try submodule-parent 'mv deps old-deps'
+        try missing-submodule 'mkdir -p gone/lib/.git'
+        try nested 'mv packages/lib packages/old'
+        try nested-parent 'mv packages old-packages'
+        try ordinary 'mv src src2 && mv src2 src && mkdir packages/other'
+        try new-repository 'git init -q src/new'
+        "#,
+        &fixture.workspace,
+        None,
+    );
+    assert_eq!(
+        out.stdout.lines().collect::<Vec<_>>(),
+        [
+            "submodule refused",
+            "submodule-parent refused",
+            "missing-submodule refused",
+            "nested refused",
+            "nested-parent refused",
+            "ordinary allowed",
+            "new-repository allowed",
+        ],
+        "{out:?}"
+    );
+    engine.release_session(session).unwrap();
+    assert!(!fixture.workspace.join("gone").exists());
+    fs::remove_dir_all(fixture.workspace.join("src/new")).unwrap();
+    assert_eq!(status(), before);
+}
+
+#[test]
+fn the_user_can_create_a_repository_while_a_command_runs() {
+    let fixture = Fixture::new();
+    fs::remove_dir_all(fixture.workspace.join(".git")).unwrap();
+    let mut engine = fixture.engine();
+    let session = session(&mut engine, &fixture, NetworkMode::Offline);
+    let script = "echo ready; read -r _; echo x > .git/config 2>/dev/null || echo refused";
+    engine
+        .spawn(
+            session,
+            Path::new("/bin/bash"),
+            &["bash".into(), "-c".into(), script.into()],
+            &fixture.workspace,
+            &BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+            false,
+            None,
+        )
+        .unwrap();
+    let mut ready = false;
+    let out = collect(|| {
+        let event = engine.poll_event(session).unwrap();
+        if !ready && matches!(event, SandboxEvent::Stdout { .. }) {
+            ready = true;
+            git(&fixture.workspace, &["init", "-q"]);
+            git(&fixture.workspace, &["add", "readme.txt"]);
+            engine.write_stdin(session, b"\n").unwrap();
+        }
+        event
+    });
+    assert_eq!(out.stdout, "ready\nrefused\n", "{out:?}");
+    engine.release_session(session).unwrap();
+    assert_eq!(git(&fixture.workspace, &["ls-files"]), "readme.txt\n");
+}
+
 #[test]
 fn a_read_only_session_reads_the_workspace_and_writes_only_its_tmp() {
     let fixture = Fixture::new();

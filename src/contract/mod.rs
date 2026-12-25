@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 pub mod command;
 pub(crate) mod environment;
+// Seatbelt matches `.git` at any depth, so macOS does not need the submodules.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod git_index;
 pub mod host_client;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod managed_proxy;

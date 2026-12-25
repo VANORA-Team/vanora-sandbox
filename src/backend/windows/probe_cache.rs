@@ -29,7 +29,7 @@ fn stamp() -> io::Result<String> {
     let branch: String = os.get_value("BuildLabEx")?;
     // Bump the probe revision when the canaries or enforcement requirements change.
     Ok(format!(
-        "{build}.{revision}/{branch}/{}/agent-sandbox-{}/probe-1/{}",
+        "{build}.{revision}/{branch}/{}/agent-sandbox-{}/probe-2/{}",
         std::env::consts::ARCH,
         env!("CARGO_PKG_VERSION"),
         super::MXC_BOUNDARY,
@@ -56,7 +56,7 @@ pub(super) fn verify(
     }
     // Another process may finish this probe while we wait. If locking fails
     // or times out, running the check independently is always safe.
-    let _guard = ProbeLock::acquire(name);
+    let _guard = NamedLock::acquire(name);
     if !current() {
         run()?;
         let _ = key.set_value(name, &version);
@@ -64,10 +64,11 @@ pub(super) fn verify(
     Ok(())
 }
 
-struct ProbeLock(OwnedHandle);
+/// Excludes the other hosts of this user. Drop it on the thread that took it.
+pub(super) struct NamedLock(OwnedHandle);
 
-impl ProbeLock {
-    fn acquire(name: &str) -> Option<Self> {
+impl NamedLock {
+    pub(super) fn acquire(name: &str) -> Option<Self> {
         let name = wide(OsStr::new(&format!(
             r"Local\Vanora.AgentSandbox.MXC.{name}"
         )));
@@ -87,9 +88,9 @@ impl ProbeLock {
     }
 }
 
-impl Drop for ProbeLock {
+impl Drop for NamedLock {
     fn drop(&mut self) {
-        // SAFETY: The synchronous probe releases the mutex on its acquiring thread.
+        // SAFETY: Its users release the mutex on the thread that acquired it.
         unsafe { ReleaseMutex(self.0.as_raw_handle()) };
     }
 }

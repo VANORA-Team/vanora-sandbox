@@ -2,7 +2,7 @@
 
 /// Restrictions shared by the backend and the portable host report.
 pub const LIMITATIONS: &[&str] = &[
-    "MXC protects exact paths at launch. New nested directories cannot be enumerated in advance.",
+    "Commands can create repositories and settings folders in ordinary folders below a writable root",
     "Windows ALL_APPLICATION_PACKAGES may grant additional system access",
     "MXC cannot enforce a host proxy without private-network ingress",
     "Microsoft MXC may collect required diagnostic data outside the workload",
@@ -12,6 +12,7 @@ mod command;
 mod image;
 mod launcher;
 mod network;
+mod placeholder;
 mod policy;
 mod probe_cache;
 mod process;
@@ -169,11 +170,23 @@ impl WindowsHostTransport {
             if ([IO.File]::ReadAllText('.git\config') -ne 'ok') { exit 2 }
             try { $null = [IO.File]::ReadAllText('blocked'); exit 3 }
             catch { if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw } }
-            foreach ($path in @('blocked','.git\config','.git\new','write-blocked','__PROJECT_DIR__')) {
+            foreach ($path in @('blocked','.git\config','.git\new','write-blocked','__PROJECT_DIR__\new')) {
                 try { [IO.File]::WriteAllText($path,'unsafe') }
                 catch [UnauthorizedAccessException] { continue }
                 [Console]::Error.WriteLine("MXC allowed a protected write to $path")
                 exit 4
+            }
+            # The placeholder of a missing name must keep its place.
+            foreach ($change in @(
+                { [IO.File]::Delete('write-blocked') },
+                { [IO.Directory]::Delete('__PROJECT_DIR__') },
+                { [IO.Directory]::Move('__PROJECT_DIR__','moved') }
+            )) {
+                try { & $change }
+                catch [UnauthorizedAccessException] { continue }
+                catch [IO.IOException] { continue }
+                [Console]::Error.WriteLine("MXC allowed a change to a placeholder:$change")
+                exit 6
             }
             [IO.File]::WriteAllText('result','ok')
         "#;

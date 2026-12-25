@@ -11,17 +11,20 @@
 //!
 //! Namespaces need no cleanup: the kernel ends a sandbox's processes and
 //! mounts with it. A host crash can leave files behind, including a session's
-//! temp folder and the empty placeholders it put in the workspace. Every
-//! placeholder is journalled before it appears under its final name, and any
-//! process that opens the state folder releases what a dead owner left. Each
-//! placeholder also carries a marker naming its session, so one whose journal
-//! an operating-system crash lost is still recognized and removed by the next
+//! temp folder and the empty placeholders it put in the workspace. Any process
+//! that opens the state folder releases what the journal of a dead owner names.
+//! Each placeholder also carries a marker naming its session, so one that no
+//! journal names after a crash is still recognized and removed by the next
 //! command that needs the path, while a user's own file never is.
 //!
-//! A placeholder is an empty file, or an empty folder for the application's
-//! project settings, whose host tools expect a folder. Both belong to the user
-//! as soon as they have contents: a file is removed only while its size is
-//! zero, and the kernel itself refuses to remove a folder that is not empty.
+//! A placeholder is created under its final name, which fails on every file
+//! system if something has that name already.
+//!
+//! It is an empty folder, or an empty file for a path of the policy that may
+//! name a file. Git and the application's own tools work with an empty folder
+//! as if it were missing. Both belong to the user as soon as they have
+//! contents: a file is removed only while its size is zero, and the kernel
+//! itself refuses to remove a folder that is not empty.
 //!
 //! Everything this module does inside a writable folder goes through a
 //! directory handle opened without following symbolic links, so a command
@@ -33,7 +36,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -48,11 +51,16 @@ fn placeholder_attribute(layout: crate::HostLayout) -> CString {
     .expect("validated application identifier")
 }
 
+/// A protected path that needs an entry while a command runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    pub path: PathBuf,
+    pub folder: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PlaceholderEntry {
     path: PathBuf,
-    /// The name it was created under before being renamed into place.
-    temp_name: String,
     dev: u64,
     ino: u64,
 }
@@ -71,9 +79,6 @@ pub struct RecoveryReport {
 #[derive(Debug, Clone)]
 pub struct StateDir {
     root: PathBuf,
-    /// The one name whose placeholder is a folder.
-    project_dir: &'static str,
-    temp_prefix: String,
     marker: CString,
 }
 
@@ -96,8 +101,6 @@ impl StateDir {
             .map_err(|error| format!("cannot resolve {}: {error}", root.display()))?;
         let state = Self {
             root,
-            project_dir: layout.project_dir,
-            temp_prefix: format!("{}-placeholder-", layout.project_dir),
             marker: placeholder_attribute(layout),
         };
         let report = state.recover()?;
@@ -221,54 +224,19 @@ impl StateDir {
         !matches!(try_lock(&lock), Ok(true))
     }
 
-    /// Removes orphaned placeholders with the requested name or a temporary
-    /// name for this host. They must be empty, unclaimed by a live session or
-    /// journal, and marked unless their name is one that only this module
-    /// makes up. The caller must hold the placeholder lock. Returns how many
-    /// were removed.
-    fn remove_orphans(
-        &self,
-        dir: &OwnedFd,
-        parent: &Path,
-        name: &str,
-        journals: &[PlaceholderEntry],
-    ) -> usize {
-        let mut names = vec![name.to_owned()];
-        if let Ok(entries) = fs::read_dir(parent) {
-            names.extend(
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|entry| entry.starts_with(&self.temp_prefix)),
-            );
+    /// Removes the entry `name` if it is an orphaned placeholder: empty,
+    /// marked, and claimed by no live session or journal. The caller must hold
+    /// the placeholder lock.
+    fn remove_orphan(&self, dir: &OwnedFd, name: &str, journals: &[PlaceholderEntry]) {
+        let orphan = stat_at(dir, name).filter(|facts| {
+            facts.may_be_placeholder()
+                && !journals.iter().any(|entry| facts.is(entry))
+                && placeholder_owner(dir, name, &self.marker)
+                    .is_some_and(|owner| !self.session_alive(&owner))
+        });
+        if let Some(facts) = orphan {
+            let _ = unlink_at(dir, name, facts.folder);
         }
-        let mut removed = 0;
-        for candidate in names {
-            let Some(facts) = stat_at(dir, &candidate) else {
-                continue;
-            };
-            if !facts.may_be_placeholder() {
-                continue;
-            }
-            if journals
-                .iter()
-                .any(|entry| entry.dev == facts.dev && entry.ino == facts.ino)
-            {
-                continue;
-            }
-            let orphaned = match placeholder_owner(dir, &candidate, &self.marker) {
-                Some(owner) => !self.session_alive(&owner),
-                // A placeholder is created and marked under the lock held
-                // here, so a crash between the two left this one.
-                None => candidate
-                    .strip_prefix(&self.temp_prefix)
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok()),
-            };
-            if orphaned && unlink_at(dir, &candidate, facts.folder).is_ok() {
-                removed += 1;
-            }
-        }
-        removed
     }
 
     fn placeholder_lock(&self) -> Result<File, String> {
@@ -316,12 +284,6 @@ impl StateDir {
             let Ok(dir) = open_dir_nofollow(parent) else {
                 continue;
             };
-            // A creation interrupted before its rename.
-            if let Some(facts) = stat_at(&dir, &entry.temp_name) {
-                if facts.is(entry) {
-                    let _ = unlink_at(&dir, &entry.temp_name, facts.folder);
-                }
-            }
             if others
                 .iter()
                 .any(|other| other.dev == entry.dev && other.ino == entry.ino)
@@ -370,8 +332,8 @@ impl SessionDir {
     /// session placed, so the runner can make it read-only. A path that
     /// appeared in the meantime is left alone: it already exists and gets
     /// the same protection.
-    pub fn take_placeholders(&mut self, paths: &[PathBuf]) -> Result<(), String> {
-        if paths.is_empty() {
+    pub fn take_placeholders(&mut self, placeholders: &[Placeholder]) -> Result<(), String> {
+        if placeholders.is_empty() {
             return Ok(());
         }
         let _global = self.state.placeholder_lock()?;
@@ -381,7 +343,7 @@ impl SessionDir {
             .chain(self.journal.placeholders.iter())
             .cloned()
             .collect();
-        for path in paths {
+        for Placeholder { path, folder } in placeholders {
             let parent = path.parent().ok_or("placeholder path has no parent")?;
             let name = path
                 .file_name()
@@ -391,11 +353,12 @@ impl SessionDir {
             let dir = open_dir_nofollow(parent)?;
             // A placeholder a crashed process left without a journal entry is
             // removed here and replaced by this session's own.
-            self.state.remove_orphans(&dir, parent, &name, &journals);
+            self.state.remove_orphan(&dir, &name, &journals);
             if let Some(facts) = stat_at(&dir, &name) {
-                if let Some(entry) = others.iter().find(|entry| {
-                    entry.path == *path && entry.dev == facts.dev && entry.ino == facts.ino
-                }) {
+                if let Some(entry) = others
+                    .iter()
+                    .find(|entry| entry.path == *path && facts.is(entry))
+                {
                     if !self.journal.placeholders.contains(entry) {
                         self.journal.placeholders.push(entry.clone());
                         self.write_journal()?;
@@ -403,31 +366,29 @@ impl SessionDir {
                 }
                 continue;
             }
-            let folder = name == self.state.project_dir;
-            if !self.place(&dir, path, &name, folder)? {
-                self.place(&dir, path, &name, false)?;
-            }
+            self.place(&dir, path, &name, *folder)?;
         }
         Ok(())
     }
 
-    /// Creates a placeholder under a temporary name, journals it and gives it
-    /// its final name, unless something has that name by now. Returns `false`
-    /// when the file system can do this only for a file.
+    /// Creates a placeholder, unless something has the name by now.
     fn place(
         &mut self,
         dir: &OwnedFd,
         path: &Path,
         name: &str,
         folder: bool,
-    ) -> Result<bool, String> {
-        let temp_name = format!("{}{}", self.state.temp_prefix, Uuid::new_v4().simple());
-        let file = create_at(dir, &temp_name, folder).map_err(|error| {
-            format!(
-                "cannot create a placeholder for {}: {error}",
-                path.display()
-            )
-        })?;
+    ) -> Result<(), String> {
+        let file = match create_at(dir, name, folder) {
+            Ok(file) => File::from(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => {
+                return Err(format!(
+                    "cannot create a placeholder at {}: {error}",
+                    path.display()
+                ));
+            }
+        };
         let owner = self.id.to_string();
         // Without user extended attributes the journal alone identifies it.
         unsafe {
@@ -439,54 +400,21 @@ impl SessionDir {
                 0,
             );
         }
-        drop(file);
-        let facts = stat_at(dir, &temp_name).ok_or("placeholder vanished")?;
-        let entry = PlaceholderEntry {
-            path: path.to_path_buf(),
-            temp_name,
-            dev: facts.dev,
-            ino: facts.ino,
-        };
-        self.journal.placeholders.push(entry.clone());
-        self.write_journal()?;
-        let mut only_as_file = false;
-        let mut placed = rename_no_replace(dir, &entry.temp_name, name);
-        // NFS, among others, cannot rename without replacing.
-        if placed.as_ref().is_err_and(|error| {
-            matches!(
-                error.raw_os_error(),
-                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-            )
-        }) {
-            if has_other_spelling(dir, &entry.temp_name) {
-                placed = Err(io::Error::other(
-                    "this drive also finds a name in other spellings, such as another letter \
-                     case, and the sandbox can protect only one of them. Move the project to a \
-                     case-sensitive file system (in WSL, below your Linux home folder) or run \
-                     commands in read-only mode",
-                ));
-            } else if folder {
-                only_as_file = true;
-            } else {
-                placed = link_no_replace(dir, &entry, name);
-            }
-        }
-        let Err(error) = placed else {
-            return Ok(true);
-        };
-        let _ = unlink_at(dir, &entry.temp_name, folder);
-        self.journal.placeholders.retain(|value| *value != entry);
-        self.write_journal()?;
-        if only_as_file {
-            Ok(false)
-        } else if error.raw_os_error() == Some(libc::EEXIST) {
-            Ok(true)
-        } else {
-            Err(format!(
-                "cannot place a placeholder at {}: {error}",
-                path.display()
-            ))
-        }
+        let recorded = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect the placeholder {}: {error}", path.display()))
+            .and_then(|metadata| {
+                self.journal.placeholders.push(PlaceholderEntry {
+                    path: path.to_path_buf(),
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                });
+                self.write_journal()
+            });
+        // Without an entry in the journal nothing would remove it.
+        recorded.inspect_err(|_| {
+            let _ = unlink_at(dir, name, folder);
+        })
     }
 
     /// Removes this session's placeholders unless another session still
@@ -726,56 +654,6 @@ fn create_at(dir: &OwnedFd, name: &str, folder: bool) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn rename_no_replace(dir: &OwnedFd, from: &str, to: &str) -> io::Result<()> {
-    let (from, to) = (CString::new(from)?, CString::new(to)?);
-    // The raw system call: the musl that Rust's musl target links has no
-    // renameat2 wrapper.
-    let renamed = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            dir.as_raw_fd(),
-            from.as_ptr(),
-            dir.as_raw_fd(),
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if renamed == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Moves a file as [`rename_no_replace`] does, for file systems without it: a
-/// second name cannot replace an existing one either.
-fn link_no_replace(dir: &OwnedFd, entry: &PlaceholderEntry, to: &str) -> io::Result<()> {
-    let (from, name) = (CString::new(entry.temp_name.as_str())?, CString::new(to)?);
-    let fd = dir.as_raw_fd();
-    if unsafe { libc::linkat(fd, from.as_ptr(), fd, name.as_ptr(), 0) } != 0 {
-        let error = io::Error::last_os_error();
-        // A network file system repeats a request whose answer was lost, and
-        // then reports the link it made the first time as existing.
-        if !stat_at(dir, to).is_some_and(|facts| facts.is(entry)) {
-            return Err(error);
-        }
-    }
-    // The temporary name is writable for commands, so it must not remain as a
-    // way to give the placeholder contents.
-    unlink_at(dir, &entry.temp_name, false).inspect_err(|_| {
-        let _ = unlink_at(dir, to, false);
-    })
-}
-
-/// Whether the file system finds the file `name` in another spelling too: in
-/// another letter case, or by the short name that Windows gives every file. A
-/// read-only mount covers only the spelling it was made with.
-fn has_other_spelling(dir: &OwnedFd, name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    let short: String = name.trim_start_matches('.').chars().take(6).collect();
-    stat_at(dir, &name).is_some() || stat_at(dir, &format!("{short}~1")).is_some()
-}
-
 /// The session named by a file's placeholder marker, if it has one.
 fn placeholder_owner(dir: &OwnedFd, name: &str, attribute: &std::ffi::CStr) -> Option<String> {
     let name = CString::new(name.as_bytes()).ok()?;
@@ -891,8 +769,8 @@ mod tests {
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
         let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
-        let [env, settings] = file_and_folder(&workspace);
-        let paths = [env.clone(), settings.clone()];
+        let paths = file_and_folder(&workspace);
+        let [env, settings] = paths.clone().map(|placeholder| placeholder.path);
         let mut first = state.create_session(Uuid::new_v4()).unwrap();
         let mut second = state.create_session(Uuid::new_v4()).unwrap();
         first.take_placeholders(&paths).unwrap();
@@ -905,13 +783,22 @@ mod tests {
             "the second session still holds them"
         );
         assert_eq!(second.release_placeholders().unwrap(), 2);
-        // Neither they nor temp names are left behind.
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
     }
 
-    /// A name whose placeholder is a file, and the one that gets a folder.
-    fn file_and_folder(workspace: &Path) -> [PathBuf; 2] {
-        [workspace.join(".env"), workspace.join(".agent-sandbox")]
+    fn file(path: PathBuf) -> Placeholder {
+        Placeholder {
+            path,
+            folder: false,
+        }
+    }
+
+    fn folder(path: PathBuf) -> Placeholder {
+        Placeholder { path, folder: true }
+    }
+
+    fn file_and_folder(workspace: &Path) -> [Placeholder; 2] {
+        [file(workspace.join(".env")), folder(workspace.join(".git"))]
     }
 
     #[test]
@@ -920,8 +807,8 @@ mod tests {
         let workspace = temp.0.join("ws");
         fs::create_dir(&workspace).unwrap();
         let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
-        let [env, settings] = file_and_folder(&workspace);
-        let paths = [env.clone(), settings.clone()];
+        let paths = file_and_folder(&workspace);
+        let [env, settings] = paths.clone().map(|placeholder| placeholder.path);
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         session.take_placeholders(&paths).unwrap();
         fs::write(&env, b"KEY=1").unwrap();
@@ -935,35 +822,6 @@ mod tests {
         }
     }
 
-    /// NFS and the Windows drives of WSL have no `RENAME_NOREPLACE`. Tests
-    /// have no such drive, but a filter on one thread can answer like one.
-    #[test]
-    fn placeholders_need_no_rename_flags_but_a_single_spelling() {
-        std::thread::spawn(|| {
-            super::super::seccomp::refuse_rename_flags();
-            let temp = Temp::new();
-            let workspace = temp.0.join("ws");
-            fs::create_dir(&workspace).unwrap();
-            let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
-            let paths = file_and_folder(&workspace);
-            let mut session = state.create_session(Uuid::new_v4()).unwrap();
-            session.take_placeholders(&paths).unwrap();
-            for path in &paths {
-                assert_eq!(fs::read(path).unwrap(), b"");
-            }
-            assert_eq!(session.release_placeholders().unwrap(), 2);
-            assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
-
-            // Windows finds every file by a short name as well.
-            fs::write(workspace.join("AGENT-~1"), b"").unwrap();
-            let error = session.take_placeholders(&paths).unwrap_err();
-            assert!(error.contains("other spellings"), "{error}");
-            assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
-        })
-        .join()
-        .unwrap();
-    }
-
     #[test]
     fn placeholders_refuse_symlinked_parents() {
         let temp = Temp::new();
@@ -974,7 +832,7 @@ mod tests {
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         assert!(
             session
-                .take_placeholders(&[temp.0.join("link/.env")])
+                .take_placeholders(&[file(temp.0.join("link/.env"))])
                 .is_err()
         );
         assert!(!real.join(".env").exists());
@@ -1050,7 +908,7 @@ mod tests {
         let paths = file_and_folder(&workspace);
         let mut crashed = state.create_session(Uuid::new_v4()).unwrap();
         crashed.take_placeholders(&paths).unwrap();
-        for path in &paths {
+        for Placeholder { path, .. } in &paths {
             assert_eq!(marker(path), Some(crashed.id.to_string()));
         }
         // The crash: the process dies and its journal never reached the disk.
@@ -1067,12 +925,12 @@ mod tests {
             }
         );
         assert!(
-            paths.iter().all(|path| path.exists()),
+            paths.iter().all(|placeholder| placeholder.path.exists()),
             "nothing named them, so recovery could not remove them"
         );
         let mut next = state.create_session(Uuid::new_v4()).unwrap();
         next.take_placeholders(&paths).unwrap();
-        for path in &paths {
+        for Placeholder { path, .. } in &paths {
             assert_eq!(
                 marker(path),
                 Some(next.id.to_string()),
@@ -1080,29 +938,6 @@ mod tests {
             );
         }
         assert_eq!(next.release_placeholders().unwrap(), 2);
-        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_half_created_placeholder_is_removed() {
-        let temp = Temp::new();
-        let workspace = temp.0.join("ws");
-        fs::create_dir(&workspace).unwrap();
-        let (state, _) = StateDir::open(&temp.0.join("state"), Default::default()).unwrap();
-        // Created and marked, then the process died before the rename.
-        let stale = workspace.join(".agent-sandbox-placeholder-0123456789abcdef");
-        fs::write(&stale, b"").unwrap();
-        set_marker(&stale, &Uuid::new_v4().to_string());
-        // Created, then the process died before it could mark the folder.
-        let id = Uuid::new_v4().simple();
-        let unmarked = workspace.join(format!(".agent-sandbox-placeholder-{id}"));
-        fs::create_dir(&unmarked).unwrap();
-        let mut session = state.create_session(Uuid::new_v4()).unwrap();
-        session
-            .take_placeholders(&[workspace.join(".env")])
-            .unwrap();
-        assert!(!stale.exists() && !unmarked.exists());
-        session.release_placeholders().unwrap();
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
     }
 
@@ -1128,30 +963,21 @@ mod tests {
             }
             cases.push((name, env, content));
         }
-        // Looks like a temp name, but carries no marker.
-        let lookalike = temp
-            .0
-            .join("unmarked-empty")
-            .join(".agent-sandbox-placeholder-user");
-        fs::write(&lookalike, b"").unwrap();
         let mut session = state.create_session(Uuid::new_v4()).unwrap();
         // The user's own settings folder may be empty.
         let settings = temp.0.join("unmarked-empty/.agent-sandbox");
         fs::create_dir(&settings).unwrap();
         session
-            .take_placeholders(std::slice::from_ref(&settings))
+            .take_placeholders(&[folder(settings.clone())])
             .unwrap();
         session.release_placeholders().unwrap();
         assert!(settings.is_dir());
         for (name, env, content) in &cases {
-            session
-                .take_placeholders(std::slice::from_ref(env))
-                .unwrap();
+            session.take_placeholders(&[file(env.clone())]).unwrap();
             assert_eq!(fs::read_to_string(env).unwrap(), *content, "{name}");
             session.release_placeholders().unwrap();
             assert!(env.exists(), "{name} must survive");
         }
-        assert!(lookalike.exists());
         drop(live);
     }
 

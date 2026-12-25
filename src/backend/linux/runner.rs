@@ -123,12 +123,7 @@ fn validate_spec(spec: &RunnerSpec) -> Result<(), String> {
         spec.executable.as_path(),
         spec.cwd.as_path(),
     ];
-    for op in &spec.mounts {
-        paths.push(match op {
-            MountOp::Hide { target } | MountOp::HideFile { target } => target,
-            MountOp::Bind { path, .. } | MountOp::ReadOnly { path } => path,
-        });
-    }
+    paths.extend(spec.mounts.iter().map(MountOp::target));
     if let Some(path) = paths
         .iter()
         .find(|path| !absolute(path) || **path == Path::new("/"))

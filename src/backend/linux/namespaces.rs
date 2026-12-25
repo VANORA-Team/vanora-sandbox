@@ -181,11 +181,7 @@ pub(crate) fn launcher(
     }
     let mut readonly = Vec::new();
     for mount in &spec.mounts {
-        let target = match mount {
-            MountOp::Hide { target } | MountOp::HideFile { target } => target,
-            MountOp::Bind { path, .. } | MountOp::ReadOnly { path } => path,
-        };
-        check_temp_destination(&spec.session_tmp, target)?;
+        check_temp_destination(&spec.session_tmp, mount.target())?;
         match mount {
             MountOp::Hide { target } => {
                 // Child mounts may need new parents in an otherwise empty
@@ -205,6 +201,7 @@ pub(crate) fn launcher(
                     .map_err(|error| error.to_string())?;
                 sandbox.bind_file(handle, path, *writable)?;
             }
+            MountOp::KeepInPlace { path } => sandbox.bind(path, path, true)?,
             MountOp::ReadOnly { path } => sandbox.bind(path, path, false)?,
         }
     }

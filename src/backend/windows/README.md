@@ -55,9 +55,19 @@ host that opens a sandbox removes the ones no longer in use.
 The SDK receives an explicit filtered environment with default inheritance
 disabled. Git receives exact repository names for the current invocation.
 
-- Read-only grants protect existing metadata. Explicit read denials take
-  priority. The writable-tree walk protects `.git` and `.agent-sandbox`
-  even if the entries are missing in an existing directory. Git metadata
+- Explicit read denials take priority over grants. `.git` and `.agent-sandbox`
+  at every writable root are read-only, and so are the ones that the walk
+  through the writable trees finds below. The directory of a submodule without
+  a repository is read-only as a whole. Commands can create repositories in
+  other directories, which the next command cannot write to.
+- MXC refuses to create a denied name, but not to rename something to it.
+  A missing name therefore gets an empty directory while a command runs, or an
+  empty file if only the policy names it. Other programs can use such an entry
+  as if it were missing. The last command that needs it removes it, but only if
+  it is still empty. After a crash, the next host does.
+- The host holds handles on protected entries, which keep a command from moving
+  the directories above them. Windows then refuses this to other programs, too.
+- Git metadata
   inside a writable directory stays read-only when a worktree or the top
   level of a read-only grant points to it. If the target of a Git pointer
   does not exist, the pointer stays read-only and commands cannot create the
@@ -68,8 +78,9 @@ disabled. Git receives exact repository names for the current invocation.
 - Other programs can change the tree during the walk. Deleted entries need
   no rule. If a new hard link or a missing folder prevents the launch, the
   backend looks again up to two times before it refuses the command.
-- MXC accepts exact paths. A directory created after launch has no generated
-  rules for new nested names until the next launch. Native Windows package
+- The walk takes longer the more files the writable trees contain, because
+  each file is opened to count its hard links.
+- Native Windows package
   ACLs can also expose platform resources. See Microsoft's
   [filesystem rules](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/filesystem.md).
 - Offline sessions deny egress, ingress and host loopback. Direct mode

@@ -192,6 +192,22 @@ pub fn platform_limitations() -> &'static [&'static str] {
     }
 }
 
+/// Whether the drive of `folder` finds its entries by other names as well,
+/// such as `.GIT` for `.git`, in a way that the backend cannot cover. It then
+/// opens the folder only with [`SandboxConfig::read_only`]. Windows drives in
+/// WSL are like that. The rules of Windows and macOS cover such names.
+pub fn finds_other_spellings(folder: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::finds_other_spellings(folder)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = folder;
+        false
+    }
+}
+
 /// Resolve the default command shell used by the backend.
 pub fn default_shell_program() -> PathBuf {
     if cfg!(windows) {

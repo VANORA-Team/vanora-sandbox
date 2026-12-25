@@ -5,6 +5,7 @@ mod support;
 use super::{
     WindowsHostTransport,
     launcher::{Area, HostPaths, remove_abandoned_areas},
+    placeholder,
     policy::{Policy, canonical},
 };
 use crate::contract::{
@@ -16,6 +17,8 @@ use std::{
     fs::{self, OpenOptions},
     net::TcpListener,
     os::windows::fs::OpenOptionsExt,
+    path::Path,
+    process::Command,
     time::Duration,
 };
 use support::{Fixture, run, run_options};
@@ -324,6 +327,172 @@ fn entries_that_another_program_is_deleting_do_not_stop_a_command() {
     drop(held);
 }
 
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(folder)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+// `git status` at the root runs Git in the folder of a submodule, with the
+// configuration of the repository there. A repository that the user works in
+// must not be exchanged for another one either.
+#[test]
+fn a_command_cannot_put_a_repository_where_git_on_the_host_expects_one() {
+    let workspace = Fixture::new();
+    let denied = workspace.0.join("denied");
+    let policy = ResourcePolicy {
+        deny_write: vec![denied.clone()],
+        ..Default::default()
+    };
+    let Some(host) = workspace.host(false, &policy) else {
+        return;
+    };
+    // Windows PowerShell starts new processes slowly, so one command tries all.
+    let script = r"
+        function Try-Change($name, $change) {
+            try { $null = & $change; Write-Output ($name + ' allowed') }
+            catch { Write-Output ($name + ' refused') }
+        }
+        function Move-Folder($from, $to) { [IO.Directory]::Move($from, $to) }
+        function New-Folder($path) { [IO.Directory]::CreateDirectory($path) }
+        $null = New-Folder 'evil'; [IO.File]::WriteAllText('evil-file', 'x')
+    ";
+    let no_repository = script.to_owned()
+        + r"
+        foreach ($name in '.git', '.agent-sandbox') {
+            Try-Change $name { Move-Folder 'evil' $name }
+            Try-Change ($name + ' entry') { [IO.File]::WriteAllText($name + '\config', 'x') }
+        }
+        Try-Change 'denied' { [IO.File]::Move('evil-file', 'denied') }
+        exit 0";
+    let result = run(&host, &workspace.0, &no_repository);
+    let refused = [
+        ".git refused",
+        ".git entry refused",
+        ".agent-sandbox refused",
+        ".agent-sandbox entry refused",
+        "denied refused",
+    ];
+    assert_eq!(result.1.lines().collect::<Vec<_>>(), refused, "{result:?}");
+    for name in [".git", ".agent-sandbox", "denied"] {
+        assert!(!workspace.0.join(name).exists(), "{name} was left behind");
+    }
+
+    git(&workspace.0, &["init", "-q"]);
+    for path in ["deps/engine", "gone/lib"] {
+        let entry = format!("160000,{},{path}", "1".repeat(40));
+        git(
+            &workspace.0,
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+    }
+    for folder in [r"deps\engine", r"packages\lib\.git", "src"] {
+        fs::create_dir_all(workspace.0.join(folder)).unwrap();
+    }
+    let status = || git(&workspace.0, &["status", "--porcelain"]);
+    let before = status();
+    let repository = script.to_owned()
+        + r"
+        Try-Change 'submodule' { New-Folder 'deps\engine\.git' }
+        Try-Change 'submodule moved' { Move-Folder 'deps\engine' 'old-engine' }
+        Try-Change 'submodule parent' { Move-Folder 'deps' 'old-deps' }
+        Try-Change 'missing submodule' { New-Folder 'gone\lib\.git' }
+        Try-Change 'nested' { Move-Folder 'packages\lib' 'packages\old' }
+        Try-Change 'nested parent' { Move-Folder 'packages' 'old-packages' }
+        Try-Change 'ordinary' { Move-Folder 'src' 'src2'; Move-Folder 'src2' 'src' }
+        Try-Change 'new repository' { New-Folder 'src\new\.git' }
+        exit 0";
+    let result = run(&host, &workspace.0, &repository);
+    assert_eq!(
+        result.1.lines().collect::<Vec<_>>(),
+        [
+            "submodule refused",
+            "submodule moved refused",
+            "submodule parent refused",
+            "missing submodule refused",
+            "nested refused",
+            "nested parent refused",
+            "ordinary allowed",
+            "new repository allowed",
+        ],
+        "{result:?}"
+    );
+    assert!(!workspace.0.join("gone").exists());
+    fs::remove_dir_all(workspace.0.join(r"src\new")).unwrap();
+    assert_eq!(status(), before);
+}
+
+#[test]
+fn the_user_can_create_and_clone_a_repository_while_a_command_runs() {
+    let workspace = Fixture::new();
+    fs::write(workspace.0.join("file"), "text").unwrap();
+    let Some(host) = workspace.host(false, &ResourcePolicy::default()) else {
+        return;
+    };
+    let script = r"
+        Write-Output ready; $null = [Console]::ReadLine()
+        try { [IO.File]::WriteAllText('.git\config', 'x'); exit 1 }
+        catch [UnauthorizedAccessException] { exit 0 }";
+    let mut child = host
+        .run(
+            &shell_argv("powershell", script).unwrap(),
+            run_options(&workspace.0),
+        )
+        .unwrap();
+    while !matches!(child.next_event().unwrap(), SandboxEvent::Stdout { .. }) {}
+    git(&workspace.0, &["init", "-q"]);
+    git(&workspace.0, &["add", "file"]);
+    // This starts another Git with the new folder as its working directory.
+    let elsewhere = Fixture::new();
+    let source = workspace.0.to_string_lossy();
+    let source = source.strip_prefix(r"\\?\").unwrap_or(&source);
+    git(&elsewhere.0, &["clone", "-q", source, "copy"]);
+    child.write_stdin(b"\n").unwrap();
+    let events = child.events().collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(
+        matches!(
+            events.last(),
+            Some(SandboxEvent::Exited { code: Some(0), .. })
+        ),
+        "{events:?}"
+    );
+    assert_eq!(git(&workspace.0, &["ls-files"]), "file\n");
+}
+
+#[test]
+fn placeholders_go_with_the_last_command_unless_the_user_fills_them() {
+    let workspace = Fixture::new();
+    let [folder, file, own] = ["folder", "file", "own"].map(|name| workspace.0.join(name));
+    let names = [
+        (folder.clone(), true),
+        (file.clone(), false),
+        (own.clone(), true),
+    ];
+    // An empty folder of the user is no placeholder.
+    fs::create_dir(&own).unwrap();
+    let areas = [(); 2].map(|()| Area::new([]).unwrap());
+    for area in &areas {
+        placeholder::take(&area.root, &names).unwrap();
+    }
+    let [first, second] = areas;
+    drop(first);
+    assert!(folder.is_dir() && file.is_file());
+    drop(second);
+    assert!(!folder.exists() && !file.exists() && own.exists());
+
+    let area = Area::new([]).unwrap();
+    placeholder::take(&area.root, &names).unwrap();
+    fs::write(folder.join("HEAD"), "data").unwrap();
+    fs::write(&file, "data").unwrap();
+    drop(area);
+    assert_eq!(fs::read(folder.join("HEAD")).unwrap(), b"data");
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+}
+
 #[test]
 fn only_the_private_folders_of_ended_hosts_are_removed() {
     let running = Area::new([]).unwrap();
@@ -336,6 +505,10 @@ fn only_the_private_folders_of_ended_hosts_are_removed() {
         fs::write(area.0.join(r"work\home\cache"), "data").unwrap();
         area
     });
+    let workspace = Fixture::new();
+    let [left, used] = ["left", "used"].map(|name| workspace.0.join(name));
+    placeholder::take(&ended.0, &[(left.clone(), true), (used.clone(), true)]).unwrap();
+    placeholder::take(&running.root, &[(used.clone(), true)]).unwrap();
     fs::write(ended.0.join("lock"), "").unwrap();
     // The host of another test can be removing the same folder right now.
     let removed = (0..1000).any(|_| {
@@ -343,6 +516,7 @@ fn only_the_private_folders_of_ended_hosts_are_removed() {
         !ended.0.exists()
     });
     assert!(removed);
+    assert!(!left.exists() && used.exists());
     assert!(unknown.0.join(r"work\home\cache").exists());
     assert!(running.work.join("tmp").exists());
 }

@@ -9,12 +9,18 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
+    sync::{Condvar, Mutex, PoisonError},
+    thread,
     time::Duration,
 };
 
-use crate::contract::{HostError, NetworkMode, ResourcePolicy, environment::private_session_paths};
+use crate::contract::{
+    HostError, NetworkMode, ResourcePolicy,
+    environment::private_session_paths,
+    git_index::{Entrance, entrance, submodule_folders},
+};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, NTSTATUS, STATUS_DELETE_PENDING},
+    Foundation::{ERROR_ACCESS_DENIED, NTSTATUS, STATUS_DELETE_PENDING},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -26,7 +32,7 @@ use windows_sys::Win32::{
 use super::{
     denied, image,
     launcher::{Area, HostPaths, LaunchConfig, Request},
-    transient,
+    placeholder, transient,
 };
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -343,12 +349,21 @@ impl Policy {
                 "the Windows directory must be outside writable roots",
             ));
         }
-        let mut blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
-        let mut protected = r.deny_write.iter().cloned().collect::<BTreeSet<_>>();
+        let blocked = r.deny_read.iter().cloned().collect::<BTreeSet<_>>();
+        let mut protected: Protected = r
+            .deny_write
+            .iter()
+            .map(|path| (path.clone(), Missing::File))
+            .collect();
         // ConPTY re-enters the host image. Protect the file without refusing
         // writes to the workspace containing it. Terminals then start a copy,
         // also from a read-only workspace that commands could write to before.
-        protected.insert(host.executable.clone());
+        protected.insert(host.executable.clone(), Missing::File);
+        for root in &write {
+            for name in [".git", r.layout.project_dir] {
+                protected.insert(root.join(name), Missing::Folder);
+            }
+        }
         if write
             .iter()
             .chain([&self.workspace])
@@ -362,14 +377,38 @@ impl Policy {
         // so a read-only subtree can have a more specific write exception.
         write.sort_by_key(|root| root.components().count());
         for (index, root) in write.iter().enumerate() {
-            if !write[..index].iter().any(|parent| within(root, parent)) {
-                scan(
-                    root,
-                    r.layout.project_dir,
-                    &mut protected,
-                    &mut guards,
-                    &mut hard_links,
-                )?;
+            if write[..index].iter().any(|parent| within(root, parent)) {
+                continue;
+            }
+            for entry in scan(root, r.layout.project_dir, &mut hard_links)? {
+                // The open folder also keeps the ones above it in place.
+                guards.extend(pin_directory(entry.parent().expect("entry of a folder"))?);
+                if entry
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+                {
+                    protect_git_metadata(&entry, &mut protected, &mut guards)?;
+                }
+                protected.entry(entry).or_insert(Missing::Nothing);
+            }
+            for folder in submodule_folders(root).map_err(denied)? {
+                // A root in there has a protected `.git` of its own.
+                if write.iter().any(|root| within(root, &folder)) {
+                    continue;
+                }
+                match entrance(root, &folder) {
+                    // The walk has found the repository itself.
+                    Ok(None | Some(Entrance::Repository(_))) => {}
+                    Ok(Some(Entrance::Entry(path) | Entrance::Missing(path))) => {
+                        protected.insert(path, Missing::Folder);
+                    }
+                    Err((path, error)) => {
+                        return Err(denied(format!(
+                            "cannot inspect {}: {error}",
+                            path.display()
+                        )));
+                    }
+                }
             }
         }
         // A read-only checkout may keep its metadata in a writable grant.
@@ -379,58 +418,53 @@ impl Policy {
                 protect_git_metadata(&root.join(".git"), &mut protected, &mut guards)?;
             }
         }
-        hard_links.check(&write, &read, blocked.iter().chain(&protected))?;
-        // There are two names for each folder, so look up parents by key
+        hard_links.check(&write, &read, blocked.iter().chain(protected.keys()))?;
+        let area = Area::new(read.iter().chain(&write))?;
+        // Nothing can change below a protected folder. Look up parents by key
         // instead of comparing every pair.
-        let mut hidden: BTreeSet<_> = blocked.iter().map(|path| path_key(path)).collect();
-        // The walk generates these names. A host can also configure them.
-        let generated = |path: &PathBuf| {
-            !r.deny_write.contains(path)
-                && path.file_name().is_some_and(|name| {
-                    [".git", r.layout.project_dir]
-                        .iter()
-                        .any(|entry| name.eq_ignore_ascii_case(entry))
-                })
-        };
-        for path in protected {
+        let mut covered: BTreeSet<_> = blocked.iter().map(|path| path_key(path)).collect();
+        let mut read_only = Vec::new();
+        let mut placeholders = Vec::new();
+        for (path, missing) in protected {
             if write.iter().any(|root| within(root, &path)) {
                 return Err(denied("a nested grant overrides a protected entry"));
             }
-            if !write.iter().any(|root| within(&path, root))
-                || path
-                    .ancestors()
-                    .any(|parent| hidden.contains(&path_key(parent)))
-            {
+            if !write.iter().any(|root| within(&path, root)) || is_covered(&path, &covered) {
                 continue;
             }
-            match fs::symlink_metadata(&path) {
-                Ok(_) => {
-                    if let Some((guard, path)) = pin_entry(&path)?.zip(resolve(&path)?) {
-                        guards.push(guard);
-                        read.push(path);
-                        continue;
-                    }
-                }
-                Err(error) if vanished(&error) => {
-                    // Any other code means that the folder has gone since the
-                    // walk. MXC refuses names in a missing folder. That must
-                    // still stop the command for a configured denial.
-                    let folder_exists = error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32);
-                    if !folder_exists && generated(&path) {
-                        continue;
-                    }
-                }
-                Err(error) => return Err(denied(error)),
+            if missing != Missing::Nothing && may_be_placeholder(&path)? {
+                placeholders.push((path.clone(), missing == Missing::Folder));
             }
-            hidden.insert(path_key(&path));
-            blocked.insert(path);
+            covered.insert(path_key(&path));
+            read_only.push((path, missing));
+        }
+        for path in &blocked {
+            if write.iter().any(|root| within(path, root))
+                && !path
+                    .parent()
+                    .is_some_and(|parent| is_covered(parent, &covered))
+                && may_be_placeholder(path)?
+            {
+                placeholders.push((path.clone(), false));
+            }
+        }
+        placeholder::take(&area.root, &placeholders)?;
+        for (path, missing) in read_only {
+            if let Some((guard, path)) = pin_entry(&path)?.zip(resolve(&path)?) {
+                guards.push(guard);
+                read.push(path);
+            } else if missing != Missing::Nothing {
+                return Err(transient(denied(format!(
+                    "{} disappeared during MXC preflight",
+                    path.display()
+                ))));
+            }
         }
         for path in &blocked {
             if let Some(path) = resolve(path)? {
                 guards.extend(pin_entry(&path)?);
             }
         }
-        let area = Area::new(read.iter().chain(&write))?;
         if blocked
             .iter()
             .chain(&r.deny_write)
@@ -545,6 +579,38 @@ impl Policy {
     }
 }
 
+/// The entries that commands cannot change.
+type Protected = BTreeMap<PathBuf, Missing>;
+
+/// What takes the place of a protected entry that does not exist. MXC refuses
+/// to create a denied name, but not to rename something to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// The walk has found the entry. If it is gone, nothing needs protection.
+    Nothing,
+    /// The policy names the path, which may be meant for a file.
+    File,
+    Folder,
+}
+
+fn is_covered(path: &Path, covered: &BTreeSet<String>) -> bool {
+    path.ancestors()
+        .any(|parent| covered.contains(&path_key(parent)))
+}
+
+/// Whether the entry is missing, or as empty as the placeholder of another
+/// command, which has to stay as long as this one runs.
+fn may_be_placeholder(path: &Path) -> Result<bool, HostError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            Ok(fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()))
+        }
+        Ok(metadata) => Ok(metadata.len() == 0),
+        Err(error) if vanished(&error) => Ok(true),
+        Err(error) => Err(denied(error)),
+    }
+}
+
 fn unicode_path(path: PathBuf) -> Result<String, HostError> {
     path.into_os_string()
         .into_string()
@@ -623,18 +689,13 @@ impl LinkGroup {
 }
 
 impl HardLinks {
-    fn record(&mut self, path: PathBuf, file: &File, total: u32) -> Result<(), HostError> {
-        let total = total as usize;
-        let group = self
-            .0
-            .entry(link_id(&path, file)?)
-            .or_insert_with(|| LinkGroup {
-                total: Some(total),
-                paths: BTreeSet::new(),
-            });
+    fn record(&mut self, id: FileId, path: PathBuf, total: usize) {
+        let group = self.0.entry(id).or_insert_with(|| LinkGroup {
+            total: Some(total),
+            paths: BTreeSet::new(),
+        });
         group.total = group.total.filter(|known| *known == total);
         group.paths.insert(path);
-        Ok(())
     }
 
     fn check<'a>(
@@ -681,58 +742,126 @@ impl HardLinks {
     }
 }
 
+/// Finds the existing repositories and settings folders below `root`, and the
+/// files with several names.
+///
 /// Walk all existing subdirectories. A depth or time cutoff here would
 /// silently make nested repositories writable. Do not follow reparse points.
 /// Other programs can delete entries meanwhile. What has gone needs no rule.
+///
+/// Counting the names of a file means opening it, which takes most of the
+/// time. Windows can do that for several files at once.
 fn scan(
     root: &Path,
     project_dir: &str,
-    protected: &mut BTreeSet<PathBuf>,
-    guards: &mut Vec<File>,
     hard_links: &mut HardLinks,
-) -> Result<(), HostError> {
-    let names = [".git", project_dir];
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        protected.extend(names.map(|name| dir.join(name)));
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if vanished(&error) && dir != root => continue,
-            Err(error) => return Err(denied(error)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(denied)?;
-            let path = entry.path();
-            let metadata = entry.metadata().map_err(denied)?;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(denied(format!(
-                    "cannot secure a reparse point: {}",
-                    path.display()
-                )));
+) -> Result<Vec<PathBuf>, HostError> {
+    #[derive(Default)]
+    struct Progress {
+        pending: Vec<PathBuf>,
+        /// Folders being read. They can still add others.
+        active: usize,
+        found: Vec<PathBuf>,
+        error: Option<HostError>,
+    }
+    let progress = Mutex::new((
+        Progress {
+            pending: vec![root.to_owned()],
+            ..Default::default()
+        },
+        hard_links,
+    ));
+    let changed = Condvar::new();
+    let work = || {
+        let mut state = progress.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.0.error.is_none() {
+            let Some(dir) = state.0.pending.pop() else {
+                if state.0.active == 0 {
+                    break;
+                }
+                state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            state.0.active += 1;
+            drop(state);
+            let contents = read_folder(&dir, dir == root, project_dir);
+            state = progress.lock().unwrap_or_else(PoisonError::into_inner);
+            let (progress, hard_links) = &mut *state;
+            progress.active -= 1;
+            match contents {
+                Ok(contents) => {
+                    progress.pending.extend(contents.folders);
+                    progress.found.extend(contents.protected);
+                    for (id, path, total) in contents.links {
+                        hard_links.record(id, path, total);
+                    }
+                }
+                Err(error) => progress.error = Some(error),
             }
-            if names
-                .iter()
-                .any(|name| entry.file_name().eq_ignore_ascii_case(name))
-            {
-                guards.extend(pin_directory(&dir)?);
-                if entry.file_name().eq_ignore_ascii_case(".git") {
-                    protect_git_metadata(&path, protected, guards)?;
-                }
-            } else if metadata.is_dir() {
-                pending.push(path);
-            } else if let Some((file, total)) = open_entry(&path, false)? {
-                if total > 1 {
-                    hard_links.record(path, &file, total)?;
-                }
+            changed.notify_all();
+        }
+    };
+    let threads = thread::available_parallelism().map_or(1, |count| count.get().min(8));
+    thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(work);
+        }
+        work();
+    });
+    let (progress, _) = progress
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    match progress.error {
+        Some(error) => Err(error),
+        None => Ok(progress.found),
+    }
+}
+
+#[derive(Default)]
+struct Contents {
+    folders: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+    links: Vec<(FileId, PathBuf, usize)>,
+}
+
+fn read_folder(dir: &Path, is_root: bool, project_dir: &str) -> Result<Contents, HostError> {
+    let mut contents = Contents::default();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if vanished(&error) && !is_root => return Ok(contents),
+        Err(error) => return Err(denied(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(denied)?;
+        let path = entry.path();
+        let metadata = entry.metadata().map_err(denied)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied(format!(
+                "cannot secure a reparse point: {}",
+                path.display()
+            )));
+        }
+        if [".git", project_dir]
+            .iter()
+            .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+        {
+            contents.protected.push(path);
+        } else if metadata.is_dir() {
+            contents.folders.push(path);
+        } else if let Some((file, total)) = open_entry(&path, false)? {
+            if total > 1 {
+                contents
+                    .links
+                    .push((link_id(&path, &file)?, path, total as usize));
             }
         }
     }
-    Ok(())
+    Ok(contents)
 }
 
 fn protect_git_metadata(
     entry: &Path,
-    protected: &mut BTreeSet<PathBuf>,
+    protected: &mut Protected,
     guards: &mut Vec<File>,
 ) -> Result<(), HostError> {
     let Some(guard) = pin_entry(entry)? else {
@@ -744,7 +873,7 @@ fn protect_git_metadata(
         let Some(target) = pointer(entry, "gitdir:", &guard)? else {
             return Ok(());
         };
-        protected.insert(target.clone());
+        protected.insert(target.clone(), Missing::Folder);
         target
     };
     guards.push(guard);
@@ -752,7 +881,7 @@ fn protect_git_metadata(
     let common = directory.join("commondir");
     if let Some(guard) = pin_entry(&common)? {
         if let Some(target) = pointer(&common, "", &guard)? {
-            protected.insert(target);
+            protected.insert(target, Missing::Folder);
         }
         guards.push(guard);
     }
@@ -792,8 +921,8 @@ fn pointer(file: &Path, prefix: &str, guard: &File) -> Result<Option<PathBuf>, H
 
 /// A worktree or submodule can point to a repository that was moved, deleted
 /// or left on another machine. A command must not create the repository in its
-/// place, because Git on the host would then trust its configuration. MXC can
-/// only block a name in an existing folder, so block the first one missing.
+/// place, because Git on the host would then trust its configuration. The first
+/// missing folder on the way gets a placeholder.
 fn first_missing(path: &Path) -> Result<PathBuf, HostError> {
     let mut missing = path;
     while let (Some(parent), Some(name)) = (missing.parent(), missing.file_name()) {

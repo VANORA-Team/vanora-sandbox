@@ -22,7 +22,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 use super::image::Image;
 use super::policy::{canonical, lock_directory, within};
-use super::{denied, unavailable};
+use super::{denied, placeholder, unavailable};
 
 pub fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
@@ -124,9 +124,11 @@ fn lock_area(root: &Path, create: bool) -> io::Result<File> {
 /// Keep the marker until everything else is gone. If a program still uses one
 /// of the files, a later start can then find the area and try again.
 fn remove_area(root: &Path, lock: Option<File>) {
+    let released = placeholder::release(root);
     // remove_dir_all on Windows removes junctions without following them.
     match fs::remove_dir_all(root.join("work")) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+        _ if !released => {}
         _ => {
             drop(lock);
             let _ = fs::remove_dir_all(root);
@@ -134,23 +136,27 @@ fn remove_area(root: &Path, lock: Option<File>) {
     }
 }
 
+/// The areas of all hosts of this user, including those that were killed.
+pub fn areas() -> impl Iterator<Item = PathBuf> {
+    area_parent()
+        .ok()
+        .and_then(|parent| fs::read_dir(parent).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with(AREA_PREFIX)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+}
+
 /// Remove the areas of hosts that were killed. An area without the marker can
 /// belong to a running host of an older version, so it stays.
 pub fn remove_abandoned_areas() {
-    let Ok(parent) = area_parent() else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(AREA_PREFIX)
-            && entry.file_type().is_ok_and(|kind| kind.is_dir())
-        {
-            let root = entry.path();
-            if let Ok(lock) = lock_area(&root, false) {
-                remove_area(&root, Some(lock));
-            }
+    for root in areas() {
+        if let Ok(lock) = lock_area(&root, false) {
+            remove_area(&root, Some(lock));
         }
     }
 }

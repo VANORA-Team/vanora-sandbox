@@ -5,8 +5,8 @@
 //! plan literally inside fresh namespaces. The runner makes no policy
 //! decision of its own, so all policy code runs, and is tested, on the host.
 
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize, Serializer};
+use std::path::{Path, PathBuf};
 
 pub const RUNNER_PROTOCOL_VERSION: u32 = 3;
 
@@ -28,8 +28,31 @@ pub enum MountOp {
     HideFile { target: PathBuf },
     /// A host path at the same place inside the sandbox.
     Bind { path: PathBuf, writable: bool },
+    /// A writable bind of a folder over itself. The kernel refuses to rename
+    /// or remove a mount point, so a command cannot put another folder in the
+    /// place of one that holds a protected entry.
+    KeepInPlace { path: PathBuf },
     /// A read-only bind of a path over itself (`.git`, `denyWrite`).
     ReadOnly { path: PathBuf },
+}
+
+impl MountOp {
+    pub fn target(&self) -> &Path {
+        match self {
+            Self::Hide { target } | Self::HideFile { target } => target,
+            Self::Bind { path, .. } | Self::KeepInPlace { path } | Self::ReadOnly { path } => path,
+        }
+    }
+}
+
+/// The runner verifies each mount path without following links. That covers
+/// the parent folders of protected entries, so they need no place in the packet.
+fn without_parents<S: Serializer>(mounts: &[MountOp], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        mounts
+            .iter()
+            .filter(|op| !matches!(op, MountOp::KeepInPlace { .. })),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +81,7 @@ pub struct RunnerSpec {
     pub network: RunnerNetwork,
     /// Host folder mounted at `/tmp` and `/var/tmp`.
     pub session_tmp: PathBuf,
+    #[serde(serialize_with = "without_parents")]
     pub mounts: Vec<MountOp>,
     pub executable: PathBuf,
     pub argv: Vec<String>,

@@ -27,3 +27,4 @@ mod state;
 
 pub(crate) use engine::{LinuxHostTransport, LinuxSandboxConfig};
 use namespaces::namespaces_available;
+pub(crate) use plan::finds_other_spellings;
