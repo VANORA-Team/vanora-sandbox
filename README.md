@@ -29,7 +29,7 @@ Use the Git release in your application's `Cargo.toml` and commit the lockfile.
 
 ```toml
 [dependencies]
-agent-sandbox = { git = "https://github.com/VANORA-Team/vanora-sandbox.git", tag = "v0.3.2", version = "=0.3.2" }
+agent-sandbox = { git = "https://github.com/VANORA-Team/vanora-sandbox.git", tag = "v0.3.3", version = "=0.3.3" }
 ```
 
 Call `agent_sandbox::init()`
