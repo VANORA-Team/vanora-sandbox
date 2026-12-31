@@ -77,7 +77,7 @@ other sessions.
 - Linux with `openat2`, `close_range(CLOSE_RANGE_CLOEXEC)`, unprivileged
   user namespaces, seccomp and the other namespaces listed above. Use
   Linux 5.14+ for per-user-namespace process accounting.
-- A supported native ABI (`x86_64`, `aarch64`, `loongarch64`, `riscv64`).
+- A supported native ABI (`x86_64`, `aarch64`, `loongarch64`, `powerpc64le`, `riscv64`).
   On x86-64 the seccomp filter refuses the x32 ABI.
 - Host policy, including any AppArmor profile and enclosing container
   restrictions, must permit the system Bubblewrap launch and syscall filter.

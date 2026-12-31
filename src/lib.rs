@@ -227,6 +227,7 @@ pub fn distribution_target() -> Option<&'static str> {
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
         ("linux", "loongarch64") => Some("linux-loongarch64"),
+        ("linux", "powerpc64") if cfg!(target_endian = "little") => Some("linux-ppc64le"),
         ("linux", "riscv64") => Some("linux-riscv64"),
         _ => None,
     }

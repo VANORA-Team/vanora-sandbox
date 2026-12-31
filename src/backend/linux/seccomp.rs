@@ -122,6 +122,9 @@ const UNCONDITIONAL_DENIALS: &[libc::c_long] = &[
     libc::SYS_pidfd_getfd,
     libc::SYS_mount,
     libc::SYS_umount2,
+    // PowerPC64 keeps the single-argument `umount` entry point alongside `umount2`.
+    #[cfg(target_arch = "powerpc64")]
+    libc::SYS_umount,
     libc::SYS_pivot_root,
     libc::SYS_chroot,
     libc::SYS_unshare,
@@ -188,6 +191,14 @@ const fn audit_arch() -> u32 {
         0xc000_0102 // AUDIT_ARCH_LOONGARCH64: EM_LOONGARCH (258) | 64BIT | LE
     }
     #[cfg(all(
+        target_arch = "powerpc64",
+        target_endian = "little",
+        target_pointer_width = "64"
+    ))]
+    {
+        0xc000_0015 // AUDIT_ARCH_PPC64LE: EM_PPC64 (21) | 64BIT | LE
+    }
+    #[cfg(all(
         target_arch = "riscv64",
         target_endian = "little",
         target_pointer_width = "64"
@@ -204,13 +215,20 @@ const fn audit_arch() -> u32 {
             target_pointer_width = "64"
         ),
         all(
+            target_arch = "powerpc64",
+            target_endian = "little",
+            target_pointer_width = "64"
+        ),
+        all(
             target_arch = "riscv64",
             target_endian = "little",
             target_pointer_width = "64"
         ),
     )))]
     {
-        compile_error!("the seccomp filter supports x86-64, aarch64, loongarch64 and riscv64 only")
+        compile_error!(
+            "the seccomp filter supports x86-64, aarch64, loongarch64, powerpc64le and riscv64 only"
+        )
     }
 }
 
@@ -289,6 +307,15 @@ fn program(mode: FilterMode) -> Vec<SockFilter> {
     //    every architecture supported here.
     program.push(skip_next_if_not_equal(libc::SYS_clone3 as u32));
     program.push(ret(SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    // PowerPC64 retains the multiplexed `socketcall` entry point, whose
+    // arguments live in user memory where BPF cannot inspect the socket
+    // family or destination address. Returning ENOSYS forces any caller onto
+    // the direct socket syscalls filtered below.
+    #[cfg(target_arch = "powerpc64")]
+    {
+        program.push(skip_next_if_not_equal(libc::SYS_socketcall as u32));
+        program.push(ret(SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    }
     argument_block(&mut program, libc::SYS_clone, |body| {
         body.push(load(arg_offset(0)));
         body.push(SockFilter {
@@ -466,6 +493,12 @@ mod tests {
                     {
                         libc::_exit(6);
                     }
+                    #[cfg(target_arch = "powerpc64")]
+                    if libc::syscall(libc::SYS_umount, c"/".as_ptr()) != -1
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(13);
+                    }
                     // Were this `clone` allowed, the process it creates would
                     // continue here as well and take the same exit.
                     let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_long;
@@ -478,6 +511,12 @@ mod tests {
                         || *libc::__errno_location() != libc::ENOSYS
                     {
                         libc::_exit(8);
+                    }
+                    #[cfg(target_arch = "powerpc64")]
+                    if libc::syscall(libc::SYS_socketcall, 1i32, none) != -1
+                        || *libc::__errno_location() != libc::ENOSYS
+                    {
+                        libc::_exit(14);
                     }
                     let child = libc::fork();
                     if child == 0 {
